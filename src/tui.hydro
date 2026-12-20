@@ -14,6 +14,11 @@ export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
 export const TUI_ACT_TOGGLE_EXPAND: u32 = 3
 
+export const TUI_NOTIFY_INFO: u32 = 0
+export const TUI_NOTIFY_OK: u32   = 1
+export const TUI_NOTIFY_WARN: u32 = 2
+export const TUI_NOTIFY_ERR: u32  = 3
+
 const KEY_NONE: u32 = 0
 const KEY_EOF: u32 = 1
 const KEY_CHAR: u32 = 2
@@ -111,6 +116,26 @@ struct RenderCtx
 	popup_dismissed: u32
 	cur_row: u32
 	cur_col: u32
+end
+
+export struct TuiMenu
+	pool: buf.Buf     // UTF-8 string bytes
+	entries: buf.Buf  // 4 x u64 per item (32 bytes): label_off, label_len, desc_off, desc_len
+	count: usize
+end
+
+struct SelectCtx
+	sel: usize
+	scroll_off: usize
+	max_vis: usize
+	filterable: u32
+	_pad: u32
+end
+
+struct InputCtx
+	cursor: usize
+	hscroll: u32
+	masked: u32
 end
 
 region text
@@ -309,7 +334,7 @@ function push_trunc_str(out: *buf.Buf, src: *const u8, len: usize, max_cols: u32
 			end
 			local _t = buf.buf_push_byte(out, 32)
 			vis = vis + 1
-		elseif cp >= 32 and cp ~= 127 and (cp < 128 or cp > 159) then
+		elseif cp >= 32 and cp ~= 127 and (cp < 128 or cp > 159) and not (cp == 65533 and blen == 1) then
 			local w = cp_display_width(cp)
 			if vis + w > max_cols then
 				break
@@ -891,26 +916,28 @@ end
 function slash_cmd_at(idx: usize): *const u8
 	if idx == 0 then return "/help" end
 	if idx == 1 then return "/model" end
-	if idx == 2 then return "/code-mode" end
-	if idx == 3 then return "/compact" end
-	if idx == 4 then return "/tree" end
-	if idx == 5 then return "/pivot" end
-	if idx == 6 then return "/cd" end
-	if idx == 7 then return "/reload" end
-	if idx == 8 then return "/clear" end
+	if idx == 2 then return "/provider" end
+	if idx == 3 then return "/code-mode" end
+	if idx == 4 then return "/compact" end
+	if idx == 5 then return "/tree" end
+	if idx == 6 then return "/pivot" end
+	if idx == 7 then return "/cd" end
+	if idx == 8 then return "/reload" end
+	if idx == 9 then return "/clear" end
 	return "/quit"
 end
 
 function slash_desc_at(idx: u32): *const u8
 	if idx == 0 then return "show commands & shortcuts" end
 	if idx == 1 then return "switch active model" end
-	if idx == 2 then return "toggle code execution mode" end
-	if idx == 3 then return "compact conversation context" end
-	if idx == 4 then return "browse conversation tree" end
-	if idx == 5 then return "branch from earlier turn" end
-	if idx == 6 then return "change working directory" end
-	if idx == 7 then return "reload project config" end
-	if idx == 8 then return "clear screen & history" end
+	if idx == 2 then return "add, edit, or switch providers" end
+	if idx == 3 then return "toggle code execution mode" end
+	if idx == 4 then return "compact conversation context" end
+	if idx == 5 then return "browse conversation tree" end
+	if idx == 6 then return "branch from earlier turn" end
+	if idx == 7 then return "change working directory" end
+	if idx == 8 then return "reload project config" end
+	if idx == 9 then return "clear screen & history" end
 	return "exit abra"
 end
 
@@ -918,7 +945,7 @@ function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 	cl.mode = 1
 	cl.tok_start = 0
 	local i: usize = 0
-	while i < 10 and cl.count < 5 do
+	while i < 11 and cl.count < 5 do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
 		if bytes_istarts_with(cmd, clen, q, qlen) then
@@ -927,7 +954,7 @@ function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 		i = i + 1
 	end
 	i = 0
-	while i < 10 and cl.count < 5 do
+	while i < 11 and cl.count < 5 do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
 		if bytes_icontains(cmd, clen, q, qlen) then
@@ -3449,6 +3476,1132 @@ export function tui_stream_end(t: *TuiState)
 	t.at_line_start = 1
 	t.md_pend_len = 0
 	t.utf8_pend_len = 0
+end
+
+// ============================================================================
+// Reusable Pi-Inspired Sharkk UI Primitives
+// (tui_notify, TuiMenu + tui_select, tui_input, tui_confirm)
+// ============================================================================
+
+export function tui_notify(level: u32, msg_ptr: *const u8, msg_len: usize)
+	local b: buf.Buf
+	if not buf.buf_init(&b, msg_len + 96) then
+		return
+	end
+	defer buf.buf_free(&b)
+	local _s1 = tui_begin_sync(&b)
+	if level == TUI_NOTIFY_OK then
+		local _c1 = push_esc(&b, "[32m")
+		// '✓' (E2 9C 93)
+		local _g1 = buf.buf_push_byte(&b, 226)
+		local _g2 = buf.buf_push_byte(&b, 156)
+		local _g3 = buf.buf_push_byte(&b, 147)
+	elseif level == TUI_NOTIFY_WARN then
+		local _c2 = push_esc(&b, "[33m")
+		// '▲' (E2 96 B2)
+		local _g4 = buf.buf_push_byte(&b, 226)
+		local _g5 = buf.buf_push_byte(&b, 150)
+		local _g6 = buf.buf_push_byte(&b, 178)
+	elseif level == TUI_NOTIFY_ERR then
+		local _c3 = push_esc(&b, "[31m")
+		// '✗' (E2 9C 97)
+		local _g7 = buf.buf_push_byte(&b, 226)
+		local _g8 = buf.buf_push_byte(&b, 156)
+		local _g9 = buf.buf_push_byte(&b, 151)
+	else
+		local _c4 = push_esc(&b, "[36m")
+		// '●' (E2 97 8F)
+		local _g10 = buf.buf_push_byte(&b, 226)
+		local _g11 = buf.buf_push_byte(&b, 151)
+		local _g12 = buf.buf_push_byte(&b, 143)
+	end
+	local _sp = buf.buf_push_byte(&b, 32)
+	local _r0 = push_esc(&b, "[0m")
+	if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+		local _sm = tui_sanitize_into(&b, msg_ptr, msg_len, false)
+	end
+	local _r1 = push_esc(&b, "[0m")
+	local _r2 = push_esc(&b, "[39;49m\n")
+	local _s2 = tui_end_sync(&b)
+	local _fl = tui_flush(&b)
+end
+
+export function tui_notify_cstr(level: u32, msg: *const u8)
+	if (msg as u64) == 0 then
+		tui_notify(level, msg, 0)
+		return
+	end
+	tui_notify(level, msg, buf.cstr_len(msg))
+end
+
+// Shared Sharkk titled top border: "─ ◣ <title> ─────────" (with optional "↑ N more" right badge)
+function build_title_border(line: *buf.Buf, max_w: u32, title: *const u8, more_cnt: u32)
+	buf.buf_clear(line)
+	if max_w < 8 then
+		local _s0 = push_esc(line, "[2;36m")
+		push_dashes(line, max_w)
+		local _e0 = push_esc(line, "[0m")
+		return
+	end
+
+	local _c1 = push_esc(line, "[2;36m")
+	push_dashes(line, 1)
+	local _c2 = push_esc(line, "[0m ")
+	local _c3 = push_esc(line, "[1;96m")
+	// Sharkk fin glyph '◣' (E2 97 A3)
+	local _f1 = buf.buf_push_byte(line, 226)
+	local _f2 = buf.buf_push_byte(line, 151)
+	local _f3 = buf.buf_push_byte(line, 163)
+	local _f4 = buf.buf_push_byte(line, 32)
+
+	// Used so far: 2 ("─ ") + 2 ("◣ ") = 4 cols; reserve at least 2 cols (" ─") on right
+	local title_budget = max_w - 6
+	local title_w: u32 = 0
+	if (title as u64) ~= 0 then
+		local tlen = buf.cstr_len(title)
+		if tlen > 0 and title_budget > 0 then
+			title_w = push_trunc_str(line, title, tlen, title_budget)
+		end
+	end
+	local _c4 = push_esc(line, "[0m ")
+	local used: u32 = 5 + title_w
+	local rem: u32 = 0
+	if max_w > used then
+		rem = max_w - used
+	end
+
+	local _c5 = push_esc(line, "[2;36m")
+	if more_cnt > 0 and rem >= 8 then
+		local lbl: buf.Buf
+		if buf.buf_init(&lbl, 48) then
+			local _a = buf.buf_push_byte(&lbl, 32)
+			// '↑' (E2 86 91)
+			local _u1 = buf.buf_push_byte(&lbl, 226)
+			local _u2 = buf.buf_push_byte(&lbl, 134)
+			local _u3 = buf.buf_push_byte(&lbl, 145)
+			local _b = buf.buf_push_byte(&lbl, 32)
+			local _c = buf.buf_push_u64(&lbl, more_cnt as u64)
+			local _d = buf.buf_push_cstr(&lbl, " more ")
+			local lw = str_display_width(lbl.ptr as *const u8, lbl.len)
+			if lw + 2 <= rem then
+				local ldash = rem - lw - 1
+				push_dashes(line, ldash)
+				local _e = buf.buf_push_bytes(line, lbl.ptr as *const u8, lbl.len)
+				push_dashes(line, 1)
+			else
+				push_dashes(line, rem)
+			end
+			buf.buf_free(&lbl)
+		else
+			push_dashes(line, rem)
+		end
+	else
+		push_dashes(line, rem)
+	end
+	local _c6 = push_esc(line, "[0m")
+end
+
+function reset_inline_frame_state(t: *TuiState)
+	if t.spinner_active ~= 0 then
+		tui_spinner_clear(t)
+	end
+	local _ws = host.term_winsize(&t.cols, &t.rows)
+	buf.buf_clear(&t.prev_pool)
+	buf.buf_clear(&t.prev_offs)
+	t.prev_rows = 0
+	t.prev_cur_row = 0
+	t.rendered_rows = 0
+	t.force_full_redraw = 1
+end
+
+// --- Zero-Cap Menu Model (TuiMenu) ---
+
+export function tui_menu_init(m: *TuiMenu)
+	local _a = buf.buf_init(&m.pool, 0)
+	local _b = buf.buf_init(&m.entries, 0)
+	m.count = 0
+end
+
+export function tui_menu_free(m: *TuiMenu)
+	buf.buf_free(&m.pool)
+	buf.buf_free(&m.entries)
+	m.count = 0
+end
+
+export function tui_menu_clear(m: *TuiMenu)
+	buf.buf_clear(&m.pool)
+	buf.buf_clear(&m.entries)
+	m.count = 0
+end
+
+export function tui_menu_add(
+	m: *TuiMenu,
+	label: *const u8,
+	label_len: usize,
+	desc: *const u8,
+	desc_len: usize
+): bool
+	local orig_pool_len = m.pool.len
+	local label_off = m.pool.len as u64
+	local l_len: usize = 0
+	if (label as u64) ~= 0 and label_len > 0 then
+		if not buf.buf_push_bytes(&m.pool, label, label_len) then
+			m.pool.len = orig_pool_len
+			return false
+		end
+		l_len = label_len
+	end
+	local desc_off = m.pool.len as u64
+	local d_len: usize = 0
+	if (desc as u64) ~= 0 and desc_len > 0 then
+		if not buf.buf_push_bytes(&m.pool, desc, desc_len) then
+			m.pool.len = orig_pool_len
+			return false
+		end
+		d_len = desc_len
+	end
+	local rec: [4]u64
+	rec[0] = label_off
+	rec[1] = l_len as u64
+	rec[2] = desc_off
+	rec[3] = d_len as u64
+	if not buf.buf_push_bytes(&m.entries, &rec[0] as *const u8, 32) then
+		m.pool.len = orig_pool_len
+		return false
+	end
+	m.count = m.count + 1
+	return true
+end
+
+export function tui_menu_add_cstr(m: *TuiMenu, label: *const u8, desc: *const u8): bool
+	local llen: usize = 0
+	if (label as u64) ~= 0 then
+		llen = buf.cstr_len(label)
+	end
+	local dlen: usize = 0
+	if (desc as u64) ~= 0 then
+		dlen = buf.cstr_len(desc)
+	end
+	return tui_menu_add(m, label, llen, desc, dlen)
+end
+
+function menu_get_label(m: *const TuiMenu, idx: usize): (*const u8, usize)
+	local base = (m.entries.ptr as u64) + ((idx * 32) as u64)
+	local rec = base as *const u64
+	local off = rec[0] as usize
+	local ln = rec[1] as usize
+	local p = ((m.pool.ptr as u64) + (off as u64)) as *const u8
+	return p, ln
+end
+
+function menu_get_desc(m: *const TuiMenu, idx: usize): (*const u8, usize)
+	local base = (m.entries.ptr as u64) + ((idx * 32) as u64)
+	local rec = base as *const u64
+	local off = rec[2] as usize
+	local ln = rec[3] as usize
+	local p = ((m.pool.ptr as u64) + (off as u64)) as *const u8
+	return p, ln
+end
+
+function match_push(matches: *buf.Buf, idx: usize): bool
+	local v: [1]u64
+	v[0] = idx as u64
+	return buf.buf_push_bytes(matches, &v[0] as *const u8, 8)
+end
+
+function match_get(matches: *const buf.Buf, idx: usize): usize
+	local base = (matches.ptr as u64) + ((idx * 8) as u64)
+	local p = base as *const u64
+	return p[0] as usize
+end
+
+function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *buf.Buf): usize
+	buf.buf_clear(matches)
+	local i: usize = 0
+	while i < menu.count do
+		local ok = false
+		if query.len == 0 then
+			ok = true
+		else
+			local lp, ll = menu_get_label(menu, i)
+			if ll > 0 and bytes_icontains(lp, ll, query.ptr as *const u8, query.len) then
+				ok = true
+			else
+				local dp, dl = menu_get_desc(menu, i)
+				if dl > 0 and bytes_icontains(dp, dl, query.ptr as *const u8, query.len) then
+					ok = true
+				end
+			end
+		end
+		if ok then
+			if not match_push(matches, i) then
+				break
+			end
+		end
+		i = i + 1
+	end
+	return matches.len / 8
+end
+
+// Emits the tail slice of a UTF-8 string that fits within max_cols display columns.
+// Returns actual display columns emitted.
+function push_tail_str(out: *buf.Buf, src: *const u8, len: usize, max_cols: u32): u32
+	if len == 0 or max_cols == 0 then
+		return 0
+	end
+	local total_w = str_display_width(src, len)
+	if total_w <= max_cols then
+		return push_trunc_str(out, src, len, max_cols)
+	end
+	local skip_cols = total_w - max_cols
+	local skipped: u32 = 0
+	local i: usize = 0
+	while i < len and skipped < skip_cols do
+		local cp, blen = utf8_decode_at(src, len, i)
+		if blen == 0 then
+			break
+		end
+		skipped = skipped + cp_display_width(cp)
+		i = i + blen
+	end
+	if i >= len then
+		return 0
+	end
+	local tail_ptr = ((src as u64) + (i as u64)) as *const u8
+	return push_trunc_str(out, tail_ptr, len - i, max_cols)
+end
+
+function render_select_frame(
+	t: *TuiState,
+	title: *const u8,
+	menu: *const TuiMenu,
+	query: *const buf.Buf,
+	matches: *const buf.Buf,
+	sc: *SelectCtx
+)
+	local cols = t.cols
+	if cols == 0 then
+		cols = 80
+	end
+	local rows = t.rows
+	if rows == 0 then
+		rows = 24
+	end
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+
+	local chrome: usize = 3
+	if sc.filterable ~= 0 then
+		chrome = 4
+	end
+	local avail_rows: usize = 1
+	if (rows as usize) > chrome then
+		avail_rows = (rows as usize) - chrome
+	end
+	local max_vis: usize = 8
+	if avail_rows < max_vis then
+		max_vis = avail_rows
+	end
+	if max_vis < 1 then
+		max_vis = 1
+	end
+	sc.max_vis = max_vis
+
+	local mcount = matches.len / 8
+	if mcount == 0 then
+		sc.sel = 0
+		sc.scroll_off = 0
+	else
+		if sc.sel >= mcount then
+			sc.sel = mcount - 1
+		end
+		if sc.sel < sc.scroll_off then
+			sc.scroll_off = sc.sel
+		end
+		if sc.sel >= sc.scroll_off + max_vis then
+			sc.scroll_off = sc.sel - max_vis + 1
+		end
+		if mcount <= max_vis then
+			sc.scroll_off = 0
+		elseif sc.scroll_off + max_vis > mcount then
+			sc.scroll_off = mcount - max_vis
+		end
+	end
+
+	local vis_end = sc.scroll_off + max_vis
+	if vis_end > mcount then
+		vis_end = mcount
+	end
+	local above_more = sc.scroll_off as u32
+	local below_more = (mcount - vis_end) as u32
+
+	local frame: FrameLines
+	if not frame_init(&frame) then
+		return
+	end
+	defer frame_free(&frame)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 512) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	// Top Sharkk border with title
+	build_title_border(&line, max_w, title, above_more)
+	frame_push_line(&frame, line.ptr as *const u8, line.len)
+
+	local cur_row: u32 = 0
+	local cur_col: u32 = 0
+
+	// Optional filter row
+	if sc.filterable ~= 0 and frame.count < rows then
+		buf.buf_clear(&line)
+		cur_row = frame.count
+		if query.len == 0 then
+			local ph = "type to filter..."
+			if max_w > 2 then
+				local _sp0 = buf.buf_push_cstr(&line, "  ")
+				local _dm1 = push_esc(&line, "[2m")
+				local _pw = push_trunc_str(&line, ph, buf.cstr_len(ph), max_w - 2)
+				local _dm2 = push_esc(&line, "[0m")
+				cur_col = 2
+			else
+				local _dm1 = push_esc(&line, "[2m")
+				local _pw = push_trunc_str(&line, ph, buf.cstr_len(ph), max_w)
+				local _dm2 = push_esc(&line, "[0m")
+				cur_col = 0
+			end
+		else
+			if max_w > 4 then
+				local _sp1 = buf.buf_push_cstr(&line, "  ")
+				local _fc1 = push_esc(&line, "[36m")
+				local _fs1 = buf.buf_push_cstr(&line, "/ ")
+				local _fc2 = push_esc(&line, "[0m")
+				local qw = push_tail_str(&line, query.ptr as *const u8, query.len, max_w - 4)
+				cur_col = 4 + qw
+			else
+				local qw = push_tail_str(&line, query.ptr as *const u8, query.len, max_w)
+				cur_col = qw
+			end
+		end
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	// Filtered list viewport
+	if mcount == 0 then
+		if frame.count < rows then
+			buf.buf_clear(&line)
+			local nm_str = "(no matches)"
+			if max_w > 2 then
+				local _nm1 = buf.buf_push_cstr(&line, "  ")
+				local _nm2 = push_esc(&line, "[2m")
+				local _nm3 = push_trunc_str(&line, nm_str, buf.cstr_len(nm_str), max_w - 2)
+				local _nm4 = push_esc(&line, "[0m")
+			else
+				local _nm2 = push_esc(&line, "[2m")
+				local _nm3 = push_trunc_str(&line, nm_str, buf.cstr_len(nm_str), max_w)
+				local _nm4 = push_esc(&line, "[0m")
+			end
+			frame_push_line(&frame, line.ptr as *const u8, line.len)
+		end
+	else
+		local vi = sc.scroll_off
+		while vi < vis_end and frame.count < rows do
+			buf.buf_clear(&line)
+			local orig_idx = match_get(matches, vi)
+			local lp, ll = menu_get_label(menu, orig_idx)
+			local dp, dl = menu_get_desc(menu, orig_idx)
+			local is_sel = (vi == sc.sel)
+			local used: u32 = 0
+			if is_sel then
+				if sc.filterable == 0 then
+					cur_row = frame.count
+					cur_col = 0
+				end
+				local _s1 = push_esc(&line, "[1;96m")
+				if max_w >= 2 then
+					// '▸ ' (E2 96 B8)
+					local _s2 = buf.buf_push_byte(&line, 226)
+					local _s3 = buf.buf_push_byte(&line, 150)
+					local _s4 = buf.buf_push_byte(&line, 184)
+					local _s5 = buf.buf_push_byte(&line, 32)
+					used = 2
+				end
+			elseif max_w >= 2 then
+				local _s6 = buf.buf_push_cstr(&line, "  ")
+				used = 2
+			end
+			local avail_l: u32 = 0
+			if max_w > used then
+				avail_l = max_w - used
+			end
+			if ll > 0 and avail_l > 0 then
+				local lw = push_trunc_str(&line, lp, ll, avail_l)
+				used = used + lw
+			end
+			if is_sel then
+				local _sr = push_esc(&line, "[0m")
+			end
+			if dl > 0 and used + 3 <= max_w then
+				local _ds1 = buf.buf_push_cstr(&line, "  ")
+				local _ds2 = push_esc(&line, "[2m")
+				local _dw = push_trunc_str(&line, dp, dl, max_w - used - 2)
+				local _ds3 = push_esc(&line, "[0m")
+			end
+			frame_push_line(&frame, line.ptr as *const u8, line.len)
+			vi = vi + 1
+		end
+	end
+
+	// Bottom border (only if within viewport rows)
+	if frame.count < rows then
+		build_border_line(&line, max_w, false, below_more)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	// Dim footer hint (only if within viewport rows)
+	if frame.count < rows then
+		buf.buf_clear(&line)
+		local _h1 = push_esc(&line, "[2m")
+		local hint = "↑/↓ move · Enter select · Esc cancel"
+		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
+		local _h2 = push_esc(&line, "[0m")
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	if frame.count > 0 and cur_row >= frame.count then
+		cur_row = frame.count - 1
+	end
+	if cur_col > max_w then
+		cur_col = max_w
+	end
+
+	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
+end
+
+export function tui_select(
+	t: *TuiState,
+	title: *const u8,
+	menu: *const TuiMenu,
+	initial_idx: i32,
+	filterable: bool
+): i32
+	if t.raw_active == 0 or menu.count == 0 then
+		return -1
+	end
+
+	reset_inline_frame_state(t)
+
+	local query: buf.Buf
+	if not buf.buf_init(&query, 64) then
+		return -1
+	end
+	defer buf.buf_free(&query)
+
+	local matches: buf.Buf
+	if not buf.buf_init(&matches, menu.count * 8) then
+		return -1
+	end
+	defer buf.buf_free(&matches)
+
+	local mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+
+	local sc: SelectCtx
+	sc.sel = 0
+	sc.scroll_off = 0
+	sc.max_vis = 8
+	if filterable then
+		sc.filterable = 1
+	else
+		sc.filterable = 0
+	end
+	sc._pad = 0
+
+	if initial_idx >= 0 and (initial_idx as usize) < mcount then
+		sc.sel = initial_idx as usize
+	end
+
+	local ev: KeyEvent
+	while true do
+		render_select_frame(t, title, menu, &query as *const buf.Buf, &matches as *const buf.Buf, &sc)
+		read_key_event(t, &ev)
+
+		if ev.kind == KEY_RESIZE then
+			local _ws = host.term_winsize(&t.cols, &t.rows)
+			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
+			erase_composer(t)
+			return -1
+		elseif ev.kind == KEY_CTRL and (ev.cp == 99 or ev.cp == 100) then
+			// Ctrl+C / Ctrl+D
+			erase_composer(t)
+			return -1
+		elseif ev.kind == KEY_ENTER then
+			erase_composer(t)
+			if mcount == 0 then
+				return -1
+			end
+			return match_get(&matches as *const buf.Buf, sc.sel) as i32
+		elseif ev.kind == KEY_UP or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) then
+			if mcount > 0 then
+				sc.sel = (sc.sel + mcount - 1) % mcount
+			end
+			continue
+		elseif ev.kind == KEY_DOWN or (ev.kind == KEY_CTRL and ev.cp == 110) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) == 0) then
+			if mcount > 0 then
+				sc.sel = (sc.sel + 1) % mcount
+			end
+			continue
+		elseif ev.kind == KEY_PGUP then
+			if mcount > 0 then
+				if sc.sel > sc.max_vis then
+					sc.sel = sc.sel - sc.max_vis
+				else
+					sc.sel = 0
+				end
+			end
+			continue
+		elseif ev.kind == KEY_PGDN then
+			if mcount > 0 then
+				sc.sel = sc.sel + sc.max_vis
+				if sc.sel >= mcount then
+					sc.sel = mcount - 1
+				end
+			end
+			continue
+		elseif ev.kind == KEY_HOME then
+			sc.sel = 0
+			continue
+		elseif ev.kind == KEY_END then
+			if mcount > 0 then
+				sc.sel = mcount - 1
+			end
+			continue
+		elseif filterable then
+			if ev.kind == KEY_CHAR then
+				local enc: [4]u8
+				local elen = utf8_encode_cp(ev.cp, &enc[0])
+				if elen > 0 then
+					local _pq = buf.buf_push_bytes(&query, &enc[0] as *const u8, elen)
+					mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+					sc.sel = 0
+					sc.scroll_off = 0
+				end
+			elseif ev.kind == KEY_BACKSPACE then
+				if query.len > 0 then
+					query.len = utf8_prev_pos(&query as *const buf.Buf, query.len)
+					mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+					sc.sel = 0
+					sc.scroll_off = 0
+				end
+			elseif ev.kind == KEY_CTRL and ev.cp == 117 then
+				// Ctrl+U: clear filter query
+				if query.len > 0 then
+					buf.buf_clear(&query)
+					mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+					sc.sel = 0
+					sc.scroll_off = 0
+				end
+			end
+		end
+	end
+	return -1
+end
+
+// --- Single-Line Prompt with Optional Masking (tui_input) ---
+
+function read_bracketed_paste_singleline(out: *buf.Buf, cursor_ptr: *usize)
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 256) then
+		return
+	end
+	defer buf.buf_free(&tmp)
+	local tmp_cur: usize = 0
+	read_bracketed_paste(&tmp, &tmp_cur)
+	if tmp.len == 0 then
+		return
+	end
+
+	local clean: buf.Buf
+	if not buf.buf_init(&clean, tmp.len + 16) then
+		return
+	end
+	defer buf.buf_free(&clean)
+
+	local i: usize = 0
+	while i < tmp.len do
+		local c = tmp.ptr[i]
+		if c == 10 or c == 13 then
+			i = i + 1
+			continue
+		elseif c == 9 then
+			local _sp = buf.buf_push_byte(&clean, 32)
+		else
+			local _cb = buf.buf_push_byte(&clean, c)
+		end
+		i = i + 1
+	end
+	if clean.len > 0 then
+		if buf_insert_bytes(out, cursor_ptr[0], clean.ptr as *const u8, clean.len) then
+			cursor_ptr[0] = cursor_ptr[0] + clean.len
+		end
+	end
+end
+
+function render_input_frame(
+	t: *TuiState,
+	title: *const u8,
+	placeholder: *const u8,
+	out: *const buf.Buf,
+	ic: *InputCtx
+)
+	local cols = t.cols
+	if cols == 0 then
+		cols = 80
+	end
+	local rows = t.rows
+	if rows == 0 then
+		rows = 24
+	end
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+	local pfx_w: u32 = 0
+	local text_w: u32 = max_w
+	if max_w > 2 then
+		pfx_w = 2
+		text_w = max_w - 2
+	end
+
+	local frame: FrameLines
+	if not frame_init(&frame) then
+		return
+	end
+	defer frame_free(&frame)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 512) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	// Top Sharkk border with title (omit on 1-row terminal so input row still renders)
+	if rows >= 2 then
+		build_title_border(&line, max_w, title, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	// Input row: "❯ " + placeholder or horizontally scrolled text / bullets
+	buf.buf_clear(&line)
+	if pfx_w == 2 then
+		local _pg1 = push_esc(&line, "[1;96m")
+		// '❯' (E2 9D AF)
+		local _pg2 = buf.buf_push_byte(&line, 226)
+		local _pg3 = buf.buf_push_byte(&line, 157)
+		local _pg4 = buf.buf_push_byte(&line, 175)
+		local _pg5 = buf.buf_push_byte(&line, 32)
+		local _pg6 = push_esc(&line, "[0m")
+	end
+
+	local cur_row: u32 = frame.count
+	local cur_col: u32 = pfx_w
+
+	if out.len == 0 then
+		ic.hscroll = 0
+		if (placeholder as u64) ~= 0 and text_w > 0 then
+			local plen = buf.cstr_len(placeholder)
+			if plen > 0 then
+				local _d1 = push_esc(&line, "[2m")
+				local _pw = push_trunc_str(&line, placeholder, plen, text_w)
+				local _d2 = push_esc(&line, "[0m")
+			end
+		end
+	else
+		// Compute display column of cursor
+		local cur_vcol: u32 = 0
+		local pos: usize = 0
+		local target = ic.cursor
+		if target > out.len then
+			target = out.len
+		end
+		while pos < target do
+			local cp, blen = utf8_decode_at(out.ptr as *const u8, out.len, pos)
+			if blen == 0 then
+				break
+			end
+			if ic.masked ~= 0 then
+				cur_vcol = cur_vcol + 1
+			else
+				cur_vcol = cur_vcol + cp_display_width(cp)
+			end
+			pos = pos + blen
+		end
+
+		// Adjust horizontal scroll window to keep cursor visible
+		if cur_vcol < ic.hscroll then
+			ic.hscroll = cur_vcol
+		end
+		if text_w > 0 then
+			if cur_vcol > ic.hscroll + text_w then
+				ic.hscroll = cur_vcol - text_w
+			end
+		else
+			ic.hscroll = cur_vcol
+		end
+
+		// Emit visible slice [ic.hscroll, ic.hscroll + text_w)
+		local col: u32 = 0
+		local emitted: u32 = 0
+		local i: usize = 0
+		while i < out.len do
+			local cp2, blen2 = utf8_decode_at(out.ptr as *const u8, out.len, i)
+			if blen2 == 0 then
+				break
+			end
+			local w: u32 = 1
+			if ic.masked == 0 then
+				w = cp_display_width(cp2)
+			end
+			if col + w <= ic.hscroll then
+				col = col + w
+				i = i + blen2
+				continue
+			end
+			if col < ic.hscroll then
+				// Wide char straddling left edge
+				if emitted + 1 <= text_w then
+					local _sp = buf.buf_push_byte(&line, 32)
+					emitted = emitted + 1
+				end
+				col = col + w
+				i = i + blen2
+				continue
+			end
+			if emitted + w > text_w then
+				break
+			end
+			if ic.masked ~= 0 then
+				// '•' (E2 80 A2)
+				local _b1 = buf.buf_push_byte(&line, 226)
+				local _b2 = buf.buf_push_byte(&line, 128)
+				local _b3 = buf.buf_push_byte(&line, 162)
+			elseif cp2 == 9 then
+				local _tb = buf.buf_push_byte(&line, 32)
+			elseif cp2 >= 32 and cp2 ~= 127 and (cp2 < 128 or cp2 > 159) and not (cp2 == 65533 and blen2 == 1) then
+				local p = ((out.ptr as u64) + (i as u64)) as *const u8
+				local _pb = buf.buf_push_bytes(&line, p, blen2)
+			end
+			emitted = emitted + w
+			col = col + w
+			i = i + blen2
+		end
+
+		cur_col = pfx_w + (cur_vcol - ic.hscroll)
+		if cur_col > max_w then
+			cur_col = max_w
+		end
+	end
+
+	frame_push_line(&frame, line.ptr as *const u8, line.len)
+
+	// Bottom border (only if within viewport rows)
+	if frame.count < rows then
+		build_border_line(&line, max_w, false, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	// Dim footer hint (only if within viewport rows)
+	if frame.count < rows then
+		buf.buf_clear(&line)
+		local _h1 = push_esc(&line, "[2m")
+		local hint = "Enter confirm · Esc cancel"
+		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
+		local _h2 = push_esc(&line, "[0m")
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	if frame.count > 0 and cur_row >= frame.count then
+		cur_row = frame.count - 1
+	end
+	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
+end
+
+export function tui_input(
+	t: *TuiState,
+	title: *const u8,
+	placeholder: *const u8,
+	masked: bool,
+	out: *buf.Buf
+): bool
+	if t.raw_active == 0 then
+		return false
+	end
+
+	reset_inline_frame_state(t)
+
+	// Snapshot initial `out` so Esc / Ctrl+C / EOF restores original value cleanly
+	local orig_snap: buf.Buf
+	local _osi = buf.buf_init(&orig_snap, out.len + 1)
+	defer buf.buf_free(&orig_snap)
+	if out.len > 0 then
+		local _osp = buf.buf_push_bytes(&orig_snap, out.ptr as *const u8, out.len)
+	end
+
+	local ic: InputCtx
+	ic.cursor = out.len
+	ic.hscroll = 0
+	if masked then
+		ic.masked = 1
+	else
+		ic.masked = 0
+	end
+
+	local ev: KeyEvent
+	while true do
+		render_input_frame(t, title, placeholder, out as *const buf.Buf, &ic)
+		read_key_event(t, &ev)
+
+		if ev.kind == KEY_RESIZE then
+			local _ws = host.term_winsize(&t.cols, &t.rows)
+			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
+			buf.buf_clear(out)
+			if orig_snap.len > 0 then
+				local _rs = buf.buf_push_bytes(out, orig_snap.ptr as *const u8, orig_snap.len)
+			end
+			local _rn = buf.buf_ensure_nul(out)
+			erase_composer(t)
+			return false
+		elseif ev.kind == KEY_ENTER then
+			erase_composer(t)
+			local _zn = buf.buf_ensure_nul(out)
+			return true
+		elseif ev.kind == KEY_PASTE then
+			read_bracketed_paste_singleline(out, &ic.cursor)
+			continue
+		elseif ev.kind == KEY_LEFT then
+			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+				ic.cursor = word_prev_pos(out as *const buf.Buf, ic.cursor)
+			else
+				ic.cursor = utf8_prev_pos(out as *const buf.Buf, ic.cursor)
+			end
+			continue
+		elseif ev.kind == KEY_RIGHT then
+			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+				ic.cursor = word_next_pos(out as *const buf.Buf, ic.cursor)
+			else
+				ic.cursor = utf8_next_pos(out as *const buf.Buf, ic.cursor)
+			end
+			continue
+		elseif ev.kind == KEY_HOME then
+			ic.cursor = 0
+			continue
+		elseif ev.kind == KEY_END then
+			ic.cursor = out.len
+			continue
+		elseif ev.kind == KEY_BACKSPACE then
+			if (ev.mod_mask & (MOD_ALT | MOD_CTRL)) ~= 0 then
+				local wp = word_prev_pos(out as *const buf.Buf, ic.cursor)
+				buf_delete_range(out, wp, ic.cursor)
+				ic.cursor = wp
+			elseif ic.cursor > 0 then
+				local pp = utf8_prev_pos(out as *const buf.Buf, ic.cursor)
+				buf_delete_range(out, pp, ic.cursor)
+				ic.cursor = pp
+			end
+			continue
+		elseif ev.kind == KEY_DELETE then
+			if ic.cursor < out.len then
+				local np = utf8_next_pos(out as *const buf.Buf, ic.cursor)
+				buf_delete_range(out, ic.cursor, np)
+			end
+			continue
+		elseif ev.kind == KEY_CTRL then
+			if ev.cp == 99 then
+				// Ctrl+C: cancel & restore original buffer
+				buf.buf_clear(out)
+				if orig_snap.len > 0 then
+					local _rs2 = buf.buf_push_bytes(out, orig_snap.ptr as *const u8, orig_snap.len)
+				end
+				local _rn2 = buf.buf_ensure_nul(out)
+				erase_composer(t)
+				return false
+			elseif ev.cp == 97 then
+				// Ctrl+A: BOL
+				ic.cursor = 0
+			elseif ev.cp == 101 then
+				// Ctrl+E: EOL
+				ic.cursor = out.len
+			elseif ev.cp == 98 then
+				// Ctrl+B: left
+				ic.cursor = utf8_prev_pos(out as *const buf.Buf, ic.cursor)
+			elseif ev.cp == 102 then
+				// Ctrl+F: right
+				ic.cursor = utf8_next_pos(out as *const buf.Buf, ic.cursor)
+			elseif ev.cp == 100 then
+				// Ctrl+D: delete forward
+				if ic.cursor < out.len then
+					local np2 = utf8_next_pos(out as *const buf.Buf, ic.cursor)
+					buf_delete_range(out, ic.cursor, np2)
+				end
+			elseif ev.cp == 119 then
+				// Ctrl+W: delete prev word
+				local wp2 = word_prev_pos(out as *const buf.Buf, ic.cursor)
+				buf_delete_range(out, wp2, ic.cursor)
+				ic.cursor = wp2
+			elseif ev.cp == 117 then
+				// Ctrl+U: delete to BOL
+				buf_delete_range(out, 0, ic.cursor)
+				ic.cursor = 0
+			elseif ev.cp == 107 then
+				// Ctrl+K: delete to EOL
+				buf_delete_range(out, ic.cursor, out.len)
+			end
+			continue
+		elseif ev.kind == KEY_CHAR then
+			local enc: [4]u8
+			local elen = utf8_encode_cp(ev.cp, &enc[0])
+			if elen > 0 then
+				if buf_insert_bytes(out, ic.cursor, &enc[0] as *const u8, elen) then
+					ic.cursor = ic.cursor + elen
+				end
+			end
+			continue
+		end
+	end
+	return false
+end
+
+// --- Inline Confirmation (tui_confirm) ---
+
+function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
+	local cols = t.cols
+	if cols == 0 then
+		cols = 80
+	end
+	local rows = t.rows
+	if rows == 0 then
+		rows = 24
+	end
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+
+	local frame: FrameLines
+	if not frame_init(&frame) then
+		return
+	end
+	defer frame_free(&frame)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 256) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	// Top Sharkk border with title (omit on 1-row terminal so choice row still renders)
+	if rows >= 2 then
+		build_title_border(&line, max_w, title, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	local cur_row: u32 = frame.count
+
+	// Choice row: "  [Yes]  No  (y/n · ←/→ · Enter)"
+	buf.buf_clear(&line)
+	if max_w >= 11 then
+		local _sp = buf.buf_push_cstr(&line, "  ")
+		if choice then
+			local _y1 = push_esc(&line, "[1;96m")
+			local _y2 = buf.buf_push_cstr(&line, "[Yes]")
+			local _y3 = push_esc(&line, "[0m  ")
+			local _n1 = push_esc(&line, "[2m")
+			local _n2 = buf.buf_push_cstr(&line, "No")
+			local _n3 = push_esc(&line, "[0m")
+		else
+			local _y4 = push_esc(&line, "[2m")
+			local _y5 = buf.buf_push_cstr(&line, "Yes")
+			local _y6 = push_esc(&line, "[0m  ")
+			local _n4 = push_esc(&line, "[1;96m")
+			local _n5 = buf.buf_push_cstr(&line, "[No]")
+			local _n6 = push_esc(&line, "[0m")
+		end
+		if max_w > 13 then
+			local _hs = buf.buf_push_cstr(&line, "  ")
+			local _hd1 = push_esc(&line, "[2m")
+			local hint = "(y/n · ←/→ · Enter)"
+			local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w - 13)
+			local _hd2 = push_esc(&line, "[0m")
+		end
+	else
+		local fallback = "Y/n"
+		if not choice then
+			fallback = "y/N"
+		end
+		local _fb = push_trunc_str(&line, fallback, buf.cstr_len(fallback), max_w)
+	end
+	frame_push_line(&frame, line.ptr as *const u8, line.len)
+
+	// Bottom border (only if within viewport rows)
+	if frame.count < rows then
+		build_border_line(&line, max_w, false, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+	end
+
+	if frame.count > 0 and cur_row >= frame.count then
+		cur_row = frame.count - 1
+	end
+	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, 0)
+end
+
+export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): bool
+	if t.raw_active == 0 then
+		return default_yes
+	end
+
+	reset_inline_frame_state(t)
+
+	local choice = default_yes
+	local ev: KeyEvent
+	while true do
+		render_confirm_frame(t, title, choice)
+		read_key_event(t, &ev)
+
+		if ev.kind == KEY_RESIZE then
+			local _ws = host.term_winsize(&t.cols, &t.rows)
+			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
+			erase_composer(t)
+			return false
+		elseif ev.kind == KEY_CTRL and ev.cp == 99 then
+			// Ctrl+C
+			erase_composer(t)
+			return false
+		elseif ev.kind == KEY_LEFT or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
+			choice = not choice
+			continue
+		elseif ev.kind == KEY_ENTER then
+			erase_composer(t)
+			return choice
+		elseif ev.kind == KEY_CHAR then
+			if ev.cp == 121 or ev.cp == 89 then
+				erase_composer(t)
+				return true
+			elseif ev.cp == 110 or ev.cp == 78 then
+				erase_composer(t)
+				return false
+			end
+		end
+	end
+	return false
 end
 
 end

@@ -1,0 +1,681 @@
+// src/providers_store.hydro — Persist & Load User-Configured LLM Providers
+// Stores ~/.abra/providers.json with strict 0600 atomic writes.
+// Zero artificial limits: growable buf.Buf arrays for providers.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "provider.hydro" as prov
+
+export struct SavedProvider
+	name: buf.Buf
+	wire: u32
+	_pad: u32
+	base_url: buf.Buf
+	api_key: buf.Buf
+	api_key_env: buf.Buf
+	default_model: buf.Buf
+end
+const assert(sizeof(SavedProvider) == 128)
+
+export struct ProviderStore
+	items: buf.Buf
+	count: usize
+	active_name: buf.Buf
+end
+const assert(sizeof(ProviderStore) == 56)
+
+const STORE_MAX_LOAD_BYTES: usize = 2097152
+
+region text
+
+// ============================================================================
+// SavedProvider lifecycle
+// ============================================================================
+
+export function saved_provider_init(p: *SavedProvider)
+	if (p as u64) == 0 then
+		return
+	end
+	host.mem_zero(p as *u8, sizeof(SavedProvider))
+	p.wire = prov.PROV_OPENAI_COMPAT
+	p._pad = 0
+	local _b1 = buf.buf_init(&p.name, 0)
+	local _b2 = buf.buf_init(&p.base_url, 0)
+	local _b3 = buf.buf_init(&p.api_key, 0)
+	local _b4 = buf.buf_init(&p.api_key_env, 0)
+	local _b5 = buf.buf_init(&p.default_model, 0)
+end
+
+export function saved_provider_free(p: *SavedProvider)
+	if (p as u64) == 0 then
+		return
+	end
+	buf.buf_free(&p.name)
+	buf.buf_free(&p.base_url)
+	buf.buf_free(&p.api_key)
+	buf.buf_free(&p.api_key_env)
+	buf.buf_free(&p.default_model)
+	p.wire = 0
+	p._pad = 0
+end
+
+// ============================================================================
+// ProviderStore lifecycle & accessors
+// ============================================================================
+
+export function provider_store_init(s: *ProviderStore)
+	if (s as u64) == 0 then
+		return
+	end
+	host.mem_zero(s as *u8, sizeof(ProviderStore))
+	s.count = 0
+	local _b1 = buf.buf_init(&s.items, 0)
+	local _b2 = buf.buf_init(&s.active_name, 0)
+end
+
+export function provider_store_free(s: *ProviderStore)
+	if (s as u64) == 0 then
+		return
+	end
+	local i: usize = 0
+	while i < s.count do
+		local p = provider_store_at(s, i)
+		saved_provider_free(p)
+		i = i + 1
+	end
+	buf.buf_free(&s.items)
+	buf.buf_free(&s.active_name)
+	s.count = 0
+end
+
+export function provider_store_at(s: *ProviderStore, idx: usize): *SavedProvider
+	if (s as u64) == 0 or idx >= s.count then
+		return 0 as *SavedProvider
+	end
+	if (s.items.ptr as u64) == 0 then
+		return 0 as *SavedProvider
+	end
+	return ((s.items.ptr as u64) + ((idx as u64) * (sizeof(SavedProvider) as u64))) as *SavedProvider
+end
+
+export function provider_store_find(s: *ProviderStore, name: *const u8, name_len: usize): i32
+	if (s as u64) == 0 or (name as u64) == 0 then
+		return -1
+	end
+	local i: usize = 0
+	while i < s.count do
+		local p = provider_store_at(s, i)
+		if buf.bytes_ieq(p.name.ptr as *const u8, p.name.len, name, name_len) then
+			return i as i32
+		end
+		i = i + 1
+	end
+	return -1
+end
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+function _valid_provider_name(ptr: *const u8, len: usize): bool
+	if (ptr as u64) == 0 or len == 0 then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c < 32 or c == 127 then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+function _buf_assign(dst: *buf.Buf, src: *const buf.Buf): bool
+	buf.buf_clear(dst)
+	return buf.buf_push_bytes(dst, src.ptr as *const u8, src.len)
+end
+
+function _provider_clone(dst: *SavedProvider, src: *const SavedProvider): bool
+	saved_provider_init(dst)
+	dst.wire = src.wire
+	if not _buf_assign(&dst.name, &src.name) then
+		saved_provider_free(dst)
+		return false
+	end
+	if not _buf_assign(&dst.base_url, &src.base_url) then
+		saved_provider_free(dst)
+		return false
+	end
+	if not _buf_assign(&dst.api_key, &src.api_key) then
+		saved_provider_free(dst)
+		return false
+	end
+	if not _buf_assign(&dst.api_key_env, &src.api_key_env) then
+		saved_provider_free(dst)
+		return false
+	end
+	if not _buf_assign(&dst.default_model, &src.default_model) then
+		saved_provider_free(dst)
+		return false
+	end
+	return true
+end
+
+function _store_clear_entries(s: *ProviderStore)
+	local i: usize = 0
+	while i < s.count do
+		saved_provider_free(provider_store_at(s, i))
+		i = i + 1
+	end
+	s.count = 0
+	s.items.len = 0
+	buf.buf_clear(&s.active_name)
+end
+
+// ============================================================================
+// Upsert / Remove / Active
+// ============================================================================
+
+export function provider_store_upsert(s: *ProviderStore, entry: *const SavedProvider): bool
+	if (s as u64) == 0 or (entry as u64) == 0 then
+		return false
+	end
+	if not _valid_provider_name(entry.name.ptr as *const u8, entry.name.len) then
+		return false
+	end
+	// Deep-copy first so `entry` may safely alias an existing slot.
+	local tmp: SavedProvider
+	if not _provider_clone(&tmp, entry) then
+		return false
+	end
+	local idx = provider_store_find(s, entry.name.ptr as *const u8, entry.name.len)
+	if idx >= 0 then
+		local slot = provider_store_at(s, idx as usize)
+		if (slot as u64) == 0 then
+			saved_provider_free(&tmp)
+			return false
+		end
+		saved_provider_free(slot)
+		host.mem_copy(slot as *u8, &tmp as *const u8, sizeof(SavedProvider))
+		return true
+	end
+	if not buf.buf_reserve(&s.items, sizeof(SavedProvider)) then
+		saved_provider_free(&tmp)
+		return false
+	end
+	local new_slot = ((s.items.ptr as u64) + ((s.count as u64) * (sizeof(SavedProvider) as u64))) as *SavedProvider
+	host.mem_copy(new_slot as *u8, &tmp as *const u8, sizeof(SavedProvider))
+	s.count = s.count + 1
+	s.items.len = s.count * (sizeof(SavedProvider) as usize)
+	return true
+end
+
+export function provider_store_remove(s: *ProviderStore, name: *const u8, name_len: usize): bool
+	if (s as u64) == 0 or (name as u64) == 0 then
+		return false
+	end
+	local idx = provider_store_find(s, name, name_len)
+	if idx < 0 then
+		return false
+	end
+	local pos = idx as usize
+	local slot = provider_store_at(s, pos)
+	if (slot as u64) == 0 then
+		return false
+	end
+	local clear_active = s.active_name.len > 0 and buf.bytes_ieq(s.active_name.ptr as *const u8, s.active_name.len, name, name_len)
+	saved_provider_free(slot)
+	local trailing = s.count - pos - 1
+	if trailing > 0 then
+		local src = ((slot as u64) + (sizeof(SavedProvider) as u64)) as *const u8
+		host.mem_copy(slot as *u8, src, trailing * (sizeof(SavedProvider) as usize))
+	end
+	s.count = s.count - 1
+	s.items.len = s.count * (sizeof(SavedProvider) as usize)
+	if clear_active then
+		buf.buf_clear(&s.active_name)
+	end
+	return true
+end
+
+export function provider_store_set_active(s: *ProviderStore, name: *const u8, name_len: usize): bool
+	if (s as u64) == 0 or (name as u64) == 0 or name_len == 0 then
+		return false
+	end
+	local idx = provider_store_find(s, name, name_len)
+	if idx < 0 then
+		return false
+	end
+	local slot = provider_store_at(s, idx as usize)
+	if (slot as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(&s.active_name)
+	return buf.buf_push_bytes(&s.active_name, slot.name.ptr as *const u8, slot.name.len)
+end
+
+// ============================================================================
+// Wire kind <-> string
+// ============================================================================
+
+export function wire_kind_to_cstr(wire: u32): *const u8
+	if wire == prov.PROV_ANTHROPIC then
+		return "anthropic"
+	elseif wire == prov.PROV_OPENAI_RESPONSES then
+		return "openai-responses"
+	elseif wire == prov.PROV_GEMINI then
+		return "gemini"
+	elseif wire == prov.PROV_GITHUB_COPILOT then
+		return "github-copilot"
+	end
+	return "openai-compat"
+end
+
+export function wire_cstr_to_kind(ptr: *const u8, len: usize): u32
+	if (ptr as u64) == 0 or len == 0 then
+		return prov.PROV_OPENAI_COMPAT
+	end
+	if buf.bytes_ieq(ptr, len, "anthropic" as *const u8, 9) or buf.bytes_ieq(ptr, len, "claude" as *const u8, 6) then
+		return prov.PROV_ANTHROPIC
+	end
+	if buf.bytes_ieq(ptr, len, "openai-responses" as *const u8, 16) or buf.bytes_ieq(ptr, len, "responses" as *const u8, 9) then
+		return prov.PROV_OPENAI_RESPONSES
+	end
+	if buf.bytes_ieq(ptr, len, "gemini" as *const u8, 6) or buf.bytes_ieq(ptr, len, "google" as *const u8, 6) then
+		return prov.PROV_GEMINI
+	end
+	if buf.bytes_ieq(ptr, len, "github-copilot" as *const u8, 14) or buf.bytes_ieq(ptr, len, "copilot" as *const u8, 7) then
+		return prov.PROV_GITHUB_COPILOT
+	end
+	return prov.PROV_OPENAI_COMPAT
+end
+
+// ============================================================================
+// Paths & directory setup
+// ============================================================================
+
+function _home_join(envp: *const u64, suffix: *const u8, out: *buf.Buf): bool
+	local hp, hl = buf.env_get(envp, "HOME" as *const u8, 4)
+	if (hp as u64) == 0 or hl == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	if not buf.buf_push_bytes(out, hp, hl) then
+		return false
+	end
+	if hp[hl - 1] ~= 47 then
+		if not buf.buf_push_byte(out, 47) then
+			return false
+		end
+	end
+	if not buf.buf_push_cstr(out, suffix) then
+		return false
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+export function provider_store_default_path(envp: *const u64, out: *buf.Buf): bool
+	if (envp as u64) == 0 or (out as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	return _home_join(envp, ".abra/providers.json" as *const u8, out)
+end
+
+export function provider_store_ensure_dir(envp: *const u64): bool
+	if (envp as u64) == 0 then
+		return false
+	end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then
+		return false
+	end
+	defer buf.buf_free(&path)
+	if not _home_join(envp, ".abra" as *const u8, &path) then
+		return false
+	end
+	local rc = host.fs_mkdir(path.ptr as *const u8, 448)
+	if rc == 0 or rc == -17 then
+		return true
+	end
+	return false
+end
+
+// ============================================================================
+// Load
+// ============================================================================
+
+function _json_load_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, dst: *buf.Buf): bool
+	local vidx = json.json_obj_get(doc, obj_idx, key, key_len)
+	if vidx < 0 then
+		return true
+	end
+	local tok = json.json_tok_get(doc, vidx)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+		return false
+	end
+	return json.json_unescape(doc, vidx, dst)
+end
+
+function _load_one_provider(s: *ProviderStore, doc: *const json.JsonDoc, obj_idx: i32)
+	local tmp: SavedProvider
+	saved_provider_init(&tmp)
+	local ok = _json_load_field(doc, obj_idx, "name" as *const u8, 4, &tmp.name)
+	ok = ok and tmp.name.len > 0
+	if ok then
+		ok = _json_load_field(doc, obj_idx, "base_url" as *const u8, 8, &tmp.base_url)
+	end
+	if ok then
+		ok = _json_load_field(doc, obj_idx, "api_key" as *const u8, 7, &tmp.api_key)
+	end
+	if ok then
+		ok = _json_load_field(doc, obj_idx, "api_key_env" as *const u8, 11, &tmp.api_key_env)
+	end
+	if ok then
+		ok = _json_load_field(doc, obj_idx, "default_model" as *const u8, 13, &tmp.default_model)
+	end
+	if ok then
+		local widx = json.json_obj_get(doc, obj_idx, "wire" as *const u8, 4)
+		if widx >= 0 then
+			local wtok = json.json_tok_get(doc, widx)
+			if (wtok as u64) ~= 0 then
+				if wtok.kind == json.JSON_STR then
+					local wb: buf.Buf
+					if buf.buf_init(&wb, 0) then
+						if json.json_unescape(doc, widx, &wb) then
+							tmp.wire = wire_cstr_to_kind(wb.ptr as *const u8, wb.len)
+						end
+						buf.buf_free(&wb)
+					end
+				elseif wtok.kind == json.JSON_NUM then
+					local v, vok = json.json_as_i64_loose(doc, widx)
+					if vok and v >= 0 and v <= 4 then
+						tmp.wire = v as u32
+					end
+				end
+			end
+		end
+		local _u = provider_store_upsert(s, &tmp)
+	end
+	saved_provider_free(&tmp)
+end
+
+export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bool
+	if (s as u64) == 0 or (path_cstr as u64) == 0 then
+		return false
+	end
+	local fd = host.fs_open_ro(path_cstr)
+	if fd == -2 then
+		_store_clear_entries(s)
+		return true
+	end
+	if fd < 0 then
+		return false
+	end
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then
+		local _c0 = host.fs_close(fd)
+		return false
+	end
+	defer buf.buf_free(&raw)
+	local chunk: [8192]u8
+	local too_big = false
+	while true do
+		local n = host.fd_read(fd, &chunk[0], 8192)
+		if n == -4 then
+			continue
+		end
+		if n < 0 then
+			local _c1 = host.fs_close(fd)
+			return false
+		end
+		if n == 0 then
+			break
+		end
+		if raw.len + (n as usize) > STORE_MAX_LOAD_BYTES then
+			too_big = true
+			break
+		end
+		if not buf.buf_push_bytes(&raw, &chunk[0] as *const u8, n as usize) then
+			local _c2 = host.fs_close(fd)
+			return false
+		end
+	end
+	local _c3 = host.fs_close(fd)
+	if too_big then
+		return false
+	end
+	if raw.len == 0 or (raw.ptr as u64) == 0 then
+		_store_clear_entries(s)
+		return true
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw.ptr as *const u8, raw.len) then
+		return false
+	end
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
+		return false
+	end
+	_store_clear_entries(s)
+	local aidx = json.json_obj_get(&doc, 0, "active" as *const u8, 6)
+	if aidx >= 0 then
+		local atok = json.json_tok_get(&doc, aidx)
+		if (atok as u64) ~= 0 and atok.kind == json.JSON_STR then
+			if not json.json_unescape(&doc, aidx, &s.active_name) then
+				buf.buf_clear(&s.active_name)
+			end
+		end
+	end
+	local pidx = json.json_obj_get(&doc, 0, "providers" as *const u8, 9)
+	if pidx >= 0 then
+		local ptok = json.json_tok_get(&doc, pidx)
+		if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR and ptok.size > 0 then
+			local cur: i32 = pidx + 1
+			while cur >= 0 and (cur as u32) < doc.count do
+				local et = json.json_tok_get(&doc, cur)
+				if (et as u64) == 0 then
+					break
+				end
+				if et.kind == json.JSON_OBJ then
+					_load_one_provider(s, &doc, cur)
+				end
+				cur = et.next_sib
+			end
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Save (atomic, strict 0600)
+// ============================================================================
+
+export function provider_store_save(s: *const ProviderStore, path_cstr: *const u8): bool
+	if (s as u64) == 0 or (path_cstr as u64) == 0 then
+		return false
+	end
+	local out: buf.Buf
+	if not buf.buf_init(&out, 0) then
+		return false
+	end
+	defer buf.buf_free(&out)
+	if not buf.buf_push_cstr(&out, "{\"version\":1,\"active\":" as *const u8) then
+		return false
+	end
+	if not buf.buf_push_json_str(&out, s.active_name.ptr as *const u8, s.active_name.len) then
+		return false
+	end
+	if not buf.buf_push_cstr(&out, ",\"providers\":[" as *const u8) then
+		return false
+	end
+	local i: usize = 0
+	while i < s.count do
+		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+		if i > 0 then
+			if not buf.buf_push_byte(&out, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(&out, "{\"name\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&out, p.name.ptr as *const u8, p.name.len) then
+			return false
+		end
+		if not buf.buf_push_cstr(&out, ",\"wire\":" as *const u8) then
+			return false
+		end
+		local wire_s = wire_kind_to_cstr(p.wire)
+		if not buf.buf_push_json_str(&out, wire_s, buf.cstr_len(wire_s)) then
+			return false
+		end
+		if not buf.buf_push_cstr(&out, ",\"base_url\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&out, p.base_url.ptr as *const u8, p.base_url.len) then
+			return false
+		end
+		if not buf.buf_push_cstr(&out, ",\"api_key\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&out, p.api_key.ptr as *const u8, p.api_key.len) then
+			return false
+		end
+		if not buf.buf_push_cstr(&out, ",\"api_key_env\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&out, p.api_key_env.ptr as *const u8, p.api_key_env.len) then
+			return false
+		end
+		if not buf.buf_push_cstr(&out, ",\"default_model\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&out, p.default_model.ptr as *const u8, p.default_model.len) then
+			return false
+		end
+		if not buf.buf_push_byte(&out, 125) then
+			return false
+		end
+		i = i + 1
+	end
+	if not buf.buf_push_cstr(&out, "]}\n" as *const u8) then
+		return false
+	end
+
+	local tb: buf.Buf
+	if not buf.buf_init(&tb, 0) then
+		return false
+	end
+	defer buf.buf_free(&tb)
+	local pid = host.proc_getpid()
+	local fd: i64 = -1
+	local attempts: usize = 0
+	while attempts < 8 do
+		buf.buf_clear(&tb)
+		local ts = host.time_mono_ns() + (attempts as u64)
+		local okp = buf.buf_push_cstr(&tb, path_cstr)
+		okp = okp and buf.buf_push_byte(&tb, 46)
+		okp = okp and buf.buf_push_i64(&tb, pid)
+		okp = okp and buf.buf_push_byte(&tb, 46)
+		okp = okp and buf.buf_push_u64(&tb, ts)
+		okp = okp and buf.buf_push_cstr(&tb, ".tmp" as *const u8)
+		okp = okp and buf.buf_ensure_nul(&tb)
+		if not okp then
+			return false
+		end
+		local trial_fd = host.fs_open_excl_temp(tb.ptr as *const u8)
+		if trial_fd >= 0 then
+			fd = trial_fd
+			break
+		end
+		if trial_fd ~= -17 then
+			return false
+		end
+		attempts = attempts + 1
+	end
+	if fd < 0 then
+		return false
+	end
+	local tmp_path = tb.ptr as *const u8
+	local w = host.fd_write_all(fd, out.ptr as *const u8, out.len)
+	if w ~= (out.len as i64) then
+		local _c1 = host.fs_close(fd)
+		local _c2 = host.fs_unlink(tmp_path)
+		return false
+	end
+	local fr = host.fs_fsync(fd)
+	if fr < 0 and fr ~= -22 then
+		local _c_fs = host.fs_close(fd)
+		local _u_fs = host.fs_unlink(tmp_path)
+		return false
+	end
+	local cr = host.fs_close(fd)
+	if cr < 0 then
+		local _c3 = host.fs_unlink(tmp_path)
+		return false
+	end
+	if host.fs_rename(tmp_path, path_cstr) ~= 0 then
+		local _c4 = host.fs_unlink(tmp_path)
+		return false
+	end
+	return true
+end
+
+// ============================================================================
+// Apply saved provider into a live ProviderCfg
+// ============================================================================
+
+export function provider_store_apply(s: *ProviderStore, idx: usize, envp: *const u64, cfg: *prov.ProviderCfg): bool
+	if (s as u64) == 0 or (cfg as u64) == 0 then
+		return false
+	end
+	local p = provider_store_at(s, idx)
+	if (p as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(&cfg.copilot_token)
+	buf.buf_clear(&cfg.copilot_api_url)
+	cfg.copilot_expires_at = 0
+	cfg.kind = p.wire
+	buf.buf_clear(&cfg.base_url)
+	if not buf.buf_push_bytes(&cfg.base_url, p.base_url.ptr as *const u8, p.base_url.len) then
+		return false
+	end
+	if not buf.buf_ensure_nul(&cfg.base_url) then
+		return false
+	end
+	buf.buf_clear(&cfg.api_key)
+	if p.api_key.len > 0 then
+		if not buf.buf_push_bytes(&cfg.api_key, p.api_key.ptr as *const u8, p.api_key.len) then
+			return false
+		end
+	elseif p.api_key_env.len > 0 then
+		local vp, vl = buf.env_get(envp, p.api_key_env.ptr as *const u8, p.api_key_env.len)
+		if (vp as u64) ~= 0 and vl > 0 then
+			if not buf.buf_push_bytes(&cfg.api_key, vp, vl) then
+				return false
+			end
+		end
+	end
+	if not buf.buf_ensure_nul(&cfg.api_key) then
+		return false
+	end
+	buf.buf_clear(&cfg.model)
+	if not buf.buf_push_bytes(&cfg.model, p.default_model.ptr as *const u8, p.default_model.len) then
+		return false
+	end
+	if not buf.buf_ensure_nul(&cfg.model) then
+		return false
+	end
+	return true
+end
+
+end
