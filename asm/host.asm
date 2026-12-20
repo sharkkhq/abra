@@ -388,13 +388,19 @@ align 16
 call_stream_cb:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0
 		let fn_s @ abi.s0
 		frame save abi.lr, abi.s0, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
 			fn_s := a0
 			a0 := a1
 			a1 := a2
 			a2 := a3
 			invoke_ind @fn_s // advise:contract _stream_cb_sig
+		.done:
 		end
 		ret
 	end
@@ -420,9 +426,9 @@ term_raw_enter:
 			a1 := orig_s
 			a2 = 60
 			invoke mem_copy
-			// c_iflag (+0): clear ICRNL(0x100) | INLCR(0x40) | IXON(0x400) | BRKINT(0x2)
+			// c_iflag (+0): clear ICRNL(0x100) | INLCR(0x40) | ISTRIP(0x20) | IXON(0x400) | BRKINT(0x2)
 			t0 = mem32[stack + frame.raw + 0]
-			movi @t1, 0xFFFFFABD
+			movi @t1, 0xFFFFFA9D
 			t0 &= t1
 			mem32[stack + frame.raw + 0] = t0:32
 			// c_lflag (+12): clear ISIG(0x1) | ICANON(0x2) | ECHO(0x8) | ECHONL(0x40) | IEXTEN(0x8000)

@@ -47,6 +47,7 @@ export struct AgentState
 	p_cfg:            prov.ProviderCfg
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
+	tui_st:           tui.TuiState
 end
 
 region text
@@ -92,6 +93,9 @@ function build_safe_envp(envp: *const u64, out: *buf.Buf): bool
 				or key_contains_ci(ent, eq, "TOKEN", 5)
 				or key_contains_ci(ent, eq, "SECRET", 6)
 				or key_contains_ci(ent, eq, "PASSWORD", 8)
+				or key_contains_ci(ent, eq, "PRIVATE_KEY", 11)
+				or key_contains_ci(ent, eq, "CREDENTIAL", 10)
+				or key_contains_ci(ent, eq, "AUTH", 4)
 			if not secret then
 				if not buf.buf_push_bytes(out, &ent_u as *const u8, 8) then
 					return false
@@ -142,10 +146,13 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	end
 
 	cm.codemode_ctx_init(&a.cm_ctx, a.safe_envp.ptr as *const u64, a.cwd.ptr as *const u8)
+	tui.tui_init(&a.tui_st)
 	return true
 end
 
 function agent_free(a: *AgentState)
+	tui.tui_leave(&a.tui_st)
+	tui.tui_free(&a.tui_st)
 	if a.has_session ~= 0 then
 		sess.session_close(&a.session)
 		a.has_session = 0
@@ -541,6 +548,22 @@ function dispatch_tool(
 	local _u3 = buf.buf_push_byte(&out.text, 39)
 end
 
+function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
+	local a = ctx_u as *AgentState
+	if tui.tui_poll_abort(&a.tui_st) then
+		return 1
+	end
+	if len > 0 then
+		tui.tui_stream_delta(&a.tui_st, ptr, len)
+	end
+	return 0
+end
+
+function sync_tui_status(a: *AgentState)
+	tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.turn_count, a.total_in_tok, a.total_cached_tok)
+end
+
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
@@ -573,6 +596,15 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		local t0 = host.time_mono_ns()
 		local reply: prov.LlmReply
 		prov.llm_reply_init(&reply)
+		if a.mode == MODE_TUI then
+			tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
+			tui.tui_stream_begin(&a.tui_st)
+			a.p_cfg.stream_cb_fn = _tui_stream_cb as u64
+			a.p_cfg.stream_cb_ctx = a as u64
+		else
+			a.p_cfg.stream_cb_fn = 0
+			a.p_cfg.stream_cb_ctx = 0
+		end
 		local ok = prov.provider_complete(
 			&a.p_cfg,
 			a.sys_prompt.ptr as *const u8, a.sys_prompt.len,
@@ -580,14 +612,22 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			&reply
 		)
 		local wall_ms = (host.time_mono_ns() - t0) / 1000000
+		if a.mode == MODE_TUI then
+			tui.tui_spinner_clear(&a.tui_st)
+			tui.tui_stream_end(&a.tui_st)
+			a.p_cfg.stream_cb_fn = 0
+		end
 
 		if not ok or reply.is_error ~= 0 then
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
 			else
+				if a.mode == MODE_TUI then
+					print_stderr("\n")
+				end
 				print_stderr("abra error: ")
 				if reply.error_msg.len > 0 then
-					local _ew = host.fd_write_all(host.STDERR_FD, reply.error_msg.ptr as *const u8, reply.error_msg.len)
+					tui.tui_write_sanitized(host.STDERR_FD, reply.error_msg.ptr as *const u8, reply.error_msg.len, false)
 				end
 				print_stderr("\n")
 			end
@@ -599,27 +639,30 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		a.total_out_tok = a.total_out_tok + reply.completion_tokens
 		a.total_cached_tok = a.total_cached_tok + reply.cached_tokens
 
-		if not agent_append_assistant_msg(a, &reply) then
-			prov.llm_reply_free(&reply)
-			return -1
-		end
-
 		local tc_cnt = prov.llm_reply_tc_count(&reply)
+		if a.p_cfg.aborted == 0 or reply.text.len > 0 or tc_cnt > 0 then
+			if not agent_append_assistant_msg(a, &reply) then
+				prov.llm_reply_free(&reply)
+				return -1
+			end
+		end
 		if a.mode == MODE_JSON or a.mode == MODE_RPC then
 			if reply.text.len > 0 then
 				local _rt = rpc.rpc_emit_event_text("assistant_message", reply.text.ptr as *const u8, reply.text.len)
 			end
 		elseif a.mode == MODE_TUI then
-			if reply.text.len > 0 then
-				local _tw = host.fd_write_all(host.STDOUT_FD, reply.text.ptr as *const u8, reply.text.len)
+			if a.p_cfg.aborted ~= 0 then
+				print_stdout("\n[aborted]\n")
+			elseif reply.text.len > 0 then
 				print_stdout("\n")
 			end
 			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
+			sync_tui_status(a)
 		elseif a.verbose ~= 0 then
 			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
 		end
 
-		if tc_cnt == 0 then
+		if tc_cnt == 0 or a.p_cfg.aborted ~= 0 then
 			buf.buf_clear(out_final)
 			if reply.text.len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
@@ -639,9 +682,18 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
 			local ag_p = ((reply.tc_pool.ptr as u64) + (tc.args_off as u64)) as *const u8
 
+			if a.mode == MODE_TUI then
+				tui.tui_spinner_tick(&a.tui_st, nm_p, tc.name_len, 0)
+			end
+
 			local tout: tools.ToolOut
 			tools.tool_out_init(&tout)
 			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
+
+			if a.mode == MODE_TUI then
+				tui.tui_spinner_clear(&a.tui_st)
+				tui.tui_save_tool_out(&a.tui_st, tout.text.ptr as *const u8, tout.text.len)
+			end
 
 			// Append compact Freehand telemetry meter on last tool result of turn
 			if i + 1 == tc_cnt then
@@ -660,6 +712,10 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 				local _te = rpc.rpc_emit_tool_event("tool_result", nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0)
 			elseif a.mode == MODE_TUI or a.verbose ~= 0 then
 				tui.tui_print_tool_card(nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0, tout.wall_ms)
+				if a.mode == MODE_TUI and a.tui_st.expanded_tools ~= 0 and tout.text.len > 0 then
+					tui.tui_write_sanitized(host.STDOUT_FD, tout.text.ptr as *const u8, tout.text.len, true)
+					print_stdout("\n")
+				end
 			end
 
 			if not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
@@ -1117,7 +1173,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return 0
 	end
 
-	// Interactive scrollback TUI loop
+	// Interactive native-scrollback reactive TUI loop
+	local _te = tui.tui_enter(&a.tui_st)
+	sync_tui_status(&a)
 	tui.tui_print_banner(a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
 	if prompt_arg.len > 0 then
 		local _r0 = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
@@ -1128,17 +1186,65 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer buf.buf_free(&line)
 
 	while true do
-		local rr = tui.tui_read_prompt(&line)
-		if rr <= 0 then
+		sync_tui_status(&a)
+		local act = tui.tui_read_composer(&a.tui_st, &line)
+		if act == tui.TUI_ACT_QUIT then
 			break
+		elseif act == tui.TUI_ACT_TOGGLE_EXPAND then
+			if a.tui_st.expanded_tools ~= 0 then
+				print_stdout("[tool output expanded]\n")
+				if a.tui_st.last_tool_out.len > 0 then
+					tui.tui_write_sanitized(host.STDOUT_FD, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
+					print_stdout("\n")
+				end
+			else
+				print_stdout("[tool output collapsed]\n")
+			end
+			continue
 		end
 		if line.len == 0 then
+			continue
+		end
+		// Direct shell passthrough: `!command` (0 LLM tokens! Restores cooked tty around child)
+		if line.ptr[0] == 33 and line.len > 1 then
+			local was_raw = a.tui_st.raw_active ~= 0
+			if was_raw then
+				tui.tui_leave(&a.tui_st)
+			end
+			local shout: tools.ToolOut
+			tools.tool_out_init(&shout)
+			local _sh = tools.tool_bash(((line.ptr as u64) + 1) as *const u8, line.len - 1, a.cwd.ptr as *const u8, 60, a.safe_envp.ptr as *const u64, &shout)
+			if was_raw then
+				local _re = tui.tui_enter(&a.tui_st)
+			end
+			tui.tui_save_tool_out(&a.tui_st, shout.text.ptr as *const u8, shout.text.len)
+			if shout.text.len > 0 then
+				tui.tui_write_sanitized(host.STDOUT_FD, shout.text.ptr as *const u8, shout.text.len, true)
+				if shout.text.ptr[shout.text.len - 1] ~= 10 then
+					print_stdout("\n")
+				end
+			end
+			tui.tui_print_tool_card("!", 1, "", 0, shout.exit_code ~= 0, shout.wall_ms)
+			tools.tool_out_free(&shout)
 			continue
 		end
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			print_stdout("Commands: /help /reload /pivot /cd <dir> /model <id> /quit\n")
+			print_stdout("Commands: /help /model <id> /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\n")
+			print_stdout("Shortcuts: Tab complete (/cmd, @file) · Alt+Enter newline · !cmd shell · Ctrl+O expand tool · Esc/Ctrl+C abort\n")
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
+			local clr: buf.Buf
+			if buf.buf_init(&clr, 16) then
+				local _c1 = buf.buf_push_byte(&clr, 27)
+				local _c2 = buf.buf_push_cstr(&clr, "[2J")
+				local _c3 = buf.buf_push_byte(&clr, 27)
+				local _c4 = buf.buf_push_cstr(&clr, "[H")
+				local _cf = tui.tui_flush(&clr)
+				buf.buf_free(&clr)
+			end
+			tui.tui_print_banner(a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
 			local _rb = agent_rebuild_system_prompt(&a)
@@ -1149,6 +1255,38 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.msg_count = 0
 			local _rb = agent_rebuild_system_prompt(&a)
 			print_stdout("Pivoted cleanly: fresh conversation context.\n")
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/compact", 8) then
+			buf.buf_clear(&a.messages)
+			a.msg_count = 0
+			print_stdout("Compacted conversation buffer cleanly.\n")
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tree", 5) then
+			if a.has_session ~= 0 then
+				local tb: buf.Buf
+				if buf.buf_init(&tb, 256) then
+					local _t1 = buf.buf_push_cstr(&tb, "Session nodes: ")
+					local _t2 = buf.buf_push_u64(&tb, a.session.node_count as u64)
+					local _t3 = buf.buf_push_cstr(&tb, " | active leaf: #")
+					local _t4 = buf.buf_push_u64(&tb, a.session.hdr.leaf_id as u64)
+					local _t5 = buf.buf_push_byte(&tb, 10)
+					local _tw = host.fd_write_all(host.STDOUT_FD, tb.ptr as *const u8, tb.len)
+					buf.buf_free(&tb)
+				end
+			else
+				print_stdout("Ephemeral session (pass --session <file.abra> for persistent tree).\n")
+			end
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
+			local cmarg = ((line.ptr as u64) + 11) as *const u8
+			if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then
+				a.p_cfg.enable_chai = 0
+				print_stdout("Chai Code Mode OFF (4 core tools).\n")
+			else
+				a.p_cfg.enable_chai = 1
+				print_stdout("Chai Code Mode ON (hybrid).\n")
+			end
+			local _rb = agent_rebuild_system_prompt(&a)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/cd ", 4) and line.len > 4 then
 			local ndir = ((line.ptr as u64) + 4) as *const u8
