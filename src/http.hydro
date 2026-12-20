@@ -240,6 +240,29 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 	if opts.extra_headers_len > 0 and (opts.extra_headers as u64) == 0 then
 		return _ERR_ARG
 	end
+	// Reject CRLF / NUL / control chars in method and URL, and \r\n\r\n in extra_headers.
+	local vm_i: usize = 0
+	while vm_i < opts.method_len do
+		local mc = opts.method[vm_i]
+		if mc <= 32 or mc >= 127 then
+			return _ERR_ARG
+		end
+		vm_i += 1
+	end
+	local vu_i: usize = 0
+	while vu_i < opts.url_len do
+		local uc = opts.url[vu_i]
+		if uc == 13 or uc == 10 or uc == 0 or uc == 32 then
+			return _ERR_ARG
+		end
+		vu_i += 1
+	end
+	if opts.extra_headers_len > 0 then
+		local _, has_term = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\r\n\r\n" as *const u8, 4, 0)
+		if has_term then
+			return _ERR_ARG
+		end
+	end
 
 	out.status_code = 0
 	out.is_chunked = 0
@@ -525,8 +548,14 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 				if chunk_done or proto_err then
 					break
 				end
-				if body_fed == recv_buf.len then
-					buf.buf_clear(&recv_buf)
+				if body_fed > 0 then
+					if body_fed == recv_buf.len then
+						buf.buf_clear(&recv_buf)
+					else
+						local rem_c = recv_buf.len - body_fed
+						host.mem_copy(recv_buf.ptr, ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8, rem_c)
+						recv_buf.len = rem_c
+					end
 					body_fed = 0
 				end
 			else

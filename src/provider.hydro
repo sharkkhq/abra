@@ -373,6 +373,21 @@ function _ensure_args_object(args_buf: *buf.Buf): bool
 	if args_buf.len == 0 then
 		return buf.buf_push_cstr(args_buf, "{}" as *const u8)
 	end
+	local vdoc: json.JsonDoc
+	json.json_doc_init(&vdoc)
+	local ok = json.json_parse(&vdoc, args_buf.ptr as *const u8, args_buf.len)
+	local is_obj = false
+	if ok and vdoc.count > 0 then
+		local rt = json.json_tok_get(&vdoc, 0)
+		if (rt as u64) ~= 0 and rt.kind == json.JSON_OBJ then
+			is_obj = true
+		end
+	end
+	json.json_doc_free(&vdoc)
+	if not is_obj then
+		buf.buf_clear(args_buf)
+		return buf.buf_push_cstr(args_buf, "{}" as *const u8)
+	end
 	return true
 end
 
@@ -610,6 +625,18 @@ function _build_url(cfg: *ProviderCfg, out: *buf.Buf): bool
 	elseif cfg.kind == PROV_OPENAI_RESPONSES then
 		return buf.buf_push_cstr(out, "/responses" as *const u8)
 	elseif cfg.kind == PROV_GEMINI then
+		// Reject CRLF/NUL/path-traversal/query chars in model ID to prevent HTTP request-line injection.
+		local mi: usize = 0
+		while mi < cfg.model.len do
+			local mc = cfg.model.ptr[mi]
+			if mc <= 32 or mc == 63 or mc == 35 or mc == 47 or mc == 92 then
+				return false
+			end
+			if mc == 46 and mi + 1 < cfg.model.len and cfg.model.ptr[mi + 1] == 46 then
+				return false
+			end
+			mi += 1
+		end
 		if not buf.buf_push_cstr(out, "/v1beta/models/" as *const u8) then
 			return false
 		end

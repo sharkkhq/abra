@@ -162,13 +162,24 @@ end
 // Native Host Functions (10001..10007)
 // ============================================================================
 
+function _has_nul(p: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if p[i] == 0 then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
 function _nat_read(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	if argc < 1 then
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.read() requires path" as *const u8)
 	end
 	local pptr, plen = cb.cb_val_as_str(args[0])
-	if (pptr as u64) == 0 then
-		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.read() path must be str" as *const u8)
+	if (pptr as u64) == 0 or _has_nul(pptr, plen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.read() path must be valid str" as *const u8)
 	end
 	local offset: u64 = 1
 	if argc >= 2 then
@@ -209,8 +220,8 @@ function _nat_write(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u6
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() requires path and content" as *const u8)
 	end
 	local pptr, plen = cb.cb_val_as_str(args[0])
-	if (pptr as u64) == 0 then
-		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() path must be str" as *const u8)
+	if (pptr as u64) == 0 or _has_nul(pptr, plen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() path must be valid str" as *const u8)
 	end
 	local cptr, clen = cb.cb_val_as_str(args[1])
 	if (cptr as u64) == 0 then
@@ -241,8 +252,8 @@ function _nat_edit(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() requires path, old_text, new_text" as *const u8)
 	end
 	local pptr, plen = cb.cb_val_as_str(args[0])
-	if (pptr as u64) == 0 then
-		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() path must be str" as *const u8)
+	if (pptr as u64) == 0 or _has_nul(pptr, plen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() path must be valid str" as *const u8)
 	end
 	local optr, olen = cb.cb_val_as_str(args[1])
 	if (optr as u64) == 0 then
@@ -296,6 +307,9 @@ function _nat_bash(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 		local tv, ok = cb.cb_val_as_i64(args[1])
 		if ok and tv > 0 then
 			timeout_s = tv as u64
+			if timeout_s > 600 then
+				timeout_s = 600
+			end
 		end
 	end
 
@@ -331,6 +345,9 @@ function _nat_store(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u6
 	local vptr, vlen = cb.cb_val_as_str(args[1])
 	if (vptr as u64) == 0 then
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() value must be str" as *const u8)
+	end
+	if ctx.store_keys.len + ctx.store_vals.len + klen + vlen + 8 > 1048576 then
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "store() quota exceeded (1 MiB)" as *const u8)
 	end
 	local prev_klen = ctx.store_keys.len
 	local prev_vlen = ctx.store_vals.len

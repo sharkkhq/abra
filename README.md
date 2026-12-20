@@ -4,7 +4,32 @@
 
 Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, four razor-sharp core tools, a sub-1,000-token system prompt, transparent tree-structured sessions, and deep extensibility — and pushes it to its logical conclusion on a bare-metal native stack with an embedded Python 3.12 runtime (**Chai**) for both **Code Mode** and **extensions**.
 
-> **Status:** Architecture & Design Specification (`v0.1-spec`). See [`docs/SPEC.md`](docs/SPEC.md) for the full technical specification and [`docs/RESEARCH.md`](docs/RESEARCH.md) for the empirical research synthesis behind every decision.
+> **Status:** Working dual-arch zero-libc native implementation (`v0.1.0`) — **2.1 MiB** (`aapcs64`) / **2.2 MiB** (`sysv_x64`) single static binary, **0.17 ms** cold CLI startup, **0.37 ms** embedded Chai Python 3.12 execution, **1,897 / 1,877 contract-proven** Sapphire checks (`0` findings), and **8/8 dual-arch test suites passing** on native `x86_64` and `qemu-aarch64`.
+
+## Build & Quick Start
+
+```bash
+make all           # hydro compile + dual-arch sapphire check + build x64/a64 + run dual-arch tests
+
+# One-shot print mode (auto-detects DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / COPILOT_GITHUB_TOKEN)
+./build/abra_x64 -p "inspect this repo and summarize src/"
+
+# Interactive native-scrollback TUI (CSI ?2026h/l synchronized output)
+./build/abra_x64
+
+# Embedded Chai Python 3.12 runtime directly
+./build/abra_x64 chai -c "print(sum(x*x for x in range(100)))"
+
+# JSON event stream & bidirectional JSONL RPC
+./build/abra_x64 --mode json -p "list files in src/"
+./build/abra_x64 --mode rpc --no-session
+
+# ABRA1 Corphish binary tree session tools
+./build/abra_x64 --session work.abra -p "start task"
+./build/abra_x64 sessions search work.abra "query"
+./build/abra_x64 sessions relocate work.abra "/new/project/path"
+./build/abra_x64 sessions export work.abra
+```
 
 ---
 

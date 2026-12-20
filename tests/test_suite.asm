@@ -1,0 +1,62 @@
+// tests/test_suite.asm — Dual-Arch Native Executable Harness for Abra Test Suite
+// Targets: sysv_x64, aapcs64 (Linux ELF64), darwin_*, win64_* via std/host_exe.asm
+
+import "std/host_exe.asm" as exe
+import "std/net/mcp.asm" as mcp
+import "asm/host.asm" as host
+import "asm/chai_bridge.asm" as chai_bridge
+import "abra/buf.asm" as abuf
+import "abra/json.asm" as ajson
+import "abra/tools.asm" as atools
+import "abra/session.asm" as asess
+import "abra/compact.asm" as acompact
+import "abra/prompts.asm" as aprompts
+import "abra/config.asm" as aconfig
+import "abra/codemode.asm" as acodemode
+import "abra/copilot_sdk.asm" as acopilot
+import "abra/http.asm" as ahttp
+import "abra/test_suite.asm" as tsuite
+
+if_arch x86
+	bits 64
+end
+
+org exe.ORG_BASE
+
+emit exe.header_wx(entry=exe._start, text_end=text_end, mem_end=mem_end)
+emit exe.start_main(entry_fn=main)
+
+alias main = tsuite.test_main
+
+emit_once host.text
+emit_once chai_bridge.text
+emit_once mcp.text
+emit_once abuf.text
+emit_once ajson.text
+emit_once atools.text
+emit_once asess.text
+emit_once acompact.text
+emit_once aprompts.text
+emit_once aconfig.text
+emit_once acodemode.text
+emit_once acopilot.text
+emit_once ahttp.text
+emit_once tsuite.text
+
+emit_once host.rodata
+emit_once chai_bridge.rodata
+emit_once mcp.rodata
+emit_once atools.rodata
+emit_once asess.rodata
+emit_once acompact.rodata
+emit_once aprompts.rodata
+emit_once aconfig.rodata
+emit_once acodemode.rodata
+emit_once acopilot.rodata
+emit_once ahttp.rodata
+emit_once tsuite.rodata
+
+align exe.PAGE_SIZE
+text_end:
+emit exe.footer
+mem_end:

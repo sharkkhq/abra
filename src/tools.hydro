@@ -282,9 +282,12 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 		end
 		local n_usize = n as usize
 		local pos: usize = 0
-		while pos < n_usize do
+		while pos + 19 <= n_usize do
 			local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
 			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen < 19 or pos + reclen > n_usize then
+				break
+			end
 			if reclen == 0 then
 				pos = n_usize
 			else
@@ -925,7 +928,11 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	local _d80 = host.fs_close(out_r)
 	local ec = host.proc_wait(pid, 0)
 	out.exit_code = ec as i32
-	out.is_error = 0
+	if ec ~= 0 then
+		out.is_error = 1
+	else
+		out.is_error = 0
+	end
 	_emit_captured(out, &cap)
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)

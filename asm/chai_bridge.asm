@@ -202,11 +202,12 @@ _cb_free_pages:
 
 // Stdout capture hook: fn(host_ctx, ptr, len) -> bool
 // host_ctx points to CodeModeCtx whose offset 0 is stdout_buf: buf.Buf.
+// Capped at 65536 bytes to prevent unbounded host RAM DoS while keeping full 32 KiB output budget.
 align 16
 _cb_write_stdout:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-		let r0 @ abi.ret0
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 		frame save abi.lr, align 16
 			if a0 == 0 then
 				r0 = 0
@@ -216,6 +217,16 @@ _cb_write_stdout:
 				r0 = 1
 				goto .done
 			end
+			t0 = mem64[a0 + 8] // stdout_buf.len
+			movi @t1, 65536
+			if t0 >=u t1 then
+				r0 = 1
+				goto .done
+			end
+			t1 -= t0
+			if a2 >u t1 then
+				a2 := t1
+			end
 			invoke abuf.buf_push_bytes
 		.done:
 		end
@@ -224,11 +235,12 @@ _cb_write_stdout:
 
 // Stderr capture hook: fn(host_ctx, ptr, len) -> bool
 // host_ctx + 24 points to CodeModeCtx.stderr_buf: buf.Buf.
+// Capped at 65536 bytes to prevent unbounded host RAM DoS.
 align 16
 _cb_write_stderr:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-		let r0 @ abi.ret0
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 		frame save abi.lr, align 16
 			if a0 == 0 then
 				r0 = 0
@@ -239,6 +251,16 @@ _cb_write_stderr:
 				goto .done
 			end
 			a0 += 24
+			t0 = mem64[a0 + 8] // stderr_buf.len
+			movi @t1, 65536
+			if t0 >=u t1 then
+				r0 = 1
+				goto .done
+			end
+			t1 -= t0
+			if a2 >u t1 then
+				a2 := t1
+			end
 			invoke abuf.buf_push_bytes
 		.done:
 		end
