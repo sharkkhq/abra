@@ -32,7 +32,7 @@ Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, f
 │  · Minimal immutable system prompt (< 900 tokens incl. tool schemas)      │
 │  · Event loop · Streaming partial JSON args · Abort & partial preservation│
 │  · Per-turn telemetry meter · Signature loop guard · Loose arg coercion   │
-│  · Tree-structured append-only JSONL sessions (branch/fork/context_edit)  │
+│  · ABRA1 binary tree sessions (Corphish + BLAKE3 CAS + stable project_id) │
 ├──────────────────────────────┬────────────────────────────────────────────┤
 │  4 Core Primitives           │  Embedded Chai Python 3.12 Engine          │
 │  · read   (text + images)    │  ┌──────────────────────────────────────┐  │
@@ -63,7 +63,8 @@ Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, f
 - **4 Core Tools + First-Class Chai Code Mode**: `read`, `edit`, `write`, `bash` do their jobs *exceedingly* well, paired with an embedded `chai` Code Mode tool (`--code-mode hybrid|only|off`) that avoids the small-task tax while delivering Code Mode's **-58% cost / -51% wall time / +16 pt accuracy** wins on multi-step work.
 - **Complete Agent Essentials — Ultra-Minimal & Fast**:
   - **Hierarchical `AGENTS.md` / `CLAUDE.md`** (`AGENTS.override.md` per-dir precedence) + **`SYSTEM.md` / `APPEND_SYSTEM.md`** overrides.
-  - **Tree-Structured JSONL Sessions** (`mmap` flat-arena index, `/tree`, `/fork`, `/clone`, `/label`, `context_edit`).
+  - **Compact `ABRA1` Binary Tree Sessions + Relocation**: Crash-safe CRC32C append-only `.abra` tree logs with unified **Corphish** compression (`TIER_AQUA_JET` live, `TIER_VICE_GRIP` + `FLAG_SEEK_TABLE` for BLAKE3-deduped CAS blobs & `gc`), 64 B headers (`< 1 ms` `/resume`), stable `project_id` keying + `abra sessions move|merge` so moving project folders never orphans sessions, and streaming `abra export --format jsonl|md|html`.
+  - **Zero-Weight, Pivot-Safe Knowledge Layer**: Staleness-anchored `.abra/NOTES.md` + user `~/.abra/MEMORY.md`, executable Chai Python recipes (`.abra/recipes/`), zero-SQLite BM25 `sessions.search()` exposed only inside `chai` (0 prompt tokens), boundary-only `distill.py`, `/pivot`, and `/cd` clean project switching.
   - **Auto-Compaction & Branch Summarization** (single-pass cut point, split-turn handling, overflow/`length` recovery, per-model overrides, `session_before_compact` hook).
   - **Built-In Lightweight MCP** (built on Sapphire `std/net/mcp.hydro`, stdio + streamable HTTP, lazy background connect, `exposure = "codemode"` default for **0 upfront prompt tokens**).
   - **Sub-2 ms Plugin Hot Reload (`/reload`)**, **Agent Skills (`SKILL.md`)**, **Prompt Templates (`.md` with `$1`/`$@`/`${1:-default}`)**, and live-reloaded **`.toml` Themes & Keybindings**.

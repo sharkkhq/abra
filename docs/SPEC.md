@@ -44,7 +44,7 @@ Abra is compiled into one static native binary using **Hydro** (`src/*.hydro`) f
 | **Chai Code Mode Sandbox** | `src/codemode.hydro`, `asm/chai_bridge.asm` | `chai/lib.asm` (`VmState` 768 B, `chai_init`, `chai_eval`, `chai_register_native`, `chai_set_host_native_hook`, `chai_set_fuel`, `chai_set_max_memory`, `chai_set_output`) |
 | **Chai Extensions, Hot Reload, Skills & Prompts** | `src/ext.hydro`, `src/ext_api.hydro`, `src/skills.hydro`, `src/prompts.hydro` | Per-extension `chai/lib.asm` `VmState` + host hooks, `std/os/fs.asm` (`DirWalker`), `std/os/watch.asm`, `std/regex.asm` |
 | **Built-in Lightweight MCP Client** | `src/mcp.hydro` | `std/net/mcp.hydro` (sans-IO NDJSON/LSP + JSON-RPC 2.0), `std/os/proc.asm` (stdio), `std/net/https.asm` (streamable HTTP) |
-| **Tree Session Store** | `src/session.hydro` | `std/json.asm` (`JsonDoc` + `JsonWriter`), `std/os/fs.asm`, `std/crypto/random.asm` |
+| **Tree Session Store (`ABRA1` + Corphish + CAS)** | `src/session.hydro`, `src/blobs.hydro`, `src/search_idx.hydro` | `std/compress/corphish.asm` (`TIER_AQUA_JET`, `TIER_VICE_GRIP`, `FLAG_SEEK_TABLE`), `std/hash/crc32c.asm`, `std/crypto/blake3.asm`, `std/os/fs.asm`, `std/json.asm` (JSONL export) |
 | **Retained Scrollback TUI & Themes** | `src/tui.hydro`, `src/editor.hydro`, `src/markdown.hydro`, `src/theme.hydro` | `std/tui/ansi.asm`, `std/tui/term_linux.asm`, `std/tui/vt.asm`, `std/unicode.asm`, `std/toml.asm`, `std/os/poll.asm` |
 | **JSONL RPC Server** | `src/rpc.hydro` | `std/net/mcp.hydro` (NDJSON), `std/json.asm`, `std/os/poll.asm` |
 
@@ -311,38 +311,83 @@ Following Pi's *"Four APIs"* principle — plus first-class native **GitHub Copi
 
 ---
 
-## 8. Tree-Structured Session Format (Append-Only JSONL)
+## 8. Compact Binary Tree Session Format (`ABRA1` + Corphish) & Relocation
 
-Every session is stored as a single append-only JSONL file at:
+Raw JSONL wastes 7×–15× disk space on double-escaped code/diffs/base64 images, forces full-file scans on `/resume`, duplicates repeated file reads, and lacks crash integrity. Abra uses **`ABRA1` (`.abra`)** — a crash-safe, append-only binary tree format built directly on Sapphire's `std/compress/corphish.asm`, `std/hash/crc32c.asm`, and `std/crypto/blake3.asm` — while offering lossless streaming `abra export --format jsonl|md|html` for ecosystem interop.
+
+### 8.1 Stable Project Identity & Clean Session Relocation
+Unlike harnesses that key sessions by fragile escaped directory paths (orphaning sessions whenever you `mv` a repo), Abra stores sessions under a **stable `project_id`**:
 ```text
-~/.abra/sessions/<project-slug>/<timestamp>_<uuid>.jsonl
+~/.abra/sessions/<project_id>/<timestamp>_<uuid>.abra
+~/.abra/blobs/<blake3[0..2]>/<blake3>.crph
+~/.abra/projects.toml      # maps project_id -> last_cwd, aliases, git_origin
+~/.abra/sessions.idx       # incremental BM25 / trigram search index
 ```
-(Or ephemeral with `--no-session`, or custom path with `--session <path>`.)
+(Ephemeral with `--no-session`, or custom path with `--session <path>`.)
 
-Every entry after line 1 (`session` header) has `{ "type", "id", "parent_id", "ts", ... }`, forming a **DAG/tree** in a single file:
+`project_id` resolves in `< 1 ms` in priority order:
+1. Explicit `.abra/project_id` (16-char ID inside the project folder — travels automatically with `mv`).
+2. Git identity: `blake3(root_commit_sha + normalized_origin_url)` — moving or re-cloning a git repo automatically reconnects all prior sessions with **zero manual steps**.
+3. Fallback for non-git folders: `blake3(canonical_realpath)` recorded in `projects.toml`.
 
-| Entry Type | Purpose | Participates in LLM Context? |
+File tracking (`read_files`, `modified_files`) stores **project-relative paths** wherever inside `cwd`. For non-git moves, folder renames, or repo merges:
+- `abra sessions move <old-path|project-id> <new-path>` — atomically updates `projects.toml`, rewrites the 64-byte `AbraHdr` `last_cwd`/`project_id` slots (without touching or decompressing payloads), and updates `sessions.idx` in milliseconds.
+- `abra sessions merge <src-id> <dst-id>` — combines session histories cleanly.
+- `abra sessions list --all` — inspects all projects, paths, session counts, and disk usage.
+- `abra sessions gc [--archive]` — re-packs closed sessions with Corphish `TIER_VICE_GRIP` and prunes unreferenced CAS blobs.
+
+### 8.2 `ABRA1` Wire Layout (`src/session.hydro`)
+
+1. **64-Byte File Header (`AbraHdr`, `layout=c`):**
+   - `magic = "ABRA1\0\0\0"` (8 B), `version` (u16), `flags` (u16), `entry_count` (u32), `leaf_id` (u32), `created_ms` (u64), `updated_ms` (u64), `total_tokens` (u64), `total_cost_micros` (u64), `project_id` (16 B).
+   - **Instant `/resume`:** Listing 500 sessions reads only 64 bytes per file (**`< 1 ms`** total).
+2. **32-Byte Append-Only Tree Record Header (`AbraRecHdr`, `layout=c`):**
+   ```text
+   magic(u32="ABR1") | kind(u8) | codec(u8: 0=RAW, 1=CORPHISH) | flags(u16) |
+   id(u32) | parent_id(u32) | ts_ms(u64) | raw_len(u32) | disk_len(u32) | crc32c(u32)
+   ```
+   - **Dense monotonic `u32` IDs (`1..N`):** `parent_id` is literally a flat array index — no UUID strings and no hash map required to reconstruct the tree.
+   - **Zero JSON escaping & zero base64:** Raw UTF-8 text and raw PNG/WebP image bytes are stored natively.
+   - **Unified Corphish Compression (`std/compress/corphish.asm`):**
+     - Payloads `< 256 B` store as `CODEC_RAW` (zero framing overhead).
+     - Live appends `>= 256 B` compress with **`TIER_AQUA_JET`** (16 KiB scratch, ultra-fast byte-aligned LZ with `rep0..rep2` offsets, automatic fallback to `RAW` if savings `< 10%`).
+     - Shared CAS blobs (`>= 4 KiB`) and `abra sessions gc` cold archives compress with **`TIER_VICE_GRIP`** (`effort 1..3` warm / `6..9` cold) + **`FLAG_SEEK_TABLE` + `FLAG_INDEPENDENT`** on blobs `>= 64 KiB` for **`O(1)` random-access tail/slice decompression** via `seek_quantum()` / `decompress_quantum()`.
+   - **BLAKE3 Deduplication (`KIND_BLOB_REF`):** Payloads/files/images `>= 4 KiB` hash via `std/crypto/blake3.asm` into `~/.abra/blobs/`. Identical file reads or screenshots across turns, branches, or sessions store only a **32-byte BLAKE3 ref**.
+   - **Crash Safety:** Every record is CRC32C-verified (`std/hash/crc32c.asm`); torn writes at EOF cleanly truncate back to the last valid record boundary (identical to `std/storage/wal.asm`).
+3. **Zero-Decompression Tree Index Build:**
+   - Opening a session strides `+32 + disk_len` over `mmap_file_ro` into a flat `EntryNode[]` arena (`< 0.3 ms` for 10,000 entries), and decompresses **only** entries on the active branch after the latest `COMPACTION` checkpoint.
+
+| Record `kind` | Purpose | Participates in LLM Context? |
 |---|---|---|
-| `session` | Header (`version: 1`, `id`, `cwd`, `parent_session?`) | Metadata only |
-| `system` | Initial immutable prompt sections + tool schemas, or subsequent explicit delta patches | Yes (replayed cleanly) |
-| `message` | `user`, `assistant` (with `provider`, `model`, `thinking_level`, `usage`, `cost`, `stop_reason`), `tool_result` (with LLM `content` + UI `details` + Code Mode `spans`) | Yes |
-| `model_change` | Mid-session provider/model switch | State metadata |
-| `thinking_change` | Mid-session thinking/reasoning level change | State metadata |
-| `context_edit` | Non-destructive append-only omit (`replacement: null`) or replace of an earlier entry on the active branch | Modifies projection |
-| `compaction` | Explicit checkpoint (`summary`, `first_kept_id`, `tokens_before`, `system_snapshot`) | Replaces older range |
-| `branch_summary` | Summary carried over when switching branches via `/tree` | Yes |
-| `custom_message` | Extension-injected message (`custom_type`, `content`, `display`, `details`) | Yes |
-| `custom` | Extension state persistence (including `chai_store` key-value snapshots) | No |
-| `usage` | Out-of-band model usage (compaction, classifier/image calls, cache warming) | Accounting only |
-| `label` | User bookmark on a tree node (`target_id`, `label`) | No |
-| `session_info` | User-assigned session display name (`/name`) | No |
+| `SYSTEM` | Immutable prompt sections + tool schemas, or subsequent explicit delta patches | Yes (replayed cleanly) |
+| `MESSAGE` | `user`, `assistant` (`provider`, `model`, `thinking_level`, `usage`, `cost`, `stop_reason`), `tool_result` (LLM `content` + UI `details` + Code Mode `spans`) | Yes |
+| `MODEL_CHANGE` / `THINKING_CHANGE` | Mid-session provider/model or thinking-level switch | State metadata |
+| `CONTEXT_EDIT` | Non-destructive append-only omit or replace of an earlier entry on the active branch | Modifies projection |
+| `COMPACTION` | Explicit checkpoint (`summary`, `first_kept_id`, `tokens_before`, `system_snapshot`) | Replaces older range |
+| `BRANCH_SUMMARY` | Summary carried over when switching branches via `/tree` | Yes |
+| `CUSTOM_MESSAGE` | Extension-injected message (`custom_type`, `content`, `display`, `details`) | Yes |
+| `CUSTOM` | Extension state persistence (including `chai_store` snapshots) | No |
+| `USAGE` | Out-of-band model usage (compaction, classifier/image calls, cache warming) | Accounting only |
+| `LABEL` / `SESSION_INFO` | User bookmark on a tree node (`/label`) or session display name (`/name`) | No |
 
-Because the tree is append-only, `/tree` navigation, `/fork`, `/clone`, HTML/Markdown export, and post-hoc benchmark/eval replay work with zero data loss.
+### 8.3 Lightweight Operational & Semantic Knowledge Layer (Pivot-Safe, Zero Bloat)
 
-### 8.1 Fast Flat-Arena Tree Representation (`src/session.hydro`)
-- Zero SQLite, zero ORM, zero per-node heap churn: a session file is loaded in a single linear pass (`mmap_file_ro` via `std/os/fs.asm`) into a flat growable `EntryNode[]` arena (`id: u64`, `parent_idx: i32`, `first_child: i32`, `next_sibling: i32`, `file_off: u64`, `byte_len: u32`, `kind: u8`).
-- Rebuilding the active LLM projection walks leaf → root in `O(branch_depth)` (microseconds even on 10,000-entry sessions), honoring the latest `compaction` boundary and applying branch-relative `context_edit` overrides.
-- `/tree` renders a compact ASCII branch navigator with bookmark labels (`/label`), token counts, and one-key branch switching + optional branch summarization.
+Abra supports Hermes-class cross-session operational and semantic learning **without** adding extra core tools, background daemons, SQLite, or KV-cache thrashing:
+
+1. **Operational Knowledge ("How we do X") → Living `SKILL.md` + Executable Chai Recipes:**
+   - Reusable multi-step workflows live in `.abra/skills/<name>/SKILL.md` (progressive disclosure) paired with **verified Python recipes** in `.abra/recipes/*.py` (importable directly inside `chai`), turning operational discoveries into deterministic executable muscle memory rather than error-prone prose.
+2. **Semantic Knowledge ("What we know") → Bounded Scoped Markdown + Staleness Anchors:**
+   - `~/.abra/MEMORY.md` (soft budget ~2 KiB) — strictly **user-level** durable preferences (never project architecture).
+   - `.abra/NOTES.md` (soft budget ~4 KiB) — strictly **project-local** architecture/gotchas (travels with the project folder).
+   - Loaded once in the static prefix alongside `AGENTS.md` (KV-cache friendly) and edited with standard `edit`/`write` — **0 extra core tools**.
+   - **Automatic Staleness Detection (Pivot-Safe):** Entries in `.abra/NOTES.md` carry lightweight provenance anchors (`<!-- ref: path/to/file @ sha12 -->` or `[src/net.hydro]`). On startup / `/reload` / `/distill`, a `< 1 ms` stat/hash check detects deleted or heavily rewritten target files and flags or suppresses stale notes so old architecture never gaslights a rewrite!
+3. **Episodic Recall (`sessions.search()` inside `chai`, 0 Prompt Tokens):**
+   - `~/.abra/sessions.idx` maintains a tiny pure-Sapphire incremental BM25 / trigram index over `ABRA1` sessions (updated on session close, scoped to `project_id`).
+   - Exposed **only inside `chai`** (`sessions.search(query, project="current"|"all", limit=5)` and `sessions.read(session_id, node_range)`), costing **0 tokens** in the static system prompt. The model searches, reads specific Corphish quanta, and filters directly in Python without needing a secondary LLM summarization call.
+4. **Boundary-Only Distillation & Clean Pivots:**
+   - Optional `distill.py` extension + `/distill` command (runs only when invoked or optionally at `session_shutdown` after complex runs — **never** nagging mid-session). Proposes crisp diffs to `.abra/NOTES.md`, `~/.abra/MEMORY.md`, or a new `SKILL.md` / Chai recipe.
+   - **`/pivot [direction]`:** Cleanly archives stale `.abra/NOTES.md` to `.abra/archive/NOTES-<ts>.md` and optionally opens a fresh root or branch summary on the session tree when rewriting/rearchitecting.
+   - **`/cd <dir>`:** Clean mid-session project switch — resolves project trust for the new directory, swaps project-local Chai extension `VmState`s, reloads the new project's `AGENTS.md`, `.abra/SYSTEM.md`, `.abra/NOTES.md`, skills, prompts, and MCP servers, and emits a clean `SYSTEM` delta (or forks into the new `project_id`).
 
 ---
 
@@ -439,6 +484,7 @@ To prove the extensibility model and keep core minimal, Abra ships clean Python 
 - `git_checkpoint.py` — automatic per-turn git checkpoints + rollback on `/tree` branch switch.
 - `finish_gate.py` — Mingbird-style artifact/verification gate for small local models.
 - `subagent.py` — explicit observable `spawn_agent` tool backed by `abra --mode rpc` (or `copilot_sdk`).
+- `distill.py` — boundary-only reflection/distillation (`/distill` + optional `session_shutdown` hook) proposing diffs to `.abra/NOTES.md`, `~/.abra/MEMORY.md`, `SKILL.md`, and executable `.abra/recipes/*.py`.
 - `ssh_remote.py` — routes `read`, `edit`, `write`, `bash` transparently over SSH into a remote host or container.
 
 ---
@@ -464,6 +510,8 @@ abra --mode json -p "..."               # Streaming JSONL event output on stdout
 abra --mode rpc [--no-session]          # Long-lived bidirectional JSONL RPC subprocess
 abra login github-copilot               # OAuth device flow / provider login
 abra mcp add|remove|list|login|logout   # Manage stdio / streamable-HTTP MCP servers
+abra sessions list|move|merge|gc        # Inspect, relocate, merge, or Corphish-archive sessions
+abra export <id> --format jsonl|md|html # Stream Pi-compatible JSONL, Markdown, or HTML
 abra chai [-c "..." | script.py]        # Direct access to embedded Chai Python 3.12 runtime
 abra install <git|path>                 # Install an Abra package
 abra list | remove | update             # Manage installed packages
@@ -478,7 +526,7 @@ Built directly on Sapphire `std/tui/` (`ansi.asm`, `term_linux.asm`, `vt.asm`) a
   - Collapsible tool call cards (`Ctrl+O` to expand/collapse full tool output & Code Mode traces).
   - Multi-line input editor with bracketed paste, `@path` fuzzy file completion, `/command` + `/skill:` + prompt-template completion, `!cmd` direct shell passthrough, and message queuing while the agent streams (steer or follow-up).
   - Single-line status footer: `model · thinking · ctx% · $cost · branch · extension statuses`.
-  - Built-in slash commands: `/model`, `/thinking`, `/login`, `/usage`, `/mcp`, `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/label`, `/compact`, `/prune`, `/reload`, `/name`, `/export`, `/help`.
+  - Built-in slash commands: `/model`, `/thinking`, `/login`, `/usage`, `/mcp`, `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/label`, `/compact`, `/prune`, `/pivot`, `/cd`, `/distill`, `/reload`, `/name`, `/export`, `/help`.
 
 ### 10.3 Bidirectional JSONL RPC (`--mode rpc`)
 Strict LF-delimited JSONL on stdin/stdout (stdout reserved strictly for protocol records; diagnostics to stderr), modeled directly on Pi's proven RPC contract:
@@ -559,7 +607,7 @@ Abra draws a crisp, honest boundary between **agent execution** and **sandboxed 
 - Repo layout (`sapphire.toml`, `Makefile`, `src/*.hydro`, `asm/*.asm`), dual-arch CI (`aapcs64` + `sysv_x64`).
 - TLS 1.3 + HTTP/1.1 SSE streaming client on `std/net/tls13.asm` + `std/net/https.asm`: `openai-completions` + **Direct GitHub Copilot provider** (`src/provider_copilot.hydro`: OAuth device flow, `copilot_internal/v2/token` exchange, `/models`, `X-Initiator: user|agent`).
 - Core agent loop + sub-1,000-token immutable prompt + hierarchical `AGENTS.md` + `SYSTEM.md` / `APPEND_SYSTEM.md` + 4 core tools (`read`, `edit`, `write`, `bash`) with head+tail truncation, spill-to-disk, loose arg coercion, and signature loop guard.
-- Append-only flat-arena JSONL tree session store (`session`, `system`, `message`, `usage`).
+- Append-only `ABRA1` (`.abra`) binary tree session store (`AbraHdr` + `AbraRecHdr`, CRC32C, `CODEC_RAW` `< 256 B` + Corphish `TIER_AQUA_JET`, stable `project_id` keying, and streaming `abra export --format jsonl`).
 - **Gate:** `sapphire check --profile strict` clean across `sysv_x64` & `aapcs64`; end-to-end `-p` coding task passing on both a local open model and GitHub Copilot.
 
 ### Milestone 1 — Embedded Chai Code Mode (`chai` Tool) & Pure Sapphire Copilot SDK
@@ -571,7 +619,8 @@ Abra draws a crisp, honest boundary between **agent execution** and **sandboxed 
 ### Milestone 2 — All 4 Wire Protocols, Cross-Provider Handoff, Auto-Compaction & Tree Navigation
 - Add `anthropic-messages` (with KV-cache breakpoints + extended thinking), `openai-responses`, and `google-gemini`.
 - Cross-provider context translation, progressive partial JSON argument streaming, clean `AbortSignal` cancellation, retry backoff, and per-turn telemetry meter.
-- Full session tree (`/tree`, `/fork`, `/clone`, `/label`), auto-compaction + overflow/`length` recovery + branch summarization (`src/compact.hydro`), and `context_edit` with prompt-cache guard.
+- Full session tree (`/tree`, `/fork`, `/clone`, `/label`), BLAKE3 Corphish CAS blobs (`TIER_VICE_GRIP` + `FLAG_SEEK_TABLE`), `abra sessions move|merge|list|gc`, auto-compaction + overflow/`length` recovery + branch summarization (`src/compact.hydro`), and `context_edit` with prompt-cache guard.
+- Lightweight operational/semantic knowledge layer: staleness-anchored `.abra/NOTES.md`, `~/.abra/MEMORY.md`, executable `.abra/recipes/*.py`, incremental BM25 `sessions.idx` (`sessions.search()` inside `chai`), `/pivot`, `/cd`, and optional `distill.py`.
 
 ### Milestone 3 — Built-In Lightweight MCP, Skills, Prompt Templates, Themes & Hot Reload
 - Built-in MCP client (`src/mcp.hydro` on `std/net/mcp.hydro`): stdio + streamable HTTP, lazy background connect, `codemode`/`deferred`/`direct`/`hidden` exposure, MCP `2026-07-28` + classic `initialize`, resources, `abra mcp` & `/mcp`.
