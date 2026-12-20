@@ -17,6 +17,7 @@ import "abra/mcp.asm" as mcp
 import "abra/copilot_sdk.asm" as copilot_sdk
 import "abra/compact.asm" as comp
 import "abra/provider.asm" as prov
+import "abra/providers_store.asm" as pstore
 import "abra/codemode.asm" as cm
 import "abra/tui.asm" as tui
 import "abra/rpc.asm" as rpc
@@ -57,6 +58,7 @@ emit_once mcp.text
 emit_once copilot_sdk.text
 emit_once comp.text
 emit_once prov.text
+emit_once pstore.text
 emit_once cm.text
 emit_once tui.text
 emit_once rpc.text
@@ -74,6 +76,7 @@ emit_once mcp.rodata
 emit_once copilot_sdk.rodata
 emit_once comp.rodata
 emit_once prov.rodata
+emit_once pstore.rodata
 emit_once cm.rodata
 emit_once tui.rodata
 emit_once rpc.rodata

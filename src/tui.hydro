@@ -876,7 +876,9 @@ function hist_push(t: *TuiState, ptr: *const u8, len: usize)
 	local pair: [2]u64
 	pair[0] = off
 	pair[1] = len as u64
-	local _h = buf.buf_push_bytes(&t.hist_offs, &pair[0] as *const u8, 16)
+	if not buf.buf_push_bytes(&t.hist_offs, &pair[0] as *const u8, 16) then
+		t.hist_pool.len = off as usize
+	end
 end
 
 // ============================================================================
@@ -2070,12 +2072,17 @@ end
 function frame_push_line(f: *FrameLines, ptr: *const u8, len: usize)
 	local off = f.pool.len as u64
 	if len > 0 then
-		local _a = buf.buf_push_bytes(&f.pool, ptr, len)
+		if not buf.buf_push_bytes(&f.pool, ptr, len) then
+			return
+		end
 	end
 	local pair: [2]u64
 	pair[0] = off
 	pair[1] = len as u64
-	local _b = buf.buf_push_bytes(&f.offs, &pair[0] as *const u8, 16)
+	if not buf.buf_push_bytes(&f.offs, &pair[0] as *const u8, 16) then
+		f.pool.len = off as usize
+		return
+	end
 	f.count = f.count + 1
 end
 
@@ -3483,12 +3490,26 @@ end
 // (tui_notify, TuiMenu + tui_select, tui_input, tui_confirm)
 // ============================================================================
 
+function tui_zero_buf(b: *buf.Buf)
+	if (b.ptr as u64) ~= 0 and b.cap > 0 then
+		host.mem_zero(b.ptr, b.cap)
+	end
+end
+
 export function tui_notify(level: u32, msg_ptr: *const u8, msg_len: usize)
 	local b: buf.Buf
 	if not buf.buf_init(&b, msg_len + 96) then
 		return
 	end
 	defer buf.buf_free(&b)
+	if host.fd_isatty(host.STDOUT_FD) == 0 then
+		if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+			local _sm0 = tui_sanitize_into(&b, msg_ptr, msg_len, false)
+		end
+		local _nl0 = buf.buf_push_byte(&b, 10)
+		local _fl0 = tui_flush(&b)
+		return
+	end
 	local _s1 = tui_begin_sync(&b)
 	if level == TUI_NOTIFY_OK then
 		local _c1 = push_esc(&b, "[32m")
@@ -4120,6 +4141,7 @@ function read_bracketed_paste_singleline(out: *buf.Buf, cursor_ptr: *usize)
 		return
 	end
 	defer buf.buf_free(&tmp)
+	defer tui_zero_buf(&tmp)
 	local tmp_cur: usize = 0
 	read_bracketed_paste(&tmp, &tmp_cur)
 	if tmp.len == 0 then
@@ -4131,6 +4153,7 @@ function read_bracketed_paste_singleline(out: *buf.Buf, cursor_ptr: *usize)
 		return
 	end
 	defer buf.buf_free(&clean)
+	defer tui_zero_buf(&clean)
 
 	local i: usize = 0
 	while i < tmp.len do
@@ -4348,6 +4371,7 @@ export function tui_input(
 	local orig_snap: buf.Buf
 	local _osi = buf.buf_init(&orig_snap, out.len + 1)
 	defer buf.buf_free(&orig_snap)
+	defer tui_zero_buf(&orig_snap)
 	if out.len > 0 then
 		local _osp = buf.buf_push_bytes(&orig_snap, out.ptr as *const u8, out.len)
 	end
@@ -4581,8 +4605,8 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
 			erase_composer(t)
 			return false
-		elseif ev.kind == KEY_CTRL and ev.cp == 99 then
-			// Ctrl+C
+		elseif ev.kind == KEY_CTRL and (ev.cp == 99 or ev.cp == 100) then
+			// Ctrl+C / Ctrl+D
 			erase_composer(t)
 			return false
 		elseif ev.kind == KEY_LEFT or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then

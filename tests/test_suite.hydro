@@ -14,6 +14,9 @@ import "abra/config.asm" as config
 import "abra/codemode.asm" as codemode
 import "abra/copilot_sdk.asm" as copilot
 import "abra/http.asm" as http
+import "abra/provider.asm" as prov
+import "abra/providers_store.asm" as pstore
+import "abra/tui.asm" as tui
 
 region text
 
@@ -1018,6 +1021,266 @@ function test_host_unicode(): i64
 end
 
 // ============================================================================
+// Test 10: providers_store (upsert/find/update/save/load/apply/remove/ENOENT)
+// ============================================================================
+
+function test_providers_store(envp: *const u64): i64
+	local name = "providers_store"
+
+	local s: pstore.ProviderStore
+	pstore.provider_store_init(&s)
+	defer pstore.provider_store_free(&s)
+
+	local e: pstore.SavedProvider
+	pstore.saved_provider_init(&e)
+	defer pstore.saved_provider_free(&e)
+
+	// Provider 1: deepseek (OpenAI-compatible, api_key_env)
+	e.wire = prov.PROV_OPENAI_COMPAT
+	buf.buf_clear(&e.name)
+	local _p1n = buf.buf_push_cstr(&e.name, "deepseek")
+	buf.buf_clear(&e.base_url)
+	local _p1u = buf.buf_push_cstr(&e.base_url, "https://api.deepseek.com/v1")
+	buf.buf_clear(&e.api_key)
+	buf.buf_clear(&e.api_key_env)
+	local _p1e = buf.buf_push_cstr(&e.api_key_env, "DEEPSEEK_API_KEY")
+	buf.buf_clear(&e.default_model)
+	local _p1m = buf.buf_push_cstr(&e.default_model, "deepseek-chat")
+	if not pstore.provider_store_upsert(&s, &e) then
+		return fail(name, "upsert deepseek failed")
+	end
+	if s.count ~= 1 then
+		return fail(name, "count != 1 after first upsert")
+	end
+
+	// Provider 2: custom-anthropic (explicit api_key)
+	e.wire = prov.PROV_ANTHROPIC
+	buf.buf_clear(&e.name)
+	local _p2n = buf.buf_push_cstr(&e.name, "custom-anthropic")
+	buf.buf_clear(&e.base_url)
+	local _p2u = buf.buf_push_cstr(&e.base_url, "https://api.anthropic.com")
+	buf.buf_clear(&e.api_key)
+	local _p2k = buf.buf_push_cstr(&e.api_key, "sk-test-secret")
+	buf.buf_clear(&e.api_key_env)
+	buf.buf_clear(&e.default_model)
+	local _p2m = buf.buf_push_cstr(&e.default_model, "claude-sonnet-4-5")
+	if not pstore.provider_store_upsert(&s, &e) then
+		return fail(name, "upsert custom-anthropic failed")
+	end
+	if s.count ~= 2 then
+		return fail(name, "count != 2 after second upsert")
+	end
+
+	// Case-insensitive find
+	if pstore.provider_store_find(&s, "DEEPSEEK", 8) ~= 0 then
+		return fail(name, "case-insensitive find DEEPSEEK != 0")
+	end
+	if pstore.provider_store_find(&s, "custom-anthropic", 16) ~= 1 then
+		return fail(name, "find custom-anthropic != 1")
+	end
+
+	// Upsert update in place (same slot pointer, count unchanged)
+	local slot_before = pstore.provider_store_at(&s, 0)
+	e.wire = prov.PROV_OPENAI_COMPAT
+	buf.buf_clear(&e.name)
+	local _u1n = buf.buf_push_cstr(&e.name, "deepseek")
+	buf.buf_clear(&e.base_url)
+	local _u1u = buf.buf_push_cstr(&e.base_url, "https://api.deepseek.com/v1")
+	buf.buf_clear(&e.api_key)
+	buf.buf_clear(&e.api_key_env)
+	local _u1e = buf.buf_push_cstr(&e.api_key_env, "DEEPSEEK_API_KEY")
+	buf.buf_clear(&e.default_model)
+	local _u1m = buf.buf_push_cstr(&e.default_model, "deepseek-chat")
+	if not pstore.provider_store_upsert(&s, &e) then
+		return fail(name, "upsert update in place failed")
+	end
+	if s.count ~= 2 or pstore.provider_store_at(&s, 0) ~= slot_before then
+		return fail(name, "upsert update changed count or slot")
+	end
+
+	// Set active provider
+	if not pstore.provider_store_set_active(&s, "custom-anthropic", 16) then
+		return fail(name, "provider_store_set_active failed")
+	end
+	if s.active_name.len ~= 16 or not buf.bytes_eq(s.active_name.ptr as *const u8, s.active_name.len, "custom-anthropic", 16) then
+		return fail(name, "active_name mismatch")
+	end
+
+	// Save then reload into fresh store
+	local path = "/tmp/opencode/abra_test_providers.json"
+	if not pstore.provider_store_save(&s, path) then
+		return fail(name, "provider_store_save failed")
+	end
+
+	local s2: pstore.ProviderStore
+	pstore.provider_store_init(&s2)
+	defer pstore.provider_store_free(&s2)
+	if not pstore.provider_store_load(&s2, path) then
+		return fail(name, "provider_store_load failed")
+	end
+	if s2.count ~= 2 then
+		return fail(name, "reloaded count != 2")
+	end
+	if s2.active_name.len ~= 16 or not buf.bytes_eq(s2.active_name.ptr as *const u8, s2.active_name.len, "custom-anthropic", 16) then
+		return fail(name, "reloaded active_name mismatch")
+	end
+
+	// Round-trip both entries identically
+	local ri: usize = 0
+	while ri < 2 do
+		local orig = pstore.provider_store_at(&s, ri)
+		local got = pstore.provider_store_at(&s2, ri)
+		if (orig as u64) == 0 or (got as u64) == 0 then
+			return fail(name, "provider_store_at null during round-trip")
+		end
+		if orig.wire ~= got.wire then
+			return fail(name, "wire round-trip mismatch")
+		end
+		if not buf.bytes_eq(orig.name.ptr as *const u8, orig.name.len, got.name.ptr as *const u8, got.name.len) then
+			return fail(name, "name round-trip mismatch")
+		end
+		if not buf.bytes_eq(orig.base_url.ptr as *const u8, orig.base_url.len, got.base_url.ptr as *const u8, got.base_url.len) then
+			return fail(name, "base_url round-trip mismatch")
+		end
+		if not buf.bytes_eq(orig.api_key.ptr as *const u8, orig.api_key.len, got.api_key.ptr as *const u8, got.api_key.len) then
+			return fail(name, "api_key round-trip mismatch")
+		end
+		if not buf.bytes_eq(orig.api_key_env.ptr as *const u8, orig.api_key_env.len, got.api_key_env.ptr as *const u8, got.api_key_env.len) then
+			return fail(name, "api_key_env round-trip mismatch")
+		end
+		if not buf.bytes_eq(orig.default_model.ptr as *const u8, orig.default_model.len, got.default_model.ptr as *const u8, got.default_model.len) then
+			return fail(name, "default_model round-trip mismatch")
+		end
+		ri = ri + 1
+	end
+
+	// provider_store_apply clears copilot fields and populates cfg
+	local cfg: prov.ProviderCfg
+	prov.provider_cfg_init(&cfg)
+	defer prov.provider_cfg_free(&cfg)
+	local _ct = buf.buf_push_cstr(&cfg.copilot_token, "stale-token")
+	local _cu = buf.buf_push_cstr(&cfg.copilot_api_url, "https://stale.example")
+	cfg.copilot_expires_at = 123456
+	if not pstore.provider_store_apply(&s2, 1, envp, &cfg) then
+		return fail(name, "provider_store_apply failed")
+	end
+	if cfg.copilot_token.len ~= 0 or cfg.copilot_api_url.len ~= 0 or cfg.copilot_expires_at ~= 0 then
+		return fail(name, "provider_store_apply did not clear copilot fields")
+	end
+	if cfg.kind ~= prov.PROV_ANTHROPIC then
+		return fail(name, "apply cfg.kind != PROV_ANTHROPIC")
+	end
+	if not buf.bytes_eq(cfg.base_url.ptr as *const u8, cfg.base_url.len, "https://api.anthropic.com", 25) then
+		return fail(name, "apply cfg.base_url mismatch")
+	end
+	if not buf.bytes_eq(cfg.api_key.ptr as *const u8, cfg.api_key.len, "sk-test-secret", 14) then
+		return fail(name, "apply cfg.api_key mismatch")
+	end
+	if not buf.bytes_eq(cfg.model.ptr as *const u8, cfg.model.len, "claude-sonnet-4-5", 17) then
+		return fail(name, "apply cfg.model mismatch")
+	end
+
+	// Alias-safe remove: pass slot.name.ptr / slot.name.len directly
+	local rslot = pstore.provider_store_at(&s2, 1)
+	if (rslot as u64) == 0 then
+		return fail(name, "provider_store_at(1) null before remove")
+	end
+	local rptr = rslot.name.ptr as *const u8
+	local rlen = rslot.name.len
+	if not pstore.provider_store_remove(&s2, rptr, rlen) then
+		return fail(name, "alias-safe provider_store_remove failed")
+	end
+	if s2.count ~= 1 or s2.active_name.len ~= 0 then
+		return fail(name, "remove did not decrement count or clear active_name")
+	end
+
+	// Missing file load returns true and clears store
+	local _ul = host.fs_unlink(path)
+	if not pstore.provider_store_load(&s2, path) then
+		return fail(name, "load nonexistent file returned false")
+	end
+	if s2.count ~= 0 then
+		return fail(name, "load nonexistent file did not clear store")
+	end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
+// Test 11: tui primitives (sanitize control/C1 bytes, TuiMenu lifecycle)
+// ============================================================================
+
+function test_tui_primitives(): i64
+	local name = "tui_primitives"
+
+	// Input: ESC ]52;c;abc BEL DEL raw-0x9B UTF-8-C2-0x9B "OK 世界"
+	local raw: [24]u8
+	raw[0] = 27
+	raw[1] = 93
+	raw[2] = 53
+	raw[3] = 50
+	raw[4] = 59
+	raw[5] = 99
+	raw[6] = 59
+	raw[7] = 97
+	raw[8] = 98
+	raw[9] = 99
+	raw[10] = 7
+	raw[11] = 127
+	raw[12] = 0x9B
+	raw[13] = 0xC2
+	raw[14] = 0x9B
+	raw[15] = 79
+	raw[16] = 75
+	raw[17] = 32
+	raw[18] = 0xE4
+	raw[19] = 0xB8
+	raw[20] = 0x96
+	raw[21] = 0xE7
+	raw[22] = 0x95
+	raw[23] = 0x8C
+
+	local out: buf.Buf
+	if not buf.buf_init(&out, 64) then
+		return fail(name, "sanitize out init failed")
+	end
+	defer buf.buf_free(&out)
+	if not tui.tui_sanitize_into(&out, &raw[0] as *const u8, 24, false) then
+		return fail(name, "tui_sanitize_into failed")
+	end
+	local expected = "]52;c;abcOK 世界"
+	local exp_len = buf.cstr_len(expected)
+	if out.len ~= exp_len or not buf.bytes_eq(out.ptr as *const u8, out.len, expected, exp_len) then
+		return fail(name, "tui_sanitize_into output mismatch")
+	end
+
+	// TuiMenu lifecycle
+	local m: tui.TuiMenu
+	tui.tui_menu_init(&m)
+	if not tui.tui_menu_add_cstr(&m, "/help", "show commands") then
+		return fail(name, "tui_menu_add_cstr 1 failed")
+	end
+	if not tui.tui_menu_add_cstr(&m, "/model", "switch active model") then
+		return fail(name, "tui_menu_add_cstr 2 failed")
+	end
+	if not tui.tui_menu_add_cstr(&m, "/quit", "exit abra") then
+		return fail(name, "tui_menu_add_cstr 3 failed")
+	end
+	if m.count ~= 3 then
+		return fail(name, "tui_menu count != 3")
+	end
+	tui.tui_menu_clear(&m)
+	if m.count ~= 0 then
+		return fail(name, "tui_menu_clear did not reset count")
+	end
+	tui.tui_menu_free(&m)
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -1052,11 +1315,13 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_copilot_sdk(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_http_sse() end
 	if rc == 0 then rc = test_host_unicode() end
+	if rc == 0 then rc = test_providers_store(envp) end
+	if rc == 0 then rc = test_tui_primitives() end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 9 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 11 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

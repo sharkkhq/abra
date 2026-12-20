@@ -49,10 +49,35 @@ export function saved_provider_init(p: *SavedProvider)
 	local _b5 = buf.buf_init(&p.default_model, 0)
 end
 
+function _zero_buf(b: *buf.Buf)
+	if (b.ptr as u64) ~= 0 and b.cap > 0 then
+		host.mem_zero(b.ptr, b.cap)
+	end
+end
+
+function _has_ctrl_bytes(ptr: *const u8, len: usize, reject_space: bool): bool
+	if (ptr as u64) == 0 then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c < 32 or c == 127 then
+			return true
+		end
+		if reject_space and c == 32 then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
 export function saved_provider_free(p: *SavedProvider)
 	if (p as u64) == 0 then
 		return
 	end
+	_zero_buf(&p.api_key)
 	buf.buf_free(&p.name)
 	buf.buf_free(&p.base_url)
 	buf.buf_free(&p.api_key)
@@ -186,6 +211,18 @@ export function provider_store_upsert(s: *ProviderStore, entry: *const SavedProv
 		return false
 	end
 	if not _valid_provider_name(entry.name.ptr as *const u8, entry.name.len) then
+		return false
+	end
+	if _has_ctrl_bytes(entry.base_url.ptr as *const u8, entry.base_url.len, true) then
+		return false
+	end
+	if _has_ctrl_bytes(entry.api_key.ptr as *const u8, entry.api_key.len, false) then
+		return false
+	end
+	if _has_ctrl_bytes(entry.api_key_env.ptr as *const u8, entry.api_key_env.len, true) then
+		return false
+	end
+	if _has_ctrl_bytes(entry.default_model.ptr as *const u8, entry.default_model.len, false) then
 		return false
 	end
 	// Deep-copy first so `entry` may safely alias an existing slot.
@@ -423,7 +460,9 @@ export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bo
 		return false
 	end
 	defer buf.buf_free(&raw)
+	defer _zero_buf(&raw)
 	local chunk: [8192]u8
+	defer host.mem_zero(&chunk[0], 8192)
 	local too_big = false
 	while true do
 		local n = host.fd_read(fd, &chunk[0], 8192)
@@ -507,6 +546,7 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 		return false
 	end
 	defer buf.buf_free(&out)
+	defer _zero_buf(&out)
 	if not buf.buf_push_cstr(&out, "{\"version\":1,\"active\":" as *const u8) then
 		return false
 	end

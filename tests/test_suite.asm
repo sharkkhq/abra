@@ -15,6 +15,9 @@ import "abra/config.asm" as aconfig
 import "abra/codemode.asm" as acodemode
 import "abra/copilot_sdk.asm" as acopilot
 import "abra/http.asm" as ahttp
+import "abra/provider.asm" as aprov
+import "abra/providers_store.asm" as apstore
+import "abra/tui.asm" as atui
 import "abra/test_suite.asm" as tsuite
 
 if_arch x86
@@ -41,6 +44,9 @@ emit_once aconfig.text
 emit_once acodemode.text
 emit_once acopilot.text
 emit_once ahttp.text
+emit_once aprov.text
+emit_once apstore.text
+emit_once atui.text
 emit_once tsuite.text
 
 emit_once host.rodata
@@ -54,6 +60,9 @@ emit_once aconfig.rodata
 emit_once acodemode.rodata
 emit_once acopilot.rodata
 emit_once ahttp.rodata
+emit_once aprov.rodata
+emit_once apstore.rodata
+emit_once atui.rodata
 emit_once tsuite.rodata
 
 text_end:

@@ -23,6 +23,7 @@ HYDRO_MODS := \
 	abra/copilot_sdk.asm \
 	abra/compact.asm \
 	abra/provider.asm \
+	abra/providers_store.asm \
 	abra/codemode.asm \
 	abra/tui.asm \
 	abra/rpc.asm \
@@ -73,6 +74,9 @@ abra/compact.asm: src/compact.hydro src/buf.hydro src/session.hydro asm/host.asm
 abra/provider.asm: src/provider.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
+abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/json.hydro src/provider.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
 abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
@@ -82,7 +86,7 @@ abra/tui.asm: src/tui.hydro src/buf.hydro asm/host.asm | abra
 abra/rpc.asm: src/rpc.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/agent.asm: src/agent.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/codemode.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/rpc.hydro asm/host.asm | abra
+abra/agent.asm: src/agent.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/providers_store.hydro src/codemode.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/rpc.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 check: hydro
