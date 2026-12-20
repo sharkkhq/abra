@@ -1,0 +1,628 @@
+// lib/copilot_sdk/copilot_sdk.hydro — Pure Sapphire/Hydro Copilot SDK
+// Freestanding, zero-libc, zero-global implementation of the Microsoft/GitHub Copilot SDK
+// Protocol v2 + v3/v4 JSON-RPC 2.0 (`Content-Length` framing via Sapphire `std/net/mcp.hydro`).
+// Transports: STDIO child process, plaintext TCP (host:port), and caller-supplied FDs.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "std/net/mcp.hydro" as mcp
+
+export const TRANSPORT_FDS:   u32 = 0
+export const TRANSPORT_STDIO: u32 = 1
+export const TRANSPORT_TCP:   u32 = 2
+
+export const PERM_DENY:    u32 = 0
+export const PERM_APPROVE: u32 = 1
+
+export const MIN_PROTO_VER: u32 = 2
+
+export struct CopilotOpts
+	transport:     u32
+	perm_policy:   u32        // 0 = fail-closed deny (default), 1 = approve_all
+	port:          u16
+	_pad0:         u16
+	_pad1:         u32
+	host_or_path:  *const u8  // TCP host cstr (TRANSPORT_TCP) or CLI exe cstr (TRANSPORT_STDIO)
+	cwd_cstr:      *const u8  // optional cwd for STDIO child
+	envp:          *const u64 // host envp for STDIO child
+	rd_fd:         i64        // caller read fd (TRANSPORT_FDS)
+	wr_fd:         i64        // caller write fd (TRANSPORT_FDS)
+end
+
+export struct CopilotClient
+	transport:     u32
+	perm_policy:   u32
+	proto_ver:     u32
+	connected:     u32
+	rd_fd:         i64
+	wr_fd:         i64
+	child_pid:     i64
+	next_id:       i64
+	rx:            buf.Buf
+	tx:            buf.Buf
+	last_err:      buf.Buf
+end
+
+region text
+
+function write_all_fd(fd: i64, ptr: *const u8, len: usize): bool
+	local off: usize = 0
+	while off < len do
+		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
+		if n <= 0 then
+			return false
+		end
+		off = off + (n as usize)
+	end
+	return true
+end
+
+function send_framed(c: *CopilotClient, json_ptr: *const u8, json_len: usize): bool
+	buf.buf_clear(&c.tx)
+	local cap_need = json_len + 64
+	if not buf.buf_reserve(&c.tx, cap_need) then
+		return false
+	end
+	local enc_len = mcp.frame_lsp_encode(json_ptr, json_len as u64, c.tx.ptr, c.tx.cap as u64)
+	if enc_len <= 0 then
+		return false
+	end
+	c.tx.len = enc_len as usize
+	return write_all_fd(c.wr_fd, c.tx.ptr as *const u8, c.tx.len)
+end
+
+function read_more(c: *CopilotClient, timeout_ms: i64): i32
+	local fds: [1]i64
+	local ready: [1]u32
+	fds[0] = c.rd_fd
+	ready[0] = 0
+	if timeout_ms >= 0 then
+		local pr = host.poll_fds(&fds[0] as *const i64, 1, timeout_ms, &ready[0])
+		if pr < 0 then
+			return -1
+		end
+		if pr == 0 then
+			return 0 // timeout
+		end
+	end
+	local tmp: [8192]u8
+	local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
+	if n <= 0 then
+		return -1 // EOF or error
+	end
+	if not buf.buf_push_bytes(&c.rx, &tmp[0] as *const u8, n as usize) then
+		return -1
+	end
+	return 1
+end
+
+function consume_rx(c: *CopilotClient, n: usize)
+	if n >= c.rx.len then
+		c.rx.len = 0
+		return
+	end
+	local rem = c.rx.len - n
+	local src = ((c.rx.ptr as u64) + (n as u64)) as *const u8
+	host.mem_copy(c.rx.ptr, src, rem)
+	c.rx.len = rem
+end
+
+// Pop next complete Content-Length JSON frame into `out_body`.
+// Returns: 1 = got frame, 0 = timeout, -1 = error/EOF
+function recv_frame(c: *CopilotClient, timeout_ms: i64, out_body: *buf.Buf): i32
+	buf.buf_clear(out_body)
+	local fv: mcp.FrameView
+	while true do
+		if c.rx.len > 0 then
+			local st = mcp.frame_lsp_decode(c.rx.ptr as *const u8, c.rx.len as u64, &fv)
+			if st == mcp.OK then
+				local body_ptr = ((c.rx.ptr as u64) + fv.body_off) as *const u8
+				local ok = buf.buf_push_bytes(out_body, body_ptr, fv.body_len as usize)
+				consume_rx(c, fv.consumed as usize)
+				if not ok then
+					return -1
+				end
+				return 1
+			elseif st ~= mcp.ERR_INCOMPLETE then
+				return -1
+			end
+		end
+		local r = read_more(c, timeout_ms)
+		if r <= 0 then
+			return r
+		end
+	end
+	return -1
+end
+
+function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, raw: *const u8): bool
+	local mptr = ((raw as u64) + msg.method.off) as *const u8
+	local mlen = msg.method.len as usize
+	local res_json: *const u8 = "{}"
+	local is_perm = buf.bytes_eq(mptr, mlen, "permission.request", 18)
+	if is_perm then
+		if c.perm_policy == PERM_APPROVE then
+			res_json = "{\"result\":{\"kind\":\"approved\"}}"
+		else
+			res_json = "{\"result\":{\"kind\":\"denied-no-approval-rule-and-could-not-request-from-user\"}}"
+		end
+	elseif buf.bytes_eq(mptr, mlen, "hooks.invoke", 12) then
+		res_json = "{\"output\":{}}"
+	elseif buf.bytes_eq(mptr, mlen, "tool.call", 9) then
+		res_json = "{\"textResultForLLM\":\"tool handler not registered\",\"resultType\":\"failure\"}"
+	end
+	local desc: mcp.ResultDesc
+	desc.id_kind = msg.id_kind
+	desc._pad = 0
+	desc.id_int = msg.id_int
+	desc.id_str = ((raw as u64) + msg.id_str.off) as *const u8
+	desc.id_str_len = msg.id_str.len
+	desc.result_json = res_json
+	desc.result_len = buf.cstr_len(res_json) as u64
+	local rbuf: buf.Buf
+	if not buf.buf_init(&rbuf, 512) then
+		return false
+	end
+	defer buf.buf_free(&rbuf)
+	local n = mcp.encode_result(&desc, rbuf.ptr, rbuf.cap as u64)
+	if n <= 0 then
+		return false
+	end
+	return send_framed(c, rbuf.ptr as *const u8, n as usize)
+end
+
+// Extract a simple JSON string field `"key":"value"` from a flat/nested JSON object slice (fast zero-alloc scan)
+function find_json_str_field(json: *const u8, len: usize, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	local pat: buf.Buf
+	if not buf.buf_init(&pat, key_len + 4) then
+		return false
+	end
+	defer buf.buf_free(&pat)
+	if not buf.buf_push_byte(&pat, 34) or not buf.buf_push_bytes(&pat, key, key_len) or not buf.buf_push_byte(&pat, 34) then
+		return false
+	end
+	local pos, found = buf.bytes_find(json, len, pat.ptr as *const u8, pat.len, 0)
+	if not found then
+		return false
+	end
+	local i = pos + pat.len
+	while i < len and (json[i] == 32 or json[i] == 9 or json[i] == 10 or json[i] == 13) do
+		i = i + 1
+	end
+	if i >= len or json[i] ~= 58 then
+		return false
+	end
+	i = i + 1
+	while i < len and (json[i] == 32 or json[i] == 9 or json[i] == 10 or json[i] == 13) do
+		i = i + 1
+	end
+	if i >= len or json[i] ~= 34 then
+		return false
+	end
+	i = i + 1
+	while i < len do
+		local ch = json[i]
+		if ch == 34 then
+			return true
+		end
+		if ch == 92 and i + 1 < len then
+			i = i + 1
+			local esc = json[i]
+			if esc == 110 then
+				local _ = buf.buf_push_byte(out, 10)
+			elseif esc == 114 then
+				local _ = buf.buf_push_byte(out, 13)
+			elseif esc == 116 then
+				local _ = buf.buf_push_byte(out, 9)
+			else
+				local _ = buf.buf_push_byte(out, esc)
+			end
+		else
+			local _ = buf.buf_push_byte(out, ch)
+		end
+		i = i + 1
+	end
+	return false
+end
+
+function handle_v3_permission_broadcast(c: *CopilotClient, params: *const u8, plen: usize): bool
+	local req_id: buf.Buf
+	local sess_id: buf.Buf
+	local rpc_params: buf.Buf
+	if not buf.buf_init(&req_id, 64) then
+		return false
+	end
+	defer buf.buf_free(&req_id)
+	if not buf.buf_init(&sess_id, 64) then
+		return false
+	end
+	defer buf.buf_free(&sess_id)
+	if not buf.buf_init(&rpc_params, 256) then
+		return false
+	end
+	defer buf.buf_free(&rpc_params)
+
+	if not find_json_str_field(params, plen, "requestId", 9, &req_id) then
+		return false
+	end
+	local _sid = find_json_str_field(params, plen, "sessionId", 9, &sess_id)
+
+	if not buf.buf_push_cstr(&rpc_params, "{\"sessionId\":") then
+		return false
+	end
+	if not buf.buf_push_json_str(&rpc_params, sess_id.ptr as *const u8, sess_id.len) then
+		return false
+	end
+	if not buf.buf_push_cstr(&rpc_params, ",\"requestId\":") then
+		return false
+	end
+	if not buf.buf_push_json_str(&rpc_params, req_id.ptr as *const u8, req_id.len) then
+		return false
+	end
+	if c.perm_policy == PERM_APPROVE then
+		if not buf.buf_push_cstr(&rpc_params, ",\"result\":{\"kind\":\"approved\"}}") then
+			return false
+		end
+	else
+		if not buf.buf_push_cstr(&rpc_params, ",\"result\":{\"kind\":\"denied-no-approval-rule-and-could-not-request-from-user\"}}") then
+			return false
+		end
+	end
+
+	c.next_id = c.next_id + 1
+	local req: mcp.RequestDesc
+	req.id_kind = mcp.ID_INT
+	req._pad = 0
+	req.id_int = c.next_id
+	req.id_str = 0 as *const u8
+	req.id_str_len = 0
+	req.method = "session.permissions.handlePendingPermissionRequest"
+	req.method_len = 50
+	req.params_json = rpc_params.ptr as *const u8
+	req.params_len = rpc_params.len as u64
+
+	local out_req: buf.Buf
+	if not buf.buf_init(&out_req, rpc_params.len + 128) then
+		return false
+	end
+	defer buf.buf_free(&out_req)
+	local n = mcp.encode_request(&req, out_req.ptr, out_req.cap as u64)
+	if n <= 0 then
+		return false
+	end
+	return send_framed(c, out_req.ptr as *const u8, n as usize)
+end
+
+// ============================================================================
+// Public Copilot SDK API
+// ============================================================================
+
+export function copilot_client_init(c: *CopilotClient, opts: *const CopilotOpts): bool
+	host.mem_zero(c as *u8, sizeof(CopilotClient))
+	c.transport = opts.transport
+	c.perm_policy = opts.perm_policy
+	c.rd_fd = -1
+	c.wr_fd = -1
+	c.child_pid = -1
+	c.next_id = 0
+	if not buf.buf_init(&c.rx, 16384) then
+		return false
+	end
+	if not buf.buf_init(&c.tx, 16384) then
+		buf.buf_free(&c.rx)
+		return false
+	end
+	if not buf.buf_init(&c.last_err, 512) then
+		buf.buf_free(&c.rx)
+		buf.buf_free(&c.tx)
+		return false
+	end
+	if opts.transport == TRANSPORT_FDS then
+		c.rd_fd = opts.rd_fd
+		c.wr_fd = opts.wr_fd
+	end
+	return true
+end
+
+export function copilot_client_start(c: *CopilotClient, opts: *const CopilotOpts): bool
+	if c.transport == TRANSPORT_TCP then
+		local ip = host.net_resolve_ipv4(opts.host_or_path)
+		if ip < 0 then
+			return false
+		end
+		local fd = host.net_tcp_connect(ip as u32, opts.port)
+		if fd < 0 then
+			return false
+		end
+		c.rd_fd = fd
+		c.wr_fd = fd
+	elseif c.transport == TRANSPORT_STDIO then
+		local argv: [5]u64
+		argv[0] = opts.host_or_path as u64
+		argv[1] = "--stdio" as u64
+		argv[2] = "--sdk-protocol-version" as u64
+		argv[3] = "4" as u64
+		argv[4] = 0
+		local fds: [3]i64
+		fds[0] = -1
+		fds[1] = -1
+		fds[2] = -1
+		local spawn_args: [6]u64
+		spawn_args[0] = opts.host_or_path as u64
+		spawn_args[1] = (&argv[0]) as u64
+		spawn_args[2] = 0
+		spawn_args[3] = opts.cwd_cstr as u64
+		spawn_args[4] = 1 | 2 | 128 // stdin pipe, stdout pipe, setsid
+		spawn_args[5] = (&fds[0]) as u64
+		local pid = host.proc_spawn_pg(&spawn_args[0] as *const u64, opts.envp)
+		if pid < 0 then
+			return false
+		end
+		c.child_pid = pid
+		c.wr_fd = fds[0]
+		c.rd_fd = fds[1]
+	end
+	c.connected = 1
+	return true
+end
+
+export function copilot_client_stop(c: *CopilotClient)
+	if c.connected ~= 0 then
+		if c.wr_fd >= 0 and c.wr_fd ~= c.rd_fd then
+			local _ = host.fs_close(c.wr_fd)
+		end
+		if c.rd_fd >= 0 then
+			local _ = host.fs_close(c.rd_fd)
+		end
+		if c.child_pid > 0 then
+			local _k = host.proc_kill(0 - c.child_pid, 15)
+			local _w = host.proc_wait(c.child_pid, 0)
+		end
+		c.connected = 0
+		c.rd_fd = -1
+		c.wr_fd = -1
+		c.child_pid = -1
+	end
+	buf.buf_free(&c.rx)
+	buf.buf_free(&c.tx)
+	buf.buf_free(&c.last_err)
+end
+
+// Send a JSON-RPC request and pump until matching response arrives.
+// Returns 0 on success (result JSON appended to `out_result`), -1 on RPC/transport error.
+export function copilot_call_raw(
+	c: *CopilotClient,
+	method: *const u8,
+	method_len: usize,
+	params_json: *const u8,
+	params_len: usize,
+	out_result: *buf.Buf
+): i32
+	if c.connected == 0 then
+		return -1
+	end
+	c.next_id = c.next_id + 1
+	local req_id = c.next_id
+
+	local req: mcp.RequestDesc
+	req.id_kind = mcp.ID_INT
+	req._pad = 0
+	req.id_int = req_id
+	req.id_str = 0 as *const u8
+	req.id_str_len = 0
+	req.method = method
+	req.method_len = method_len as u64
+	req.params_json = params_json
+	req.params_len = params_len as u64
+
+	local enc_buf: buf.Buf
+	if not buf.buf_init(&enc_buf, params_len + method_len + 128) then
+		return -1
+	end
+	defer buf.buf_free(&enc_buf)
+	local enc_n = mcp.encode_request(&req, enc_buf.ptr, enc_buf.cap as u64)
+	if enc_n <= 0 then
+		return -1
+	end
+	if not send_framed(c, enc_buf.ptr as *const u8, enc_n as usize) then
+		return -1
+	end
+
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 4096) then
+		return -1
+	end
+	defer buf.buf_free(&frame)
+
+	local msg: mcp.RpcMessage
+	while true do
+		local r = recv_frame(c, 30000, &frame)
+		if r <= 0 then
+			return -1
+		end
+		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
+			continue
+		end
+		if msg.kind == mcp.RESULT and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
+			local rptr = ((frame.ptr as u64) + msg.result.off) as *const u8
+			if not buf.buf_push_bytes(out_result, rptr, msg.result.len as usize) then
+				return -1
+			end
+			return 0
+		elseif msg.kind == mcp.ERROR and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
+			buf.buf_clear(&c.last_err)
+			local eptr = ((frame.ptr as u64) + msg.error_msg.off) as *const u8
+			local _ = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
+			return -1
+		elseif msg.kind == mcp.REQUEST then
+			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8)
+		elseif msg.kind == mcp.NOTIFICATION then
+			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
+			local p_len = msg.params.len as usize
+			local _, is_perm = buf.bytes_find(p_ptr, p_len, "\"permission.requested\"", 22, 0)
+			if is_perm then
+				local _ = handle_v3_permission_broadcast(c, p_ptr, p_len)
+			end
+		end
+	end
+	return -1
+end
+
+export function copilot_ping(c: *CopilotClient, out_res: *buf.Buf): i32
+	return copilot_call_raw(c, "ping", 4, "{\"message\":\"abra\"}", 18, out_res)
+end
+
+export function copilot_list_models(c: *CopilotClient, out_res: *buf.Buf): i32
+	return copilot_call_raw(c, "models.list", 11, "{}", 2, out_res)
+end
+
+export function copilot_session_create(
+	c: *CopilotClient,
+	model_ptr: *const u8,
+	model_len: usize,
+	out_session_id: *buf.Buf
+): i32
+	local params: buf.Buf
+	local res: buf.Buf
+	if not buf.buf_init(&params, 256) then
+		return -1
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_init(&res, 512) then
+		return -1
+	end
+	defer buf.buf_free(&res)
+
+	if not buf.buf_push_cstr(&params, "{\"requestPermission\":true,\"streaming\":true") then
+		return -1
+	end
+	if model_len > 0 and (model_ptr as u64) ~= 0 then
+		if not buf.buf_push_cstr(&params, ",\"model\":") or not buf.buf_push_json_str(&params, model_ptr, model_len) then
+			return -1
+		end
+	end
+	if not buf.buf_push_byte(&params, 125) then
+		return -1
+	end
+
+	if copilot_call_raw(c, "session.create", 14, params.ptr as *const u8, params.len, &res) ~= 0 then
+		return -1
+	end
+	if not find_json_str_field(res.ptr as *const u8, res.len, "sessionId", 9, out_session_id) then
+		return -1
+	end
+	return 0
+end
+
+// Send prompt and wait until `session.idle` or `session.error`, capturing assistant text into `out_text`.
+export function copilot_session_send_and_wait(
+	c: *CopilotClient,
+	session_id: *const u8,
+	session_id_len: usize,
+	prompt: *const u8,
+	prompt_len: usize,
+	out_text: *buf.Buf
+): i32
+	local params: buf.Buf
+	local res: buf.Buf
+	if not buf.buf_init(&params, prompt_len + session_id_len + 128) then
+		return -1
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_init(&res, 256) then
+		return -1
+	end
+	defer buf.buf_free(&res)
+
+	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) then
+		return -1
+	end
+	if not buf.buf_push_cstr(&params, ",\"prompt\":") or not buf.buf_push_json_str(&params, prompt, prompt_len) or not buf.buf_push_byte(&params, 125) then
+		return -1
+	end
+
+	if copilot_call_raw(c, "session.send", 12, params.ptr as *const u8, params.len, &res) ~= 0 then
+		return -1
+	end
+
+	local frame: buf.Buf
+	local chunk: buf.Buf
+	if not buf.buf_init(&frame, 4096) then
+		return -1
+	end
+	defer buf.buf_free(&frame)
+	if not buf.buf_init(&chunk, 1024) then
+		return -1
+	end
+	defer buf.buf_free(&chunk)
+
+	local msg: mcp.RpcMessage
+	local got_deltas = false
+	while true do
+		local r = recv_frame(c, 60000, &frame)
+		if r <= 0 then
+			return -1
+		end
+		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
+			continue
+		end
+		if msg.kind == mcp.REQUEST then
+			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8)
+		elseif msg.kind == mcp.NOTIFICATION then
+			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
+			local p_len = msg.params.len as usize
+			local p_pos, is_perm = buf.bytes_find(p_ptr, p_len, "\"permission.requested\"", 22, 0)
+			if is_perm then
+				local _pb = handle_v3_permission_broadcast(c, p_ptr, p_len)
+				continue
+			end
+			local d_pos, is_delta = buf.bytes_find(p_ptr, p_len, "\"assistant.message_delta\"", 25, 0)
+			if is_delta then
+				buf.buf_clear(&chunk)
+				if find_json_str_field(p_ptr, p_len, "deltaContent", 12, &chunk) or find_json_str_field(p_ptr, p_len, "content", 7, &chunk) then
+					local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+					got_deltas = true
+				end
+				continue
+			end
+			local m_pos, is_msg = buf.bytes_find(p_ptr, p_len, "\"assistant.message\"", 19, 0)
+			if is_msg and not got_deltas then
+				buf.buf_clear(&chunk)
+				if find_json_str_field(p_ptr, p_len, "content", 7, &chunk) then
+					local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+				end
+				continue
+			end
+			local i_pos, is_idle = buf.bytes_find(p_ptr, p_len, "\"session.idle\"", 14, 0)
+			if is_idle then
+				return 0
+			end
+			local e_pos, is_err = buf.bytes_find(p_ptr, p_len, "\"session.error\"", 15, 0)
+			if is_err then
+				return -1
+			end
+		end
+	end
+	return -1
+end
+
+export function copilot_session_destroy(c: *CopilotClient, session_id: *const u8, session_id_len: usize): i32
+	local params: buf.Buf
+	local res: buf.Buf
+	if not buf.buf_init(&params, session_id_len + 32) then
+		return -1
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_init(&res, 128) then
+		return -1
+	end
+	defer buf.buf_free(&res)
+	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) or not buf.buf_push_byte(&params, 125) then
+		return -1
+	end
+	return copilot_call_raw(c, "session.destroy", 15, params.ptr as *const u8, params.len, &res)
+end
+
+end

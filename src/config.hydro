@@ -1,0 +1,311 @@
+// src/config.hydro — Minimal System Prompt, Hierarchical AGENTS.md, SYSTEM.md,
+// APPEND_SYSTEM.md, MEMORY.md, and Staleness-Anchored NOTES.md Loader.
+// Keeps the static prefix immutable and < 950 tokens by default.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+region text
+
+export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): bool
+	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Read files or list directories.\n- edit: Make exact surgical replacements in files.\n- write: Create or overwrite files.\n- bash: Run shell commands (supports model-set timeout).\n") then
+		return false
+	end
+	if enable_chai then
+		if not buf.buf_push_cstr(out, "- chai: Run Python 3.12 in an isolated sandbox with access to `tools.*` and `api(...)` for loops, filtering, math, and deferred tools.\n") then
+			return false
+		end
+	end
+	if not buf.buf_push_cstr(out, "\nGuidelines:\n- Read files before editing them.\n- Prefer edit for changes to existing files; use write for new files or full rewrites.\n- Use bash for git, builds, tests, search (rg, fd), and system commands.\n") then
+		return false
+	end
+	if enable_chai then
+		if not buf.buf_push_cstr(out, "- Use chai when looping over many items, filtering large outputs, or calling deferred tools; print only the concise result you need.\n") then
+			return false
+		end
+	end
+	return buf.buf_push_cstr(out, "- Match the project's language and conventions; never assume Python for user projects unless requested.\n- Be concise and cite exact file paths.\n")
+end
+
+function join_path(base: *const u8, base_len: usize, name: *const u8, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if not buf.buf_push_bytes(out, base, base_len) then
+		return false
+	end
+	if base_len > 0 and base[base_len - 1] ~= 47 then
+		if not buf.buf_push_byte(out, 47) then
+			return false
+		end
+	end
+	if not buf.buf_push_cstr(out, name) then
+		return false
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+function try_read_dir_agents(dir_ptr: *const u8, dir_len: usize, out: *buf.Buf): bool
+	local p: buf.Buf
+	if not buf.buf_init(&p, 256) then
+		return false
+	end
+	defer buf.buf_free(&p)
+
+	local names: [5]*const u8
+	names[0] = "AGENTS.override.md"
+	names[1] = "AGENTS.md"
+	names[2] = "AGENTS.MD"
+	names[3] = "CLAUDE.md"
+	names[4] = "CLAUDE.MD"
+
+	local i: usize = 0
+	while i < 5 do
+		if join_path(dir_ptr, dir_len, names[i], &p) then
+			if host.fs_exists(p.ptr as *const u8) ~= 0 and host.fs_is_dir(p.ptr as *const u8) == 0 then
+				local content: buf.Buf
+				if buf.buf_init(&content, 4096) then
+					if buf.read_file_all(p.ptr as *const u8, &content) and content.len > 0 then
+						local ok = buf.buf_push_cstr(out, "\n\n# Context: ")
+						ok = ok and buf.buf_push_bytes(out, p.ptr as *const u8, p.len)
+						ok = ok and buf.buf_push_byte(out, 10)
+						ok = ok and buf.buf_push_bytes(out, content.ptr as *const u8, content.len)
+						buf.buf_free(&content)
+						return ok
+					end
+					buf.buf_free(&content)
+				end
+			end
+		end
+		i = i + 1
+	end
+	return false
+end
+
+// Filter `.abra/NOTES.md` lines: if a line starts with `[path/to/file]` (or `- [path/to/file]`)
+// and that file no longer exists under `cwd`, omit it so stale architecture never poisons rewrites.
+export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr: *const u8, notes_len: usize, out: *buf.Buf): bool
+	local rel_path: buf.Buf
+	local full_path: buf.Buf
+	if not buf.buf_init(&rel_path, 256) then
+		return false
+	end
+	defer buf.buf_free(&rel_path)
+	if not buf.buf_init(&full_path, 512) then
+		return false
+	end
+	defer buf.buf_free(&full_path)
+
+	local header_emitted = false
+	local pos: usize = 0
+	while pos < notes_len do
+		local line_start = pos
+		while pos < notes_len and notes_ptr[pos] ~= 10 do
+			pos = pos + 1
+		end
+		local line_end = pos
+		if pos < notes_len and notes_ptr[pos] == 10 then
+			pos = pos + 1
+		end
+		local line_len = line_end - line_start
+		local keep = true
+
+		local scan = line_start
+		if scan + 2 <= line_end and notes_ptr[scan] == 45 and notes_ptr[scan + 1] == 32 then
+			scan = scan + 2
+		end
+		if scan < line_end and notes_ptr[scan] == 91 then
+			local close = scan + 1
+			while close < line_end and notes_ptr[close] ~= 93 do
+				close = close + 1
+			end
+			if close < line_end and close > scan + 1 then
+				local anchor_len = close - (scan + 1)
+				local has_path_char = false
+				local k: usize = 0
+				while k < anchor_len do
+					local ch = notes_ptr[scan + 1 + k]
+					if ch == 47 or ch == 46 then
+						has_path_char = true
+					end
+					k = k + 1
+				end
+				if has_path_char then
+					buf.buf_clear(&rel_path)
+					if buf.buf_push_bytes(&rel_path, ((notes_ptr as u64) + ((scan + 1) as u64)) as *const u8, anchor_len) and buf.buf_ensure_nul(&rel_path) then
+						if join_path(cwd, cwd_len, rel_path.ptr as *const u8, &full_path) then
+							if host.fs_exists(full_path.ptr as *const u8) == 0 then
+								keep = false
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if keep then
+			if not header_emitted then
+				if not buf.buf_push_cstr(out, "\n\n# Project Notes (.abra/NOTES.md)\n") then
+					return false
+				end
+				header_emitted = true
+			end
+			if not buf.buf_push_bytes(out, ((notes_ptr as u64) + (line_start as u64)) as *const u8, line_len) then
+				return false
+			end
+			if not buf.buf_push_byte(out, 10) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+// Build complete immutable static system prompt:
+//   [Base or SYSTEM.md] + [APPEND_SYSTEM.md] + [Global AGENTS.md] + [Ancestor..CWD AGENTS.md]
+//   + [~/.abra/MEMORY.md] + [Filtered .abra/NOTES.md]
+export function build_system_prompt(
+	home_ptr: *const u8,
+	home_len: usize,
+	cwd_ptr: *const u8,
+	cwd_len: usize,
+	flags: u32, // bit0: enable_chai, bit1: trust_project, bit2: no_context_files
+	out: *buf.Buf
+): bool
+	local path_buf: buf.Buf
+	local tmp: buf.Buf
+	local global_dir: buf.Buf
+	local proj_dir: buf.Buf
+
+	if not buf.buf_init(&path_buf, 512) then
+		return false
+	end
+	defer buf.buf_free(&path_buf)
+	if not buf.buf_init(&tmp, 4096) then
+		return false
+	end
+	defer buf.buf_free(&tmp)
+	if not buf.buf_init(&global_dir, 256) then
+		return false
+	end
+	defer buf.buf_free(&global_dir)
+	if not buf.buf_init(&proj_dir, 512) then
+		return false
+	end
+	defer buf.buf_free(&proj_dir)
+
+	local has_home = home_len > 0 and (home_ptr as u64) ~= 0
+	if has_home then
+		if not join_path(home_ptr, home_len, ".abra", &global_dir) then
+			return false
+		end
+	end
+	if not join_path(cwd_ptr, cwd_len, ".abra", &proj_dir) then
+		return false
+	end
+
+	local enable_chai = (flags & 1) ~= 0
+	local trust_project = (flags & 2) ~= 0
+	local no_context = (flags & 4) ~= 0
+
+	// 1. Base system prompt: trusted .abra/SYSTEM.md > ~/.abra/SYSTEM.md > built-in default
+	local loaded_system = false
+	if trust_project and join_path(proj_dir.ptr as *const u8, proj_dir.len, "SYSTEM.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+					return false
+				end
+				loaded_system = true
+			end
+		end
+	end
+	if not loaded_system and has_home and join_path(global_dir.ptr as *const u8, global_dir.len, "SYSTEM.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+					return false
+				end
+				loaded_system = true
+			end
+		end
+	end
+	if not loaded_system then
+		if not append_default_system_prompt(out, enable_chai) then
+			return false
+		end
+	end
+
+	// 2. APPEND_SYSTEM.md: trusted .abra/APPEND_SYSTEM.md > ~/.abra/APPEND_SYSTEM.md (not combined)
+	local loaded_append = false
+	if trust_project and join_path(proj_dir.ptr as *const u8, proj_dir.len, "APPEND_SYSTEM.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not buf.buf_push_byte(out, 10) or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+					return false
+				end
+				loaded_append = true
+			end
+		end
+	end
+	if not loaded_append and has_home and join_path(global_dir.ptr as *const u8, global_dir.len, "APPEND_SYSTEM.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not buf.buf_push_byte(out, 10) or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+					return false
+				end
+			end
+		end
+	end
+
+	// 3. Hierarchical AGENTS.md / CLAUDE.md (global -> root -> ancestors -> cwd)
+	if not no_context then
+		if has_home then
+			local _g = try_read_dir_agents(global_dir.ptr as *const u8, global_dir.len, out)
+		end
+		local i: usize = 0
+		while i < cwd_len do
+			if cwd_ptr[i] == 47 then
+				local dir_len = i
+				if dir_len == 0 then
+					dir_len = 1
+				end
+				local _a = try_read_dir_agents(cwd_ptr, dir_len, out)
+			end
+			i = i + 1
+		end
+		if cwd_len > 0 and cwd_ptr[cwd_len - 1] ~= 47 then
+			local _c = try_read_dir_agents(cwd_ptr, cwd_len, out)
+		end
+	end
+
+	// 4. User-level ~/.abra/MEMORY.md + staleness-filtered .abra/NOTES.md
+	if has_home and join_path(global_dir.ptr as *const u8, global_dir.len, "MEMORY.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not buf.buf_push_cstr(out, "\n\n# User Memory (~/.abra/MEMORY.md)\n") or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+					return false
+				end
+			end
+		end
+	end
+	if not no_context and join_path(proj_dir.ptr as *const u8, proj_dir.len, "NOTES.md", &path_buf) then
+		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
+			buf.buf_clear(&tmp)
+			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
+				if not append_notes_filtered(cwd_ptr, cwd_len, tmp.ptr as *const u8, tmp.len, out) then
+					return false
+				end
+			end
+		end
+	end
+
+	return buf.buf_ensure_nul(out)
+end
+
+end

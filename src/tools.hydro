@@ -1,0 +1,885 @@
+// src/tools.hydro — Abra's 4 Core Tools: read, edit, write, bash
+// Zero-libc, growable buffers, atomic writes, head+tail truncation with spill-to-disk.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+export struct ToolOut
+	text: buf.Buf
+	spill_path: buf.Buf
+	exit_code: i32
+	is_error: u32
+	wall_ms: u64
+	truncated: u32
+end
+
+struct EditReq
+	path_cstr: *const u8
+	old_ptr: *const u8
+	old_len: usize
+	new_ptr: *const u8
+	new_len: usize
+	replace_all: u32
+	out: *ToolOut
+end
+
+region text
+
+export function tool_out_init(o: *ToolOut)
+	local _d2 = buf.buf_init(&o.text, 0)
+	local _d4 = buf.buf_init(&o.spill_path, 0)
+	o.exit_code = 0
+	o.is_error = 0
+	o.wall_ms = 0
+	o.truncated = 0
+end
+
+export function tool_out_free(o: *ToolOut)
+	buf.buf_free(&o.text)
+	buf.buf_free(&o.spill_path)
+	o.exit_code = 0
+	o.is_error = 0
+	o.wall_ms = 0
+	o.truncated = 0
+end
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+function _out_reset(o: *ToolOut)
+	buf.buf_clear(&o.text)
+	buf.buf_clear(&o.spill_path)
+	o.exit_code = 0
+	o.is_error = 0
+	o.wall_ms = 0
+	o.truncated = 0
+end
+
+function _finish_wall(o: *ToolOut, start_ns: u64)
+	local now = host.time_mono_ns()
+	if now >= start_ns then
+		o.wall_ms = (now - start_ns) / 1000000
+	else
+		o.wall_ms = 0
+	end
+end
+
+function _p_str(b: *buf.Buf, s: *const u8)
+	local _d6 = buf.buf_push_cstr(b, s)
+end
+
+function _p_u64(b: *buf.Buf, v: u64)
+	local _d8 = buf.buf_push_u64(b, v)
+end
+
+function _p_i64(b: *buf.Buf, v: i64)
+	local _d10 = buf.buf_push_i64(b, v)
+end
+
+function _p_ch(b: *buf.Buf, c: u8)
+	local _d12 = buf.buf_push_byte(b, c)
+end
+
+function _line_count(ptr: *const u8, len: usize): u64
+	if len == 0 then
+		return 0
+	end
+	local lines: u64 = 0
+	local i: usize = 0
+	while i < len do
+		if ptr[i] == 10 then
+			lines += 1
+		end
+		i += 1
+	end
+	if ptr[len - 1] ~= 10 then
+		lines += 1
+	end
+	return lines
+end
+
+function _digits10(v: u64): usize
+	if v == 0 then
+		return 1
+	end
+	local n = v
+	local d: usize = 0
+	while n > 0 do
+		d += 1
+		n = n / 10
+	end
+	return d
+end
+
+// Byte offset just after the first `n` lines.
+function _offset_after_lines(ptr: *const u8, len: usize, n: u64): usize
+	if n == 0 then
+		return 0
+	end
+	local i: usize = 0
+	local lines: u64 = 0
+	while i < len and lines < n do
+		local c = ptr[i]
+		i += 1
+		if c == 10 then
+			lines += 1
+		end
+	end
+	return i
+end
+
+// Byte offset where the last `n` lines begin.
+function _offset_of_last_lines(ptr: *const u8, len: usize, n: u64): usize
+	if n == 0 then
+		return len
+	end
+	local i = len
+	if i > 0 and ptr[i - 1] == 10 then
+		i -= 1
+	end
+	local need = n
+	while i > 0 do
+		i -= 1
+		if ptr[i] == 10 then
+			need -= 1
+			if need == 0 then
+				return i + 1
+			end
+		end
+	end
+	return 0
+end
+
+// Auto-create missing parent directories for a path (mkdir -p over '/' components).
+function _mkdir_parents(path_cstr: *const u8): bool
+	local n = buf.cstr_len(path_cstr)
+	if n == 0 then
+		return false
+	end
+	local tb: buf.Buf
+	local _d14 = buf.buf_init(&tb, 0)
+	if not buf.buf_push_bytes(&tb, path_cstr, n) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_ensure_nul(&tb) then
+		buf.buf_free(&tb)
+		return false
+	end
+	local p = tb.ptr
+	local i: usize = 1
+	while i < n do
+		if p[i] == 47 then
+			p[i] = 0
+			local _d16 = host.fs_mkdir(p, 493)
+			p[i] = 47
+		end
+		i += 1
+	end
+	buf.buf_free(&tb)
+	return true
+end
+
+// Atomic write: temp file in same directory + rename. Creates parent dirs.
+function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
+	if not _mkdir_parents(path_cstr) then
+		return false
+	end
+	local tb: buf.Buf
+	local _d18 = buf.buf_init(&tb, 0)
+	if not buf.buf_push_cstr(&tb, path_cstr) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_push_cstr(&tb, ".abra.tmp." as *const u8) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_push_i64(&tb, host.proc_getpid()) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_push_byte(&tb, 46) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_push_u64(&tb, host.time_mono_ns()) then
+		buf.buf_free(&tb)
+		return false
+	end
+	if not buf.buf_ensure_nul(&tb) then
+		buf.buf_free(&tb)
+		return false
+	end
+	local tmp_path = tb.ptr
+	local fd = host.fs_open_write_trunc(tmp_path)
+	if fd < 0 then
+		buf.buf_free(&tb)
+		return false
+	end
+	local off: usize = 0
+	while off < len do
+		local src = ((data as u64) + (off as u64)) as *const u8
+		local w = host.fd_write(fd, src, len - off)
+		if w <= 0 then
+			local _d20 = host.fs_close(fd)
+			local _d22 = host.fs_unlink(tmp_path)
+			buf.buf_free(&tb)
+			return false
+		end
+		off = off + (w as usize)
+	end
+	local cr = host.fs_close(fd)
+	if cr < 0 then
+		local _d24 = host.fs_unlink(tmp_path)
+		buf.buf_free(&tb)
+		return false
+	end
+	local rr = host.fs_rename(tmp_path, path_cstr)
+	if rr < 0 then
+		local _d26 = host.fs_unlink(tmp_path)
+		buf.buf_free(&tb)
+		return false
+	end
+	buf.buf_free(&tb)
+	return true
+end
+
+// ============================================================================
+// Tool 1 — read
+// ============================================================================
+
+function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, out: *ToolOut): bool
+	local fd = host.fs_open_ro(path_cstr)
+	if fd < 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: cannot read directory " as *const u8)
+		_p_str(&out.text, path_cstr)
+		return false
+	end
+	local dbuf: [8192]u8
+	local total: u64 = 0
+	local emitted: u64 = 0
+	while true do
+		local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+		if n <= 0 then
+			break
+		end
+		local n_usize = n as usize
+		local pos: usize = 0
+		while pos < n_usize do
+			local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen == 0 then
+				pos = n_usize
+			else
+				local dtype = ent[18]
+				local name = ((ent as u64) + 19) as *const u8
+				local nlen = buf.cstr_len(name)
+				local skip = false
+				if nlen == 1 and name[0] == 46 then
+					skip = true
+				end
+				if nlen == 2 and name[0] == 46 and name[1] == 46 then
+					skip = true
+				end
+				if not skip then
+					total += 1
+					if total >= offset and emitted < limit then
+						local add_len: usize = nlen + 1
+						if dtype == 4 then
+							add_len += 1
+						end
+						if out.text.len + add_len <= maxb or emitted == 0 then
+							local _d28 = buf.buf_push_bytes(&out.text, name, nlen)
+							if dtype == 4 then
+								_p_ch(&out.text, 47)
+							end
+							_p_ch(&out.text, 10)
+							emitted += 1
+						end
+					end
+				end
+				pos += reclen
+			end
+		end
+	end
+	local _d30 = host.fs_close(fd)
+	if offset > 1 or emitted < total then
+		local a = offset
+		local b = offset + emitted - 1
+		if emitted == 0 then
+			a = 0
+			b = 0
+		end
+		_p_str(&out.text, "[showing lines " as *const u8)
+		_p_u64(&out.text, a)
+		_p_str(&out.text, "-" as *const u8)
+		_p_u64(&out.text, b)
+		_p_str(&out.text, " of " as *const u8)
+		_p_u64(&out.text, total)
+		_p_str(&out.text, "]\n" as *const u8)
+		if emitted < total then
+			out.truncated = 1
+		end
+	end
+	return true
+end
+
+export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines: u64, max_bytes: usize, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+	local offset = offset_1based
+	if offset == 0 then
+		offset = 1
+	end
+	local limit = limit_lines
+	if limit == 0 then
+		limit = 2000
+	end
+	local maxb = max_bytes
+	if maxb == 0 then
+		maxb = 65536
+	end
+
+	if host.fs_is_dir(path_cstr) == 1 then
+		local ok = _read_dir(path_cstr, offset, limit, maxb, out)
+		_finish_wall(out, start_ns)
+		return ok
+	end
+
+	local fb: buf.Buf
+	local _d32 = buf.buf_init(&fb, 0)
+	if not buf.read_file_all(path_cstr, &fb) then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: cannot read " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	// Binary detection: scan first min(len, 8192) bytes for NUL.
+	local scan = fb.len
+	if scan > 8192 then
+		scan = 8192
+	end
+	local binary = false
+	local bi: usize = 0
+	while bi < scan do
+		if fb.ptr[bi] == 0 then
+			binary = true
+			break
+		end
+		bi += 1
+	end
+	if binary then
+		_p_str(&out.text, "[binary file: " as *const u8)
+		_p_u64(&out.text, fb.len as u64)
+		_p_str(&out.text, " bytes]\n" as *const u8)
+		buf.buf_free(&fb)
+		_finish_wall(out, start_ns)
+		return true
+	end
+
+	local total = _line_count(fb.ptr, fb.len)
+	local line_no: u64 = 1
+	local pos: usize = 0
+	local emitted: u64 = 0
+	local last_no: u64 = 0
+
+	while pos < fb.len and emitted < limit do
+		local line_end = pos
+		while line_end < fb.len and fb.ptr[line_end] ~= 10 do
+			line_end += 1
+		end
+		local content_len = line_end - pos
+		if line_no >= offset then
+			local proj: usize = _digits10(line_no) + 2 + content_len + 1
+			if (out.text.len + proj > maxb) and emitted > 0 then
+				break
+			end
+			_p_u64(&out.text, line_no)
+			_p_str(&out.text, ": " as *const u8)
+			local seg = ((fb.ptr as u64) + (pos as u64)) as *const u8
+			local _d34 = buf.buf_push_bytes(&out.text, seg, content_len)
+			_p_ch(&out.text, 10)
+			emitted += 1
+			last_no = line_no
+			if out.text.len >= maxb then
+				break
+			end
+		end
+		if line_end < fb.len then
+			pos = line_end + 1
+		else
+			pos = fb.len
+		end
+		line_no += 1
+	end
+
+	if offset > 1 or last_no < total then
+		local a = offset
+		local b = last_no
+		if emitted == 0 then
+			a = 0
+			b = 0
+		end
+		_p_str(&out.text, "[showing lines " as *const u8)
+		_p_u64(&out.text, a)
+		_p_str(&out.text, "-" as *const u8)
+		_p_u64(&out.text, b)
+		_p_str(&out.text, " of " as *const u8)
+		_p_u64(&out.text, total)
+		_p_str(&out.text, "]\n" as *const u8)
+	end
+	if last_no < total then
+		out.truncated = 1
+	end
+
+	buf.buf_free(&fb)
+	_finish_wall(out, start_ns)
+	return true
+end
+
+// ============================================================================
+// Tool 2 — write
+// ============================================================================
+
+export function tool_write(path_cstr: *const u8, content: *const u8, len: usize, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+	if not _write_atomic(path_cstr, content, len) then
+		out.is_error = 1
+		_p_str(&out.text, "Error: failed to write " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	local lines = _line_count(content, len)
+	_p_str(&out.text, "Wrote " as *const u8)
+	_p_u64(&out.text, len as u64)
+	_p_str(&out.text, " bytes (" as *const u8)
+	_p_u64(&out.text, lines)
+	_p_str(&out.text, " lines) to " as *const u8)
+	_p_str(&out.text, path_cstr)
+	_finish_wall(out, start_ns)
+	return true
+end
+
+// ============================================================================
+// Tool 3 — edit
+// ============================================================================
+
+function _tool_edit_impl(req: *const EditReq): bool
+	local path_cstr = req.path_cstr
+	local old_ptr = req.old_ptr
+	local old_len = req.old_len
+	local new_ptr = req.new_ptr
+	local new_len = req.new_len
+	local replace_all = req.replace_all
+	local out = req.out
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+
+	if old_len == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: old_text must not be empty" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if new_len == old_len and buf.bytes_eq(old_ptr, old_len, new_ptr, new_len) then
+		out.is_error = 1
+		_p_str(&out.text, "Error: old_text and new_text are identical" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local fb: buf.Buf
+	local _d36 = buf.buf_init(&fb, 0)
+	if not buf.read_file_all(path_cstr, &fb) then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: cannot read " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	// Count all non-overlapping occurrences and record line numbers (up to 10).
+	local count: usize = 0
+	local line_nums: [10]u64
+	local lcount: usize = 0
+	local pos: usize = 0
+	local scan: usize = 0
+	local cur_line: u64 = 1
+	while true do
+		local idx, found = buf.bytes_find(fb.ptr, fb.len, old_ptr, old_len, pos)
+		if not found then
+			break
+		end
+		while scan < idx do
+			if fb.ptr[scan] == 10 then
+				cur_line += 1
+			end
+			scan += 1
+		end
+		count += 1
+		if lcount < 10 then
+			line_nums[lcount] = cur_line
+			lcount += 1
+		end
+		pos = idx + old_len
+	end
+
+	if count == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: old_text not found in " as *const u8)
+		_p_str(&out.text, path_cstr)
+		buf.buf_free(&fb)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if count > 1 and replace_all == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: old_text found " as *const u8)
+		_p_u64(&out.text, count as u64)
+		_p_str(&out.text, " times in " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_p_str(&out.text, " at lines " as *const u8)
+		local k: usize = 0
+		while k < lcount do
+			if k > 0 then
+				_p_str(&out.text, ", " as *const u8)
+			end
+			_p_u64(&out.text, line_nums[k])
+			k += 1
+		end
+		if count > 10 then
+			_p_str(&out.text, ", ..." as *const u8)
+		end
+		_p_str(&out.text, "; provide more context or set replace_all" as *const u8)
+		buf.buf_free(&fb)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	// Construct patched buffer.
+	local nb: buf.Buf
+	local _d38 = buf.buf_init(&nb, 0)
+	local copy_pos: usize = 0
+	local search: usize = 0
+	local replaced: usize = 0
+	local build_ok = true
+	while true do
+		local idx, found = buf.bytes_find(fb.ptr, fb.len, old_ptr, old_len, search)
+		if not found then
+			break
+		end
+		if idx > copy_pos then
+			local seg = ((fb.ptr as u64) + (copy_pos as u64)) as *const u8
+			if not buf.buf_push_bytes(&nb, seg, idx - copy_pos) then
+				build_ok = false
+				break
+			end
+		end
+		if new_len > 0 then
+			if not buf.buf_push_bytes(&nb, new_ptr, new_len) then
+				build_ok = false
+				break
+			end
+		end
+		replaced += 1
+		copy_pos = idx + old_len
+		search = copy_pos
+		if replace_all == 0 and replaced >= 1 then
+			break
+		end
+	end
+	if build_ok and copy_pos < fb.len then
+		local seg = ((fb.ptr as u64) + (copy_pos as u64)) as *const u8
+		if not buf.buf_push_bytes(&nb, seg, fb.len - copy_pos) then
+			build_ok = false
+		end
+	end
+	if not build_ok then
+		buf.buf_free(&nb)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: out of memory building edit result" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if not _write_atomic(path_cstr, nb.ptr, nb.len) then
+		buf.buf_free(&nb)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: failed to write " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	_p_str(&out.text, "Edited " as *const u8)
+	_p_str(&out.text, path_cstr)
+	_p_str(&out.text, ": replaced " as *const u8)
+	_p_u64(&out.text, replaced as u64)
+	_p_str(&out.text, " occurrence(s)" as *const u8)
+
+	buf.buf_free(&nb)
+	buf.buf_free(&fb)
+	_finish_wall(out, start_ns)
+	return true
+end
+
+// Single replacement: old_text must occur exactly once.
+export function tool_edit(path_cstr: *const u8, old_ptr: *const u8, old_len: usize, new_ptr: *const u8, new_len: usize, out: *ToolOut): bool
+	local req: EditReq
+	req.path_cstr = path_cstr
+	req.old_ptr = old_ptr
+	req.old_len = old_len
+	req.new_ptr = new_ptr
+	req.new_len = new_len
+	req.replace_all = 0
+	req.out = out
+	return _tool_edit_impl(&req)
+end
+
+// Replace all non-overlapping occurrences.
+export function tool_edit_all(path_cstr: *const u8, old_ptr: *const u8, old_len: usize, new_ptr: *const u8, new_len: usize, out: *ToolOut): bool
+	local req: EditReq
+	req.path_cstr = path_cstr
+	req.old_ptr = old_ptr
+	req.old_len = old_len
+	req.new_ptr = new_ptr
+	req.new_len = new_len
+	req.replace_all = 1
+	req.out = out
+	return _tool_edit_impl(&req)
+end
+
+// ============================================================================
+// Tool 4 — bash
+// ============================================================================
+
+function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
+	local total_len = cap.len
+	local lines = _line_count(cap.ptr, total_len)
+	if total_len <= 32768 and lines <= 2000 then
+		if total_len > 0 then
+			local _d40 = buf.buf_push_bytes(&out.text, cap.ptr, total_len)
+		end
+		return
+	end
+
+	// Spill full output to /tmp/opencode/abra-bash-<pid>-<mono_ns>.log
+	_p_str(&out.spill_path, "/tmp/opencode/abra-bash-" as *const u8)
+	_p_i64(&out.spill_path, host.proc_getpid())
+	_p_ch(&out.spill_path, 45)
+	_p_u64(&out.spill_path, host.time_mono_ns())
+	_p_str(&out.spill_path, ".log" as *const u8)
+	local _d42 = buf.buf_ensure_nul(&out.spill_path)
+	if out.spill_path.ptr ~= (0 as *u8) then
+		local _d44 = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+	end
+
+	local head_end = total_len
+	local tail_start: usize = 0
+	if total_len > 32768 then
+		local head_budget: usize = (32768 * 40) / 100
+		head_end = head_budget
+		local tail_budget: usize = 32768 - head_budget
+		tail_start = total_len - tail_budget
+	end
+	if lines > 2000 then
+		local hl = _offset_after_lines(cap.ptr, total_len, 800)
+		if hl < head_end then
+			head_end = hl
+		end
+		local ts = _offset_of_last_lines(cap.ptr, total_len, 1200)
+		if ts > tail_start then
+			tail_start = ts
+		end
+	end
+	if head_end > tail_start then
+		head_end = tail_start
+	end
+	local omitted = tail_start - head_end
+
+	if head_end > 0 then
+		local _d46 = buf.buf_push_bytes(&out.text, cap.ptr, head_end)
+	end
+	_p_str(&out.text, "\n... [truncated " as *const u8)
+	_p_u64(&out.text, omitted as u64)
+	_p_str(&out.text, " bytes; full output saved to " as *const u8)
+	if out.spill_path.len > 0 then
+		local _d48 = buf.buf_push_bytes(&out.text, out.spill_path.ptr, out.spill_path.len)
+	end
+	_p_str(&out.text, "] ...\n" as *const u8)
+	if total_len > tail_start then
+		local tail_ptr = ((cap.ptr as u64) + (tail_start as u64)) as *const u8
+		local _d50 = buf.buf_push_bytes(&out.text, tail_ptr, total_len - tail_start)
+	end
+	out.truncated = 1
+end
+
+export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+
+	local tmo_s = timeout_s
+	if tmo_s == 0 then
+		tmo_s = 120
+	end
+	local timeout_ns: u64 = 0
+	if tmo_s > 18446744073 then
+		timeout_ns = 18446744073709551615
+	else
+		timeout_ns = tmo_s * 1000000000
+	end
+
+	// NUL-terminated command copy.
+	local cb: buf.Buf
+	local _d52 = buf.buf_init(&cb, 0)
+	if not buf.buf_push_bytes(&cb, cmd_ptr, cmd_len) or not buf.buf_ensure_nul(&cb) then
+		buf.buf_free(&cb)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local argv: [4]u64
+	argv[0] = ("/bin/sh" as *const u8) as u64
+	argv[1] = ("-c" as *const u8) as u64
+	argv[2] = cb.ptr as u64
+	argv[3] = 0
+
+	local fds_out: [3]i64
+	fds_out[0] = -1
+	fds_out[1] = -1
+	fds_out[2] = -1
+
+	local args: [6]u64
+	args[0] = ("/bin/sh" as *const u8) as u64
+	args[1] = (&argv[0]) as u64
+	args[2] = 0
+	if (cwd_cstr as u64) ~= 0 then
+		args[3] = cwd_cstr as u64
+	else
+		args[3] = 0
+	end
+	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	args[5] = (&fds_out[0]) as u64
+
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	buf.buf_free(&cb)
+	if pid <= 0 then
+		out.is_error = 1
+		out.exit_code = 127
+		_p_str(&out.text, "Error: failed to spawn shell\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local out_r = fds_out[1]
+	if out_r < 0 then
+		local _d54 = host.proc_kill(0 - pid, 9)
+		local _d56 = host.proc_wait(pid, 0)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: missing stdout pipe\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local cap: buf.Buf
+	local _d58 = buf.buf_init(&cap, 0)
+	local pfds: [1]i64
+	pfds[0] = out_r
+	local ready: [1]u32
+	local chunk: [8192]u8
+	local timed_out = false
+	local mem_err = false
+
+	while true do
+		local now = host.time_mono_ns()
+		local elapsed = now - start_ns
+		if elapsed >= timeout_ns then
+			timed_out = true
+			break
+		end
+		local remaining = timeout_ns - elapsed
+		local poll_ms = remaining / 1000000
+		if poll_ms > 50 then
+			poll_ms = 50
+		end
+		local pr = host.poll_fds(&pfds[0], 1, poll_ms as i64, &ready[0])
+		if pr < 0 then
+			local _d60 = host.sleep_ns(10000000)
+			continue
+		end
+		if ready[0] ~= 0 then
+			local n = host.fd_read(out_r, &chunk[0], 8192)
+			if n > 0 then
+				if not buf.buf_push_bytes(&cap, &chunk[0] as *const u8, n as usize) then
+					mem_err = true
+					break
+				end
+			elseif n == 0 then
+				break
+			else
+				local _d62 = host.sleep_ns(1000000)
+			end
+		end
+	end
+
+	if mem_err then
+		local _d64 = host.proc_kill(0 - pid, 9)
+		local _d66 = host.fs_close(out_r)
+		local _d68 = host.proc_wait(pid, 0)
+		buf.buf_free(&cap)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory capturing output\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if timed_out then
+		local _d70 = host.proc_kill(0 - pid, 15)
+		local _d72 = host.sleep_ns(100000000)
+		local _d74 = host.proc_kill(0 - pid, 9)
+		local _d76 = host.proc_wait(pid, 0)
+		local _d78 = host.fs_close(out_r)
+		if cap.len > 0 and cap.ptr[cap.len - 1] ~= 10 then
+			_p_ch(&cap, 10)
+		end
+		_p_str(&cap, "[timed out after " as *const u8)
+		_p_u64(&cap, tmo_s)
+		_p_str(&cap, "s]\n" as *const u8)
+		out.exit_code = 124
+		out.is_error = 1
+		_emit_captured(out, &cap)
+		buf.buf_free(&cap)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local _d80 = host.fs_close(out_r)
+	local ec = host.proc_wait(pid, 0)
+	out.exit_code = ec as i32
+	out.is_error = 0
+	_emit_captured(out, &cap)
+	buf.buf_free(&cap)
+	_finish_wall(out, start_ns)
+	return true
+end
+
+end

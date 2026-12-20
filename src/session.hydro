@@ -1,0 +1,714 @@
+// src/session.hydro — Abra Compact Binary Tree Session Store (ABRA1 / .abra)
+// Crash-safe, append-only binary tree format with Corphish AquaJet compression,
+// CRC32C per-record integrity, torn-tail recovery, O(1) node indexing, and JSONL export.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+// ---- On-Disk Format Constants ----
+
+export const ABRA_HDR_MAGIC: u64 = 0x0000003141524241 // "ABRA1\0\0\0" LE
+export const ABRA_VERSION: u16 = 1
+export const ABRA_REC_MAGIC: u32 = 0x31524241         // "ABR1" LE
+
+export const CODEC_RAW: u8 = 0
+export const CODEC_AQUAJET: u8 = 1
+
+export const REC_SYSTEM: u8 = 1
+export const REC_USER: u8 = 2
+export const REC_ASSISTANT: u8 = 3
+export const REC_TOOL_CALL: u8 = 4
+export const REC_TOOL_RESULT: u8 = 5
+export const REC_MODEL: u8 = 6
+export const REC_COMPACTION: u8 = 7
+export const REC_CONTEXT_EDIT: u8 = 8
+export const REC_BRANCH_SUMMARY: u8 = 9
+export const REC_CUSTOM: u8 = 10
+export const REC_LABEL: u8 = 11
+export const REC_SESSION_INFO: u8 = 12
+export const REC_USAGE: u8 = 13
+
+const ABRA_HDR_SZ: usize = 64
+const ABRA_REC_HDR_SZ: usize = 40
+const ABRA_REC_CRC_PREFIX_SZ: usize = 32
+const ENTRY_NODE_SZ: usize = 32
+const COMPRESS_MIN_LEN: usize = 256
+
+// ---- On-Disk & In-Memory Structures (layout=c) ----
+
+export struct AbraHdr
+	magic: u64
+	version: u16
+	flags: u16
+	entry_count: u32
+	leaf_id: u32
+	_pad0: u32
+	created_ms: u64
+	updated_ms: u64
+	total_tokens: u64
+	total_cost_micros: u64
+	project_id: [8]u8
+end
+const assert(sizeof(AbraHdr) == 64)
+
+export struct AbraRecHdr
+	magic: u32
+	kind: u8
+	codec: u8
+	flags: u16
+	id: u32
+	parent_id: u32
+	ts_ms: u64
+	raw_len: u32
+	disk_len: u32
+	crc32c: u32
+	_pad: u32
+end
+const assert(sizeof(AbraRecHdr) == 40)
+
+export struct EntryNode
+	id: u32
+	parent_id: u32
+	kind: u8
+	codec: u8
+	flags: u16
+	raw_len: u32
+	disk_len: u32
+	_pad: u32
+	file_off: u64
+end
+const assert(sizeof(EntryNode) == 32)
+
+export struct Session
+	fd: i64
+	hdr: AbraHdr
+	nodes: *EntryNode
+	node_count: u32
+	node_cap: u32
+	nodes_bytes: usize
+	write_off: u64
+	scratch: *u8
+end
+const assert(sizeof(Session) == 112)
+
+// ---- Internal Helpers ----
+
+function page_align(n: usize): usize
+	if n == 0 then
+		return 4096
+	end
+	return (n + 4095) & (~4095 as usize)
+end
+
+function now_ms(): u64
+	return host.time_real_ns() / 1000000
+end
+
+function pread_exact(fd: i64, dst: *u8, len: usize, off: u64): bool
+	local done: usize = 0
+	while done < len do
+		local p = ((dst as u64) + (done as u64)) as *u8
+		local n = host.fs_pread(fd, p, len - done, off + (done as u64))
+		if n <= 0 then
+			return false
+		end
+		done = done + (n as usize)
+	end
+	return true
+end
+
+function pwrite_exact(fd: i64, src: *const u8, len: usize, off: u64): bool
+	local done: usize = 0
+	while done < len do
+		local p = ((src as u64) + (done as u64)) as *const u8
+		local n = host.fs_pwrite(fd, p, len - done, off + (done as u64))
+		if n <= 0 then
+			return false
+		end
+		done = done + (n as usize)
+	end
+	return true
+end
+
+function rec_crc32c(rec: *const AbraRecHdr, disk_ptr: *const u8, disk_len: usize): u32
+	local c = host.crc32c_hash(rec as *const u8, ABRA_REC_CRC_PREFIX_SZ)
+	if disk_len > 0 then
+		c = host.crc32c_update(c, disk_ptr, disk_len)
+	end
+	return c
+end
+
+function session_ensure_node_cap(s: *Session, need: u32): bool
+	if need <= s.node_cap then
+		return true
+	end
+	local new_cap: u32 = s.node_cap
+	if new_cap == 0 then
+		new_cap = 128
+	end
+	while new_cap < need do
+		if new_cap > 1073741824 then
+			new_cap = need
+			break
+		end
+		new_cap = new_cap << 1
+	end
+	local raw_bytes = (new_cap as usize) * ENTRY_NODE_SZ
+	local new_bytes = page_align(raw_bytes)
+	local actual_cap = (new_bytes / ENTRY_NODE_SZ) as u32
+	if (s.nodes as u64) == 0 then
+		local p = host.vm_alloc(new_bytes)
+		if (p as u64) == 0 then
+			return false
+		end
+		s.nodes = p as *EntryNode
+		s.node_cap = actual_cap
+		s.nodes_bytes = new_bytes
+		return true
+	end
+	local np = host.vm_remap(s.nodes as *u8, s.nodes_bytes, new_bytes)
+	if (np as u64) == 0 then
+		return false
+	end
+	s.nodes = np as *EntryNode
+	s.node_cap = actual_cap
+	s.nodes_bytes = new_bytes
+	return true
+end
+
+function session_init_buffers(s: *Session): bool
+	local sc = host.vm_alloc(host.AQUAJET_SCRATCH_SZ)
+	if (sc as u64) == 0 then
+		return false
+	end
+	s.scratch = sc
+	if not session_ensure_node_cap(s, 128) then
+		local _ = host.vm_free(s.scratch, host.AQUAJET_SCRATCH_SZ)
+		s.scratch = 0 as *u8
+		return false
+	end
+	return true
+end
+
+function session_free_buffers(s: *Session)
+	if (s.nodes as u64) ~= 0 and s.nodes_bytes > 0 then
+		local _ = host.vm_free(s.nodes as *u8, s.nodes_bytes)
+	end
+	s.nodes = 0 as *EntryNode
+	s.node_count = 0
+	s.node_cap = 0
+	s.nodes_bytes = 0
+	if (s.scratch as u64) ~= 0 then
+		local _ = host.vm_free(s.scratch, host.AQUAJET_SCRATCH_SZ)
+	end
+	s.scratch = 0 as *u8
+end
+
+function rec_kind_cstr(kind: u8): *const u8
+	if kind == REC_SYSTEM then
+		return "system"
+	elseif kind == REC_USER then
+		return "user"
+	elseif kind == REC_ASSISTANT then
+		return "assistant"
+	elseif kind == REC_TOOL_CALL then
+		return "tool_call"
+	elseif kind == REC_TOOL_RESULT then
+		return "tool_result"
+	elseif kind == REC_MODEL then
+		return "model"
+	elseif kind == REC_COMPACTION then
+		return "compaction"
+	elseif kind == REC_CONTEXT_EDIT then
+		return "context_edit"
+	elseif kind == REC_BRANCH_SUMMARY then
+		return "branch_summary"
+	elseif kind == REC_CUSTOM then
+		return "custom"
+	elseif kind == REC_LABEL then
+		return "label"
+	elseif kind == REC_SESSION_INFO then
+		return "session_info"
+	elseif kind == REC_USAGE then
+		return "usage"
+	end
+	return "unknown"
+end
+
+// ---- Exported API ----
+
+export function session_compute_project_id(key_ptr: *const u8, key_len: usize, out8: *u8)
+	host.blake3_hash(key_ptr, key_len, out8, 8)
+end
+
+export function session_create(s: *Session, path_cstr: *const u8, project_id8: *const u8): bool
+	host.mem_zero(s as *u8, sizeof(Session))
+	s.fd = -1
+
+	// Open read-write (create if missing) and truncate to 0 so reads work immediately
+	local fd = host.fs_open_rw_create(path_cstr)
+	if fd < 0 then
+		return false
+	end
+	if host.fs_ftruncate(fd, 0) < 0 then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	local ts = now_ms()
+	s.hdr.magic = ABRA_HDR_MAGIC
+	s.hdr.version = ABRA_VERSION
+	s.hdr.flags = 0
+	s.hdr.entry_count = 0
+	s.hdr.leaf_id = 0
+	s.hdr._pad0 = 0
+	s.hdr.created_ms = ts
+	s.hdr.updated_ms = ts
+	s.hdr.total_tokens = 0
+	s.hdr.total_cost_micros = 0
+	if (project_id8 as u64) ~= 0 then
+		host.mem_copy(&s.hdr.project_id[0], project_id8, 8)
+	end
+
+	if not pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	if not session_init_buffers(s) then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	s.fd = fd
+	s.write_off = ABRA_HDR_SZ as u64
+	return true
+end
+
+export function session_open(s: *Session, path_cstr: *const u8): bool
+	host.mem_zero(s as *u8, sizeof(Session))
+	s.fd = -1
+
+	local fd = host.fs_open_rw_create(path_cstr)
+	if fd < 0 then
+		return false
+	end
+
+	local fsz_i = host.fs_handle_size(fd)
+	if fsz_i < (ABRA_HDR_SZ as i64) then
+		local _ = host.fs_close(fd)
+		return false
+	end
+	local fsz = fsz_i as u64
+
+	if not pread_exact(fd, &s.hdr as *u8, ABRA_HDR_SZ, 0) then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	if s.hdr.magic ~= ABRA_HDR_MAGIC or s.hdr.version ~= ABRA_VERSION then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	if not session_init_buffers(s) then
+		local _ = host.fs_close(fd)
+		return false
+	end
+
+	local tmp: buf.Buf
+	local _ = buf.buf_init(&tmp, 0)
+
+	local off: u64 = ABRA_HDR_SZ as u64
+	local valid_off: u64 = ABRA_HDR_SZ as u64
+	local expected_id: u32 = 1
+	local truncated = false
+
+	while off < fsz do
+		if fsz - off < (ABRA_REC_HDR_SZ as u64) then
+			truncated = true
+			break
+		end
+
+		local rec: AbraRecHdr
+		if not pread_exact(fd, &rec as *u8, ABRA_REC_HDR_SZ, off) then
+			truncated = true
+			break
+		end
+
+		if rec.magic ~= ABRA_REC_MAGIC or rec.id ~= expected_id or rec.parent_id >= rec.id then
+			truncated = true
+			break
+		end
+
+		if rec.codec ~= CODEC_RAW and rec.codec ~= CODEC_AQUAJET then
+			truncated = true
+			break
+		end
+
+		local payload_off = off + (ABRA_REC_HDR_SZ as u64)
+		local dlen64 = rec.disk_len as u64
+		if fsz - payload_off < dlen64 then
+			truncated = true
+			break
+		end
+
+		local calc_crc: u32 = 0
+		if rec.disk_len > 0 then
+			buf.buf_clear(&tmp)
+			if not buf.buf_reserve(&tmp, rec.disk_len as usize) then
+				buf.buf_free(&tmp)
+				session_free_buffers(s)
+				local _ = host.fs_close(fd)
+				return false
+			end
+			if not pread_exact(fd, tmp.ptr, rec.disk_len as usize, payload_off) then
+				truncated = true
+				break
+			end
+			calc_crc = rec_crc32c(&rec, tmp.ptr as *const u8, rec.disk_len as usize)
+		else
+			calc_crc = rec_crc32c(&rec, 0 as *const u8, 0)
+		end
+
+		if calc_crc ~= rec.crc32c then
+			truncated = true
+			break
+		end
+
+		if not session_ensure_node_cap(s, expected_id) then
+			buf.buf_free(&tmp)
+			session_free_buffers(s)
+			local _ = host.fs_close(fd)
+			return false
+		end
+
+		local idx = (expected_id - 1) as usize
+		local nodes = s.nodes
+		nodes[idx].id = rec.id
+		nodes[idx].parent_id = rec.parent_id
+		nodes[idx].kind = rec.kind
+		nodes[idx].codec = rec.codec
+		nodes[idx].flags = rec.flags
+		nodes[idx].raw_len = rec.raw_len
+		nodes[idx].disk_len = rec.disk_len
+		nodes[idx]._pad = 0
+		nodes[idx].file_off = off
+
+		s.node_count = expected_id
+		expected_id = expected_id + 1
+		off = payload_off + dlen64
+		valid_off = off
+	end
+
+	buf.buf_free(&tmp)
+
+	s.fd = fd
+	s.write_off = valid_off
+
+	local old_cnt = s.hdr.entry_count
+	if truncated or old_cnt ~= s.node_count or s.hdr.leaf_id > s.node_count then
+		if truncated then
+			local _ = host.fs_ftruncate(fd, valid_off)
+		end
+		s.hdr.entry_count = s.node_count
+		if s.hdr.leaf_id > s.node_count or (old_cnt ~= s.node_count and s.hdr.leaf_id == old_cnt) then
+			s.hdr.leaf_id = s.node_count
+		end
+		local _ = pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+	end
+
+	return true
+end
+
+export function session_close(s: *Session)
+	if s.fd >= 0 then
+		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+		local _c = host.fs_close(s.fd)
+		s.fd = -1
+	end
+	session_free_buffers(s)
+	s.write_off = 0
+end
+
+export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32, payload: *const u8, len: usize): u32
+	if s.fd < 0 then
+		return 0
+	end
+	if parent_id > s.node_count then
+		return 0
+	end
+	if len > (4294967295 as usize) or s.node_count == 4294967295 then
+		return 0
+	end
+
+	local new_id: u32 = s.node_count + 1
+	if not session_ensure_node_cap(s, new_id) then
+		return 0
+	end
+
+	local codec: u8 = CODEC_RAW
+	local disk_ptr: *const u8 = payload
+	local disk_len: usize = len
+
+	local comp_buf: buf.Buf
+	local _ = buf.buf_init(&comp_buf, 0)
+
+	if len >= COMPRESS_MIN_LEN and (s.scratch as u64) ~= 0 then
+		local dst_cap = len + (len / 8) + 64
+		if buf.buf_reserve(&comp_buf, dst_cap) then
+			local clen, cok = host.aquajet_compress(payload, len, comp_buf.ptr, comp_buf.cap, s.scratch)
+			if cok and clen < len - (len / 10) then
+				codec = CODEC_AQUAJET
+				disk_ptr = comp_buf.ptr as *const u8
+				disk_len = clen
+			end
+		end
+	end
+
+	local ts = now_ms()
+	local rec: AbraRecHdr
+	rec.magic = ABRA_REC_MAGIC
+	rec.kind = kind
+	rec.codec = codec
+	rec.flags = flags
+	rec.id = new_id
+	rec.parent_id = parent_id
+	rec.ts_ms = ts
+	rec.raw_len = len as u32
+	rec.disk_len = disk_len as u32
+	rec._pad = 0
+	rec.crc32c = rec_crc32c(&rec, disk_ptr, disk_len)
+
+	local rec_off = s.write_off
+	if not pwrite_exact(s.fd, &rec as *const u8, ABRA_REC_HDR_SZ, rec_off) then
+		buf.buf_free(&comp_buf)
+		return 0
+	end
+	if disk_len > 0 then
+		if not pwrite_exact(s.fd, disk_ptr, disk_len, rec_off + (ABRA_REC_HDR_SZ as u64)) then
+			buf.buf_free(&comp_buf)
+			return 0
+		end
+	end
+	buf.buf_free(&comp_buf)
+
+	local idx = (new_id - 1) as usize
+	local nodes = s.nodes
+	nodes[idx].id = new_id
+	nodes[idx].parent_id = parent_id
+	nodes[idx].kind = kind
+	nodes[idx].codec = codec
+	nodes[idx].flags = flags
+	nodes[idx].raw_len = len as u32
+	nodes[idx].disk_len = disk_len as u32
+	nodes[idx]._pad = 0
+	nodes[idx].file_off = rec_off
+
+	s.node_count = new_id
+	s.write_off = rec_off + (ABRA_REC_HDR_SZ as u64) + (disk_len as u64)
+	s.hdr.entry_count = new_id
+	s.hdr.leaf_id = new_id
+	s.hdr.updated_ms = ts
+
+	local _hdr_ok = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+	return new_id
+end
+
+export function session_read_payload(s: *const Session, node_id: u32, out: *buf.Buf): bool
+	if s.fd < 0 or node_id == 0 or node_id > s.node_count then
+		return false
+	end
+
+	local idx = (node_id - 1) as usize
+	local raw_len = s.nodes[idx].raw_len as usize
+	local disk_len = s.nodes[idx].disk_len as usize
+	local codec = s.nodes[idx].codec
+	local payload_off = s.nodes[idx].file_off + (ABRA_REC_HDR_SZ as u64)
+
+	if raw_len == 0 then
+		return true
+	end
+
+	if codec == CODEC_RAW then
+		if disk_len ~= raw_len then
+			return false
+		end
+		if not buf.buf_reserve(out, disk_len) then
+			return false
+		end
+		local dst = ((out.ptr as u64) + (out.len as u64)) as *u8
+		if not pread_exact(s.fd, dst, disk_len, payload_off) then
+			return false
+		end
+		out.len = out.len + disk_len
+		return true
+	end
+
+	if codec == CODEC_AQUAJET then
+		local tmp: buf.Buf
+		if not buf.buf_init(&tmp, disk_len) then
+			return false
+		end
+		if not pread_exact(s.fd, tmp.ptr, disk_len, payload_off) then
+			buf.buf_free(&tmp)
+			return false
+		end
+		if not buf.buf_reserve(out, raw_len) then
+			buf.buf_free(&tmp)
+			return false
+		end
+		local dst = ((out.ptr as u64) + (out.len as u64)) as *u8
+		local dlen, dok = host.aquajet_decompress(tmp.ptr as *const u8, disk_len, dst, raw_len)
+		buf.buf_free(&tmp)
+		if not dok or dlen ~= raw_len then
+			return false
+		end
+		out.len = out.len + dlen
+		return true
+	end
+
+	return false
+end
+
+export function session_branch_path(s: *const Session, leaf_id: u32, out_ids: *buf.Buf): bool
+	if leaf_id == 0 then
+		return true
+	end
+	if leaf_id > s.node_count then
+		return false
+	end
+
+	local start_len = out_ids.len
+	local cur: u32 = leaf_id
+	local steps: u32 = 0
+
+	while cur ~= 0 do
+		if cur > s.node_count or steps >= s.node_count then
+			out_ids.len = start_len
+			return false
+		end
+		if not buf.buf_push_bytes(out_ids, &cur as *const u8, 4) then
+			out_ids.len = start_len
+			return false
+		end
+		cur = s.nodes[(cur - 1) as usize].parent_id
+		steps = steps + 1
+	end
+
+	// Reverse the pushed u32 IDs in place into root-to-leaf order
+	if steps > 1 then
+		local lo: usize = 0
+		local hi: usize = (steps as usize) - 1
+		while lo < hi do
+			local p_lo = ((out_ids.ptr as u64) + ((start_len + lo * 4) as u64)) as *u8
+			local p_hi = ((out_ids.ptr as u64) + ((start_len + hi * 4) as u64)) as *u8
+			local v_lo: u32 = 0
+			local v_hi: u32 = 0
+			host.mem_copy(&v_lo as *u8, p_lo as *const u8, 4)
+			host.mem_copy(&v_hi as *u8, p_hi as *const u8, 4)
+			host.mem_copy(p_lo, &v_hi as *const u8, 4)
+			host.mem_copy(p_hi, &v_lo as *const u8, 4)
+			lo = lo + 1
+			hi = hi - 1
+		end
+	end
+
+	return true
+end
+
+export function session_set_leaf(s: *Session, node_id: u32): bool
+	if node_id > s.node_count then
+		return false
+	end
+	s.hdr.leaf_id = node_id
+	s.hdr.updated_ms = now_ms()
+	if s.fd >= 0 then
+		if not pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) then
+			return false
+		end
+	end
+	return true
+end
+
+export function session_export_jsonl(s: *const Session, out: *buf.Buf): bool
+	if s.fd < 0 then
+		return false
+	end
+
+	local payload: buf.Buf
+	local _ = buf.buf_init(&payload, 0)
+
+	local i: u32 = 0
+	while i < s.node_count do
+		local idx = i as usize
+		local node_id = s.nodes[idx].id
+		local parent_id = s.nodes[idx].parent_id
+		local kind = s.nodes[idx].kind
+		local file_off = s.nodes[idx].file_off
+
+		local ts_ms: u64 = 0
+		if not pread_exact(s.fd, &ts_ms as *u8, 8, file_off + 16) then
+			buf.buf_free(&payload)
+			return false
+		end
+
+		buf.buf_clear(&payload)
+		if not session_read_payload(s, node_id, &payload) then
+			buf.buf_free(&payload)
+			return false
+		end
+
+		if not buf.buf_push_bytes(out, "{\"type\":\"", 9) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_cstr(out, rec_kind_cstr(kind)) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_bytes(out, "\",\"id\":", 7) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_u64(out, node_id as u64) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_bytes(out, ",\"parent_id\":", 13) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_u64(out, parent_id as u64) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_bytes(out, ",\"ts\":", 6) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_u64(out, ts_ms) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_bytes(out, ",\"data\":", 8) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_json_str(out, payload.ptr as *const u8, payload.len) then
+			buf.buf_free(&payload)
+			return false
+		end
+		if not buf.buf_push_bytes(out, "}\n", 2) then
+			buf.buf_free(&payload)
+			return false
+		end
+
+		i = i + 1
+	end
+
+	buf.buf_free(&payload)
+	return true
+end

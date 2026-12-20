@@ -1,0 +1,379 @@
+// src/mcp.hydro — Built-In Ultra-Light MCP Client (Stdio + Streamable HTTP)
+// Built directly on Sapphire's freestanding sans-IO `std/net/mcp.hydro` + `src/http.hydro`.
+// Supports classic `initialize` handshake AND stateless MCP `2026-07-28`.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "http.hydro" as http
+import "std/net/mcp.hydro" as mcp
+
+export const MCP_TRANS_STDIO: u32 = 0
+export const MCP_TRANS_HTTP:  u32 = 1
+
+export const MCP_EXPOSURE_CODEMODE: u32 = 0
+export const MCP_EXPOSURE_DEFERRED: u32 = 1
+export const MCP_EXPOSURE_DIRECT:   u32 = 2
+export const MCP_EXPOSURE_HIDDEN:   u32 = 3
+
+export struct McpClient
+	transport:  u32
+	exposure:   u32
+	connected:  u32
+	stateless:  u32       // 1 if MCP 2026-07-28
+	rd_fd:      i64
+	wr_fd:      i64
+	child_pid:  i64
+	next_id:    i64
+	url:        buf.Buf
+	auth_hdr:   buf.Buf
+	rx:         buf.Buf
+	last_err:   buf.Buf
+end
+
+region text
+
+function write_all_fd(fd: i64, ptr: *const u8, len: usize): bool
+	local off: usize = 0
+	while off < len do
+		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
+		if n <= 0 then
+			return false
+		end
+		off = off + (n as usize)
+	end
+	return true
+end
+
+function consume_rx(c: *McpClient, n: usize)
+	if n >= c.rx.len then
+		c.rx.len = 0
+		return
+	end
+	local rem = c.rx.len - n
+	host.mem_copy(c.rx.ptr, ((c.rx.ptr as u64) + (n as u64)) as *const u8, rem)
+	c.rx.len = rem
+end
+
+function stdio_send_ndjson(c: *McpClient, json_ptr: *const u8, json_len: usize): bool
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, json_len + 4) then
+		return false
+	end
+	defer buf.buf_free(&frame)
+	local n = mcp.frame_ndjson_encode(json_ptr, json_len as u64, frame.ptr, frame.cap as u64)
+	if n <= 0 then
+		return false
+	end
+	return write_all_fd(c.wr_fd, frame.ptr as *const u8, n as usize)
+end
+
+function stdio_recv_ndjson(c: *McpClient, timeout_ms: i64, out_body: *buf.Buf): i32
+	buf.buf_clear(out_body)
+	local fv: mcp.FrameView
+	local fds: [1]i64
+	local ready: [1]u32
+	fds[0] = c.rd_fd
+	while true do
+		if c.rx.len > 0 then
+			local st = mcp.frame_ndjson_decode(c.rx.ptr as *const u8, c.rx.len as u64, &fv)
+			if st == mcp.OK then
+				local bptr = ((c.rx.ptr as u64) + fv.body_off) as *const u8
+				local ok = buf.buf_push_bytes(out_body, bptr, fv.body_len as usize)
+				consume_rx(c, fv.consumed as usize)
+				if not ok then
+					return -1
+				end
+				return 1
+			elseif st ~= mcp.ERR_INCOMPLETE then
+				return -1
+			end
+		end
+		if timeout_ms >= 0 then
+			ready[0] = 0
+			local pr = host.poll_fds(&fds[0] as *const i64, 1, timeout_ms, &ready[0])
+			if pr <= 0 then
+				return pr as i32
+			end
+		end
+		local tmp: [8192]u8
+		local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
+		if n <= 0 then
+			return -1
+		end
+		if not buf.buf_push_bytes(&c.rx, &tmp[0] as *const u8, n as usize) then
+			return -1
+		end
+	end
+	return -1
+end
+
+export function mcp_init(c: *McpClient, transport: u32, exposure: u32): bool
+	host.mem_zero(c as *u8, sizeof(McpClient))
+	c.transport = transport
+	c.exposure = exposure
+	c.rd_fd = -1
+	c.wr_fd = -1
+	c.child_pid = -1
+	if not buf.buf_init(&c.url, 256) then
+		return false
+	end
+	if not buf.buf_init(&c.auth_hdr, 256) then
+		buf.buf_free(&c.url)
+		return false
+	end
+	if not buf.buf_init(&c.rx, 8192) then
+		buf.buf_free(&c.url)
+		buf.buf_free(&c.auth_hdr)
+		return false
+	end
+	if not buf.buf_init(&c.last_err, 512) then
+		buf.buf_free(&c.url)
+		buf.buf_free(&c.auth_hdr)
+		buf.buf_free(&c.rx)
+		return false
+	end
+	return true
+end
+
+export function mcp_connect_stdio(c: *McpClient, exe_cstr: *const u8, argv: *const u64, cwd_cstr: *const u8, envp: *const u64): bool
+	local fds: [3]i64
+	fds[0] = -1
+	fds[1] = -1
+	fds[2] = -1
+	local args: [6]u64
+	args[0] = exe_cstr as u64
+	args[1] = argv as u64
+	args[2] = 0
+	args[3] = cwd_cstr as u64
+	args[4] = 1 | 2 | 128 // stdin pipe, stdout pipe, setsid process group
+	args[5] = (&fds[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0] as *const u64, envp)
+	if pid < 0 then
+		return false
+	end
+	c.child_pid = pid
+	c.wr_fd = fds[0]
+	c.rd_fd = fds[1]
+	c.connected = 1
+	return true
+end
+
+export function mcp_connect_http(c: *McpClient, url_ptr: *const u8, url_len: usize, auth_ptr: *const u8, auth_len: usize): bool
+	buf.buf_clear(&c.url)
+	buf.buf_clear(&c.auth_hdr)
+	if not buf.buf_push_bytes(&c.url, url_ptr, url_len) then
+		return false
+	end
+	if auth_len > 0 and (auth_ptr as u64) ~= 0 then
+		if not buf.buf_push_bytes(&c.auth_hdr, auth_ptr, auth_len) then
+			return false
+		end
+	end
+	c.connected = 1
+	return true
+end
+
+export function mcp_close(c: *McpClient)
+	if c.connected ~= 0 then
+		if c.transport == MCP_TRANS_STDIO then
+			if c.wr_fd >= 0 then
+				local _c1 = host.fs_close(c.wr_fd)
+			end
+			if c.rd_fd >= 0 and c.rd_fd ~= c.wr_fd then
+				local _c2 = host.fs_close(c.rd_fd)
+			end
+			if c.child_pid > 0 then
+				local _k1 = host.proc_kill(0 - c.child_pid, 15)
+				local _s1 = host.sleep_ns(50000000)
+				local _w1 = host.proc_wait(c.child_pid, 1)
+				if _w1 == -2 then
+					local _k2 = host.proc_kill(0 - c.child_pid, 9)
+					local _w2 = host.proc_wait(c.child_pid, 0)
+				end
+			end
+		end
+		c.connected = 0
+		c.rd_fd = -1
+		c.wr_fd = -1
+		c.child_pid = -1
+	end
+	buf.buf_free(&c.url)
+	buf.buf_free(&c.auth_hdr)
+	buf.buf_free(&c.rx)
+	buf.buf_free(&c.last_err)
+end
+
+export function mcp_rpc(
+	c: *McpClient,
+	method: *const u8,
+	method_len: usize,
+	params_json: *const u8,
+	params_len: usize,
+	out_result: *buf.Buf
+): i32
+	if c.connected == 0 then
+		return -1
+	end
+	c.next_id = c.next_id + 1
+	local req_id = c.next_id
+
+	local req: mcp.RequestDesc
+	req.id_kind = mcp.ID_INT
+	req._pad = 0
+	req.id_int = req_id
+	req.id_str = 0 as *const u8
+	req.id_str_len = 0
+	req.method = method
+	req.method_len = method_len as u64
+	req.params_json = params_json
+	req.params_len = params_len as u64
+
+	local enc: buf.Buf
+	if not buf.buf_init(&enc, method_len + params_len + 128) then
+		return -1
+	end
+	defer buf.buf_free(&enc)
+	local enc_n = mcp.encode_request(&req, enc.ptr, enc.cap as u64)
+	if enc_n <= 0 then
+		return -1
+	end
+
+	local msg: mcp.RpcMessage
+	if c.transport == MCP_TRANS_STDIO then
+		if not stdio_send_ndjson(c, enc.ptr as *const u8, enc_n as usize) then
+			return -1
+		end
+		local frame: buf.Buf
+		if not buf.buf_init(&frame, 4096) then
+			return -1
+		end
+		defer buf.buf_free(&frame)
+		while true do
+			local r = stdio_recv_ndjson(c, 30000, &frame)
+			if r <= 0 then
+				return -1
+			end
+			if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
+				continue
+			end
+			if msg.kind == mcp.RESULT and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
+				local rptr = ((frame.ptr as u64) + msg.result.off) as *const u8
+				if not buf.buf_push_bytes(out_result, rptr, msg.result.len as usize) then
+					return -1
+				end
+				return 0
+			elseif msg.kind == mcp.ERROR and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
+				buf.buf_clear(&c.last_err)
+				local eptr = ((frame.ptr as u64) + msg.error_msg.off) as *const u8
+				local _ep = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
+				return -1
+			end
+		end
+	else
+		// Streamable HTTP POST
+		local hdrs: buf.Buf
+		if not buf.buf_init(&hdrs, c.auth_hdr.len + 128) then
+			return -1
+		end
+		defer buf.buf_free(&hdrs)
+		if not buf.buf_push_cstr(&hdrs, "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n") then
+			return -1
+		end
+		if c.auth_hdr.len > 0 then
+			if not buf.buf_push_bytes(&hdrs, c.auth_hdr.ptr as *const u8, c.auth_hdr.len) then
+				return -1
+			end
+		end
+		local opts: http.HttpReqOpts
+		host.mem_zero(&opts as *u8, sizeof(http.HttpReqOpts))
+		opts.method = "POST"
+		opts.method_len = 4
+		opts.url = c.url.ptr as *const u8
+		opts.url_len = c.url.len
+		opts.extra_headers = hdrs.ptr as *const u8
+		opts.extra_headers_len = hdrs.len
+		opts.body = enc.ptr as *const u8
+		opts.body_len = enc_n as usize
+
+		local resp: http.HttpResp
+		http.http_resp_init(&resp)
+		defer http.http_resp_free(&resp)
+		if http.http_request(&opts, &resp) ~= 0 or resp.status_code < 200 or resp.status_code >= 300 then
+			return -1
+		end
+		if mcp.decode_message(resp.body.ptr as *const u8, resp.body.len as u64, &msg) == mcp.OK then
+			if msg.kind == mcp.RESULT then
+				local rptr = ((resp.body.ptr as u64) + msg.result.off) as *const u8
+				if not buf.buf_push_bytes(out_result, rptr, msg.result.len as usize) then
+					return -1
+				end
+				return 0
+			end
+		end
+		return -1
+	end
+	return -1
+end
+
+export function mcp_initialize(c: *McpClient, out_caps: *buf.Buf): i32
+	local init_params: *const u8 = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}"
+	local rc = mcp_rpc(c, "initialize", 10, init_params, buf.cstr_len(init_params), out_caps)
+	if rc == 0 then
+		// Send notifications/initialized for stdio classic servers
+		if c.transport == MCP_TRANS_STDIO then
+			local notif: *const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+			local _sn = stdio_send_ndjson(c, notif, buf.cstr_len(notif))
+		end
+		return 0
+	end
+	// Fallback to stateless MCP 2026-07-28 `server/discover`
+	buf.buf_clear(out_caps)
+	local rc2 = mcp_rpc(c, "server/discover", 15, "{}", 2, out_caps)
+	if rc2 == 0 then
+		c.stateless = 1
+		return 0
+	end
+	return -1
+end
+
+export function mcp_tools_list(c: *McpClient, out_json: *buf.Buf): i32
+	return mcp_rpc(c, "tools/list", 10, "{}", 2, out_json)
+end
+
+export function mcp_tools_call(
+	c: *McpClient,
+	tool_name: *const u8,
+	tool_name_len: usize,
+	args_json: *const u8,
+	args_len: usize,
+	out_json: *buf.Buf
+): i32
+	local params: buf.Buf
+	if not buf.buf_init(&params, tool_name_len + args_len + 64) then
+		return -1
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_push_cstr(&params, "{\"name\":") or not buf.buf_push_json_str(&params, tool_name, tool_name_len) then
+		return -1
+	end
+	if not buf.buf_push_cstr(&params, ",\"arguments\":") then
+		return -1
+	end
+	if args_len > 0 and (args_json as u64) ~= 0 then
+		if not buf.buf_push_bytes(&params, args_json, args_len) then
+			return -1
+		end
+	else
+		if not buf.buf_push_cstr(&params, "{}") then
+			return -1
+		end
+	end
+	if not buf.buf_push_byte(&params, 125) then
+		return -1
+	end
+	return mcp_rpc(c, "tools/call", 10, params.ptr as *const u8, params.len, out_json)
+end
+
+end

@@ -1,0 +1,326 @@
+// src/prompts.hydro — Agent Skills (`SKILL.md`) Zero-Alloc Frontmatter Scanner
+// & Markdown Prompt Template Expander (`$1..$N`, `$@`, `$ARGUMENTS`, `${1:-default}`, `${@:N:L}`).
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+export struct SkillMeta
+	name_off:    usize
+	name_len:    usize
+	desc_off:    usize
+	desc_len:    usize
+	disable_mod: u32
+	_pad:        u32
+end
+const assert(sizeof(SkillMeta) == 40)
+
+region text
+
+function trim_ws_span(src: *const u8, s: usize, e: usize): (usize, usize)
+	local a = s
+	local b = e
+	while a < b and (src[a] == 32 or src[a] == 9 or src[a] == 13) do
+		a = a + 1
+	end
+	while b > a and (src[b - 1] == 32 or src[b - 1] == 9 or src[b - 1] == 13) do
+		b = b - 1
+	end
+	// Strip optional matching single/double quotes
+	if b >= a + 2 then
+		if (src[a] == 34 and src[b - 1] == 34) or (src[a] == 39 and src[b - 1] == 39) then
+			a = a + 1
+			b = b - 1
+		end
+	end
+	return a, b
+end
+
+// Parse YAML frontmatter (`---\n...\n---\n`) of a `SKILL.md` or prompt template `.md` file.
+// Returns (body_offset, ok). If no frontmatter exists, returns (0, true) with empty meta.
+export function parse_frontmatter(src: *const u8, len: usize, meta: *SkillMeta): (usize, bool)
+	meta.name_off = 0
+	meta.name_len = 0
+	meta.desc_off = 0
+	meta.desc_len = 0
+	meta.disable_mod = 0
+	meta._pad = 0
+
+	if len < 4 or src[0] ~= 45 or src[1] ~= 45 or src[2] ~= 45 then
+		return 0, true
+	end
+	local pos: usize = 3
+	if pos < len and src[pos] == 13 then
+		pos = pos + 1
+	end
+	if pos >= len or src[pos] ~= 10 then
+		return 0, true
+	end
+	pos = pos + 1
+
+	while pos < len do
+		local ls = pos
+		while pos < len and src[pos] ~= 10 do
+			pos = pos + 1
+		end
+		local le = pos
+		if pos < len and src[pos] == 10 then
+			pos = pos + 1
+		end
+		local ltrim = le
+		if ltrim > ls and src[ltrim - 1] == 13 then
+			ltrim = ltrim - 1
+		end
+		if ltrim - ls == 3 and src[ls] == 45 and src[ls + 1] == 45 and src[ls + 2] == 45 then
+			return pos, true
+		end
+		// Find ':' separator
+		local colon = ls
+		while colon < ltrim and src[colon] ~= 58 do
+			colon = colon + 1
+		end
+		if colon < ltrim then
+			local ks, ke = trim_ws_span(src, ls, colon)
+			local vs, ve = trim_ws_span(src, colon + 1, ltrim)
+			local kptr = ((src as u64) + (ks as u64)) as *const u8
+			local klen = ke - ks
+			if buf.bytes_eq(kptr, klen, "name", 4) then
+				meta.name_off = vs
+				meta.name_len = ve - vs
+			elseif buf.bytes_eq(kptr, klen, "description", 11) then
+				meta.desc_off = vs
+				meta.desc_len = ve - vs
+			elseif buf.bytes_eq(kptr, klen, "disable-model-invocation", 24) then
+				local vptr = ((src as u64) + (vs as u64)) as *const u8
+				if buf.bytes_ieq(vptr, ve - vs, "true", 4) then
+					meta.disable_mod = 1
+				end
+			end
+		end
+	end
+	return 0, false
+end
+
+// Split shell-like arguments into packed (off: u64, len: u64) pairs inside `out_spans`
+// and unescaped bytes inside `out_pool`. Zero artificial argument count cap!
+function split_shell_args(args: *const u8, len: usize, out_pool: *buf.Buf, out_spans: *buf.Buf): usize
+	local count: usize = 0
+	local i: usize = 0
+	while i < len do
+		while i < len and (args[i] == 32 or args[i] == 9) do
+			i = i + 1
+		end
+		if i >= len then
+			break
+		end
+		local start_off = out_pool.len
+		local q: u8 = 0
+		if args[i] == 34 or args[i] == 39 then
+			q = args[i]
+			i = i + 1
+		end
+		while i < len do
+			local c = args[i]
+			if q ~= 0 then
+				if c == 92 and i + 1 < len and args[i + 1] == q then
+					local _e = buf.buf_push_byte(out_pool, q)
+					i = i + 2
+				elseif c == q then
+					i = i + 1
+					break
+				else
+					local _c = buf.buf_push_byte(out_pool, c)
+					i = i + 1
+				end
+			else
+				if c == 32 or c == 9 then
+					break
+				end
+				local _u = buf.buf_push_byte(out_pool, c)
+				i = i + 1
+			end
+		end
+		local alen = out_pool.len - start_off
+		local span: [2]u64
+		span[0] = start_off as u64
+		span[1] = alen as u64
+		local _s = buf.buf_push_bytes(out_spans, &span[0] as *const u8, 16)
+		count = count + 1
+	end
+	return count
+end
+
+function push_arg_range(pool: *const buf.Buf, spans: *const buf.Buf, argc: usize, first_1based: usize, max_count: usize, out: *buf.Buf): bool
+	if first_1based == 0 or first_1based > argc or max_count == 0 then
+		return true
+	end
+	local s_arr = spans.ptr as *const u64
+	local idx = first_1based - 1
+	local emitted: usize = 0
+	while idx < argc and emitted < max_count do
+		if emitted > 0 then
+			if not buf.buf_push_byte(out, 32) then
+				return false
+			end
+		end
+		local off = s_arr[idx * 2] as usize
+		local alen = s_arr[idx * 2 + 1] as usize
+		if not buf.buf_push_bytes(out, ((pool.ptr as u64) + (off as u64)) as *const u8, alen) then
+			return false
+		end
+		idx = idx + 1
+		emitted = emitted + 1
+	end
+	return true
+end
+
+// Expand a Markdown prompt template body with `$1..$N`, `$@`, `$ARGUMENTS`,
+// `${1:-default}`, `${@:-default}`, `${@:N}`, and `${@:N:L}`.
+export function expand_prompt_template(
+	tpl: *const u8,
+	tpl_len: usize,
+	raw_args: *const u8,
+	raw_args_len: usize,
+	out: *buf.Buf
+): bool
+	local pool: buf.Buf
+	local spans: buf.Buf
+	if not buf.buf_init(&pool, raw_args_len + 64) then
+		return false
+	end
+	defer buf.buf_free(&pool)
+	if not buf.buf_init(&spans, 256) then
+		return false
+	end
+	defer buf.buf_free(&spans)
+
+	local argc = split_shell_args(raw_args, raw_args_len, &pool, &spans)
+	local s_arr = spans.ptr as *const u64
+
+	local i: usize = 0
+	while i < tpl_len do
+		if tpl[i] ~= 36 then
+			if not buf.buf_push_byte(out, tpl[i]) then
+				return false
+			end
+			i = i + 1
+			continue
+		end
+		// Found '$'
+		if i + 1 >= tpl_len then
+			return buf.buf_push_byte(out, 36)
+		end
+		local nxt = tpl[i + 1]
+		if nxt == 64 then
+			// $@
+			if not push_arg_range(&pool, &spans, argc, 1, argc, out) then
+				return false
+			end
+			i = i + 2
+			continue
+		elseif i + 10 <= tpl_len and buf.bytes_eq(((tpl as u64) + (i as u64)) as *const u8, 10, "$ARGUMENTS", 10) then
+			if not push_arg_range(&pool, &spans, argc, 1, argc, out) then
+				return false
+			end
+			i = i + 10
+			continue
+		elseif nxt >= 49 and nxt <= 57 then
+			// $1..$N
+			local j = i + 1
+			while j < tpl_len and tpl[j] >= 48 and tpl[j] <= 57 do
+				j = j + 1
+			end
+			local num, ok = buf.parse_u64(((tpl as u64) + ((i + 1) as u64)) as *const u8, j - (i + 1))
+			if ok and num >= 1 and (num as usize) <= argc then
+				local idx = (num as usize) - 1
+				local off = s_arr[idx * 2] as usize
+				local alen = s_arr[idx * 2 + 1] as usize
+				if not buf.buf_push_bytes(out, ((pool.ptr as u64) + (off as u64)) as *const u8, alen) then
+					return false
+				end
+			end
+			i = j
+			continue
+		elseif nxt == 123 then
+			// ${...}
+			local close = i + 2
+			while close < tpl_len and tpl[close] ~= 125 do
+				close = close + 1
+			end
+			if close < tpl_len then
+				local inner_ptr = ((tpl as u64) + ((i + 2) as u64)) as *const u8
+				local inner_len = close - (i + 2)
+				// Check `${@:-default}` or `${N:-default}`
+				local def_pos, has_def = buf.bytes_find(inner_ptr, inner_len, ":-", 2, 0)
+				if has_def then
+					local def_ptr = ((inner_ptr as u64) + ((def_pos + 2) as u64)) as *const u8
+					local def_len = inner_len - (def_pos + 2)
+					if def_pos == 1 and inner_ptr[0] == 64 then
+						if argc > 0 then
+							if not push_arg_range(&pool, &spans, argc, 1, argc, out) then
+								return false
+							end
+						else
+							if not buf.buf_push_bytes(out, def_ptr, def_len) then
+								return false
+							end
+						end
+						i = close + 1
+						continue
+					else
+						local num, ok = buf.parse_u64(inner_ptr, def_pos)
+						if ok and num >= 1 then
+							if (num as usize) <= argc then
+								local idx = (num as usize) - 1
+								local off = s_arr[idx * 2] as usize
+								local alen = s_arr[idx * 2 + 1] as usize
+								if not buf.buf_push_bytes(out, ((pool.ptr as u64) + (off as u64)) as *const u8, alen) then
+									return false
+								end
+							else
+								if not buf.buf_push_bytes(out, def_ptr, def_len) then
+									return false
+								end
+							end
+							i = close + 1
+							continue
+						end
+					end
+				elseif inner_len >= 3 and inner_ptr[0] == 64 and inner_ptr[1] == 58 then
+					// ${@:N} or ${@:N:L}
+					local rest_ptr = ((inner_ptr as u64) + 2) as *const u8
+					local rest_len = inner_len - 2
+					local c2, has_len = buf.bytes_find(rest_ptr, rest_len, ":", 1, 0)
+					if has_len then
+						local start_n, ok1 = buf.parse_u64(rest_ptr, c2)
+						local cnt_n, ok2 = buf.parse_u64(((rest_ptr as u64) + ((c2 + 1) as u64)) as *const u8, rest_len - (c2 + 1))
+						if ok1 and ok2 then
+							if not push_arg_range(&pool, &spans, argc, start_n as usize, cnt_n as usize, out) then
+								return false
+							end
+							i = close + 1
+							continue
+						end
+					else
+						local start_n, ok1 = buf.parse_u64(rest_ptr, rest_len)
+						if ok1 then
+							if not push_arg_range(&pool, &spans, argc, start_n as usize, argc, out) then
+								return false
+							end
+							i = close + 1
+							continue
+						end
+					end
+				end
+			end
+		end
+		if not buf.buf_push_byte(out, 36) then
+			return false
+		end
+		i = i + 1
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+end
