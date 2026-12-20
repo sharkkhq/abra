@@ -23,7 +23,7 @@ end
 
 org exe.ORG_BASE
 
-emit exe.header_wx(entry=exe._start, text_end=text_end, mem_end=mem_end)
+emit exe.header(entry=exe._start, text_end=text_end, data_start=data_start, data_end=data_end, mem_end=mem_end)
 emit exe.start_main(entry_fn=main)
 
 alias main = tsuite.test_main
@@ -56,7 +56,11 @@ emit_once acopilot.rodata
 emit_once ahttp.rodata
 emit_once tsuite.rodata
 
-align exe.PAGE_SIZE
 text_end:
+
+align exe.PAGE_SIZE
+data_start:
+emit_once host.data
+data_end:
 emit exe.footer
 mem_end:

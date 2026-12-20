@@ -25,28 +25,35 @@ import "std/compress/corphish/format.asm" as cfmt
 import "std/compress/corphish/aquajet.asm" as caq
 import "std/net/url.asm" as url
 import "std/net/http_chunked.asm" as hchunk
+import "std/unicode.asm" as unicode
 import "chai/tls_host.asm" as tlshost
 
 if_abi linux
 	import "std/abi/linux.asm" as sys
-	_O_RDONLY = sys.O_RDONLY
-	_O_WRONLY = sys.O_WRONLY
-	_O_CREAT  = sys.O_CREAT
-	_O_TRUNC  = sys.O_TRUNC
-	_O_APPEND = sys.O_APPEND
-	_AT_FDCWD = sys.AT_FDCWD
-	_SIGKILL  = 9
-	_SIGTERM  = 15
+	_O_RDONLY     = sys.O_RDONLY
+	_O_WRONLY     = sys.O_WRONLY
+	_O_CREAT      = sys.O_CREAT
+	_O_TRUNC      = sys.O_TRUNC
+	_O_APPEND     = sys.O_APPEND
+	_AT_FDCWD     = sys.AT_FDCWD
+	_SIGKILL      = 9
+	_SIGTERM      = 15
+	_TCGETS_REQ   = 0x5401
+	_TCSETS_REQ   = 0x5402
+	_TIOCGWINSZ   = 0x5413
 elseif_abi darwin
 	import "std/abi/darwin.asm" as dar
-	_O_RDONLY = dar.O_RDONLY
-	_O_WRONLY = dar.O_WRONLY
-	_O_CREAT  = dar.O_CREAT
-	_O_TRUNC  = dar.O_TRUNC
-	_O_APPEND = dar.O_APPEND
-	_AT_FDCWD = dar.AT_FDCWD
-	_SIGKILL  = 9
-	_SIGTERM  = 15
+	_O_RDONLY     = dar.O_RDONLY
+	_O_WRONLY     = dar.O_WRONLY
+	_O_CREAT      = dar.O_CREAT
+	_O_TRUNC      = dar.O_TRUNC
+	_O_APPEND     = dar.O_APPEND
+	_AT_FDCWD     = dar.AT_FDCWD
+	_SIGKILL      = 9
+	_SIGTERM      = 15
+	_TCGETS_REQ   = 0x40487413
+	_TCSETS_REQ   = 0x80487414
+	_TIOCGWINSZ   = 0x40087468
 end
 
 if_arch x86
@@ -282,7 +289,10 @@ contract mem_zero
 	stack_net 0
 end
 
-// hydro: function term_raw_enter(orig_tios_64: *u8): i64
+// hydro: function unicode_width(cp: u32): i64
+alias unicode_width = unicode.display_width
+
+// hydro: function term_raw_enter(orig_tios_72: *u8): i64
 // Enters native-scrollback raw input mode (NO alt-screen, keeps OPOST so \n works naturally).
 contract term_raw_enter
 	inputs    abi.arg0
@@ -291,7 +301,7 @@ contract term_raw_enter
 	stack_net 0
 end
 
-// hydro: function term_raw_leave(orig_tios_64: *const u8): i64
+// hydro: function term_raw_leave(orig_tios_72: *const u8): i64
 contract term_raw_leave
 	inputs    abi.arg0
 	outputs   abi.ret0
@@ -305,6 +315,56 @@ contract term_winsize
 	outputs   abi.ret0
 	clobbers  abi.volatile_gp, flags
 	stack_net 0
+end
+
+// hydro: function term_install_signals(orig_tios_72: *const u8)
+contract term_install_signals
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function term_clear_signals()
+contract term_clear_signals
+	inputs    none
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function term_take_winch(): u64
+contract term_take_winch
+	inputs    none
+	outputs   abi.ret0
+	clobbers  abi.t0, abi.t1, flags
+	stack_net 0
+end
+
+contract _host_sigwinch_handler
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.t0, abi.t1
+	stack_max 0
+	stack_net 0
+end
+
+contract _host_sigterm_handler
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.volatile_gp, abi.s0, abi.lr, flags
+	stack_net 0
+	noreturn
+end
+
+if_arch x86
+	contract _host_sigreturn
+		inputs    none
+		outputs   none
+		clobbers  rax, rcx, r11, flags
+		stack_max 0
+		noreturn
+	end
 end
 
 // hydro: function call_stream_cb(fn_ptr: u64, ctx: u64, ptr: *const u8, len: usize): i32
@@ -331,9 +391,20 @@ region rodata, align=16
 	emit_once sha512.rodata
 	emit_once codec.rodata
 	emit_once crc32c.rodata
+	emit_once unicode.rodata
 	emit_once tlshost.rodata
 _host_dev_null:
 	byte "/dev/null", 0
+_host_term_restore_seq:
+	byte 0x1B, "[?2004l", 0x1B, "[<u", 0x1B, "[>4;0m", 0x1B, "]9;4;0", 0x07, 0x1B, "[?25h", 0x1B, "[0m"
+_HOST_TERM_RESTORE_LEN = ($ - _host_term_restore_seq)
+end
+
+region data, align=8
+_host_winch_flag:
+	qword 0
+_host_orig_tios_ptr:
+	qword 0
 end
 
 region text, align=16
@@ -354,6 +425,7 @@ region text, align=16
 	emit_once caq.text
 	emit_once url.text
 	emit_once hchunk.text
+	emit_once unicode.text
 	emit_once tlshost.text
 
 align 16
@@ -405,17 +477,18 @@ call_stream_cb:
 		ret
 	end
 
+if_abi linux
 align 16
 term_raw_enter:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
 		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
 		let orig_s @ abi.s0
-		frame save abi.lr, abi.s0, locals(raw: u8[64]), align 16
+		frame save abi.lr, abi.s0, locals(raw: u8[72]), align 16
 			orig_s := a0
 			// ioctl(0, TCGETS=0x5401, orig_s)
 			a0 = 0
-			movi @a1, 0x5401
+			movi @a1, _TCGETS_REQ
 			a2 := orig_s
 			invoke osfs.ioctl
 			if r0 <s 0 then
@@ -443,13 +516,70 @@ term_raw_enter:
 			mem8[stack + frame.raw + 23] = t0
 			// ioctl(0, TCSETS=0x5402, &raw)
 			a0 = 0
-			movi @a1, 0x5402
+			movi @a1, _TCSETS_REQ
 			addr_stack @a2, frame.raw
 			invoke osfs.ioctl
 		.done:
 		end
 		ret
 	end
+elseif_abi darwin
+align 16
+term_raw_enter:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+		let orig_s @ abi.s0
+		frame save abi.lr, abi.s0, locals(raw: u8[72]), align 16
+			orig_s := a0
+			// ioctl(0, TIOCGETA=0x40487413, orig_s)
+			a0 = 0
+			movi @a1, _TCGETS_REQ
+			a2 := orig_s
+			invoke osfs.ioctl
+			if r0 <s 0 then
+				goto .done
+			end
+			// Copy 72 bytes orig -> raw
+			addr_stack @a0, frame.raw
+			a1 := orig_s
+			a2 = 72
+			invoke mem_copy
+			// Darwin c_iflag (+0, u64): clear BRKINT(0x2)|ISTRIP(0x20)|INLCR(0x40)|ICRNL(0x100)|IXON(0x200)
+			t0 = mem64[stack + frame.raw + 0]
+			movi @t1, 0x362
+			t1 = ~t1
+			t0 &= t1
+			mem64[stack + frame.raw + 0] = t0
+			// Darwin c_lflag (+24, u64): clear ECHO(0x8)|ECHONL(0x10)|ISIG(0x80)|ICANON(0x100)|IEXTEN(0x400)
+			t0 = mem64[stack + frame.raw + 24]
+			movi @t1, 0x598
+			t1 = ~t1
+			t0 &= t1
+			mem64[stack + frame.raw + 24] = t0
+			// Darwin c_cc at +32: VMIN=16 (+48) = 1, VTIME=17 (+49) = 0
+			t0 = 1
+			mem8[stack + frame.raw + 48] = t0
+			t0 = 0
+			mem8[stack + frame.raw + 49] = t0
+			// ioctl(0, TIOCSETA=0x80487414, &raw)
+			a0 = 0
+			movi @a1, _TCSETS_REQ
+			addr_stack @a2, frame.raw
+			invoke osfs.ioctl
+		.done:
+		end
+		ret
+	end
+else
+align 16
+term_raw_enter:
+	do
+		let r0 @ abi.ret0
+		r0 = -1
+		ret
+	end
+end
 
 align 16
 term_raw_leave:
@@ -458,7 +588,7 @@ term_raw_leave:
 		frame save abi.lr, align 16
 			a2 := a0
 			a0 = 0
-			movi @a1, 0x5402
+			movi @a1, _TCSETS_REQ
 			invoke osfs.ioctl
 		end
 		ret
@@ -474,7 +604,7 @@ term_winsize:
 			cols_s := a0
 			rows_s := a1
 			a0 = 1
-			movi @a1, 0x5413 // TIOCGWINSZ
+			movi @a1, _TIOCGWINSZ
 			addr_stack @a2, frame.ws
 			invoke osfs.ioctl
 			if r0 <s 0 then
@@ -497,6 +627,170 @@ term_winsize:
 		end
 		ret
 	end
+
+align 16
+_host_sigwinch_handler:
+	do
+		let ptr @ abi.t0, one @ abi.t1
+		addr @ptr, _host_winch_flag
+		one = 1
+		mem64[ptr] = one
+		ret
+	end
+
+if_arch x86
+align 16
+_host_sigreturn:
+	mov eax, 15
+	syscall
+	ud2
+end
+
+align 16
+_host_sigterm_handler:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let t0 @ abi.t0
+		let sig_s @ abi.s0
+		frame save abi.lr, abi.s0, align 16
+			sig_s := a0
+			addr @t0, _host_orig_tios_ptr
+			t0 = mem64[t0]
+			if t0 ~= 0 then
+				a0 = 0
+				movi @a1, _TCSETS_REQ
+				a2 := t0
+				invoke osfs.ioctl
+				a0 = 1
+				addr @a1, _host_term_restore_seq
+				movi @a2, _HOST_TERM_RESTORE_LEN
+				invoke osio.write
+			end
+			a0 = 128
+			a0 += sig_s
+			invoke osproc.exit
+		end
+	end
+
+align 16
+term_take_winch:
+	do
+		let ptr @ abi.t0, z @ abi.t1
+		let r0 @ abi.ret0
+		addr @ptr, _host_winch_flag
+		r0 = mem64[ptr]
+		if r0 ~= 0 then
+			z = 0
+			mem64[ptr] = z
+		end
+		ret
+	end
+
+if_abi linux
+align 16
+term_clear_signals:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let t0 @ abi.t0
+		frame save abi.lr, locals(sa: u8[32]), align 16
+			addr @t0, _host_orig_tios_ptr
+			a0 = 0
+			mem64[t0] = a0
+			// Restore SIG_DFL (sa_handler = 0) for SIGTERM(15), SIGHUP(1), SIGQUIT(3)
+			addr_stack @a0, frame.sa
+			a1 = 32
+			invoke mem_zero
+			a0 = 15
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 1
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 3
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+		end
+		ret
+	end
+
+align 16
+term_install_signals:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let t0 @ abi.t0, t1 @ abi.t1
+		frame save abi.lr, locals(sa: u8[32]), align 16
+			addr @t0, _host_orig_tios_ptr
+			mem64[t0] = a0
+			// Zero sa[0..32]
+			addr_stack @a0, frame.sa
+			a1 = 32
+			invoke mem_zero
+			// Build sigaction for SIGWINCH (28)
+			addr_stack @a1, frame.sa
+			addr @t0, _host_sigwinch_handler
+			mem64[a1 + 0] = t0
+			t0 = 0
+			t1 = 0
+			if_arch x86
+				mov @t0, sys.SA_RESTORER
+				lea @t1, [rel _host_sigreturn]
+			elseif_arch aarch64
+				mov @t0, 0
+				mov @t1, 0
+			end
+			mem64[a1 + 8] = t0
+			mem64[a1 + 16] = t1
+			a0 = 28 // SIGWINCH
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			// Install SIGTERM (15), SIGHUP (1), SIGQUIT (3)
+			addr_stack @a1, frame.sa
+			addr @t0, _host_sigterm_handler
+			mem64[a1 + 0] = t0
+			a0 = 15
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 1
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 3
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+		end
+		ret
+	end
+else
+align 16
+term_clear_signals:
+	do
+		let ptr @ abi.t0, z @ abi.t1
+		addr @ptr, _host_orig_tios_ptr
+		z = 0
+		mem64[ptr] = z
+		ret
+	end
+
+align 16
+term_install_signals:
+	do
+		let a0 @ abi.arg0, ptr @ abi.t0
+		addr @ptr, _host_orig_tios_ptr
+		mem64[ptr] = a0
+		ret
+	end
+end
 
 align 16
 url_parse:

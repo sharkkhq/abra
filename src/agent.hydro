@@ -561,6 +561,7 @@ end
 
 function sync_tui_status(a: *AgentState)
 	tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len)
 	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.turn_count, a.total_in_tok, a.total_cached_tok)
 end
 
@@ -599,6 +600,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		if a.mode == MODE_TUI then
 			tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
 			tui.tui_stream_begin(&a.tui_st)
+			tui.tui_set_progress(&a.tui_st, true)
 			a.p_cfg.stream_cb_fn = _tui_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = a as u64
 		else
@@ -613,6 +615,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		)
 		local wall_ms = (host.time_mono_ns() - t0) / 1000000
 		if a.mode == MODE_TUI then
+			tui.tui_set_progress(&a.tui_st, false)
 			tui.tui_spinner_clear(&a.tui_st)
 			tui.tui_stream_end(&a.tui_st)
 			a.p_cfg.stream_cb_fn = 0
@@ -684,6 +687,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 
 			if a.mode == MODE_TUI then
 				tui.tui_spinner_tick(&a.tui_st, nm_p, tc.name_len, 0)
+				tui.tui_set_progress(&a.tui_st, true)
 			end
 
 			local tout: tools.ToolOut
@@ -691,6 +695,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
 
 			if a.mode == MODE_TUI then
+				tui.tui_set_progress(&a.tui_st, false)
 				tui.tui_spinner_clear(&a.tui_st)
 				tui.tui_save_tool_out(&a.tui_st, tout.text.ptr as *const u8, tout.text.len)
 			end
@@ -1232,7 +1237,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
 			print_stdout("Commands: /help /model <id> /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\n")
-			print_stdout("Shortcuts: Tab complete (/cmd, @file) · Alt+Enter newline · !cmd shell · Ctrl+O expand tool · Esc/Ctrl+C abort\n")
+			print_stdout("Shortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\n")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			local clr: buf.Buf

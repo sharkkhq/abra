@@ -94,22 +94,22 @@ check: hydro
 cli: $(BUILD_DIR)/abra_x64 $(BUILD_DIR)/abra_a64
 
 $(BUILD_DIR)/abra_x64: cli/abra.asm $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
-	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target sysv_x64 -o $@ cli/abra.asm
-	@chmod +x $@
+	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target sysv_x64 -o $@.tmp cli/abra.asm
+	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 $(BUILD_DIR)/abra_a64: cli/abra.asm $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
-	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target aapcs64 -o $@ cli/abra.asm
-	@chmod +x $@
+	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target aapcs64 -o $@.tmp cli/abra.asm
+	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 $(BUILD_DIR)/test_suite_x64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
 	$(HYDRO) compile $(HYDRO_FLAGS) tests/test_suite.hydro -o abra/test_suite.asm
-	$(SAPPHIRE) build --target sysv_x64 -o $@ tests/test_suite.asm
-	@chmod +x $@
+	$(SAPPHIRE) build --target sysv_x64 -o $@.tmp tests/test_suite.asm
+	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 $(BUILD_DIR)/test_suite_a64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
 	$(HYDRO) compile $(HYDRO_FLAGS) tests/test_suite.hydro -o abra/test_suite.asm
-	$(SAPPHIRE) build --target aapcs64 -o $@ tests/test_suite.asm
-	@chmod +x $@
+	$(SAPPHIRE) build --target aapcs64 -o $@.tmp tests/test_suite.asm
+	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 	./$(BUILD_DIR)/test_suite_x64

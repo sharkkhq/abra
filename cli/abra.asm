@@ -24,7 +24,7 @@ import "abra/agent.asm" as agent
 
 org host_exe.ORG_BASE
 
-emit host_exe.header_wx(entry=host_exe._start, text_end=text_end, mem_end=mem_end)
+emit host_exe.header(entry=host_exe._start, text_end=text_end, data_start=data_start, data_end=data_end, mem_end=mem_end)
 emit host_exe.start_main(entry_fn=main)
 
 contract main
@@ -79,7 +79,11 @@ emit_once tui.rodata
 emit_once rpc.rodata
 emit_once agent.rodata
 
-align host_exe.PAGE_SIZE
 text_end:
+
+align host_exe.PAGE_SIZE
+data_start:
+emit_once host.data
+data_end:
 emit host_exe.footer
 mem_end:

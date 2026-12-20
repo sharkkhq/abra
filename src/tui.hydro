@@ -1,7 +1,9 @@
-// src/tui.hydro — Hyper-Minimal, Zero-Flicker Native-Scrollback TUI
-// Pi-style: NO alternate screen buffer, YES raw mode, YES CSI ?2026h/l synchronized frames,
-// YES bracketed paste, YES live autocomplete (/commands & @files), YES streaming markdown
-// + braille spinner + instant Esc/Ctrl+C abort.
+// src/tui.hydro — High-Speed, Cross-Terminal Native-Scrollback TUI (Sharkk Edition)
+// Pi-grade: NO alternate screen buffer, YES raw mode (OPOST kept), YES CSI ?2026h/l
+// synchronized differential line rendering, YES Kitty keyboard protocol + modifyOtherKeys
+// negotiation, YES true UTF-8 + unicode_width word wrapping & scrolling viewport,
+// YES bracketed paste with compact pill, YES interactive /command & @file autocomplete,
+// YES chunk-safe sanitized streaming markdown + OSC 9;4 progress + braille spinner.
 
 module_version 1, 0, 0
 
@@ -11,6 +13,31 @@ import "buf.hydro" as buf
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
 export const TUI_ACT_TOGGLE_EXPAND: u32 = 3
+
+const KEY_NONE: u32 = 0
+const KEY_EOF: u32 = 1
+const KEY_CHAR: u32 = 2
+const KEY_ENTER: u32 = 3
+const KEY_TAB: u32 = 4
+const KEY_BACKSPACE: u32 = 5
+const KEY_DELETE: u32 = 6
+const KEY_ESC: u32 = 7
+const KEY_UP: u32 = 8
+const KEY_DOWN: u32 = 9
+const KEY_LEFT: u32 = 10
+const KEY_RIGHT: u32 = 11
+const KEY_HOME: u32 = 12
+const KEY_END: u32 = 13
+const KEY_PGUP: u32 = 14
+const KEY_PGDN: u32 = 15
+const KEY_PASTE: u32 = 16
+const KEY_CTRL: u32 = 17
+const KEY_ALT_CHAR: u32 = 18
+const KEY_RESIZE: u32 = 19
+
+const MOD_SHIFT: u32 = 1
+const MOD_ALT: u32 = 2
+const MOD_CTRL: u32 = 4
 
 export struct TuiState
 	is_tty: u32
@@ -25,12 +52,27 @@ export struct TuiState
 	in_inline_code: u32
 	in_bold: u32
 	at_line_start: u32
-	orig_tios: [64]u8
+	kitty_active: u32
+	modify_other_keys: u32
+	progress_active: u32
+	force_full_redraw: u32
+	prev_rows: u32
+	prev_cols: u32
+	prev_cur_row: u32
+	md_pend_len: u32
+	md_pend: [8]u8
+	utf8_pend_len: u32
+	utf8_pend: [4]u8
+	orig_tios: [72]u8
 	hist_pool: buf.Buf
 	hist_offs: buf.Buf
 	model_label: buf.Buf
+	cwd_label: buf.Buf
 	status_extra: buf.Buf
 	last_tool_out: buf.Buf
+	kill_buf: buf.Buf
+	prev_pool: buf.Buf
+	prev_offs: buf.Buf
 	turn_count: u64
 	in_tokens: u64
 	cached_tokens: u64
@@ -42,15 +84,38 @@ struct CompList
 	items: buf.Buf
 	offs: [5]usize
 	lens: [5]usize
+	descs: [5]u32
 	count: usize
+	selected: usize
 	mode: u32
 	tok_start: usize
+end
+
+struct KeyEvent
+	kind: u32
+	cp: u32
+	mod_mask: u32
+end
+
+struct FrameLines
+	pool: buf.Buf
+	offs: buf.Buf
+	count: u32
+end
+
+struct RenderCtx
+	scroll_off: u32
+	max_vis: u32
+	paste_pill: u32
+	popup_dismissed: u32
+	cur_row: u32
+	cur_col: u32
 end
 
 region text
 
 // ============================================================================
-// Low-level ANSI / Escape Helpers (ESC emitted via byte 27, never \x1b)
+// Low-level ANSI / Escape & String Helpers (ESC via byte 27, never \x1b)
 // ============================================================================
 
 function push_esc(out: *buf.Buf, seq: *const u8): bool
@@ -65,6 +130,15 @@ function push_csi_u32(out: *buf.Buf, n: u32, final_ch: u8): bool
 		return false
 	end
 	return buf.buf_push_byte(out, final_ch)
+end
+
+function send_esc_now(seq: *const u8)
+	local b: buf.Buf
+	if buf.buf_init(&b, 32) then
+		local _a = push_esc(&b, seq)
+		local _b = tui_flush(&b)
+		buf.buf_free(&b)
+	end
 end
 
 function ascii_lower(c: u8): u8
@@ -111,7 +185,183 @@ function bytes_icontains(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize
 end
 
 // ============================================================================
-// Sync / Flush / Existing Compatible Helpers
+// UTF-8 & Display Width (host.unicode_width)
+// ============================================================================
+
+function utf8_decode_at(ptr: *const u8, len: usize, pos: usize): (u32, usize)
+	if pos >= len then
+		return 0, 0
+	end
+	local b0 = ptr[pos]
+	if b0 < 128 then
+		return b0 as u32, 1
+	end
+	if (b0 & 224) == 192 then
+		if pos + 1 < len then
+			local b1 = ptr[pos + 1]
+			if (b1 & 192) == 128 then
+				local cp2 = (((b0 & 31) as u32) << 6) | ((b1 & 63) as u32)
+				if cp2 >= 128 then
+					return cp2, 2
+				end
+			end
+		end
+		return 65533, 1
+	end
+	if (b0 & 240) == 224 then
+		if pos + 2 < len then
+			local b1 = ptr[pos + 1]
+			local b2 = ptr[pos + 2]
+			if (b1 & 192) == 128 and (b2 & 192) == 128 then
+				local cp3 = (((b0 & 15) as u32) << 12) | (((b1 & 63) as u32) << 6) | ((b2 & 63) as u32)
+				if cp3 >= 2048 and (cp3 < 55296 or cp3 > 57343) then
+					return cp3, 3
+				end
+			end
+		end
+		return 65533, 1
+	end
+	if (b0 & 248) == 240 then
+		if pos + 3 < len then
+			local b1 = ptr[pos + 1]
+			local b2 = ptr[pos + 2]
+			local b3 = ptr[pos + 3]
+			if (b1 & 192) == 128 and (b2 & 192) == 128 and (b3 & 192) == 128 then
+				local cp4 = (((b0 & 7) as u32) << 18) | (((b1 & 63) as u32) << 12) | (((b2 & 63) as u32) << 6) | ((b3 & 63) as u32)
+				if cp4 >= 65536 and cp4 <= 1114111 then
+					return cp4, 4
+				end
+			end
+		end
+		return 65533, 1
+	end
+	return 65533, 1
+end
+
+function utf8_encode_cp(cp: u32, dst: *u8): usize
+	if cp < 128 then
+		dst[0] = cp as u8
+		return 1
+	elseif cp < 2048 then
+		dst[0] = (192 | ((cp >> 6) & 31)) as u8
+		dst[1] = (128 | (cp & 63)) as u8
+		return 2
+	elseif cp < 65536 then
+		if cp >= 55296 and cp <= 57343 then
+			return 0
+		end
+		dst[0] = (224 | ((cp >> 12) & 15)) as u8
+		dst[1] = (128 | ((cp >> 6) & 63)) as u8
+		dst[2] = (128 | (cp & 63)) as u8
+		return 3
+	elseif cp <= 1114111 then
+		dst[0] = (240 | ((cp >> 18) & 7)) as u8
+		dst[1] = (128 | ((cp >> 12) & 63)) as u8
+		dst[2] = (128 | ((cp >> 6) & 63)) as u8
+		dst[3] = (128 | (cp & 63)) as u8
+		return 4
+	end
+	return 0
+end
+
+function cp_display_width(cp: u32): u32
+	if cp == 9 then
+		return 1
+	end
+	if cp < 32 or cp == 127 or (cp >= 128 and cp <= 159) then
+		return 0
+	end
+	local w = host.unicode_width(cp)
+	if w <= 0 then
+		return 0
+	end
+	return w as u32
+end
+
+function str_display_width(ptr: *const u8, len: usize): u32
+	local vis: u32 = 0
+	local i: usize = 0
+	while i < len do
+		local cp, blen = utf8_decode_at(ptr, len, i)
+		if blen == 0 then
+			break
+		end
+		vis = vis + cp_display_width(cp)
+		i = i + blen
+	end
+	return vis
+end
+
+// Truncates UTF-8 string cleanly at display column boundary without splitting sequences or wide chars.
+// Returns actual display columns emitted.
+function push_trunc_str(out: *buf.Buf, src: *const u8, len: usize, max_cols: u32): u32
+	local vis: u32 = 0
+	local i: usize = 0
+	while i < len do
+		local cp, blen = utf8_decode_at(src, len, i)
+		if blen == 0 then
+			break
+		end
+		if cp == 9 then
+			if vis + 1 > max_cols then
+				break
+			end
+			local _t = buf.buf_push_byte(out, 32)
+			vis = vis + 1
+		elseif cp >= 32 and cp ~= 127 and (cp < 128 or cp > 159) then
+			local w = cp_display_width(cp)
+			if vis + w > max_cols then
+				break
+			end
+			local p = ((src as u64) + (i as u64)) as *const u8
+			local _b = buf.buf_push_bytes(out, p, blen)
+			vis = vis + w
+		end
+		i = i + blen
+	end
+	return vis
+end
+
+function push_spaces(out: *buf.Buf, n: u32)
+	local i: u32 = 0
+	while i < n do
+		local _s = buf.buf_push_byte(out, 32)
+		i = i + 1
+	end
+end
+
+function push_dashes(out: *buf.Buf, n: u32)
+	local i: u32 = 0
+	while i < n do
+		local _d1 = buf.buf_push_byte(out, 226)
+		local _d2 = buf.buf_push_byte(out, 148)
+		local _d3 = buf.buf_push_byte(out, 128)
+		i = i + 1
+	end
+end
+
+function push_tok_compact(out: *buf.Buf, v: u64)
+	if v >= 1000000 then
+		local whole = v / 1000000
+		local tenths = (v % 1000000) / 100000
+		local _a = buf.buf_push_u64(out, whole)
+		local _b = buf.buf_push_byte(out, 46)
+		local _c = buf.buf_push_u64(out, tenths)
+		local _d = buf.buf_push_byte(out, 77) // 'M'
+	elseif v >= 1000 then
+		local whole2 = v / 1000
+		local tenths2 = (v % 1000) / 100
+		local _e = buf.buf_push_u64(out, whole2)
+		local _f = buf.buf_push_byte(out, 46)
+		local _g = buf.buf_push_u64(out, tenths2)
+		local _h = buf.buf_push_byte(out, 107) // 'k'
+	else
+		local _i = buf.buf_push_u64(out, v)
+	end
+end
+
+// ============================================================================
+// Sync / Flush / Sanitization / Public Output Helpers
 // ============================================================================
 
 export function tui_begin_sync(out: *buf.Buf): bool
@@ -131,28 +381,68 @@ export function tui_flush(b: *buf.Buf): bool
 	return ok
 end
 
-export function tui_print_banner(model_ptr: *const u8, model_len: usize, chai_on: bool)
-	local b: buf.Buf
-	if not buf.buf_init(&b, 512) then
-		return
+// Strips ESC (27), DEL (127), C0 (< 32 except \n/\t when allow_nl_tab),
+// raw C1 (0x80..0x9F including 0x9B), and UTF-8-encoded C1 (0xC2 0x80..0x9F).
+export function tui_sanitize_into(out: *buf.Buf, ptr: *const u8, len: usize, allow_nl_tab: bool): bool
+	if (ptr as u64) == 0 or len == 0 then
+		return true
 	end
-	defer buf.buf_free(&b)
-	local _a = tui_begin_sync(&b)
-	local _b1 = push_esc(&b, "[1;36m")
-	local _b2 = buf.buf_push_cstr(&b, "abra")
-	local _b3 = push_esc(&b, "[0m ")
-	local _b4 = push_esc(&b, "[2m")
-	local _b5 = buf.buf_push_cstr(&b, "· ")
-	local _c = buf.buf_push_bytes(&b, model_ptr, model_len)
-	if chai_on then
-		local _d = buf.buf_push_cstr(&b, " · chai:on")
-	else
-		local _d = buf.buf_push_cstr(&b, " · chai:off")
+	if not buf.buf_reserve(out, len) then
+		return false
 	end
-	local _e1 = buf.buf_push_cstr(&b, " · /help /pivot /cd /reload /model /quit")
-	local _e2 = push_esc(&b, "[0m\n")
-	local _f = tui_end_sync(&b)
-	local _g = tui_flush(&b)
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c < 128 then
+			if c == 27 or c == 127 then
+				i = i + 1
+			elseif c == 10 or c == 9 then
+				if allow_nl_tab then
+					if not buf.buf_push_byte(out, c) then
+						return false
+					end
+				else
+					if not buf.buf_push_byte(out, 32) then
+						return false
+					end
+				end
+				i = i + 1
+			elseif c >= 32 then
+				if not buf.buf_push_byte(out, c) then
+					return false
+				end
+				i = i + 1
+			else
+				i = i + 1
+			end
+		else
+			// Strip UTF-8 encoded C1 (0xC2 0x80..0x9F)
+			if c == 194 and i + 1 < len and ptr[i + 1] >= 128 and ptr[i + 1] <= 159 then
+				i = i + 2
+			elseif c >= 128 and c <= 159 then
+				// Strip raw single-byte C1 (0x80..0x9F including 0x9B)
+				i = i + 1
+			else
+				local cp, blen = utf8_decode_at(ptr, len, i)
+				if blen == 0 then
+					break
+				end
+				if cp == 65533 and blen == 1 then
+					// Stray invalid high byte
+					i = i + 1
+				else
+					if cp < 128 or cp > 159 then
+						local p = ((ptr as u64) + (i as u64)) as *const u8
+						if not buf.buf_push_bytes(out, p, blen) then
+							return false
+						end
+					end
+					i = i + blen
+				end
+			end
+		end
+	end
+	return true
 end
 
 export function tui_write_sanitized(fd: i64, ptr: *const u8, len: usize, allow_nl_tab: bool)
@@ -164,25 +454,40 @@ export function tui_write_sanitized(fd: i64, ptr: *const u8, len: usize, allow_n
 		return
 	end
 	defer buf.buf_free(&b)
-	local i: usize = 0
-	while i < len do
-		local c = ptr[i]
-		if c == 27 or c == 127 or c == 155 then
-			// Strip ESC, DEL, and 8-bit CSI (0x9B)
-		elseif c == 10 or c == 9 then
-			if allow_nl_tab then
-				local _a = buf.buf_push_byte(&b, c)
-			else
-				local _b = buf.buf_push_byte(&b, 32)
-			end
-		elseif c >= 32 then
-			local _c = buf.buf_push_byte(&b, c)
-		end
-		i = i + 1
+	if not tui_sanitize_into(&b, ptr, len, allow_nl_tab) then
+		return
 	end
 	if b.len > 0 then
 		local _w = host.fd_write_all(fd, b.ptr as *const u8, b.len)
 	end
+end
+
+export function tui_print_banner(model_ptr: *const u8, model_len: usize, chai_on: bool)
+	local b: buf.Buf
+	if not buf.buf_init(&b, 512) then
+		return
+	end
+	defer buf.buf_free(&b)
+	local _s1 = tui_begin_sync(&b)
+	local _c1 = push_esc(&b, "[1;96m")
+	// Sharkk fin glyph '◣' (E2 97 A3)
+	local _f1 = buf.buf_push_byte(&b, 226)
+	local _f2 = buf.buf_push_byte(&b, 151)
+	local _f3 = buf.buf_push_byte(&b, 163)
+	local _t1 = buf.buf_push_cstr(&b, " abra")
+	local _c2 = push_esc(&b, "[0m ")
+	local _c3 = push_esc(&b, "[2m")
+	local _d1 = buf.buf_push_cstr(&b, "· ")
+	local _m1 = tui_sanitize_into(&b, model_ptr, model_len, false)
+	if chai_on then
+		local _ch = buf.buf_push_cstr(&b, " · chai:on")
+	else
+		local _ch = buf.buf_push_cstr(&b, " · chai:off")
+	end
+	local _h1 = buf.buf_push_cstr(&b, " · /help · shift+enter newline · esc abort · ^O tools")
+	local _c4 = push_esc(&b, "[0m\n")
+	local _s2 = tui_end_sync(&b)
+	local _fl = tui_flush(&b)
 end
 
 export function tui_print_tool_card(
@@ -194,51 +499,38 @@ export function tui_print_tool_card(
 	wall_ms: u64
 )
 	local b: buf.Buf
-	if not buf.buf_init(&b, summary_len + 160) then
+	if not buf.buf_init(&b, summary_len + 192) then
 		return
 	end
 	defer buf.buf_free(&b)
 	local _s1 = tui_begin_sync(&b)
 	if is_error then
-		local _h = push_esc(&b, "[31m✗ [")
+		local _ic = push_esc(&b, "[31m✗")
 	else
-		local _h = push_esc(&b, "[32m✓ [")
+		local _ic = push_esc(&b, "[32m✓")
 	end
-	local ti: usize = 0
-	while ti < tool_len do
-		local tc = tool_ptr[ti]
-		if tc >= 32 and tc ~= 127 and tc ~= 155 then
-			local _t = buf.buf_push_byte(&b, tc)
-		end
-		ti = ti + 1
-	end
-	local _m1 = buf.buf_push_cstr(&b, "] ")
-	local _m2 = buf.buf_push_u64(&b, wall_ms)
-	local _m3 = buf.buf_push_cstr(&b, "ms")
-	local _m4 = push_esc(&b, "[0m")
-	if summary_len > 0 then
-		local _sp1 = buf.buf_push_byte(&b, 32)
-		local _sp2 = push_esc(&b, "[2m")
+	local _r1 = push_esc(&b, "[0m ")
+	local _t1 = push_esc(&b, "[1;36m")
+	local _t2 = tui_sanitize_into(&b, tool_ptr, tool_len, false)
+	local _t3 = push_esc(&b, "[0m")
+	if (summary_ptr as u64) ~= 0 and summary_len > 0 then
+		local _sp = buf.buf_push_byte(&b, 32)
+		local _sm1 = push_esc(&b, "[2m")
 		local show = summary_len
 		if show > 160 then
 			show = 160
 		end
-		local i: usize = 0
-		while i < show do
-			local c = summary_ptr[i]
-			if c == 10 or c == 13 or c == 9 then
-				local _x = buf.buf_push_byte(&b, 32)
-			elseif c >= 32 and c ~= 127 then
-				local _y = buf.buf_push_byte(&b, c)
-			end
-			i = i + 1
-		end
+		local _sm2 = tui_sanitize_into(&b, summary_ptr, show, false)
 		if summary_len > 160 then
 			local _el = buf.buf_push_cstr(&b, "...")
 		end
-		local _r = push_esc(&b, "[0m")
+		local _sm3 = push_esc(&b, "[0m")
 	end
-	local _nl = buf.buf_push_byte(&b, 10)
+	local _ms1 = buf.buf_push_byte(&b, 32)
+	local _ms2 = push_esc(&b, "[2m")
+	local _ms3 = buf.buf_push_u64(&b, wall_ms)
+	local _ms4 = buf.buf_push_cstr(&b, "ms")
+	local _ms5 = push_esc(&b, "[0m\n")
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 end
@@ -272,7 +564,7 @@ export function tui_read_prompt(out: *buf.Buf): i32
 	if host.fd_isatty(host.STDIN_FD) ~= 0 then
 		local pb: buf.Buf
 		if buf.buf_init(&pb, 32) then
-			local _e1 = push_esc(&pb, "[1;36m> ")
+			local _e1 = push_esc(&pb, "[1;96m> ")
 			local _e2 = push_esc(&pb, "[0m")
 			local _fl = tui_flush(&pb)
 			buf.buf_free(&pb)
@@ -282,7 +574,7 @@ export function tui_read_prompt(out: *buf.Buf): i32
 	while true do
 		local n = host.fd_read(host.STDIN_FD, &ch, 1)
 		if n == -4 then
-			continue // retry -EINTR
+			continue
 		end
 		if n < 0 then
 			return -1
@@ -309,33 +601,101 @@ export function tui_read_prompt(out: *buf.Buf): i32
 end
 
 // ============================================================================
-// Lifecycle & Status
+// Lifecycle, Terminal Protocol Negotiation & Status
 // ============================================================================
+
+export function tui_set_progress(t: *TuiState, active: bool)
+	if t.is_tty == 0 then
+		return
+	end
+	local b: buf.Buf
+	if buf.buf_init(&b, 32) then
+		local _a = buf.buf_push_byte(&b, 27)
+		local _b = buf.buf_push_byte(&b, 93) // ']'
+		if active then
+			local _c = buf.buf_push_cstr(&b, "9;4;3")
+			t.progress_active = 1
+		else
+			local _c = buf.buf_push_cstr(&b, "9;4;0")
+			t.progress_active = 0
+		end
+		local _d = buf.buf_push_byte(&b, 7) // BEL
+		local _f = tui_flush(&b)
+		buf.buf_free(&b)
+	end
+end
+
+export function tui_set_cwd(t: *TuiState, ptr: *const u8, len: usize)
+	buf.buf_clear(&t.cwd_label)
+	if (ptr as u64) ~= 0 and len > 0 then
+		local _c = buf.buf_push_bytes(&t.cwd_label, ptr, len)
+	end
+end
 
 export function tui_init(t: *TuiState)
 	host.mem_zero(t as *u8, sizeof(TuiState))
 	t.cols = 80
 	t.rows = 24
 	t.at_line_start = 1
+	t.force_full_redraw = 1
 	local _a = buf.buf_init(&t.hist_pool, 0)
 	local _b = buf.buf_init(&t.hist_offs, 0)
 	local _c = buf.buf_init(&t.model_label, 0)
-	local _d = buf.buf_init(&t.status_extra, 0)
-	local _e = buf.buf_init(&t.last_tool_out, 0)
+	local _d = buf.buf_init(&t.cwd_label, 0)
+	local _e = buf.buf_init(&t.status_extra, 0)
+	local _f = buf.buf_init(&t.last_tool_out, 0)
+	local _g = buf.buf_init(&t.kill_buf, 0)
+	local _h = buf.buf_init(&t.prev_pool, 0)
+	local _i = buf.buf_init(&t.prev_offs, 0)
+end
+
+function drain_stdin_briefly()
+	local start_ns = host.time_mono_ns()
+	local max_ns: u64 = 35000000 // 35ms total
+	local fds: [1]i64
+	fds[0] = host.STDIN_FD
+	local rdy: [1]u32
+	local scratch: [64]u8
+	while true do
+		local now_ns = host.time_mono_ns()
+		if now_ns >= start_ns and (now_ns - start_ns) >= max_ns then
+			break
+		end
+		rdy[0] = 0
+		local pr = host.poll_fds(&fds[0], 1, 10, &rdy[0])
+		if pr <= 0 or rdy[0] == 0 then
+			break
+		end
+		local nr = host.fd_read(host.STDIN_FD, &scratch[0], 64)
+		if nr <= 0 then
+			break
+		end
+	end
 end
 
 export function tui_leave(t: *TuiState)
-	local b: buf.Buf
-	if buf.buf_init(&b, 64) then
-		local _a = push_esc(&b, "[?2004l") // disable bracketed paste
-		local _b = push_esc(&b, "[0m")     // reset SGR
-		local _c = push_esc(&b, "[?25h")   // show cursor
-		local _f = tui_flush(&b)
-		buf.buf_free(&b)
+	if t.progress_active ~= 0 then
+		tui_set_progress(t, false)
+	end
+	if t.is_tty ~= 0 or t.raw_active ~= 0 then
+		local b: buf.Buf
+		if buf.buf_init(&b, 96) then
+			local _a = push_esc(&b, "[?2004l") // disable bracketed paste
+			local _b = push_esc(&b, "[<u")     // pop Kitty keyboard protocol
+			local _c = push_esc(&b, "[>4;0m")  // disable modifyOtherKeys
+			local _d = push_esc(&b, "[0m")     // reset SGR
+			local _e = push_esc(&b, "[?25h")   // show cursor
+			local _f = tui_flush(&b)
+			buf.buf_free(&b)
+		end
 	end
 	if t.raw_active ~= 0 then
+		drain_stdin_briefly()
 		local _r = host.term_raw_leave(&t.orig_tios[0] as *const u8)
+		host.term_clear_signals()
 		t.raw_active = 0
+		t.kitty_active = 0
+		t.modify_other_keys = 0
 	end
 end
 
@@ -346,8 +706,12 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.hist_pool)
 	buf.buf_free(&t.hist_offs)
 	buf.buf_free(&t.model_label)
+	buf.buf_free(&t.cwd_label)
 	buf.buf_free(&t.status_extra)
 	buf.buf_free(&t.last_tool_out)
+	buf.buf_free(&t.kill_buf)
+	buf.buf_free(&t.prev_pool)
+	buf.buf_free(&t.prev_offs)
 end
 
 export function tui_enter(t: *TuiState): bool
@@ -365,11 +729,19 @@ export function tui_enter(t: *TuiState): bool
 		t.raw_active = 0
 		return false
 	end
+	host.term_install_signals(&t.orig_tios[0] as *const u8)
 	t.raw_active = 1
+	t.kitty_active = 0
+	t.modify_other_keys = 0
+	t.force_full_redraw = 1
 	local _w1 = host.term_winsize(&t.cols, &t.rows)
 	local b: buf.Buf
-	if buf.buf_init(&b, 32) then
-		local _p = push_esc(&b, "[?2004h") // enable bracketed paste
+	if buf.buf_init(&b, 64) then
+		// Single atomic write: bracketed paste + Kitty progressive enhancement + query + DA1 sentinel
+		local _p1 = push_esc(&b, "[?2004h")
+		local _p2 = push_esc(&b, "[>7u")
+		local _p3 = push_esc(&b, "[?u")
+		local _p4 = push_esc(&b, "[c")
 		local _f = tui_flush(&b)
 		buf.buf_free(&b)
 	end
@@ -383,7 +755,6 @@ export function tui_set_model(t: *TuiState, model_ptr: *const u8, model_len: usi
 	end
 end
 
-// Note: Hydro portable ABI enforces max 6 GP args; pass NUL-terminated model_cstr (or 0 to keep model set via tui_set_model)
 export function tui_set_status(
 	t: *TuiState,
 	model_cstr: *const u8,
@@ -452,21 +823,21 @@ function hist_push(t: *TuiState, ptr: *const u8, len: usize)
 end
 
 // ============================================================================
-// Live Autocomplete (/slash commands & @file paths via fs_getdents64)
+// Live Autocomplete (/slash commands with descriptions & @file paths)
 // ============================================================================
 
 function comp_clear(cl: *CompList)
 	buf.buf_clear(&cl.items)
 	cl.count = 0
+	cl.selected = 0
 	cl.mode = 0
 	cl.tok_start = 0
 end
 
-function comp_add(cl: *CompList, p: *const u8, ln: usize)
+function comp_add(cl: *CompList, p: *const u8, ln: usize, desc_idx: u32)
 	if cl.count >= 5 or ln == 0 then
 		return
 	end
-	// Deduplicate
 	local k: usize = 0
 	while k < cl.count do
 		local ep = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
@@ -481,6 +852,7 @@ function comp_add(cl: *CompList, p: *const u8, ln: usize)
 	end
 	cl.offs[cl.count] = off
 	cl.lens[cl.count] = ln
+	cl.descs[cl.count] = desc_idx
 	cl.count = cl.count + 1
 end
 
@@ -497,26 +869,37 @@ function slash_cmd_at(idx: usize): *const u8
 	return "/quit"
 end
 
+function slash_desc_at(idx: u32): *const u8
+	if idx == 0 then return "show commands & shortcuts" end
+	if idx == 1 then return "switch active model" end
+	if idx == 2 then return "toggle code execution mode" end
+	if idx == 3 then return "compact conversation context" end
+	if idx == 4 then return "browse conversation tree" end
+	if idx == 5 then return "branch from earlier turn" end
+	if idx == 6 then return "change working directory" end
+	if idx == 7 then return "reload project config" end
+	if idx == 8 then return "clear screen & history" end
+	return "exit abra"
+end
+
 function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 	cl.mode = 1
 	cl.tok_start = 0
-	// Pass 1: prefix matches
 	local i: usize = 0
 	while i < 10 and cl.count < 5 do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
 		if bytes_istarts_with(cmd, clen, q, qlen) then
-			comp_add(cl, cmd, clen)
+			comp_add(cl, cmd, clen, i as u32)
 		end
 		i = i + 1
 	end
-	// Pass 2: substring matches
 	i = 0
 	while i < 10 and cl.count < 5 do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
 		if bytes_icontains(cmd, clen, q, qlen) then
-			comp_add(cl, cmd, clen)
+			comp_add(cl, cmd, clen, i as u32)
 		end
 		i = i + 1
 	end
@@ -525,7 +908,6 @@ end
 function comp_fill_at_files(pat: *const u8, pat_len: usize, tok_start: usize, cl: *CompList)
 	cl.mode = 2
 	cl.tok_start = tok_start
-	// Split pat at last '/'
 	local has_slash = false
 	local slash_idx: usize = 0
 	local i: usize = 0
@@ -556,7 +938,7 @@ function comp_fill_at_files(pat: *const u8, pat_len: usize, tok_start: usize, cl
 		base_ptr = ((pat as u64) + (pfx_len as u64)) as *const u8
 		base_len = pat_len - pfx_len
 	else
-		local _r3 = buf.buf_push_byte(&dir_buf, 46) // "."
+		local _r3 = buf.buf_push_byte(&dir_buf, 46)
 	end
 	local _rn = buf.buf_ensure_nul(&dir_buf)
 
@@ -607,15 +989,15 @@ function comp_fill_at_files(pat: *const u8, pat_len: usize, tok_start: usize, cl
 			if not skip then
 				if base_len == 0 or bytes_istarts_with(name, nlen, base_ptr, base_len) or bytes_icontains(name, nlen, base_ptr, base_len) then
 					buf.buf_clear(&cand)
-					local _c1 = buf.buf_push_byte(&cand, 64) // '@'
+					local _c1 = buf.buf_push_byte(&cand, 64)
 					if pfx_len > 0 then
 						local _c2 = buf.buf_push_bytes(&cand, pat, pfx_len)
 					end
 					local _c3 = buf.buf_push_bytes(&cand, name, nlen)
 					if dtype == 4 then
-						local _c4 = buf.buf_push_byte(&cand, 47) // '/'
+						local _c4 = buf.buf_push_byte(&cand, 47)
 					end
-					comp_add(cl, cand.ptr as *const u8, cand.len)
+					comp_add(cl, cand.ptr as *const u8, cand.len, 4294967295)
 				end
 			end
 			pos = pos + reclen
@@ -625,11 +1007,11 @@ function comp_fill_at_files(pat: *const u8, pat_len: usize, tok_start: usize, cl
 end
 
 function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList)
+	local prev_sel = cl.selected
 	comp_clear(cl)
 	if out.len == 0 or cursor == 0 then
 		return
 	end
-	// Check slash command mode: starts with '/' and no whitespace before cursor
 	if out.ptr[0] == 47 then
 		local has_ws = false
 		local i: usize = 0
@@ -643,10 +1025,12 @@ function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList)
 		end
 		if not has_ws then
 			comp_fill_slash(out.ptr as *const u8, cursor, cl)
+			if cl.count > 0 and prev_sel < cl.count then
+				cl.selected = prev_sel
+			end
 			return
 		end
 	end
-	// Check @file completion on current word before cursor
 	local ws = cursor
 	while ws > 0 do
 		local c = out.ptr[ws - 1]
@@ -659,11 +1043,14 @@ function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList)
 		local pat = ((out.ptr as u64) + ((ws + 1) as u64)) as *const u8
 		local pat_len = cursor - (ws + 1)
 		comp_fill_at_files(pat, pat_len, ws, cl)
+		if cl.count > 0 and prev_sel < cl.count then
+			cl.selected = prev_sel
+		end
 	end
 end
 
 // ============================================================================
-// Buffer Editing Helpers (UTF-8 aware)
+// Buffer Editing & Word/Line Navigation Helpers (UTF-8 aware)
 // ============================================================================
 
 function buf_insert_bytes(b: *buf.Buf, pos: usize, src: *const u8, slen: usize): bool
@@ -725,8 +1112,81 @@ function utf8_next_pos(b: *const buf.Buf, pos: usize): usize
 	return p
 end
 
+function is_word_sep(c: u8): bool
+	return c == 32 or c == 9 or c == 10 or c == 13 or c == 47 or c == 46 or c == 44 or c == 59 or c == 58
+end
+
+function word_prev_pos(b: *const buf.Buf, pos: usize): usize
+	local p = pos
+	while p > 0 and is_word_sep(b.ptr[p - 1]) do
+		if b.ptr[p - 1] == 10 and p < pos then
+			break
+		end
+		p = utf8_prev_pos(b, p)
+	end
+	while p > 0 and not is_word_sep(b.ptr[p - 1]) do
+		p = utf8_prev_pos(b, p)
+	end
+	return p
+end
+
+function word_next_pos(b: *const buf.Buf, pos: usize): usize
+	local p = pos
+	while p < b.len and is_word_sep(b.ptr[p]) do
+		if b.ptr[p] == 10 and p > pos then
+			break
+		end
+		p = utf8_next_pos(b, p)
+	end
+	while p < b.len and not is_word_sep(b.ptr[p]) do
+		p = utf8_next_pos(b, p)
+	end
+	return p
+end
+
+function logical_bol(b: *const buf.Buf, pos: usize): usize
+	local p = pos
+	while p > 0 and b.ptr[p - 1] ~= 10 do
+		p = p - 1
+	end
+	return p
+end
+
+function logical_eol(b: *const buf.Buf, pos: usize): usize
+	local p = pos
+	while p < b.len and b.ptr[p] ~= 10 do
+		p = p + 1
+	end
+	return p
+end
+
+function count_newlines(b: *const buf.Buf): u64
+	local cnt: u64 = 0
+	local i: usize = 0
+	while i < b.len do
+		if b.ptr[i] == 10 then
+			cnt = cnt + 1
+		end
+		i = i + 1
+	end
+	return cnt
+end
+
+function save_kill_range(t: *TuiState, b: *const buf.Buf, start: usize, end_pos: usize)
+	if end_pos <= start or start >= b.len then
+		return
+	end
+	local ep = end_pos
+	if ep > b.len then
+		ep = b.len
+	end
+	buf.buf_clear(&t.kill_buf)
+	local src = ((b.ptr as u64) + (start as u64)) as *const u8
+	local _k = buf.buf_push_bytes(&t.kill_buf, src, ep - start)
+end
+
 // ============================================================================
-// Raw Stdin Reading (with poll timeout for ESC disambiguation)
+// Raw Stdin Reading & Pi-Grade Cross-Terminal Key Decoder
 // ============================================================================
 
 function read_byte_blocking(): (u8, i32)
@@ -748,129 +1208,1205 @@ function read_byte_timeout(timeout_ms: i64): (u8, i32)
 	local fds: [1]i64
 	fds[0] = host.STDIN_FD
 	local rdy: [1]u32
-	rdy[0] = 0
-	local pr = host.poll_fds(&fds[0], 1, timeout_ms, &rdy[0])
-	if pr <= 0 or rdy[0] == 0 then
-		return 0, 0
+	local rem = timeout_ms
+	local start_ns = host.time_mono_ns()
+	while true do
+		rdy[0] = 0
+		local pr = host.poll_fds(&fds[0], 1, rem, &rdy[0])
+		if pr == -4 then
+			if timeout_ms >= 0 then
+				local elapsed_ms = ((host.time_mono_ns() - start_ns) / 1000000) as i64
+				if elapsed_ms >= timeout_ms then
+					return 0, 0
+				end
+				rem = timeout_ms - elapsed_ms
+			end
+			continue
+		end
+		if pr <= 0 or rdy[0] == 0 then
+			return 0, 0
+		end
+		local ch, ok = read_byte_blocking()
+		return ch, ok
 	end
-	local ch, ok = read_byte_blocking()
-	return ch, ok
+	return 0, 0
 end
 
-// ============================================================================
-// Zero-Flicker Synchronized Composer Renderer
-// ============================================================================
+function csi_mod_to_mask(mod_val: u32): u32
+	if mod_val <= 1 then
+		return 0
+	end
+	return (mod_val - 1) & 7
+end
 
-function push_trunc_str(out: *buf.Buf, src: *const u8, len: usize, max_cols: u32)
-	local vis: u32 = 0
-	local i: usize = 0
+function parse_u32_at(p: *const u8, len: usize, pos: usize): (u32, usize)
+	local v: u32 = 0
+	local i = pos
 	while i < len do
-		local c = src[i]
-		if (c & 192) == 128 then
-			local _u = buf.buf_push_byte(out, c)
-		else
-			if vis >= max_cols then
-				break
-			end
-			if c >= 32 and c ~= 127 then
-				local _v = buf.buf_push_byte(out, c)
-				vis = vis + 1
-			elseif c == 9 then
-				local _t = buf.buf_push_byte(out, 32)
-				vis = vis + 1
-			end
+		local c = p[i]
+		if c < 48 or c > 57 then
+			break
 		end
+		v = v * 10 + ((c - 48) as u32)
 		i = i + 1
 	end
+	return v, i
 end
 
-function erase_composer(t: *TuiState, cur_row_from_top: u32)
-	if t.rendered_rows == 0 then
+function drain_until_st()
+	local prev_esc = false
+	local n: u32 = 0
+	while n < 512 do
+		local c, ok = read_byte_timeout(10)
+		if ok <= 0 then
+			break
+		end
+		if c == 7 then
+			break // BEL
+		end
+		if prev_esc and c == 92 then
+			break // ST (ESC \)
+		end
+		prev_esc = (c == 27)
+		n = n + 1
+	end
+end
+
+function decode_csi_u(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
+	// Handle Kitty protocol query response: CSI ?<flags>u
+	if plen >= 1 and pbuf[0] == 63 then
+		local flags, _end = parse_u32_at(pbuf, plen, 1)
+		if flags ~= 0 then
+			t.kitty_active = 1
+			if t.modify_other_keys ~= 0 then
+				send_esc_now("[>4;0m")
+				t.modify_other_keys = 0
+			end
+		else
+			if t.modify_other_keys == 0 then
+				send_esc_now("[>4;2m")
+				t.modify_other_keys = 1
+			end
+		end
+		ev.kind = KEY_NONE
+		return
+	end
+
+	// Parse cp[:shifted[:base]][;mod[:event]]u
+	local cp, pos = parse_u32_at(pbuf, plen, 0)
+	local shifted: u32 = 0
+	if pos < plen and pbuf[pos] == 58 then
+		local s1, pos2 = parse_u32_at(pbuf, plen, pos + 1)
+		shifted = s1
+		pos = pos2
+		// Skip optional :base
+		while pos < plen and pbuf[pos] ~= 59 do
+			pos = pos + 1
+		end
+	end
+
+	local mod_val: u32 = 1
+	local evt_type: u32 = 1
+	if pos < plen and pbuf[pos] == 59 then
+		local m1, pos3 = parse_u32_at(pbuf, plen, pos + 1)
+		if m1 > 0 then
+			mod_val = m1
+		end
+		pos = pos3
+		if pos < plen and pbuf[pos] == 58 then
+			local e1, _pos4 = parse_u32_at(pbuf, plen, pos + 1)
+			evt_type = e1
+		end
+	end
+
+	// Ignore key-release events (:3u)
+	if evt_type == 3 then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	local mm = csi_mod_to_mask(mod_val)
+	ev.mod_mask = mm
+
+	// Normalize Kitty PUA keypad codepoints
+	if cp == 57414 then
+		cp = 13 // KP_ENTER
+	elseif cp >= 57399 and cp <= 57408 then
+		cp = 48 + (cp - 57399) // KP_0..KP_9
+	elseif cp == 57409 then
+		cp = 46 // '.'
+	elseif cp == 57410 then
+		cp = 47 // '/'
+	elseif cp == 57411 then
+		cp = 42 // '*'
+	elseif cp == 57412 then
+		cp = 45 // '-'
+	elseif cp == 57413 then
+		cp = 43 // '+'
+	elseif cp == 57415 then
+		cp = 61 // '='
+	elseif cp == 57416 then
+		cp = 44 // ','
+	elseif cp == 57417 then
+		ev.kind = KEY_LEFT
+		return
+	elseif cp == 57418 then
+		ev.kind = KEY_RIGHT
+		return
+	elseif cp == 57419 then
+		ev.kind = KEY_UP
+		return
+	elseif cp == 57420 then
+		ev.kind = KEY_DOWN
+		return
+	elseif cp == 57421 then
+		ev.kind = KEY_PGUP
+		return
+	elseif cp == 57422 then
+		ev.kind = KEY_PGDN
+		return
+	elseif cp == 57423 then
+		ev.kind = KEY_HOME
+		return
+	elseif cp == 57424 then
+		ev.kind = KEY_END
+		return
+	elseif cp == 57425 then
+		ev.kind = KEY_NONE // KP_INSERT
+		return
+	elseif cp == 57426 then
+		ev.kind = KEY_DELETE
+		return
+	elseif cp >= 57344 and cp <= 63743 then
+		ev.kind = KEY_NONE // Other PUA / modifier-only keys
+		return
+	end
+
+	if cp == 13 then
+		ev.kind = KEY_ENTER
+		return
+	elseif cp == 9 then
+		ev.kind = KEY_TAB
+		return
+	elseif cp == 27 then
+		ev.kind = KEY_ESC
+		return
+	elseif cp == 127 or cp == 8 then
+		ev.kind = KEY_BACKSPACE
+		return
+	end
+
+	if (mm & MOD_CTRL) ~= 0 and (mm & MOD_ALT) == 0 then
+		if cp >= 97 and cp <= 122 then
+			ev.kind = KEY_CTRL
+			ev.cp = cp
+			return
+		elseif cp >= 65 and cp <= 90 then
+			ev.kind = KEY_CTRL
+			ev.cp = cp + 32
+			return
+		end
+	end
+
+	if (mm & MOD_ALT) ~= 0 and (mm & MOD_CTRL) == 0 then
+		local ac = cp
+		if ac >= 65 and ac <= 90 then
+			ac = ac + 32
+		end
+		if ac >= 97 and ac <= 122 then
+			ev.kind = KEY_ALT_CHAR
+			ev.cp = ac
+			return
+		end
+	end
+
+	if (mm & (MOD_CTRL | MOD_ALT)) ~= 0 then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	if cp >= 32 and cp ~= 127 and (cp < 128 or cp > 159) then
+		local out_cp = cp
+		if (mm & MOD_SHIFT) ~= 0 and shifted > 0 then
+			out_cp = shifted
+		end
+		ev.kind = KEY_CHAR
+		ev.cp = out_cp
+		return
+	end
+
+	ev.kind = KEY_NONE
+end
+
+function decode_csi_tilde(pbuf: *const u8, plen: usize, ev: *KeyEvent)
+	local p1, pos = parse_u32_at(pbuf, plen, 0)
+	local p2: u32 = 1
+	local p3: u32 = 0
+	local has_p3 = false
+	local evt_type: u32 = 1
+
+	if pos < plen and pbuf[pos] == 59 then
+		local m1, pos2 = parse_u32_at(pbuf, plen, pos + 1)
+		if m1 > 0 then
+			p2 = m1
+		end
+		pos = pos2
+		if pos < plen and pbuf[pos] == 58 then
+			local e1, pos3 = parse_u32_at(pbuf, plen, pos + 1)
+			evt_type = e1
+			pos = pos3
+		end
+		if pos < plen and pbuf[pos] == 59 then
+			local c1, _pos4 = parse_u32_at(pbuf, plen, pos + 1)
+			p3 = c1
+			has_p3 = true
+		end
+	end
+
+	if evt_type == 3 then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	local mm = csi_mod_to_mask(p2)
+	ev.mod_mask = mm
+
+	// xterm modifyOtherKeys: CSI 27;mod;cp~
+	if p1 == 27 and has_p3 then
+		if p3 == 13 then
+			ev.kind = KEY_ENTER
+			return
+		elseif p3 == 9 then
+			ev.kind = KEY_TAB
+			return
+		elseif p3 == 27 then
+			ev.kind = KEY_ESC
+			return
+		elseif p3 == 127 or p3 == 8 then
+			ev.kind = KEY_BACKSPACE
+			return
+		end
+		if (mm & MOD_CTRL) ~= 0 and (mm & MOD_ALT) == 0 then
+			if p3 >= 97 and p3 <= 122 then
+				ev.kind = KEY_CTRL
+				ev.cp = p3
+				return
+			elseif p3 >= 65 and p3 <= 90 then
+				ev.kind = KEY_CTRL
+				ev.cp = p3 + 32
+				return
+			end
+		end
+		if (mm & MOD_ALT) ~= 0 and (mm & MOD_CTRL) == 0 then
+			local ac = p3
+			if ac >= 65 and ac <= 90 then
+				ac = ac + 32
+			end
+			if ac >= 97 and ac <= 122 then
+				ev.kind = KEY_ALT_CHAR
+				ev.cp = ac
+				return
+			end
+		end
+		if (mm & (MOD_CTRL | MOD_ALT)) ~= 0 then
+			ev.kind = KEY_NONE
+			return
+		end
+		if p3 >= 32 and p3 ~= 127 and (p3 < 128 or p3 > 159) then
+			ev.kind = KEY_CHAR
+			ev.cp = p3
+			return
+		end
+		ev.kind = KEY_NONE
+		return
+	end
+
+	if p1 == 200 then
+		ev.kind = KEY_PASTE
+	elseif p1 == 1 or p1 == 7 then
+		ev.kind = KEY_HOME
+	elseif p1 == 4 or p1 == 8 then
+		ev.kind = KEY_END
+	elseif p1 == 3 then
+		ev.kind = KEY_DELETE
+	elseif p1 == 5 then
+		ev.kind = KEY_PGUP
+	elseif p1 == 6 then
+		ev.kind = KEY_PGDN
+	else
+		ev.kind = KEY_NONE
+	end
+end
+
+function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *KeyEvent)
+	// DA1 response: CSI ?...c
+	if fin == 99 and plen >= 1 and pbuf[0] == 63 then
+		if t.kitty_active == 0 and t.modify_other_keys == 0 then
+			send_esc_now("[>4;2m")
+			t.modify_other_keys = 1
+		end
+		ev.kind = KEY_NONE
+		return
+	end
+
+	// SGR mouse: CSI <...M / m
+	if plen >= 1 and pbuf[0] == 60 and (fin == 77 or fin == 109) then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	// Focus in/out: CSI I / CSI O
+	if plen == 0 and (fin == 73 or fin == 79) then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	// Legacy X10 mouse: CSI M + 3 bytes
+	if plen == 0 and fin == 77 then
+		local _m1, _o1 = read_byte_timeout(5)
+		local _m2, _o2 = read_byte_timeout(5)
+		local _m3, _o3 = read_byte_timeout(5)
+		ev.kind = KEY_NONE
+		return
+	end
+
+	if fin == 117 then
+		decode_csi_u(t, pbuf, plen, ev)
+		return
+	end
+
+	if fin == 126 then
+		decode_csi_tilde(pbuf, plen, ev)
+		return
+	end
+
+	// Parse [p1][;mod[:event]] for CSI A..S / H / F / Z / rxvt a..d
+	local _p1, pos = parse_u32_at(pbuf, plen, 0)
+	local mod_val: u32 = 1
+	local evt_type: u32 = 1
+	if pos < plen and pbuf[pos] == 59 then
+		local m1, pos2 = parse_u32_at(pbuf, plen, pos + 1)
+		if m1 > 0 then
+			mod_val = m1
+		end
+		pos = pos2
+		if pos < plen and pbuf[pos] == 58 then
+			local e1, _pos3 = parse_u32_at(pbuf, plen, pos + 1)
+			evt_type = e1
+		end
+	end
+
+	if evt_type == 3 then
+		ev.kind = KEY_NONE
+		return
+	end
+
+	ev.mod_mask = csi_mod_to_mask(mod_val)
+
+	if fin == 65 then
+		ev.kind = KEY_UP
+	elseif fin == 66 then
+		ev.kind = KEY_DOWN
+	elseif fin == 67 then
+		ev.kind = KEY_RIGHT
+	elseif fin == 68 then
+		ev.kind = KEY_LEFT
+	elseif fin == 72 then
+		ev.kind = KEY_HOME
+	elseif fin == 70 then
+		ev.kind = KEY_END
+	elseif fin == 90 then
+		ev.kind = KEY_TAB
+		ev.mod_mask = MOD_SHIFT
+	elseif fin == 97 then
+		ev.kind = KEY_UP
+		ev.mod_mask = MOD_SHIFT
+	elseif fin == 98 then
+		ev.kind = KEY_DOWN
+		ev.mod_mask = MOD_SHIFT
+	elseif fin == 99 then
+		ev.kind = KEY_RIGHT
+		ev.mod_mask = MOD_SHIFT
+	elseif fin == 100 then
+		ev.kind = KEY_LEFT
+		ev.mod_mask = MOD_SHIFT
+	else
+		ev.kind = KEY_NONE
+	end
+end
+
+function decode_esc_seq(t: *TuiState, ev: *KeyEvent)
+	ev.kind = KEY_NONE
+	ev.cp = 0
+	ev.mod_mask = 0
+
+	local b1, ok1 = read_byte_timeout(25)
+	if ok1 <= 0 then
+		ev.kind = KEY_ESC
+		return
+	end
+
+	if b1 == 91 then
+		// CSI sequence
+		local pbuf: [64]u8
+		local plen: usize = 0
+		local fin: u8 = 0
+		while true do
+			local bx, okx = read_byte_timeout(20)
+			if okx <= 0 then
+				break
+			end
+			if bx >= 64 and bx <= 126 then
+				fin = bx
+				break
+			end
+			if plen < 64 then
+				pbuf[plen] = bx
+				plen = plen + 1
+			end
+		end
+		if fin ~= 0 then
+			decode_csi(t, &pbuf[0] as *const u8, plen, fin, ev)
+		end
+		return
+	elseif b1 == 79 then
+		// SS3 sequence
+		local b2, ok2 = read_byte_timeout(20)
+		if ok2 <= 0 then
+			return
+		end
+		if b2 == 65 then
+			ev.kind = KEY_UP
+		elseif b2 == 66 then
+			ev.kind = KEY_DOWN
+		elseif b2 == 67 then
+			ev.kind = KEY_RIGHT
+		elseif b2 == 68 then
+			ev.kind = KEY_LEFT
+		elseif b2 == 72 then
+			ev.kind = KEY_HOME
+		elseif b2 == 70 then
+			ev.kind = KEY_END
+		elseif b2 == 77 then
+			ev.kind = KEY_ENTER
+		elseif b2 == 97 then
+			ev.kind = KEY_UP
+			ev.mod_mask = MOD_CTRL
+		elseif b2 == 98 then
+			ev.kind = KEY_DOWN
+			ev.mod_mask = MOD_CTRL
+		elseif b2 == 99 then
+			ev.kind = KEY_RIGHT
+			ev.mod_mask = MOD_CTRL
+		elseif b2 == 100 then
+			ev.kind = KEY_LEFT
+			ev.mod_mask = MOD_CTRL
+		end
+		return
+	elseif b1 == 93 or b1 == 80 or b1 == 94 or b1 == 95 then
+		// Unsolicited OSC / DCS / PM / APC: consume and discard
+		drain_until_st()
+		return
+	elseif b1 == 13 or b1 == 10 then
+		ev.kind = KEY_ENTER
+		ev.mod_mask = MOD_ALT
+		return
+	elseif b1 == 127 or b1 == 8 then
+		ev.kind = KEY_BACKSPACE
+		ev.mod_mask = MOD_ALT
+		return
+	elseif b1 >= 65 and b1 <= 90 then
+		ev.kind = KEY_ALT_CHAR
+		ev.cp = (b1 + 32) as u32
+		return
+	elseif b1 >= 97 and b1 <= 122 then
+		ev.kind = KEY_ALT_CHAR
+		ev.cp = b1 as u32
+		return
+	end
+end
+
+function read_key_event(t: *TuiState, ev: *KeyEvent)
+	local fds: [1]i64
+	fds[0] = host.STDIN_FD
+	local rdy: [1]u32
+
+	while true do
+		ev.kind = KEY_NONE
+		ev.cp = 0
+		ev.mod_mask = 0
+
+		if host.term_take_winch() ~= 0 then
+			ev.kind = KEY_RESIZE
+			return
+		end
+
+		rdy[0] = 0
+		local pr = host.poll_fds(&fds[0], 1, 50, &rdy[0])
+		if host.term_take_winch() ~= 0 then
+			ev.kind = KEY_RESIZE
+			return
+		end
+		if pr == -4 then
+			continue
+		end
+		if pr <= 0 or rdy[0] == 0 then
+			continue
+		end
+
+		local ch: u8 = 0
+		local nr = host.fd_read(host.STDIN_FD, &ch, 1)
+		if nr == -4 then
+			continue
+		end
+		if nr <= 0 then
+			ev.kind = KEY_EOF
+			return
+		end
+
+		if ch == 27 then
+			decode_esc_seq(t, ev)
+			if ev.kind ~= KEY_NONE then
+				return
+			end
+			continue
+		elseif ch == 13 then
+			ev.kind = KEY_ENTER
+			return
+		elseif ch == 9 then
+			ev.kind = KEY_TAB
+			return
+		elseif ch == 127 or ch == 8 then
+			ev.kind = KEY_BACKSPACE
+			return
+		elseif ch >= 1 and ch <= 26 then
+			ev.kind = KEY_CTRL
+			ev.cp = (ch as u32) + 96
+			return
+		elseif ch >= 32 and ch < 127 then
+			ev.kind = KEY_CHAR
+			ev.cp = ch as u32
+			return
+		elseif ch >= 128 then
+			// Multi-byte UTF-8 input
+			local ubuf: [4]u8
+			ubuf[0] = ch
+			local want: usize = 1
+			if (ch & 224) == 192 then
+				want = 2
+			elseif (ch & 240) == 224 then
+				want = 3
+			elseif (ch & 248) == 240 then
+				want = 4
+			else
+				continue // discard stray C1 / continuation byte
+			end
+			local got: usize = 1
+			while got < want do
+				local nb, okb = read_byte_timeout(15)
+				if okb <= 0 then
+					break
+				end
+				ubuf[got] = nb
+				got = got + 1
+			end
+			if got == want then
+				local cp, blen = utf8_decode_at(&ubuf[0] as *const u8, got, 0)
+				if blen == want and cp ~= 65533 and (cp < 128 or cp > 159) then
+					ev.kind = KEY_CHAR
+					ev.cp = cp
+					return
+				end
+			end
+			continue
+		end
+	end
+end
+
+// ============================================================================
+// Multi-Line Word-Wrapping Layout Engine (UTF-8 + unicode_width)
+// ============================================================================
+
+function wrap_line_push(lb: *buf.Buf, start: usize, end_off: usize, cols: u32)
+	local rec: [3]u64
+	rec[0] = start as u64
+	rec[1] = end_off as u64
+	rec[2] = cols as u64
+	local _w = buf.buf_push_bytes(lb, &rec[0] as *const u8, 24)
+end
+
+function wrap_line_get(lb: *const buf.Buf, idx: usize): (usize, usize)
+	local base = (lb.ptr as u64) + ((idx * 24) as u64)
+	local rec = base as *const u64
+	return rec[0] as usize, rec[1] as usize
+end
+
+function compute_wrap_lines(out: *const buf.Buf, max_cols: u32, lb: *buf.Buf): usize
+	buf.buf_clear(lb)
+	local mc = max_cols
+	if mc < 4 then
+		mc = 4
+	end
+	if out.len == 0 then
+		wrap_line_push(lb, 0, 0, 0)
+		return 1
+	end
+
+	local pos: usize = 0
+	while pos < out.len do
+		local lstart = pos
+		local vcol: u32 = 0
+		local last_brk_pos = pos
+		local last_brk_col: u32 = 0
+		local has_brk = false
+
+		while pos < out.len and out.ptr[pos] ~= 10 do
+			local cp, blen = utf8_decode_at(out.ptr as *const u8, out.len, pos)
+			if blen == 0 then
+				break
+			end
+			local w = cp_display_width(cp)
+			if vcol + w > mc and pos > lstart then
+				if has_brk and last_brk_pos > lstart then
+					wrap_line_push(lb, lstart, last_brk_pos, last_brk_col)
+					lstart = last_brk_pos
+					pos = last_brk_pos
+					vcol = 0
+					has_brk = false
+					continue
+				else
+					wrap_line_push(lb, lstart, pos, vcol)
+					lstart = pos
+					vcol = 0
+					has_brk = false
+					continue
+				end
+			end
+			pos = pos + blen
+			vcol = vcol + w
+			if cp == 32 or cp == 9 then
+				last_brk_pos = pos
+				last_brk_col = vcol
+				has_brk = true
+			end
+		end
+
+		wrap_line_push(lb, lstart, pos, vcol)
+		if pos < out.len and out.ptr[pos] == 10 then
+			pos = pos + 1
+			if pos == out.len then
+				wrap_line_push(lb, pos, pos, 0)
+			end
+		end
+	end
+
+	return lb.len / 24
+end
+
+function cursor_to_visual(out: *const buf.Buf, lb: *const buf.Buf, nlines: usize, cursor: usize): (u32, u32)
+	if nlines == 0 then
+		return 0, 0
+	end
+	local found: usize = nlines - 1
+	local idx: usize = 0
+	while idx < nlines do
+		local ls, le = wrap_line_get(lb, idx)
+		if idx + 1 < nlines then
+			local nls, _nle = wrap_line_get(lb, idx + 1)
+			if cursor >= ls and cursor < le then
+				found = idx
+				break
+			end
+			if cursor == le and nls > le then
+				found = idx
+				break
+			end
+		else
+			found = idx
+			break
+		end
+		idx = idx + 1
+	end
+
+	local fls, fle = wrap_line_get(lb, found)
+	local target = cursor
+	if target > fle then
+		target = fle
+	end
+	local vcol: u32 = 0
+	local p = fls
+	while p < target do
+		local cp, blen = utf8_decode_at(out.ptr as *const u8, out.len, p)
+		if blen == 0 then
+			break
+		end
+		vcol = vcol + cp_display_width(cp)
+		p = p + blen
+	end
+	return found as u32, vcol
+end
+
+function visual_pos_to_cursor(out: *const buf.Buf, lb: *const buf.Buf, target_idx: usize, target_col: u32): usize
+	local ls, le = wrap_line_get(lb, target_idx)
+	local p = ls
+	local vcol: u32 = 0
+	while p < le do
+		local cp, blen = utf8_decode_at(out.ptr as *const u8, out.len, p)
+		if blen == 0 then
+			break
+		end
+		local w = cp_display_width(cp)
+		if vcol + w > target_col then
+			break
+		end
+		vcol = vcol + w
+		p = p + blen
+	end
+	return p
+end
+
+// ============================================================================
+// Frame Line Builder & Differential Line Renderer
+// ============================================================================
+
+function frame_init(f: *FrameLines): bool
+	f.count = 0
+	if not buf.buf_init(&f.pool, 2048) then
+		return false
+	end
+	if not buf.buf_init(&f.offs, 256) then
+		buf.buf_free(&f.pool)
+		return false
+	end
+	return true
+end
+
+function frame_free(f: *FrameLines)
+	buf.buf_free(&f.pool)
+	buf.buf_free(&f.offs)
+	f.count = 0
+end
+
+function frame_push_line(f: *FrameLines, ptr: *const u8, len: usize)
+	local off = f.pool.len as u64
+	if len > 0 then
+		local _a = buf.buf_push_bytes(&f.pool, ptr, len)
+	end
+	local pair: [2]u64
+	pair[0] = off
+	pair[1] = len as u64
+	local _b = buf.buf_push_bytes(&f.offs, &pair[0] as *const u8, 16)
+	f.count = f.count + 1
+end
+
+function frame_line_get(pool: *const buf.Buf, offs: *const buf.Buf, idx: u32): (*const u8, usize)
+	local base = (offs.ptr as u64) + (((idx as usize) * 16) as u64)
+	local pair = base as *const u64
+	local off = pair[0] as usize
+	local ln = pair[1] as usize
+	local p = ((pool.ptr as u64) + (off as u64)) as *const u8
+	return p, ln
+end
+
+function build_border_line(line: *buf.Buf, max_w: u32, is_top: bool, more_cnt: u32)
+	buf.buf_clear(line)
+	local _c1 = push_esc(line, "[2;36m")
+	if more_cnt == 0 then
+		push_dashes(line, max_w)
+	else
+		local lbl: buf.Buf
+		if buf.buf_init(&lbl, 48) then
+			local _a = buf.buf_push_byte(&lbl, 32)
+			if is_top then
+				// '↑' (E2 86 91)
+				local _u1 = buf.buf_push_byte(&lbl, 226)
+				local _u2 = buf.buf_push_byte(&lbl, 134)
+				local _u3 = buf.buf_push_byte(&lbl, 145)
+			else
+				// '↓' (E2 86 93)
+				local _d1 = buf.buf_push_byte(&lbl, 226)
+				local _d2 = buf.buf_push_byte(&lbl, 134)
+				local _d3 = buf.buf_push_byte(&lbl, 147)
+			end
+			local _b = buf.buf_push_byte(&lbl, 32)
+			local _c = buf.buf_push_u64(&lbl, more_cnt as u64)
+			local _d = buf.buf_push_cstr(&lbl, " more ")
+			local lw = str_display_width(lbl.ptr as *const u8, lbl.len)
+			if lw + 4 <= max_w then
+				local rem = max_w - lw
+				local ldash = rem / 2
+				local rdash = rem - ldash
+				push_dashes(line, ldash)
+				local _e = buf.buf_push_bytes(line, lbl.ptr as *const u8, lbl.len)
+				push_dashes(line, rdash)
+			else
+				push_dashes(line, max_w)
+			end
+			buf.buf_free(&lbl)
+		else
+			push_dashes(line, max_w)
+		end
+	end
+	local _c2 = push_esc(line, "[0m")
+end
+
+// Shortens path to last 2 segments (or basename if 1 segment)
+function push_short_cwd(out: *buf.Buf, src: *const u8, len: usize)
+	local end_i = len
+	while end_i > 1 and src[end_i - 1] == 47 do
+		end_i = end_i - 1
+	end
+	local slashes: u32 = 0
+	local start_i = end_i
+	while start_i > 0 do
+		start_i = start_i - 1
+		if src[start_i] == 47 then
+			slashes = slashes + 1
+			if slashes == 2 then
+				start_i = start_i + 1
+				break
+			end
+		end
+	end
+	local p = ((src as u64) + (start_i as u64)) as *const u8
+	local _s = tui_sanitize_into(out, p, end_i - start_i, false)
+end
+
+function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
+	buf.buf_clear(line)
+
+	local left_plain: buf.Buf
+	local right_plain: buf.Buf
+	if not buf.buf_init(&left_plain, 192) then
+		return
+	end
+	defer buf.buf_free(&left_plain)
+	if not buf.buf_init(&right_plain, 128) then
+		return
+	end
+	defer buf.buf_free(&right_plain)
+
+	// Build plain left (cwd · model) to measure exact width
+	if t.cwd_label.len > 0 then
+		push_short_cwd(&left_plain, t.cwd_label.ptr as *const u8, t.cwd_label.len)
+		local _d1 = buf.buf_push_cstr(&left_plain, " · ")
+	end
+	if t.model_label.len > 0 then
+		local _m1 = tui_sanitize_into(&left_plain, t.model_label.ptr as *const u8, t.model_label.len, false)
+	else
+		local _m2 = buf.buf_push_cstr(&left_plain, "model")
+	end
+
+	// Build right side: "turn N · ctx X (Y% cached)"
+	local _r1 = buf.buf_push_cstr(&right_plain, "turn ")
+	local _r2 = buf.buf_push_u64(&right_plain, t.turn_count)
+	local _r3 = buf.buf_push_cstr(&right_plain, " · ctx ")
+	push_tok_compact(&right_plain, t.in_tokens)
+	local pct: u64 = 0
+	if t.in_tokens > 0 then
+		pct = (t.cached_tokens * 100) / t.in_tokens
+		if pct > 100 then
+			pct = 100
+		end
+	end
+	local _r4 = buf.buf_push_cstr(&right_plain, " (")
+	local _r5 = buf.buf_push_u64(&right_plain, pct)
+	local _r6 = buf.buf_push_cstr(&right_plain, "% cached)")
+
+	// " · ● chai" is 9 display columns
+	local chai_w: u32 = 9
+	local left_base_w = str_display_width(left_plain.ptr as *const u8, left_plain.len)
+	local left_total_w = left_base_w + chai_w
+	local right_w = str_display_width(right_plain.ptr as *const u8, right_plain.len)
+
+	if left_total_w + 2 + right_w <= max_w then
+		local _s1 = push_esc(line, "[2m")
+		local _s2 = buf.buf_push_bytes(line, left_plain.ptr as *const u8, left_plain.len)
+		local _s3 = buf.buf_push_cstr(line, " · ")
+		local _s4 = push_esc(line, "[0m")
+		if t.chai_on ~= 0 then
+			local _c1 = push_esc(line, "[36m")
+			// '●' (E2 97 8F)
+			local _b1 = buf.buf_push_byte(line, 226)
+			local _b2 = buf.buf_push_byte(line, 151)
+			local _b3 = buf.buf_push_byte(line, 143)
+			local _c2 = buf.buf_push_cstr(line, " chai")
+			local _c3 = push_esc(line, "[0m")
+		else
+			local _c1 = push_esc(line, "[2m")
+			// '○' (E2 97 8B)
+			local _b1 = buf.buf_push_byte(line, 226)
+			local _b2 = buf.buf_push_byte(line, 151)
+			local _b3 = buf.buf_push_byte(line, 139)
+			local _c2 = buf.buf_push_cstr(line, " chai")
+			local _c3 = push_esc(line, "[0m")
+		end
+		push_spaces(line, max_w - left_total_w - right_w)
+		local _s5 = push_esc(line, "[2m")
+		local _s6 = buf.buf_push_bytes(line, right_plain.ptr as *const u8, right_plain.len)
+		local _s7 = push_esc(line, "[0m")
+	else
+		// Narrow terminal: show left truncated cleanly
+		local _s1 = push_esc(line, "[2m")
+		local _em = push_trunc_str(line, left_plain.ptr as *const u8, left_plain.len, max_w)
+		local _s2 = push_esc(line, "[0m")
+	end
+end
+
+function erase_composer(t: *TuiState)
+	if t.prev_rows == 0 and t.rendered_rows == 0 then
 		return
 	end
 	local b: buf.Buf
-	if not buf.buf_init(&b, 64) then
+	if buf.buf_init(&b, 64) then
+		local _s1 = tui_begin_sync(&b)
+		if t.prev_cur_row > 0 then
+			local _up = push_csi_u32(&b, t.prev_cur_row, 65) // CUU 'A'
+		end
+		local _cr = buf.buf_push_byte(&b, 13)
+		local _cl = push_esc(&b, "[J") // ED0
+		local _s2 = tui_end_sync(&b)
+		local _fl = tui_flush(&b)
+		buf.buf_free(&b)
+	end
+	buf.buf_clear(&t.prev_pool)
+	buf.buf_clear(&t.prev_offs)
+	t.prev_rows = 0
+	t.prev_cur_row = 0
+	t.rendered_rows = 0
+	t.force_full_redraw = 1
+end
+
+function ansi_line_vis_width(ptr: *const u8, len: usize): u32
+	local vis: u32 = 0
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c == 27 and i + 1 < len and ptr[i + 1] == 91 then
+			i = i + 2
+			while i < len and not (ptr[i] >= 64 and ptr[i] <= 126) do
+				i = i + 1
+			end
+			if i < len then
+				i = i + 1
+			end
+			continue
+		end
+		local cp, blen = utf8_decode_at(ptr, len, i)
+		if blen == 0 then
+			break
+		end
+		vis = vis + cp_display_width(cp)
+		i = i + blen
+	end
+	return vis
+end
+
+function flush_frame_diff(t: *TuiState, cur: *const FrameLines, cols: u32, cur_row: u32, cur_col: u32)
+	local b: buf.Buf
+	if not buf.buf_init(&b, cur.pool.len + 512) then
 		return
 	end
 	defer buf.buf_free(&b)
+
 	local _s1 = tui_begin_sync(&b)
-	if cur_row_from_top > 0 then
-		local _up = push_csi_u32(&b, cur_row_from_top, 65) // CUU 'A'
+
+	local old_rows = t.prev_rows
+	local new_rows = cur.count
+	local cr: u32 = 0
+
+	if t.force_full_redraw ~= 0 or old_rows == 0 or t.prev_cols ~= cols then
+		if old_rows > 0 then
+			local up_rows = t.prev_cur_row
+			if cols > 0 and t.prev_cols > cols and t.prev_cur_row > 0 then
+				// Terminal re-wrapped previous rows across more physical lines when shrunk
+				local phys_up: u32 = 0
+				local pr: u32 = 0
+				while pr < t.prev_cur_row and pr < old_rows do
+					local op0, ol0 = frame_line_get(&t.prev_pool as *const buf.Buf, &t.prev_offs as *const buf.Buf, pr)
+					local vw = ansi_line_vis_width(op0, ol0)
+					local wrapped: u32 = 1
+					if vw > cols then
+						wrapped = (vw + cols - 1) / cols
+					end
+					phys_up = phys_up + wrapped
+					pr = pr + 1
+				end
+				if t.rows > 1 and phys_up > t.rows - 1 then
+					phys_up = t.rows - 1
+				end
+				up_rows = phys_up
+			end
+			if up_rows > 0 then
+				local _up = push_csi_u32(&b, up_rows, 65)
+			end
+			local _cr0 = buf.buf_push_byte(&b, 13)
+			local _ed0 = push_esc(&b, "[J")
+		end
+		local r: u32 = 0
+		while r < new_rows do
+			local lp, ll = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
+			if ll > 0 then
+				local _lb = buf.buf_push_bytes(&b, lp, ll)
+			end
+			if r + 1 < new_rows then
+				local _nl = buf.buf_push_byte(&b, 10)
+			end
+			r = r + 1
+		end
+		if new_rows > 0 then
+			cr = new_rows - 1
+		else
+			cr = 0
+		end
+	else
+		// Differential line-by-line update
+		cr = t.prev_cur_row
+		local alloc_rows = old_rows
+		local max_r = old_rows
+		if new_rows > max_r then
+			max_r = new_rows
+		end
+		local r: u32 = 0
+		while r < max_r do
+			local same = false
+			if r < new_rows and r < old_rows then
+				local np, nl = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
+				local op, ol = frame_line_get(&t.prev_pool as *const buf.Buf, &t.prev_offs as *const buf.Buf, r)
+				if buf.bytes_eq(np, nl, op, ol) then
+					same = true
+				end
+			end
+			if not same then
+				if r < alloc_rows then
+					if cr > r then
+						local _mu = push_csi_u32(&b, cr - r, 65) // CUU
+					elseif cr < r then
+						local _md = push_csi_u32(&b, r - cr, 66) // CUD
+					end
+					cr = r
+				else
+					if cr + 1 < alloc_rows then
+						local _md2 = push_csi_u32(&b, (alloc_rows - 1) - cr, 66)
+					end
+					while alloc_rows <= r do
+						local _sc = buf.buf_push_byte(&b, 10)
+						alloc_rows = alloc_rows + 1
+					end
+					cr = r
+				end
+				local _cr1 = buf.buf_push_byte(&b, 13)
+				if r < new_rows then
+					local np2, nl2 = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
+					if nl2 > 0 then
+						local _lb2 = buf.buf_push_bytes(&b, np2, nl2)
+					end
+				end
+				local _el = push_esc(&b, "[K") // EL0
+			end
+			r = r + 1
+		end
 	end
-	local _cr = buf.buf_push_byte(&b, 13)
-	local _cl = push_esc(&b, "[J") // ED0: clear to end of screen
+
+	// Position hardware cursor on input cell (cur_row, cur_col)
+	if cr > cur_row then
+		local _cuu = push_csi_u32(&b, cr - cur_row, 65)
+	elseif cr < cur_row then
+		local _cud = push_csi_u32(&b, cur_row - cr, 66)
+	end
+	local _cr2 = buf.buf_push_byte(&b, 13)
+	if cur_col > 0 then
+		local _cuf = push_csi_u32(&b, cur_col, 67) // CUF
+	end
+
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
-	t.rendered_rows = 0
+
+	// Snapshot current frame for next differential render
+	buf.buf_clear(&t.prev_pool)
+	buf.buf_clear(&t.prev_offs)
+	if cur.pool.len > 0 then
+		local _sp1 = buf.buf_push_bytes(&t.prev_pool, cur.pool.ptr as *const u8, cur.pool.len)
+	end
+	if cur.offs.len > 0 then
+		local _sp2 = buf.buf_push_bytes(&t.prev_offs, cur.offs.ptr as *const u8, cur.offs.len)
+	end
+	t.prev_rows = new_rows
+	t.prev_cols = cols
+	t.prev_cur_row = cur_row
+	t.rendered_rows = new_rows
+	t.force_full_redraw = 0
 end
 
-// Renders composer atomically inside CSI ?2026h/l. Returns cursor row offset from top (0-based).
-function render_composer(
+function render_composer_frame(
 	t: *TuiState,
 	out: *const buf.Buf,
 	cursor: usize,
 	cl: *const CompList,
-	prev_cur_row: u32
-): u32
-	local _ws = host.term_winsize(&t.cols, &t.rows)
+	wlines: *buf.Buf,
+	rc: *RenderCtx
+)
 	local cols = t.cols
-	if cols < 20 then
-		cols = 20
+	if cols == 0 then
+		cols = 80
 	end
-	local max_w = cols - 1
-
-	local b: buf.Buf
-	if not buf.buf_init(&b, out.len + 1024) then
-		return prev_cur_row
+	local rows = t.rows
+	if rows == 0 then
+		rows = 24
 	end
-	defer buf.buf_free(&b)
-
-	local _s1 = tui_begin_sync(&b)
-
-	// Rewind to top of previous composer block and clear
-	if t.rendered_rows > 0 then
-		if prev_cur_row > 0 then
-			local _up = push_csi_u32(&b, prev_cur_row, 65)
-		end
-		local _cr0 = buf.buf_push_byte(&b, 13)
-		local _ed0 = push_esc(&b, "[J")
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+	local text_w: u32 = 1
+	if cols > 3 then
+		text_w = cols - 3
 	end
 
-	// Row 0: Dim hairline rule ('─' = E2 94 80)
-	local _r0 = push_esc(&b, "[2m")
-	local ri: u32 = 0
-	while ri < max_w do
-		local _d1 = buf.buf_push_byte(&b, 226)
-		local _d2 = buf.buf_push_byte(&b, 148)
-		local _d3 = buf.buf_push_byte(&b, 128)
-		ri = ri + 1
+	local max_vis = (rows * 30) / 100
+	if max_vis < 5 then
+		max_vis = 5
 	end
-	local _r1 = push_esc(&b, "[0m\n")
+	// Keep total composer frame (2 borders + editor + footer) within terminal rows
+	if rows <= 4 then
+		max_vis = 1
+	elseif max_vis > rows - 3 then
+		max_vis = rows - 3
+	end
+	rc.max_vis = max_vis
 
-	// Count lines in out
-	local nl_count: u64 = 0
-	local ci: usize = 0
-	while ci < out.len do
-		if out.ptr[ci] == 10 then
-			nl_count = nl_count + 1
-		end
-		ci = ci + 1
+	local frame: FrameLines
+	if not frame_init(&frame) then
+		return
 	end
+	defer frame_free(&frame)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 512) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local nl_count = count_newlines(out)
+	local use_pill = (rc.paste_pill ~= 0) and (nl_count >= 5)
 
 	local cur_row: u32 = 1
 	local cur_col: u32 = 2
-	local vrow: u32 = 1
+	local above_more: u32 = 0
+	local below_more: u32 = 0
 
-	// Prompt glyph: bold cyan "❯ " (E2 9D AF)
-	local _pg1 = push_esc(&b, "[1;36m")
-	local _pg2 = buf.buf_push_byte(&b, 226)
-	local _pg3 = buf.buf_push_byte(&b, 157)
-	local _pg4 = buf.buf_push_byte(&b, 175)
-	local _pg5 = buf.buf_push_byte(&b, 32)
-	local _pg6 = push_esc(&b, "[0m")
+	if use_pill then
+		build_border_line(&line, max_w, true, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
 
-	if nl_count >= 6 then
-		// Compact pill mode for large paste (> 6 lines) while preserving full bytes in `out`
+		buf.buf_clear(&line)
+		local _pg1 = push_esc(&line, "[1;96m")
+		local _pg2 = buf.buf_push_byte(&line, 226)
+		local _pg3 = buf.buf_push_byte(&line, 157)
+		local _pg4 = buf.buf_push_byte(&line, 175)
+		local _pg5 = buf.buf_push_byte(&line, 32)
+		local _pg6 = push_esc(&line, "[0m")
+
 		local pill: buf.Buf
 		if buf.buf_init(&pill, 64) then
 			local _p1 = buf.buf_push_cstr(&pill, "[pasted ")
@@ -878,142 +2414,137 @@ function render_composer(
 			local _p3 = buf.buf_push_cstr(&pill, " lines · ")
 			local _p4 = buf.buf_push_u64(&pill, out.len as u64)
 			local _p5 = buf.buf_push_cstr(&pill, " chars]")
-			local _pc1 = push_esc(&b, "[36m")
+			local _pc1 = push_esc(&line, "[36m")
 			local avail: u32 = 1
 			if max_w > 2 then
 				avail = max_w - 2
 			end
-			push_trunc_str(&b, pill.ptr as *const u8, pill.len, avail)
-			local _pc2 = push_esc(&b, "[0m")
-			local plen32 = pill.len as u32
-			if plen32 > avail then
-				plen32 = avail
-			end
+			local emitted = push_trunc_str(&line, pill.ptr as *const u8, pill.len, avail)
+			local _pc2 = push_esc(&line, "[0m")
 			cur_row = 1
-			cur_col = 2 + plen32
+			cur_col = 2 + emitted
 			buf.buf_free(&pill)
 		end
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+
+		build_border_line(&line, max_w, false, 0)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	else
-		// Multi-line editor rendering with explicit soft-wrap at max_w
-		local vcol: u32 = 2
-		local i: usize = 0
-		while i < out.len do
-			local c = out.ptr[i]
-			if c == 10 then
-				if i == cursor then
-					cur_row = vrow
-					cur_col = vcol
-				end
-				local _nl = buf.buf_push_cstr(&b, "\n  ")
-				vrow = vrow + 1
-				vcol = 2
-			elseif (c & 192) == 128 then
-				// UTF-8 continuation byte (0 width)
-				local _ub = buf.buf_push_byte(&b, c)
+		local nlines = compute_wrap_lines(out, text_w, wlines)
+		local cur_vline, cur_vcol = cursor_to_visual(out, wlines as *const buf.Buf, nlines, cursor)
+
+		local soff = rc.scroll_off
+		if cur_vline < soff then
+			soff = cur_vline
+		end
+		if cur_vline >= soff + max_vis then
+			soff = cur_vline - max_vis + 1
+		end
+		local nlines32 = nlines as u32
+		if nlines32 <= max_vis then
+			soff = 0
+		elseif soff + max_vis > nlines32 then
+			soff = nlines32 - max_vis
+		end
+		rc.scroll_off = soff
+
+		local vis_end = soff + max_vis
+		if vis_end > nlines32 then
+			vis_end = nlines32
+		end
+		above_more = soff
+		below_more = nlines32 - vis_end
+
+		// Top border
+		build_border_line(&line, max_w, true, above_more)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
+
+		// Visible editor rows
+		local vi = soff
+		while vi < vis_end do
+			buf.buf_clear(&line)
+			if vi == 0 then
+				local _pg1 = push_esc(&line, "[1;96m")
+				local _pg2 = buf.buf_push_byte(&line, 226)
+				local _pg3 = buf.buf_push_byte(&line, 157)
+				local _pg4 = buf.buf_push_byte(&line, 175)
+				local _pg5 = buf.buf_push_byte(&line, 32)
+				local _pg6 = push_esc(&line, "[0m")
 			else
-				if vcol >= max_w then
-					local _sw = buf.buf_push_byte(&b, 10)
-					vrow = vrow + 1
-					vcol = 0
-				end
-				if i == cursor then
-					cur_row = vrow
-					cur_col = vcol
-				end
-				if c >= 32 and c ~= 127 then
-					local _ch = buf.buf_push_byte(&b, c)
-				else
-					local _sp = buf.buf_push_byte(&b, 32)
-				end
-				vcol = vcol + 1
+				local _sp = buf.buf_push_cstr(&line, "  ")
 			end
-			i = i + 1
-		end
-		if cursor >= out.len then
-			cur_row = vrow
-			cur_col = vcol
-		end
-	end
-
-	local total_rows: u32 = vrow + 1
-
-	// Live ghost autocomplete popup (up to 5 dim rows)
-	local k: usize = 0
-	while k < cl.count do
-		local _al1 = buf.buf_push_byte(&b, 10)
-		local _al2 = push_esc(&b, "[2m  ")
-		if k == 0 then
-			// Highlight top match glyph '▸ ' (E2 96 B8)
-			local _g1 = buf.buf_push_byte(&b, 226)
-			local _g2 = buf.buf_push_byte(&b, 150)
-			local _g3 = buf.buf_push_byte(&b, 184)
-			local _g4 = buf.buf_push_byte(&b, 32)
-		else
-			local _g5 = buf.buf_push_cstr(&b, "  ")
-		end
-		local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
-		local avail_c: u32 = 10
-		if max_w > 5 then
-			avail_c = max_w - 5
-		end
-		push_trunc_str(&b, ip, cl.lens[k], avail_c)
-		local _al3 = push_esc(&b, "[0m")
-		total_rows = total_rows + 1
-		k = k + 1
-	end
-
-	// Bottom dim status bar
-	local st: buf.Buf
-	if buf.buf_init(&st, 256) then
-		local _st1 = buf.buf_push_cstr(&st, "abra · ")
-		if t.model_label.len > 0 then
-			local _st2 = buf.buf_push_bytes(&st, t.model_label.ptr as *const u8, t.model_label.len)
-		else
-			local _st2 = buf.buf_push_cstr(&st, "model")
-		end
-		if t.chai_on ~= 0 then
-			local _st3 = buf.buf_push_cstr(&st, " · chai:on")
-		else
-			local _st3 = buf.buf_push_cstr(&st, " · chai:off")
-		end
-		local _st4 = buf.buf_push_cstr(&st, " · ctx ")
-		local _st5 = buf.buf_push_u64(&st, t.in_tokens)
-		local pct: u64 = 0
-		if t.in_tokens > 0 then
-			pct = (t.cached_tokens * 100) / t.in_tokens
-			if pct > 100 then
-				pct = 100
+			local ls, le = wrap_line_get(wlines as *const buf.Buf, vi as usize)
+			if le > ls then
+				local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
+				local _em = push_trunc_str(&line, seg, le - ls, text_w)
 			end
+			frame_push_line(&frame, line.ptr as *const u8, line.len)
+			vi = vi + 1
 		end
-		local _st6 = buf.buf_push_cstr(&st, " (")
-		local _st7 = buf.buf_push_u64(&st, pct)
-		local _st8 = buf.buf_push_cstr(&st, "% cached) · turn ")
-		local _st9 = buf.buf_push_u64(&st, t.turn_count)
-		local _st10 = buf.buf_push_cstr(&st, " · Tab complete · ^O expand · ^C clear")
 
-		local _sb1 = buf.buf_push_byte(&b, 10)
-		local _sb2 = push_esc(&b, "[2m")
-		push_trunc_str(&b, st.ptr as *const u8, st.len, max_w)
-		local _sb3 = push_esc(&b, "[0m")
-		total_rows = total_rows + 1
-		buf.buf_free(&st)
+		cur_row = 1 + (cur_vline - soff)
+		cur_col = 2 + cur_vcol
+
+		// Bottom border
+		build_border_line(&line, max_w, false, below_more)
+		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
 
-	// Position terminal cursor back onto input at (cur_row, cur_col)
-	local last_row = total_rows - 1
-	if last_row > cur_row then
-		local _cuu = push_csi_u32(&b, last_row - cur_row, 65) // CUU 'A'
-	end
-	local _cr1 = buf.buf_push_byte(&b, 13)
-	if cur_col > 0 then
-		local _cuf = push_csi_u32(&b, cur_col, 67) // CUF 'C'
+	// Autocomplete popup below bottom border (capped to remaining viewport rows so frame fits in t.rows)
+	if rc.popup_dismissed == 0 and cl.count > 0 then
+		local max_pop: usize = 0
+		if rows > frame.count + 1 then
+			max_pop = (rows - frame.count - 1) as usize
+		end
+		local show_pop = cl.count
+		if show_pop > max_pop then
+			show_pop = max_pop
+		end
+		local k: usize = 0
+		while k < show_pop do
+			buf.buf_clear(&line)
+			local used: u32 = 2
+			if k == cl.selected then
+				local _g1 = push_esc(&line, "[1;96m")
+				// '▸ ' (E2 96 B8)
+				local _g2 = buf.buf_push_byte(&line, 226)
+				local _g3 = buf.buf_push_byte(&line, 150)
+				local _g4 = buf.buf_push_byte(&line, 184)
+				local _g5 = buf.buf_push_byte(&line, 32)
+			else
+				local _g6 = buf.buf_push_cstr(&line, "  ")
+			end
+			local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
+			local avail_c: u32 = 4
+			if max_w > used then
+				avail_c = max_w - used
+			end
+			local item_w = push_trunc_str(&line, ip, cl.lens[k], avail_c)
+			used = used + item_w
+			if k == cl.selected then
+				local _gr = push_esc(&line, "[0m")
+			end
+			local didx = cl.descs[k]
+			if didx ~= 4294967295 and used + 4 < max_w then
+				local _ds1 = buf.buf_push_cstr(&line, "  ")
+				local _ds2 = push_esc(&line, "[2m")
+				local dstr = slash_desc_at(didx)
+				local dlen = buf.cstr_len(dstr)
+				local _dw = push_trunc_str(&line, dstr, dlen, max_w - used - 2)
+				local _ds3 = push_esc(&line, "[0m")
+			end
+			frame_push_line(&frame, line.ptr as *const u8, line.len)
+			k = k + 1
+		end
 	end
 
-	local _s2 = tui_end_sync(&b)
-	local _fl = tui_flush(&b)
+	// Status footer
+	build_status_footer(t as *const TuiState, &line, max_w)
+	frame_push_line(&frame, line.ptr as *const u8, line.len)
 
-	t.rendered_rows = total_rows
-	return cur_row
+	rc.cur_row = cur_row
+	rc.cur_col = cur_col
+	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
 end
 
 function commit_prompt_to_scrollback(out: *const buf.Buf)
@@ -1023,31 +2554,44 @@ function commit_prompt_to_scrollback(out: *const buf.Buf)
 	end
 	defer buf.buf_free(&b)
 	local _s1 = tui_begin_sync(&b)
-	local _p1 = push_esc(&b, "[1;36m")
+	local _p1 = push_esc(&b, "[1;96m")
 	local _p2 = buf.buf_push_byte(&b, 226)
 	local _p3 = buf.buf_push_byte(&b, 157)
 	local _p4 = buf.buf_push_byte(&b, 175)
 	local _p5 = buf.buf_push_byte(&b, 32)
 	local _p6 = push_esc(&b, "[0m")
-	local i: usize = 0
-	while i < out.len do
-		local c = out.ptr[i]
-		if c == 10 then
-			local _nl = buf.buf_push_cstr(&b, "\n  ")
-		elseif c >= 32 and c ~= 127 then
-			local _ch = buf.buf_push_byte(&b, c)
-		elseif c == 9 then
-			local _tb = buf.buf_push_byte(&b, 32)
+
+	local san: buf.Buf
+	if buf.buf_init(&san, out.len + 16) then
+		local _sa = tui_sanitize_into(&san, out.ptr as *const u8, out.len, true)
+		local i: usize = 0
+		while i < san.len do
+			local c = san.ptr[i]
+			if c == 10 then
+				local _nl = buf.buf_push_cstr(&b, "\n  ")
+			elseif c == 9 then
+				local _tb = buf.buf_push_byte(&b, 32)
+			else
+				local _ch = buf.buf_push_byte(&b, c)
+			end
+			i = i + 1
 		end
-		i = i + 1
+		buf.buf_free(&san)
 	end
+
 	local _end = buf.buf_push_byte(&b, 10)
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 end
 
-// Read bracketed paste bytes until ESC[201~ (27 91 50 48 49 126), normalizing CR/CRLF -> LF.
+// Read bracketed paste bytes until ESC[201~, normalizing CR/CRLF -> LF and stripping C0/C1/ESC/DEL.
 function read_bracketed_paste(out: *buf.Buf, cursor_ptr: *usize)
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 512) then
+		return
+	end
+	defer buf.buf_free(&raw)
+
 	local stage: u32 = 0
 	local last_was_cr = false
 	local staged: [6]u8
@@ -1068,7 +2612,6 @@ function read_bracketed_paste(out: *buf.Buf, cursor_ptr: *usize)
 		elseif stage == 4 and ch == 49 then
 			matched = true
 		elseif stage == 5 and ch == 126 then
-			// Complete ESC[201~ end marker
 			break
 		end
 
@@ -1077,14 +2620,11 @@ function read_bracketed_paste(out: *buf.Buf, cursor_ptr: *usize)
 			stage = stage + 1
 		else
 			if stage > 0 then
-				// Flush partially matched bytes that were not ESC[201~
 				local si: u32 = 0
 				while si < stage do
 					local sc = staged[si]
 					if sc >= 32 or sc == 10 or sc == 9 then
-						if buf_insert_bytes(out, cursor_ptr[0], &sc as *const u8, 1) then
-							cursor_ptr[0] = cursor_ptr[0] + 1
-						end
+						local _sp = buf.buf_push_byte(&raw, sc)
 					end
 					si = si + 1
 				end
@@ -1097,27 +2637,28 @@ function read_bracketed_paste(out: *buf.Buf, cursor_ptr: *usize)
 				end
 			end
 			if ch == 13 then
-				local lf: u8 = 10
-				if buf_insert_bytes(out, cursor_ptr[0], &lf as *const u8, 1) then
-					cursor_ptr[0] = cursor_ptr[0] + 1
-				end
+				local _cr = buf.buf_push_byte(&raw, 10)
 				last_was_cr = true
 			elseif ch == 10 then
 				if not last_was_cr then
-					local lf2: u8 = 10
-					if buf_insert_bytes(out, cursor_ptr[0], &lf2 as *const u8, 1) then
-						cursor_ptr[0] = cursor_ptr[0] + 1
-					end
-				end
-				last_was_cr = false
-			elseif ch >= 32 or ch == 9 then
-				if buf_insert_bytes(out, cursor_ptr[0], &ch as *const u8, 1) then
-					cursor_ptr[0] = cursor_ptr[0] + 1
+					local _lf = buf.buf_push_byte(&raw, 10)
 				end
 				last_was_cr = false
 			else
+				local _rb = buf.buf_push_byte(&raw, ch)
 				last_was_cr = false
 			end
+		end
+	end
+
+	local clean: buf.Buf
+	if not buf.buf_init(&clean, raw.len + 16) then
+		return
+	end
+	defer buf.buf_free(&clean)
+	if tui_sanitize_into(&clean, raw.ptr as *const u8, raw.len, true) and clean.len > 0 then
+		if buf_insert_bytes(out, cursor_ptr[0], clean.ptr as *const u8, clean.len) then
+			cursor_ptr[0] = cursor_ptr[0] + clean.len
 		end
 	end
 end
@@ -1135,12 +2676,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		return TUI_ACT_SUBMIT
 	end
 
-	// Clear spinner if still visible
 	if t.spinner_active ~= 0 then
 		tui_spinner_clear(t)
 	end
 
-	// Preserve draft across Ctrl+O toggle; otherwise start fresh
 	local cursor: usize = 0
 	if (t._pad & 1) ~= 0 then
 		t._pad = t._pad & (~1 as u32)
@@ -1158,243 +2697,352 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 	local _ci = buf.buf_init(&cl.items, 256)
 	defer buf.buf_free(&cl.items)
 	cl.count = 0
+	cl.selected = 0
 	cl.mode = 0
 	cl.tok_start = 0
 
-	local hc = hist_count(t)
-	local hist_pos = hc
-	local cur_row: u32 = 0
-	t.rendered_rows = 0
+	local wlines: buf.Buf
+	local _wi = buf.buf_init(&wlines, 256)
+	defer buf.buf_free(&wlines)
 
+	local rc: RenderCtx
+	rc.scroll_off = 0
+	rc.max_vis = 5
+	rc.paste_pill = 0
+	rc.popup_dismissed = 0
+	rc.cur_row = 0
+	rc.cur_col = 0
+
+	local hc = hist_count(t as *const TuiState)
+	local hist_pos = hc
+	local _ws0 = host.term_winsize(&t.cols, &t.rows)
+	t.prev_rows = 0
+	t.prev_cur_row = 0
+	t.rendered_rows = 0
+	t.force_full_redraw = 1
+
+	local ev: KeyEvent
 	while true do
 		comp_update(out as *const buf.Buf, cursor, &cl)
-		cur_row = render_composer(t, out as *const buf.Buf, cursor, &cl, cur_row)
+		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
 
-		local ch, ok = read_byte_blocking()
-		if ok <= 0 then
-			erase_composer(t, cur_row)
+		read_key_event(t, &ev)
+
+		if ev.kind == KEY_RESIZE then
+			local _ws1 = host.term_winsize(&t.cols, &t.rows)
+			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_EOF then
+			erase_composer(t)
 			return TUI_ACT_QUIT
-		end
-
-		if ch == 27 then
-			// ESC sequence or Alt+Enter
-			local b1, ok1 = read_byte_timeout(20)
-			if ok1 <= 0 then
-				// Standalone Esc: clear autocomplete or ignore
-				continue
+		elseif ev.kind == KEY_PASTE then
+			read_bracketed_paste(out, &cursor)
+			rc.popup_dismissed = 0
+			if count_newlines(out as *const buf.Buf) >= 5 then
+				rc.paste_pill = 1
 			end
-			if b1 == 13 or b1 == 10 then
-				// Alt+Enter -> literal newline
+			continue
+		elseif ev.kind == KEY_ESC then
+			if cl.count > 0 and rc.popup_dismissed == 0 then
+				rc.popup_dismissed = 1
+			end
+			continue
+		elseif ev.kind == KEY_ENTER then
+			if (ev.mod_mask & (MOD_SHIFT | MOD_ALT | MOD_CTRL)) ~= 0 then
 				local nl: u8 = 10
 				local _an = buf_insert_bytes(out, cursor, &nl as *const u8, 1)
 				cursor = cursor + 1
+				rc.popup_dismissed = 0
 				continue
-			elseif b1 == 91 then
-				// CSI sequence: read params until final byte 0x40..0x7E
-				local pbuf: [16]u8
-				local plen: usize = 0
-				local fin: u8 = 0
-				while true do
-					local bx, okx = read_byte_timeout(20)
-					if okx <= 0 then
-						break
-					end
-					if bx >= 64 and bx <= 126 then
-						fin = bx
-						break
-					end
-					if plen < 16 then
-						pbuf[plen] = bx
-						plen = plen + 1
-					end
-				end
-
-				if fin == 65 then
-					// Up arrow: history previous
-					if hc > 0 and hist_pos > 0 then
-						if hist_pos == hc then
-							buf.buf_clear(&draft)
-							local _sd = buf.buf_push_bytes(&draft, out.ptr as *const u8, out.len)
-						end
-						hist_pos = hist_pos - 1
-						local hp, hl = hist_get(t, hist_pos)
-						buf.buf_clear(out)
-						local _lh = buf.buf_push_bytes(out, hp, hl)
-						cursor = out.len
-					end
-				elseif fin == 66 then
-					// Down arrow: history next
-					if hist_pos < hc then
-						hist_pos = hist_pos + 1
-						buf.buf_clear(out)
-						if hist_pos == hc then
-							local _rd = buf.buf_push_bytes(out, draft.ptr as *const u8, draft.len)
-						else
-							local hp2, hl2 = hist_get(t, hist_pos)
-							local _lh2 = buf.buf_push_bytes(out, hp2, hl2)
-						end
-						cursor = out.len
-					end
-				elseif fin == 67 then
-					// Right arrow
-					cursor = utf8_next_pos(out as *const buf.Buf, cursor)
-				elseif fin == 68 then
-					// Left arrow
-					cursor = utf8_prev_pos(out as *const buf.Buf, cursor)
-				elseif fin == 72 then
-					// Home
-					cursor = 0
-				elseif fin == 70 then
-					// End
-					cursor = out.len
-				elseif fin == 126 then
-					// Tilde sequences: 3~ (Delete), 1~/7~ (Home), 4~/8~ (End), 200~ (Bracketed Paste)
-					if plen == 1 and pbuf[0] == 51 then
-						if cursor < out.len then
-							local np = utf8_next_pos(out as *const buf.Buf, cursor)
-							buf_delete_range(out, cursor, np)
-						end
-					elseif plen == 1 and (pbuf[0] == 49 or pbuf[0] == 55) then
-						cursor = 0
-					elseif plen == 1 and (pbuf[0] == 52 or pbuf[0] == 56) then
-						cursor = out.len
-					elseif plen == 3 and pbuf[0] == 50 and pbuf[1] == 48 and pbuf[2] == 48 then
-						read_bracketed_paste(out, &cursor)
-					end
-				elseif fin == 117 then
-					// CSI-u: Shift+Enter / Alt+Enter (13;2u / 13;3u)
-					if plen >= 4 and pbuf[0] == 49 and pbuf[1] == 51 and pbuf[2] == 59 then
-						local nl2: u8 = 10
-						local _sn = buf_insert_bytes(out, cursor, &nl2 as *const u8, 1)
-						cursor = cursor + 1
-					end
-				end
-			elseif b1 == 79 then
-				// SS3 sequence (ESCOH / ESCOF)
-				local b2, ok2 = read_byte_timeout(20)
-				if ok2 > 0 then
-					if b2 == 72 then
-						cursor = 0
-					elseif b2 == 70 then
-						cursor = out.len
-					end
-				end
 			end
-		elseif ch == 13 or ch == 10 then
-			// Enter: if preceded by '\', replace '\' with '\n'; else submit
 			if cursor > 0 and out.ptr[cursor - 1] == 92 then
 				out.ptr[cursor - 1] = 10
-			else
-				erase_composer(t, cur_row)
-				if out.len > 0 then
-					commit_prompt_to_scrollback(out as *const buf.Buf)
-					hist_push(t, out.ptr as *const u8, out.len)
+				rc.popup_dismissed = 0
+				continue
+			end
+			erase_composer(t)
+			if out.len > 0 then
+				commit_prompt_to_scrollback(out as *const buf.Buf)
+				hist_push(t, out.ptr as *const u8, out.len)
+			end
+			local _zn = buf.buf_ensure_nul(out)
+			return TUI_ACT_SUBMIT
+		elseif ev.kind == KEY_TAB then
+			if cl.count > 0 and rc.popup_dismissed == 0 then
+				if (ev.mod_mask & MOD_SHIFT) ~= 0 then
+					cl.selected = (cl.selected + cl.count - 1) % cl.count
+				else
+					local sel = cl.selected
+					if sel >= cl.count then
+						sel = 0
+					end
+					local mp = ((cl.items.ptr as u64) + (cl.offs[sel] as u64)) as *const u8
+					local ml = cl.lens[sel]
+					buf_delete_range(out, cl.tok_start, cursor)
+					local _im = buf_insert_bytes(out, cl.tok_start, mp, ml)
+					cursor = cl.tok_start + ml
+					rc.popup_dismissed = 0
 				end
-				local _zn = buf.buf_ensure_nul(out)
-				return TUI_ACT_SUBMIT
 			end
-		elseif ch == 9 then
-			// Tab: accept top autocomplete match if popup is open
-			if cl.count > 0 then
-				local mp = ((cl.items.ptr as u64) + (cl.offs[0] as u64)) as *const u8
-				local ml = cl.lens[0]
-				buf_delete_range(out, cl.tok_start, cursor)
-				local _im = buf_insert_bytes(out, cl.tok_start, mp, ml)
-				cursor = cl.tok_start + ml
-			end
-		elseif ch == 127 or ch == 8 then
-			// Backspace
-			if cursor > 0 then
+			continue
+		elseif ev.kind == KEY_BACKSPACE then
+			if (ev.mod_mask & (MOD_ALT | MOD_CTRL)) ~= 0 then
+				local wp = word_prev_pos(out as *const buf.Buf, cursor)
+				save_kill_range(t, out as *const buf.Buf, wp, cursor)
+				buf_delete_range(out, wp, cursor)
+				cursor = wp
+			elseif cursor > 0 then
 				local pp = utf8_prev_pos(out as *const buf.Buf, cursor)
 				buf_delete_range(out, pp, cursor)
 				cursor = pp
 			end
-		elseif ch == 1 then
-			// Ctrl+A: Home
-			cursor = 0
-		elseif ch == 5 then
-			// Ctrl+E: End
-			cursor = out.len
-		elseif ch == 3 then
-			// Ctrl+C: clear non-empty line, or quit if empty
-			if out.len > 0 then
+			rc.popup_dismissed = 0
+			if count_newlines(out as *const buf.Buf) < 5 then
+				rc.paste_pill = 0
+			end
+			continue
+		elseif ev.kind == KEY_DELETE then
+			if cursor < out.len then
+				local np = utf8_next_pos(out as *const buf.Buf, cursor)
+				buf_delete_range(out, cursor, np)
+			end
+			rc.popup_dismissed = 0
+			if count_newlines(out as *const buf.Buf) < 5 then
+				rc.paste_pill = 0
+			end
+			continue
+		elseif ev.kind == KEY_LEFT then
+			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+				cursor = word_prev_pos(out as *const buf.Buf, cursor)
+			else
+				cursor = utf8_prev_pos(out as *const buf.Buf, cursor)
+			end
+			continue
+		elseif ev.kind == KEY_RIGHT then
+			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+				cursor = word_next_pos(out as *const buf.Buf, cursor)
+			else
+				cursor = utf8_next_pos(out as *const buf.Buf, cursor)
+			end
+			continue
+		elseif ev.kind == KEY_HOME then
+			cursor = logical_bol(out as *const buf.Buf, cursor)
+			continue
+		elseif ev.kind == KEY_END then
+			cursor = logical_eol(out as *const buf.Buf, cursor)
+			continue
+		elseif ev.kind == KEY_UP or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_ALT_CHAR and ev.cp == 112) then
+			if cl.count > 0 and rc.popup_dismissed == 0 then
+				cl.selected = (cl.selected + cl.count - 1) % cl.count
+				continue
+			end
+			local nlines = wlines.len / 24
+			local cvl, cvc = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines, cursor)
+			if cvl > 0 and rc.paste_pill == 0 then
+				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, (cvl - 1) as usize, cvc)
+			elseif hc > 0 and hist_pos > 0 then
+				if hist_pos == hc then
+					buf.buf_clear(&draft)
+					local _sd = buf.buf_push_bytes(&draft, out.ptr as *const u8, out.len)
+				end
+				hist_pos = hist_pos - 1
+				local hp, hl = hist_get(t as *const TuiState, hist_pos)
 				buf.buf_clear(out)
-				cursor = 0
-				hist_pos = hc
-			else
-				erase_composer(t, cur_row)
-				return TUI_ACT_QUIT
+				local _lh = buf.buf_push_bytes(out, hp, hl)
+				cursor = out.len
+				rc.paste_pill = 0
+				rc.popup_dismissed = 0
 			end
-		elseif ch == 4 then
-			// Ctrl+D: quit on empty line, else delete forward
-			if out.len == 0 then
-				erase_composer(t, cur_row)
-				return TUI_ACT_QUIT
-			elseif cursor < out.len then
-				local np2 = utf8_next_pos(out as *const buf.Buf, cursor)
-				buf_delete_range(out, cursor, np2)
+			continue
+		elseif ev.kind == KEY_DOWN or (ev.kind == KEY_CTRL and ev.cp == 110) or (ev.kind == KEY_ALT_CHAR and ev.cp == 110) then
+			if cl.count > 0 and rc.popup_dismissed == 0 then
+				cl.selected = (cl.selected + 1) % cl.count
+				continue
 			end
-		elseif ch == 23 then
-			// Ctrl+W: kill previous word
-			local p = cursor
-			while p > 0 and (out.ptr[p - 1] == 32 or out.ptr[p - 1] == 9) do
-				p = p - 1
+			local nlines2 = wlines.len / 24
+			local cvl2, cvc2 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines2, cursor)
+			if ((cvl2 as usize) + 1) < nlines2 and rc.paste_pill == 0 then
+				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, (cvl2 + 1) as usize, cvc2)
+			elseif hist_pos < hc then
+				hist_pos = hist_pos + 1
+				buf.buf_clear(out)
+				if hist_pos == hc then
+					local _rd = buf.buf_push_bytes(out, draft.ptr as *const u8, draft.len)
+				else
+					local hp2, hl2 = hist_get(t as *const TuiState, hist_pos)
+					local _lh2 = buf.buf_push_bytes(out, hp2, hl2)
+				end
+				cursor = out.len
+				rc.paste_pill = 0
+				rc.popup_dismissed = 0
 			end
-			while p > 0 and out.ptr[p - 1] ~= 32 and out.ptr[p - 1] ~= 9 and out.ptr[p - 1] ~= 10 do
-				p = p - 1
+			continue
+		elseif ev.kind == KEY_PGUP then
+			local nlines3 = wlines.len / 24
+			if nlines3 > 1 and rc.paste_pill == 0 then
+				local cvl3, cvc3 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines3, cursor)
+				local tgt: u32 = 0
+				if cvl3 > rc.max_vis then
+					tgt = cvl3 - rc.max_vis
+				end
+				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, tgt as usize, cvc3)
 			end
-			buf_delete_range(out, p, cursor)
-			cursor = p
-		elseif ch == 21 then
-			// Ctrl+U: kill to BOL
-			local bol = cursor
-			while bol > 0 and out.ptr[bol - 1] ~= 10 do
-				bol = bol - 1
+			continue
+		elseif ev.kind == KEY_PGDN then
+			local nlines4 = wlines.len / 24
+			if nlines4 > 1 and rc.paste_pill == 0 then
+				local cvl4, cvc4 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines4, cursor)
+				local tgt2 = cvl4 + rc.max_vis
+				if (tgt2 as usize) >= nlines4 then
+					tgt2 = (nlines4 - 1) as u32
+				end
+				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, tgt2 as usize, cvc4)
 			end
-			buf_delete_range(out, bol, cursor)
-			cursor = bol
-		elseif ch == 11 then
-			// Ctrl+K: kill to EOL
-			local eol = cursor
-			while eol < out.len and out.ptr[eol] ~= 10 do
-				eol = eol + 1
+			continue
+		elseif ev.kind == KEY_ALT_CHAR then
+			if ev.cp == 98 then
+				// Alt+b: word left
+				cursor = word_prev_pos(out as *const buf.Buf, cursor)
+			elseif ev.cp == 102 then
+				// Alt+f: word right
+				cursor = word_next_pos(out as *const buf.Buf, cursor)
+			elseif ev.cp == 100 then
+				// Alt+d: delete word forward
+				local wn = word_next_pos(out as *const buf.Buf, cursor)
+				save_kill_range(t, out as *const buf.Buf, cursor, wn)
+				buf_delete_range(out, cursor, wn)
+				rc.popup_dismissed = 0
+				if count_newlines(out as *const buf.Buf) < 5 then
+					rc.paste_pill = 0
+				end
 			end
-			if eol == cursor and eol < out.len then
-				eol = eol + 1
+			continue
+		elseif ev.kind == KEY_CTRL then
+			if ev.cp == 97 then
+				// Ctrl+A: BOL
+				cursor = logical_bol(out as *const buf.Buf, cursor)
+			elseif ev.cp == 101 then
+				// Ctrl+E: EOL
+				cursor = logical_eol(out as *const buf.Buf, cursor)
+			elseif ev.cp == 98 then
+				// Ctrl+B: left
+				cursor = utf8_prev_pos(out as *const buf.Buf, cursor)
+			elseif ev.cp == 102 then
+				// Ctrl+F: right
+				cursor = utf8_next_pos(out as *const buf.Buf, cursor)
+			elseif ev.cp == 106 then
+				// Ctrl+J: newline
+				local nl2: u8 = 10
+				local _jn = buf_insert_bytes(out, cursor, &nl2 as *const u8, 1)
+				cursor = cursor + 1
+				rc.popup_dismissed = 0
+			elseif ev.cp == 99 then
+				// Ctrl+C: clear non-empty, else quit
+				if out.len > 0 then
+					buf.buf_clear(out)
+					cursor = 0
+					hist_pos = hc
+					rc.paste_pill = 0
+					rc.popup_dismissed = 0
+				else
+					erase_composer(t)
+					return TUI_ACT_QUIT
+				end
+			elseif ev.cp == 100 then
+				// Ctrl+D: quit if empty, else delete forward
+				if out.len == 0 then
+					erase_composer(t)
+					return TUI_ACT_QUIT
+				elseif cursor < out.len then
+					local np2 = utf8_next_pos(out as *const buf.Buf, cursor)
+					buf_delete_range(out, cursor, np2)
+					rc.popup_dismissed = 0
+					if count_newlines(out as *const buf.Buf) < 5 then
+						rc.paste_pill = 0
+					end
+				end
+			elseif ev.cp == 119 then
+				// Ctrl+W: kill prev word
+				local wp2 = word_prev_pos(out as *const buf.Buf, cursor)
+				save_kill_range(t, out as *const buf.Buf, wp2, cursor)
+				buf_delete_range(out, wp2, cursor)
+				cursor = wp2
+				rc.popup_dismissed = 0
+				if count_newlines(out as *const buf.Buf) < 5 then
+					rc.paste_pill = 0
+				end
+			elseif ev.cp == 117 then
+				// Ctrl+U: kill to BOL
+				local bol = logical_bol(out as *const buf.Buf, cursor)
+				save_kill_range(t, out as *const buf.Buf, bol, cursor)
+				buf_delete_range(out, bol, cursor)
+				cursor = bol
+				rc.popup_dismissed = 0
+				if count_newlines(out as *const buf.Buf) < 5 then
+					rc.paste_pill = 0
+				end
+			elseif ev.cp == 107 then
+				// Ctrl+K: kill to EOL
+				local eol = logical_eol(out as *const buf.Buf, cursor)
+				if eol == cursor and eol < out.len then
+					eol = eol + 1
+				end
+				save_kill_range(t, out as *const buf.Buf, cursor, eol)
+				buf_delete_range(out, cursor, eol)
+				rc.popup_dismissed = 0
+				if count_newlines(out as *const buf.Buf) < 5 then
+					rc.paste_pill = 0
+				end
+			elseif ev.cp == 121 then
+				// Ctrl+Y: yank kill_buf
+				if t.kill_buf.len > 0 then
+					if buf_insert_bytes(out, cursor, t.kill_buf.ptr as *const u8, t.kill_buf.len) then
+						cursor = cursor + t.kill_buf.len
+					end
+					rc.popup_dismissed = 0
+				end
+			elseif ev.cp == 108 then
+				// Ctrl+L: clear screen & force full redraw
+				local cb: buf.Buf
+				if buf.buf_init(&cb, 32) then
+					local _cs1 = push_esc(&cb, "[2J")
+					local _cs2 = push_esc(&cb, "[H")
+					local _cs3 = tui_flush(&cb)
+					buf.buf_free(&cb)
+				end
+				t.prev_rows = 0
+				t.prev_cur_row = 0
+				t.rendered_rows = 0
+				t.force_full_redraw = 1
+			elseif ev.cp == 111 then
+				// Ctrl+O: toggle expanded tools preserving draft
+				erase_composer(t)
+				if t.expanded_tools == 0 then
+					t.expanded_tools = 1
+				else
+					t.expanded_tools = 0
+				end
+				t._pad = t._pad | 1
+				return TUI_ACT_TOGGLE_EXPAND
 			end
-			buf_delete_range(out, cursor, eol)
-		elseif ch == 12 then
-			// Ctrl+L: clear screen and redraw
-			local cb: buf.Buf
-			if buf.buf_init(&cb, 32) then
-				local _cs1 = push_esc(&cb, "[2J")
-				local _cs2 = push_esc(&cb, "[H")
-				local _cs3 = tui_flush(&cb)
-				buf.buf_free(&cb)
+			continue
+		elseif ev.kind == KEY_CHAR then
+			local enc: [4]u8
+			local elen = utf8_encode_cp(ev.cp, &enc[0])
+			if elen > 0 then
+				if buf_insert_bytes(out, cursor, &enc[0] as *const u8, elen) then
+					cursor = cursor + elen
+				end
+				rc.popup_dismissed = 0
 			end
-			t.rendered_rows = 0
-			cur_row = 0
-		elseif ch == 15 then
-			// Ctrl+O: toggle expanded tools without losing composer
-			erase_composer(t, cur_row)
-			if t.expanded_tools == 0 then
-				t.expanded_tools = 1
-			else
-				t.expanded_tools = 0
-			end
-			t._pad = t._pad | 1
-			return TUI_ACT_TOGGLE_EXPAND
-		elseif ch >= 32 then
-			// Printable ASCII or UTF-8 byte
-			local _ic = buf_insert_bytes(out, cursor, &ch as *const u8, 1)
-			cursor = cursor + 1
+			continue
 		end
 	end
 	return TUI_ACT_QUIT
 end
 
 // ============================================================================
-// Braille Spinner & Non-Blocking Instant Abort (Esc / Ctrl+C)
+// Braille Spinner, OSC 9;4 Progress & Non-Blocking Instant Abort
 // ============================================================================
 
 function braille_byte3(frame: u32): u8
@@ -1412,6 +3060,9 @@ function braille_byte3(frame: u32): u8
 end
 
 export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: usize, elapsed_ms: u64)
+	if t.progress_active == 0 then
+		tui_set_progress(t, true)
+	end
 	local b: buf.Buf
 	if not buf.buf_init(&b, label_len + 128) then
 		return
@@ -1425,26 +3076,19 @@ export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: 
 	local _b2 = buf.buf_push_byte(&b, 160)
 	local _b3 = buf.buf_push_byte(&b, braille_byte3(t.spinner_frame))
 	local _c2 = push_esc(&b, "[0m ")
-	local _c3 = push_esc(&b, "[2m")
 	if (label_ptr as u64) ~= 0 and label_len > 0 then
-		local li: usize = 0
-		while li < label_len do
-			local lc = label_ptr[li]
-			if lc >= 32 and lc ~= 127 and lc ~= 155 then
-				local _lb = buf.buf_push_byte(&b, lc)
-			end
-			li = li + 1
-		end
+		local _lb = tui_sanitize_into(&b, label_ptr, label_len, false)
 	else
 		local _lb = buf.buf_push_cstr(&b, "thinking")
 	end
-	local _e1 = buf.buf_push_cstr(&b, " (")
+	local _c3 = push_esc(&b, "[2m")
+	local _e1 = buf.buf_push_cstr(&b, " · ")
 	local secs = elapsed_ms / 1000
 	local tenths = (elapsed_ms % 1000) / 100
 	local _e2 = buf.buf_push_u64(&b, secs)
 	local _e3 = buf.buf_push_byte(&b, 46)
 	local _e4 = buf.buf_push_u64(&b, tenths)
-	local _e5 = buf.buf_push_cstr(&b, "s · Esc/Ctrl+C abort)")
+	local _e5 = buf.buf_push_cstr(&b, "s · esc to interrupt")
 	local _c4 = push_esc(&b, "[0m")
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
@@ -1453,6 +3097,9 @@ export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: 
 end
 
 export function tui_spinner_clear(t: *TuiState)
+	if t.progress_active ~= 0 then
+		tui_set_progress(t, false)
+	end
 	if t.spinner_active == 0 then
 		return
 	end
@@ -1486,32 +3133,146 @@ export function tui_poll_abort(t: *TuiState): bool
 		return false
 	end
 	if ch == 3 then
-		return true // Ctrl+C
+		return true
 	end
 	if ch == 27 then
-		// Distinguish standalone Esc from CSI/arrow escape sequence
-		local b1, ok1 = read_byte_timeout(15)
-		if ok1 <= 0 then
-			return true // standalone Esc
+		local ev: KeyEvent
+		decode_esc_seq(t, &ev)
+		if ev.kind == KEY_ESC then
+			return true
 		end
-		// Drain trailing CSI bytes if any
-		if b1 == 91 then
-			local d: u32 = 0
-			while d < 16 do
-				local bx, okx = read_byte_timeout(5)
-				if okx <= 0 or (bx >= 64 and bx <= 126) then
-					break
-				end
-				d = d + 1
-			end
+		if ev.kind == KEY_CTRL and ev.cp == 99 then
+			return true
 		end
 	end
 	return false
 end
 
 // ============================================================================
-// Live Reactive Streaming Markdown Renderer (Sanitized, Zero Escape Injection)
+// Chunk-Safe Sanitized Streaming Markdown Renderer
 // ============================================================================
+
+function md_process_buf(t: *TuiState, b: *buf.Buf, src: *const u8, slen: usize, is_final: bool)
+	local i: usize = 0
+	while i < slen do
+		local c = src[i]
+
+		if c == 10 then
+			if t.in_code_fence ~= 0 then
+				local _rc = push_esc(b, "[36m")
+			else
+				local _rn = push_esc(b, "[0m")
+				if t.in_bold ~= 0 then
+					local _rb = push_esc(b, "[1m")
+				end
+				if t.in_inline_code ~= 0 then
+					local _ri = push_esc(b, "[36m")
+				end
+			end
+			local _nl = buf.buf_push_byte(b, 10)
+			t.at_line_start = 1
+			i = i + 1
+			continue
+		end
+
+		// Buffer trailing 1..2 backticks across chunk boundaries
+		if not is_final and c == 96 then
+			local rem = slen - i
+			if rem == 1 then
+				t.md_pend[0] = 96
+				t.md_pend_len = 1
+				break
+			elseif rem == 2 and src[i + 1] == 96 then
+				t.md_pend[0] = 96
+				t.md_pend[1] = 96
+				t.md_pend_len = 2
+				break
+			end
+		end
+
+		// Triple backtick code-fence toggle
+		if c == 96 and i + 2 < slen and src[i + 1] == 96 and src[i + 2] == 96 then
+			if t.in_code_fence == 0 then
+				t.in_code_fence = 1
+				t.in_inline_code = 0
+				t.in_bold = 0
+				local _f1 = push_esc(b, "[36m")
+			else
+				t.in_code_fence = 0
+				local _f2 = push_esc(b, "[0m")
+			end
+			local _f3 = buf.buf_push_cstr(b, "```")
+			t.at_line_start = 0
+			i = i + 3
+			continue
+		end
+
+		if t.in_code_fence ~= 0 then
+			if t.at_line_start ~= 0 then
+				if c == 43 then
+					local _dg = push_esc(b, "[32m")
+				elseif c == 45 then
+					local _dr = push_esc(b, "[31m")
+				else
+					local _dc = push_esc(b, "[36m")
+				end
+				t.at_line_start = 0
+			end
+			local _cc = buf.buf_push_byte(b, c)
+			i = i + 1
+			continue
+		end
+
+		// Outside code fence
+		if t.at_line_start ~= 0 and c == 35 then
+			local _hd = push_esc(b, "[1;36m")
+			local _hc = buf.buf_push_byte(b, c)
+			t.at_line_start = 0
+			i = i + 1
+			continue
+		end
+
+		if c == 96 then
+			if t.in_inline_code == 0 then
+				t.in_inline_code = 1
+				local _ic1 = push_esc(b, "[36m")
+			else
+				t.in_inline_code = 0
+				local _ic2 = push_esc(b, "[0m")
+				if t.in_bold ~= 0 then
+					local _ic3 = push_esc(b, "[1m")
+				end
+			end
+			t.at_line_start = 0
+			i = i + 1
+			continue
+		end
+
+		// Buffer trailing single '*' across chunk boundaries when bold is possible
+		if not is_final and t.in_inline_code == 0 and c == 42 and i + 1 == slen then
+			t.md_pend[0] = 42
+			t.md_pend_len = 1
+			break
+		end
+
+		if t.in_inline_code == 0 and c == 42 and i + 1 < slen and src[i + 1] == 42 then
+			if t.in_bold == 0 then
+				t.in_bold = 1
+				local _bd1 = push_esc(b, "[1m")
+			else
+				t.in_bold = 0
+				local _bd2 = push_esc(b, "[0m")
+			end
+			t.at_line_start = 0
+			i = i + 2
+			continue
+		end
+
+		local _outc = buf.buf_push_byte(b, c)
+		t.at_line_start = 0
+		i = i + 1
+	end
+end
 
 export function tui_stream_begin(t: *TuiState)
 	if t.spinner_active ~= 0 then
@@ -1521,6 +3282,40 @@ export function tui_stream_begin(t: *TuiState)
 	t.in_inline_code = 0
 	t.in_bold = 0
 	t.at_line_start = 1
+	t.md_pend_len = 0
+	t.utf8_pend_len = 0
+end
+
+// Returns number of trailing incomplete UTF-8 bytes (0..3) at end of [ptr, len).
+function utf8_incomplete_tail(ptr: *const u8, len: usize): usize
+	if len == 0 then
+		return 0
+	end
+	local max_back: usize = 3
+	if len < max_back then
+		max_back = len
+	end
+	local back: usize = 1
+	while back <= max_back do
+		local b = ptr[len - back]
+		if (b & 192) ~= 128 then
+			// Found lead byte at len - back
+			local need: usize = 0
+			if (b & 224) == 192 then
+				need = 2
+			elseif (b & 240) == 224 then
+				need = 3
+			elseif (b & 248) == 240 then
+				need = 4
+			end
+			if need > back then
+				return back
+			end
+			return 0
+		end
+		back = back + 1
+	end
+	return 0
 end
 
 export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
@@ -1530,125 +3325,66 @@ export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 	if t.spinner_active ~= 0 then
 		tui_spinner_clear(t)
 	end
+
+	// Reassemble split UTF-8 bytes across SSE chunk boundaries before sanitizing
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, len + (t.utf8_pend_len as usize) + 8) then
+		return
+	end
+	defer buf.buf_free(&raw)
+	if t.utf8_pend_len > 0 then
+		local _up = buf.buf_push_bytes(&raw, &t.utf8_pend[0] as *const u8, t.utf8_pend_len as usize)
+		t.utf8_pend_len = 0
+	end
+	if not buf.buf_push_bytes(&raw, ptr, len) then
+		return
+	end
+	local tail = utf8_incomplete_tail(raw.ptr as *const u8, raw.len)
+	if tail > 0 and tail <= 3 then
+		local ti: usize = 0
+		while ti < tail do
+			t.utf8_pend[ti] = raw.ptr[raw.len - tail + ti]
+			ti = ti + 1
+		end
+		t.utf8_pend_len = tail as u32
+		raw.len = raw.len - tail
+	end
+	if raw.len == 0 then
+		return
+	end
+
+	local src: buf.Buf
+	if not buf.buf_init(&src, raw.len + (t.md_pend_len as usize) + 16) then
+		return
+	end
+	defer buf.buf_free(&src)
+
+	if t.md_pend_len > 0 then
+		local _p = buf.buf_push_bytes(&src, &t.md_pend[0] as *const u8, t.md_pend_len as usize)
+		t.md_pend_len = 0
+	end
+	if not tui_sanitize_into(&src, raw.ptr as *const u8, raw.len, true) then
+		return
+	end
+
 	local b: buf.Buf
-	if not buf.buf_init(&b, len * 2 + 64) then
+	if not buf.buf_init(&b, src.len * 2 + 64) then
 		return
 	end
 	defer buf.buf_free(&b)
 
-	local i: usize = 0
-	while i < len do
-		local c = ptr[i]
-
-		// Strictly sanitize ESC (0x1B) and dangerous control bytes (< 32 except \n, \t) and DEL (127)
-		if c == 27 or c == 127 or (c < 32 and c ~= 10 and c ~= 9) then
-			i = i + 1
-			continue
-		end
-
-		if c == 10 then
-			if t.in_code_fence ~= 0 then
-				local _rc = push_esc(&b, "[36m")
-			else
-				local _rn = push_esc(&b, "[0m")
-				if t.in_bold ~= 0 then
-					local _rb = push_esc(&b, "[1m")
-				end
-				if t.in_inline_code ~= 0 then
-					local _ri = push_esc(&b, "[36m")
-				end
-			end
-			local _nl = buf.buf_push_byte(&b, 10)
-			t.at_line_start = 1
-			i = i + 1
-			continue
-		end
-
-		// Triple backtick code-fence toggle
-		if c == 96 and i + 2 < len and ptr[i + 1] == 96 and ptr[i + 2] == 96 then
-			if t.in_code_fence == 0 then
-				t.in_code_fence = 1
-				t.in_inline_code = 0
-				t.in_bold = 0
-				local _f1 = push_esc(&b, "[36m")
-			else
-				t.in_code_fence = 0
-				local _f2 = push_esc(&b, "[0m")
-			end
-			local _f3 = buf.buf_push_cstr(&b, "```")
-			t.at_line_start = 0
-			i = i + 3
-			continue
-		end
-
-		if t.in_code_fence ~= 0 then
-			if t.at_line_start ~= 0 then
-				if c == 43 then
-					local _dg = push_esc(&b, "[32m") // diff '+' green
-				elseif c == 45 then
-					local _dr = push_esc(&b, "[31m") // diff '-' red
-				else
-					local _dc = push_esc(&b, "[36m") // code cyan
-				end
-				t.at_line_start = 0
-			end
-			local _cc = buf.buf_push_byte(&b, c)
-			i = i + 1
-			continue
-		end
-
-		// Outside code fence
-		if t.at_line_start ~= 0 and c == 35 then
-			// Heading '# ' at line start -> bold cyan until EOL
-			local _hd = push_esc(&b, "[1;36m")
-			local _hc = buf.buf_push_byte(&b, c)
-			t.at_line_start = 0
-			i = i + 1
-			continue
-		end
-
-		if c == 96 then
-			// Inline code toggle
-			if t.in_inline_code == 0 then
-				t.in_inline_code = 1
-				local _ic1 = push_esc(&b, "[36m")
-			else
-				t.in_inline_code = 0
-				local _ic2 = push_esc(&b, "[0m")
-				if t.in_bold ~= 0 then
-					local _ic3 = push_esc(&b, "[1m")
-				end
-			end
-			t.at_line_start = 0
-			i = i + 1
-			continue
-		end
-
-		if t.in_inline_code == 0 and c == 42 and i + 1 < len and ptr[i + 1] == 42 then
-			// Bold '**' toggle
-			if t.in_bold == 0 then
-				t.in_bold = 1
-				local _bd1 = push_esc(&b, "[1m")
-			else
-				t.in_bold = 0
-				local _bd2 = push_esc(&b, "[0m")
-			end
-			t.at_line_start = 0
-			i = i + 2
-			continue
-		end
-
-		local _outc = buf.buf_push_byte(&b, c)
-		t.at_line_start = 0
-		i = i + 1
-	end
-
+	md_process_buf(t, &b, src.ptr as *const u8, src.len, false)
 	local _fl = tui_flush(&b)
 end
 
 export function tui_stream_end(t: *TuiState)
 	local b: buf.Buf
-	if buf.buf_init(&b, 16) then
+	if buf.buf_init(&b, 64) then
+		if t.md_pend_len > 0 then
+			local plen = t.md_pend_len as usize
+			t.md_pend_len = 0
+			md_process_buf(t, &b, &t.md_pend[0] as *const u8, plen, true)
+		end
 		local _r = push_esc(&b, "[0m")
 		local _fl = tui_flush(&b)
 		buf.buf_free(&b)
@@ -1657,6 +3393,8 @@ export function tui_stream_end(t: *TuiState)
 	t.in_inline_code = 0
 	t.in_bold = 0
 	t.at_line_start = 1
+	t.md_pend_len = 0
+	t.utf8_pend_len = 0
 end
 
 end

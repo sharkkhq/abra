@@ -86,7 +86,10 @@ const assert(sizeof(NameEntry) == 32)
 // Incremental SSE tool-call accumulator (one per OpenAI tool_calls[].index).
 struct SseTcAcc
 	index: u32
-	_pad: u32
+	emitted: u8
+	_pad0: u8
+	_pad1: u8
+	_pad2: u8
 	id: buf.Buf
 	name: buf.Buf
 	args: buf.Buf
@@ -98,6 +101,7 @@ struct SseStream
 	cfg: *ProviderCfg
 	out: *LlmReply
 	line_buf: buf.Buf
+	event_data: buf.Buf
 	delta_buf: buf.Buf
 	tmp_buf: buf.Buf
 	tc_accs: buf.Buf
@@ -2218,10 +2222,12 @@ function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply): boo
 	st.done = 0
 	json.json_doc_init(&st.doc)
 	local o1 = buf.buf_init(&st.line_buf, 0)
-	local o2 = buf.buf_init(&st.delta_buf, 0)
-	local o3 = buf.buf_init(&st.tmp_buf, 0)
-	local o4 = buf.buf_init(&st.tc_accs, 0)
-	if not o1 or not o2 or not o3 or not o4 then
+	local o2 = buf.buf_init(&st.event_data, 0)
+	local o3 = buf.buf_init(&st.delta_buf, 0)
+	local o4 = buf.buf_init(&st.tmp_buf, 0)
+	local o5 = buf.buf_init(&st.tc_accs, 0)
+	if not o1 or not o2 or not o3 or not o4 or not o5 then
+		_sse_state_free(st)
 		return false
 	end
 	return true
@@ -2244,6 +2250,7 @@ function _sse_state_free(st: *SseStream)
 	buf.buf_free(&st.tc_accs)
 	buf.buf_free(&st.tmp_buf)
 	buf.buf_free(&st.delta_buf)
+	buf.buf_free(&st.event_data)
 	buf.buf_free(&st.line_buf)
 	json.json_doc_free(&st.doc)
 end
@@ -2275,7 +2282,10 @@ function _tc_get_or_add(accs: *buf.Buf, index: u32): i32
 	end
 	local e: SseTcAcc
 	e.index = index
-	e._pad = 0
+	e.emitted = 0
+	e._pad0 = 0
+	e._pad1 = 0
+	e._pad2 = 0
 	local o1 = buf.buf_init(&e.id, 0)
 	local o2 = buf.buf_init(&e.name, 0)
 	local o3 = buf.buf_init(&e.args, 0)
@@ -2305,7 +2315,7 @@ function _sse_flush_tools(st: *SseStream): bool
 		local k: usize = 0
 		while k < n do
 			local e = _tc_acc_at(&st.tc_accs, k)
-			if e.index ~= 0xFFFFFFFF then
+			if e.emitted == 0 then
 				if best_slot < 0 or e.index < best_idx then
 					best_slot = k as i32
 					best_idx = e.index
@@ -2317,7 +2327,7 @@ function _sse_flush_tools(st: *SseStream): bool
 			break
 		end
 		local e2 = _tc_acc_at(&st.tc_accs, best_slot as usize)
-		e2.index = 0xFFFFFFFF
+		e2.emitted = 1
 		remaining -= 1
 		if e2.id.len == 0 then
 			if not _synth_call_id(&e2.id, emitted) then
@@ -2342,32 +2352,10 @@ function _sse_flush_tools(st: *SseStream): bool
 	return true
 end
 
-function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
-	if llen == 0 then
+function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i32
+	if st.done ~= 0 then
 		return 0
 	end
-	if line[0] == 58 then
-		return 0
-	end
-	if llen < 5 then
-		return 0
-	end
-	if line[0] ~= 100 or line[1] ~= 97 or line[2] ~= 116 or line[3] ~= 97 or line[4] ~= 58 then
-		return 0
-	end
-	local v: usize = 5
-	if v < llen and line[v] == 32 then
-		v += 1
-	end
-	local e = llen
-	while e > v and (line[e - 1] == 32 or line[e - 1] == 9) do
-		e -= 1
-	end
-	if e <= v then
-		return 0
-	end
-	local payload = ((line as u64) + (v as u64)) as *const u8
-	local plen = e - v
 	if plen == 6 and buf.bytes_eq(payload, 6, "[DONE]" as *const u8, 6) then
 		st.done = 1
 		return 0
@@ -2476,6 +2464,53 @@ function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
 	return 0
 end
 
+// Line-level SSE protocol parser: accumulates data: lines into event_data and
+// dispatches the joined event on a blank line (per the SSE specification).
+function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
+	if llen == 0 then
+		if st.event_data.len == 0 then
+			return 0
+		end
+		local r = _sse_dispatch_event(st, st.event_data.ptr as *const u8, st.event_data.len)
+		st.event_data.len = 0
+		return r
+	end
+	// SSE comment line
+	if line[0] == 58 then
+		return 0
+	end
+	if llen < 5 then
+		return 0
+	end
+	// Only data: carries OpenAI-compatible payload; ignore event:/id:/retry:.
+	if line[0] ~= 100 or line[1] ~= 97 or line[2] ~= 116 or line[3] ~= 97 or line[4] ~= 58 then
+		return 0
+	end
+	local v: usize = 5
+	if v < llen and line[v] == 32 then
+		v += 1
+	end
+	local e = llen
+	while e > v and (line[e - 1] == 32 or line[e - 1] == 9) do
+		e -= 1
+	end
+	if st.event_data.len > 0 then
+		if not buf.buf_push_byte(&st.event_data, 10) then
+			_sse_fail(st, "stream event buffer allocation failed" as *const u8)
+			return 1
+		end
+	end
+	if e <= v then
+		return 0
+	end
+	local payload = ((line as u64) + (v as u64)) as *const u8
+	if not buf.buf_push_bytes(&st.event_data, payload, e - v) then
+		_sse_fail(st, "stream event buffer allocation failed" as *const u8)
+		return 1
+	end
+	return 0
+end
+
 function _sse_chunk_cb(ctx: u64, ptr: *const u8, len: usize): i32
 	local st = ctx as *SseStream
 	if (st as u64) == 0 then
@@ -2517,16 +2552,23 @@ function _sse_chunk_cb(ctx: u64, ptr: *const u8, len: usize): i32
 end
 
 function _sse_flush_tail(st: *SseStream): i32
-	if st.line_buf.len == 0 then
-		return 0
+	if st.line_buf.len > 0 then
+		local le = st.line_buf.len
+		if st.line_buf.ptr[le - 1] == 13 then
+			le -= 1
+		end
+		local hrc = _sse_handle_line(st, st.line_buf.ptr as *const u8, le)
+		st.line_buf.len = 0
+		if hrc ~= 0 then
+			return hrc
+		end
 	end
-	local le = st.line_buf.len
-	if st.line_buf.ptr[le - 1] == 13 then
-		le -= 1
+	if st.event_data.len > 0 then
+		local erc = _sse_dispatch_event(st, st.event_data.ptr as *const u8, st.event_data.len)
+		st.event_data.len = 0
+		return erc
 	end
-	local hrc = _sse_handle_line(st, st.line_buf.ptr as *const u8, le)
-	st.line_buf.len = 0
-	return hrc
+	return 0
 end
 
 function _mark_reply_aborted(out: *LlmReply)
