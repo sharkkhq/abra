@@ -53,6 +53,7 @@ export struct TuiState
 	in_bold: u32
 	at_line_start: u32
 	kitty_active: u32
+	kitty_pushed: u32
 	modify_other_keys: u32
 	progress_active: u32
 	force_full_redraw: u32
@@ -376,9 +377,10 @@ export function tui_flush(b: *buf.Buf): bool
 	if b.len == 0 then
 		return true
 	end
-	local ok = host.fd_write_all(host.STDOUT_FD, b.ptr as *const u8, b.len) == 0
+	local want = b.len as i64
+	local written = host.fd_write_all(host.STDOUT_FD, b.ptr as *const u8, b.len)
 	buf.buf_clear(b)
-	return ok
+	return written == want
 end
 
 // Strips ESC (27), DEL (127), C0 (< 32 except \n/\t when allow_nl_tab),
@@ -651,7 +653,7 @@ end
 
 function drain_stdin_briefly()
 	local start_ns = host.time_mono_ns()
-	local max_ns: u64 = 35000000 // 35ms total
+	local max_ns: u64 = 50000000 // 50ms total
 	local fds: [1]i64
 	fds[0] = host.STDIN_FD
 	local rdy: [1]u32
@@ -662,7 +664,10 @@ function drain_stdin_briefly()
 			break
 		end
 		rdy[0] = 0
-		local pr = host.poll_fds(&fds[0], 1, 10, &rdy[0])
+		local pr = host.poll_fds(&fds[0], 1, 15, &rdy[0])
+		if pr == -4 then
+			continue
+		end
 		if pr <= 0 or rdy[0] == 0 then
 			break
 		end
@@ -674,28 +679,51 @@ function drain_stdin_briefly()
 end
 
 export function tui_leave(t: *TuiState)
-	if t.progress_active ~= 0 then
-		tui_set_progress(t, false)
-	end
 	if t.is_tty ~= 0 or t.raw_active ~= 0 then
 		local b: buf.Buf
-		if buf.buf_init(&b, 96) then
-			local _a = push_esc(&b, "[?2004l") // disable bracketed paste
-			local _b = push_esc(&b, "[<u")     // pop Kitty keyboard protocol
-			local _c = push_esc(&b, "[>4;0m")  // disable modifyOtherKeys
-			local _d = push_esc(&b, "[0m")     // reset SGR
-			local _e = push_esc(&b, "[?25h")   // show cursor
+		if buf.buf_init(&b, 160) then
+			// 1. End any open synchronized-output frame FIRST so terminal processes all resets immediately
+			local _s0 = push_esc(&b, "[?2026l")
+			// 2. Disable paste, mouse, and focus reporting
+			local _a = push_esc(&b, "[?2004l")
+			local _m1 = push_esc(&b, "[?1000l")
+			local _m2 = push_esc(&b, "[?1002l")
+			local _m3 = push_esc(&b, "[?1003l")
+			local _m4 = push_esc(&b, "[?1006l")
+			local _m5 = push_esc(&b, "[?1004l")
+			// 3. Pop Kitty keyboard protocol ONLY if we pushed it (never corrupt outer mux stack)
+			if t.kitty_pushed ~= 0 then
+				local _b = push_esc(&b, "[<u")
+				t.kitty_pushed = 0
+				host.term_set_kitty_pushed(0)
+			end
+			// 4. Disable xterm modifyOtherKeys & restore normal cursor keys (DECCKM)
+			local _c = push_esc(&b, "[>4;0m")
+			local _ck = push_esc(&b, "[?1l")
+			// 5. Clear OSC 9;4 progress bar unconditionally
+			local _p1 = buf.buf_push_byte(&b, 27)
+			local _p2 = buf.buf_push_cstr(&b, "]9;4;0")
+			local _p3 = buf.buf_push_byte(&b, 7)
+			t.progress_active = 0
+			// 6. Full SGR + explicit default fg/bg colors + visible cursor
+			local _d = push_esc(&b, "[0m")
+			local _d2 = push_esc(&b, "[39;49m")
+			local _e = push_esc(&b, "[?25h")
 			local _f = tui_flush(&b)
 			buf.buf_free(&b)
 		end
 	end
 	if t.raw_active ~= 0 then
 		drain_stdin_briefly()
+		// term_raw_leave performs TCFLSH(TCIFLUSH) + TCSETSW(TCSADRAIN) on orig_tios
 		local _r = host.term_raw_leave(&t.orig_tios[0] as *const u8)
 		host.term_clear_signals()
 		t.raw_active = 0
 		t.kitty_active = 0
+		t.kitty_pushed = 0
 		t.modify_other_keys = 0
+		t.prev_rows = 0
+		t.rendered_rows = 0
 	end
 end
 
@@ -737,12 +765,16 @@ export function tui_enter(t: *TuiState): bool
 	local _w1 = host.term_winsize(&t.cols, &t.rows)
 	local b: buf.Buf
 	if buf.buf_init(&b, 64) then
-		// Single atomic write: bracketed paste + Kitty progressive enhancement + query + DA1 sentinel
+		// Single atomic write: bracketed paste + Kitty flags=5 (1=disambiguate | 4=alternate keys;
+		// intentionally omit flag 2 key-release events so key-up never leaks to shell on exit!) + query + DA1
 		local _p1 = push_esc(&b, "[?2004h")
-		local _p2 = push_esc(&b, "[>7u")
+		local _p2 = push_esc(&b, "[>5u")
 		local _p3 = push_esc(&b, "[?u")
 		local _p4 = push_esc(&b, "[c")
-		local _f = tui_flush(&b)
+		if tui_flush(&b) then
+			t.kitty_pushed = 1
+			host.term_set_kitty_pushed(1)
+		end
 		buf.buf_free(&b)
 	end
 	return true
@@ -1736,6 +1768,17 @@ function read_key_event(t: *TuiState, ev: *KeyEvent)
 		ev.cp = 0
 		ev.mod_mask = 0
 
+		if host.term_take_cont() ~= 0 then
+			// Resumed from SIGTSTP (fg): re-enter raw mode, reinstall SIGTSTP, and force full redraw
+			t.raw_active = 0
+			t.kitty_pushed = 0
+			t.prev_rows = 0
+			t.rendered_rows = 0
+			local _re = tui_enter(t)
+			t.force_full_redraw = 1
+			ev.kind = KEY_RESIZE
+			return
+		end
 		if host.term_take_winch() ~= 0 then
 			ev.kind = KEY_RESIZE
 			return
@@ -1743,6 +1786,16 @@ function read_key_event(t: *TuiState, ev: *KeyEvent)
 
 		rdy[0] = 0
 		local pr = host.poll_fds(&fds[0], 1, 50, &rdy[0])
+		if host.term_take_cont() ~= 0 then
+			t.raw_active = 0
+			t.kitty_pushed = 0
+			t.prev_rows = 0
+			t.rendered_rows = 0
+			local _re2 = tui_enter(t)
+			t.force_full_redraw = 1
+			ev.kind = KEY_RESIZE
+			return
+		end
 		if host.term_take_winch() ~= 0 then
 			ev.kind = KEY_RESIZE
 			return
@@ -3386,6 +3439,7 @@ export function tui_stream_end(t: *TuiState)
 			md_process_buf(t, &b, &t.md_pend[0] as *const u8, plen, true)
 		end
 		local _r = push_esc(&b, "[0m")
+		local _r2 = push_esc(&b, "[39;49m")
 		local _fl = tui_flush(&b)
 		buf.buf_free(&b)
 	end

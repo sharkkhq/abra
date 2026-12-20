@@ -40,7 +40,11 @@ if_abi linux
 	_SIGTERM      = 15
 	_TCGETS_REQ   = 0x5401
 	_TCSETS_REQ   = 0x5402
+	_TCSETSW_REQ  = 0x5403
+	_TCFLSH_REQ   = 0x540B
 	_TIOCGWINSZ   = 0x5413
+	_SA_NODEFER   = 0x40000000
+	_SA_RESETHAND = 0x80000000
 elseif_abi darwin
 	import "std/abi/darwin.asm" as dar
 	_O_RDONLY     = dar.O_RDONLY
@@ -53,6 +57,7 @@ elseif_abi darwin
 	_SIGTERM      = 15
 	_TCGETS_REQ   = 0x40487413
 	_TCSETS_REQ   = 0x80487414
+	_TCSETSW_REQ  = 0x80487415
 	_TIOCGWINSZ   = 0x40087468
 end
 
@@ -341,7 +346,38 @@ contract term_take_winch
 	stack_net 0
 end
 
+// hydro: function term_take_cont(): u64
+contract term_take_cont
+	inputs    none
+	outputs   abi.ret0
+	clobbers  abi.t0, abi.t1, flags
+	stack_net 0
+end
+
+// hydro: function term_set_kitty_pushed(pushed: u64)
+contract term_set_kitty_pushed
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.t0, flags
+	stack_net 0
+end
+
+contract _host_emergency_restore
+	inputs    none
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
 contract _host_sigwinch_handler
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.t0, abi.t1
+	stack_max 0
+	stack_net 0
+end
+
+contract _host_sigcont_handler
 	inputs    abi.arg0
 	outputs   none
 	clobbers  abi.t0, abi.t1
@@ -355,6 +391,21 @@ contract _host_sigterm_handler
 	clobbers  abi.volatile_gp, abi.s0, abi.lr, flags
 	stack_net 0
 	noreturn
+end
+
+contract _host_sigcrash_handler
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.volatile_gp, abi.s0, abi.lr, flags
+	stack_net 0
+	noreturn
+end
+
+contract _host_sigtstp_handler
+	inputs    abi.arg0
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
 end
 
 if_arch x86
@@ -395,16 +446,46 @@ region rodata, align=16
 	emit_once tlshost.rodata
 _host_dev_null:
 	byte "/dev/null", 0
-_host_term_restore_seq:
-	byte 0x1B, "[?2004l", 0x1B, "[<u", 0x1B, "[>4;0m", 0x1B, "]9;4;0", 0x07, 0x1B, "[?25h", 0x1B, "[0m"
-_HOST_TERM_RESTORE_LEN = ($ - _host_term_restore_seq)
+// Complete async-signal-safe reset sequence (ends sync output first, disables paste/mouse/focus,
+// pops Kitty keyboard protocol if pushed, resets modifyOtherKeys, normal cursor keys, progress,
+// full SGR + explicit default fg/bg, visible cursor, clean CR+EL).
+_host_term_restore_kitty_seq:
+	byte 0x1B, "[?2026l"
+	byte 0x1B, "[?2004l"
+	byte 0x1B, "[?1000l", 0x1B, "[?1002l", 0x1B, "[?1003l", 0x1B, "[?1006l", 0x1B, "[?1004l"
+	byte 0x1B, "[<u"
+	byte 0x1B, "[>4;0m"
+	byte 0x1B, "[?1l"
+	byte 0x1B, "]9;4;0", 0x07
+	byte 0x1B, "[0m", 0x1B, "[39;49m"
+	byte 0x1B, "[?25h"
+	byte 0x0D, 0x1B, "[K"
+_HOST_TERM_RESTORE_KITTY_LEN = ($ - _host_term_restore_kitty_seq)
+
+_host_term_restore_nokitty_seq:
+	byte 0x1B, "[?2026l"
+	byte 0x1B, "[?2004l"
+	byte 0x1B, "[?1000l", 0x1B, "[?1002l", 0x1B, "[?1003l", 0x1B, "[?1006l", 0x1B, "[?1004l"
+	byte 0x1B, "[>4;0m"
+	byte 0x1B, "[?1l"
+	byte 0x1B, "]9;4;0", 0x07
+	byte 0x1B, "[0m", 0x1B, "[39;49m"
+	byte 0x1B, "[?25h"
+	byte 0x0D, 0x1B, "[K"
+_HOST_TERM_RESTORE_NOKITTY_LEN = ($ - _host_term_restore_nokitty_seq)
 end
 
 region data, align=8
 _host_winch_flag:
 	qword 0
-_host_orig_tios_ptr:
+_host_cont_flag:
 	qword 0
+_host_saved_active:
+	qword 0
+_host_kitty_pushed:
+	qword 0
+_host_saved_tios:
+	fill 72, 0
 end
 
 region text, align=16
@@ -581,18 +662,53 @@ term_raw_enter:
 	end
 end
 
+if_abi linux
 align 16
 term_raw_leave:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-		frame save abi.lr, align 16
-			a2 := a0
+		let t0 @ abi.t0, z @ abi.t1
+		let orig_s @ abi.s0
+		frame save abi.lr, abi.s0, align 16
+			orig_s := a0
+			// Discard any unread terminal replies / stray key events in kernel PTY input queue (TCIFLUSH = 0)
 			a0 = 0
-			movi @a1, _TCSETS_REQ
+			movi @a1, _TCFLSH_REQ
+			a2 = 0
 			invoke osfs.ioctl
+			// Restore cooked termios with TCSADRAIN (TCSETSW) so stdout reset sequences finish transmitting first
+			a0 = 0
+			movi @a1, _TCSETSW_REQ
+			a2 := orig_s
+			invoke osfs.ioctl
+			addr @t0, _host_saved_active
+			z = 0
+			mem64[t0] = z
+			addr @t0, _host_kitty_pushed
+			mem64[t0] = z
 		end
 		ret
 	end
+else
+align 16
+term_raw_leave:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let t0 @ abi.t0, z @ abi.t1
+		frame save abi.lr, align 16
+			a2 := a0
+			a0 = 0
+			movi @a1, _TCSETSW_REQ
+			invoke osfs.ioctl
+			addr @t0, _host_saved_active
+			z = 0
+			mem64[t0] = z
+			addr @t0, _host_kitty_pushed
+			mem64[t0] = z
+		end
+		ret
+	end
+end
 
 align 16
 term_winsize:
@@ -638,6 +754,18 @@ _host_sigwinch_handler:
 		ret
 	end
 
+align 16
+_host_sigcont_handler:
+	do
+		let ptr @ abi.t0, one @ abi.t1
+		one = 1
+		addr @ptr, _host_cont_flag
+		mem64[ptr] = one
+		addr @ptr, _host_winch_flag
+		mem64[ptr] = one
+		ret
+	end
+
 if_arch x86
 align 16
 _host_sigreturn:
@@ -646,31 +774,155 @@ _host_sigreturn:
 	ud2
 end
 
+if_abi linux
+align 16
+_host_emergency_restore:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let t0 @ abi.t0, z @ abi.t1
+		frame save abi.lr, align 16
+			addr @t0, _host_saved_active
+			t0 = mem64[t0]
+			if t0 ~= 0 then
+				// Mark inactive immediately so re-entrant signals cannot loop or double-pop
+				addr @t0, _host_saved_active
+				z = 0
+				mem64[t0] = z
+				// Write full reset sequence (with or without Kitty pop)
+				addr @t0, _host_kitty_pushed
+				t0 = mem64[t0]
+				if t0 ~= 0 then
+					addr @t0, _host_kitty_pushed
+					z = 0
+					mem64[t0] = z
+					a0 = 1
+					addr @a1, _host_term_restore_kitty_seq
+					movi @a2, _HOST_TERM_RESTORE_KITTY_LEN
+					invoke osio.write
+				else
+					a0 = 1
+					addr @a1, _host_term_restore_nokitty_seq
+					movi @a2, _HOST_TERM_RESTORE_NOKITTY_LEN
+					invoke osio.write
+				end
+				// Flush unread PTY input queue (TCIFLUSH) so escape replies never leak to parent shell
+				a0 = 0
+				movi @a1, _TCFLSH_REQ
+				a2 = 0
+				invoke osfs.ioctl
+				// Restore saved cooked termios immediately (TCSETS / TCSANOW — non-blocking in signal context)
+				a0 = 0
+				movi @a1, _TCSETS_REQ
+				addr @a2, _host_saved_tios
+				invoke osfs.ioctl
+			end
+		end
+		ret
+	end
+else
+align 16
+_host_emergency_restore:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let t0 @ abi.t0, z @ abi.t1
+		frame save abi.lr, align 16
+			addr @t0, _host_saved_active
+			t0 = mem64[t0]
+			if t0 ~= 0 then
+				addr @t0, _host_saved_active
+				z = 0
+				mem64[t0] = z
+				addr @t0, _host_kitty_pushed
+				t0 = mem64[t0]
+				if t0 ~= 0 then
+					addr @t0, _host_kitty_pushed
+					z = 0
+					mem64[t0] = z
+					a0 = 1
+					addr @a1, _host_term_restore_kitty_seq
+					movi @a2, _HOST_TERM_RESTORE_KITTY_LEN
+					invoke osio.write
+				else
+					a0 = 1
+					addr @a1, _host_term_restore_nokitty_seq
+					movi @a2, _HOST_TERM_RESTORE_NOKITTY_LEN
+					invoke osio.write
+				end
+				a0 = 0
+				movi @a1, _TCSETS_REQ
+				addr @a2, _host_saved_tios
+				invoke osfs.ioctl
+			end
+		end
+		ret
+	end
+end
+
 align 16
 _host_sigterm_handler:
 	do
-		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
-		let t0 @ abi.t0
+		let a0 @ abi.arg0
 		let sig_s @ abi.s0
 		frame save abi.lr, abi.s0, align 16
 			sig_s := a0
-			addr @t0, _host_orig_tios_ptr
-			t0 = mem64[t0]
-			if t0 ~= 0 then
-				a0 = 0
-				movi @a1, _TCSETS_REQ
-				a2 := t0
-				invoke osfs.ioctl
-				a0 = 1
-				addr @a1, _host_term_restore_seq
-				movi @a2, _HOST_TERM_RESTORE_LEN
-				invoke osio.write
-			end
+			invoke _host_emergency_restore
 			a0 = 128
 			a0 += sig_s
 			invoke osproc.exit
 		end
 	end
+
+align 16
+_host_sigcrash_handler:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1
+		let r0 @ abi.ret0
+		let sig_s @ abi.s0
+		frame save abi.lr, abi.s0, align 16
+			sig_s := a0
+			invoke _host_emergency_restore
+			// Re-raise with SIG_DFL (SA_RESETHAND already reset it) so authentic signal/core dump occurs
+			invoke osproc.getpid
+			a0 := r0
+			a1 := sig_s
+			invoke osproc.kill
+			a0 = 128
+			a0 += sig_s
+			invoke osproc.exit
+		end
+	end
+
+if_abi linux
+align 16
+_host_sigtstp_handler:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0
+		frame save abi.lr, locals(sa: u8[32]), align 16
+			invoke _host_emergency_restore
+			// Reset SIGTSTP (20) to SIG_DFL and re-raise so shell suspends cleanly with cooked terminal
+			addr_stack @a0, frame.sa
+			a1 = 32
+			invoke mem_zero
+			a0 = 20
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			invoke osproc.getpid
+			a0 := r0
+			a1 = 20
+			invoke osproc.kill
+		end
+		ret
+	end
+else
+align 16
+_host_sigtstp_handler:
+	do
+		ret
+	end
+end
 
 align 16
 term_take_winch:
@@ -686,6 +938,29 @@ term_take_winch:
 		ret
 	end
 
+align 16
+term_take_cont:
+	do
+		let ptr @ abi.t0, z @ abi.t1
+		let r0 @ abi.ret0
+		addr @ptr, _host_cont_flag
+		r0 = mem64[ptr]
+		if r0 ~= 0 then
+			z = 0
+			mem64[ptr] = z
+		end
+		ret
+	end
+
+align 16
+term_set_kitty_pushed:
+	do
+		let a0 @ abi.arg0, ptr @ abi.t0
+		addr @ptr, _host_kitty_pushed
+		mem64[ptr] = a0
+		ret
+	end
+
 if_abi linux
 align 16
 term_clear_signals:
@@ -693,24 +968,65 @@ term_clear_signals:
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 		let t0 @ abi.t0
 		frame save abi.lr, locals(sa: u8[32]), align 16
-			addr @t0, _host_orig_tios_ptr
+			addr @t0, _host_saved_active
 			a0 = 0
 			mem64[t0] = a0
-			// Restore SIG_DFL (sa_handler = 0) for SIGTERM(15), SIGHUP(1), SIGQUIT(3)
+			// Restore SIG_DFL for SIGHUP(1), SIGINT(2), SIGQUIT(3), SIGILL(4), SIGABRT(6),
+			// SIGBUS(7), SIGFPE(8), SIGSEGV(11), SIGTERM(15), SIGCONT(18), SIGTSTP(20)
 			addr_stack @a0, frame.sa
 			a1 = 32
 			invoke mem_zero
-			a0 = 15
-			addr_stack @a1, frame.sa
-			a2 = 0
-			a3 = 8
-			invoke osproc.rt_sigaction
 			a0 = 1
 			addr_stack @a1, frame.sa
 			a2 = 0
 			a3 = 8
 			invoke osproc.rt_sigaction
+			a0 = 2
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
 			a0 = 3
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 4
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 6
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 7
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 8
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 11
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 15
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 18
+			addr_stack @a1, frame.sa
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			a0 = 20
 			addr_stack @a1, frame.sa
 			a2 = 0
 			a3 = 8
@@ -725,16 +1041,20 @@ term_install_signals:
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 		let t0 @ abi.t0, t1 @ abi.t1
 		frame save abi.lr, locals(sa: u8[32]), align 16
-			addr @t0, _host_orig_tios_ptr
-			mem64[t0] = a0
+			// Copy 72-byte orig_tios into static _host_saved_tios by value (never dangles!)
+			a1 := a0
+			addr @a0, _host_saved_tios
+			a2 = 72
+			invoke mem_copy
+			addr @t0, _host_saved_active
+			t1 = 1
+			mem64[t0] = t1
 			// Zero sa[0..32]
 			addr_stack @a0, frame.sa
 			a1 = 32
 			invoke mem_zero
-			// Build sigaction for SIGWINCH (28)
+			// Build common flags/restorer
 			addr_stack @a1, frame.sa
-			addr @t0, _host_sigwinch_handler
-			mem64[a1 + 0] = t0
 			t0 = 0
 			t1 = 0
 			if_arch x86
@@ -746,25 +1066,93 @@ term_install_signals:
 			end
 			mem64[a1 + 8] = t0
 			mem64[a1 + 16] = t1
-			a0 = 28 // SIGWINCH
+			// SIGWINCH (28)
+			addr @t0, _host_sigwinch_handler
+			mem64[a1 + 0] = t0
+			a0 = 28
 			a2 = 0
 			a3 = 8
 			invoke osproc.rt_sigaction
-			// Install SIGTERM (15), SIGHUP (1), SIGQUIT (3)
+			// SIGCONT (18)
 			addr_stack @a1, frame.sa
+			addr @t0, _host_sigcont_handler
+			mem64[a1 + 0] = t0
+			a0 = 18
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			// SIGTSTP (20) with SA_NODEFER | SA_RESETHAND so re-raising SIGTSTP stops immediately
+			addr_stack @a1, frame.sa
+			addr @t0, _host_sigtstp_handler
+			mem64[a1 + 0] = t0
+			t0 = mem64[a1 + 8]
+			movi @t1, _SA_NODEFER | _SA_RESETHAND
+			t0 |= t1
+			mem64[a1 + 8] = t0
+			a0 = 20
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			// Restore base flags (without SA_NODEFER/SA_RESETHAND) for termination signals
+			addr_stack @a1, frame.sa
+			t0 = 0
+			if_arch x86
+				mov @t0, sys.SA_RESTORER
+			elseif_arch aarch64
+				mov @t0, 0
+			end
+			mem64[a1 + 8] = t0
+			// Termination signals: SIGHUP(1), SIGINT(2), SIGQUIT(3), SIGTERM(15)
 			addr @t0, _host_sigterm_handler
 			mem64[a1 + 0] = t0
-			a0 = 15
-			a2 = 0
-			a3 = 8
-			invoke osproc.rt_sigaction
-			addr_stack @a1, frame.sa
 			a0 = 1
 			a2 = 0
 			a3 = 8
 			invoke osproc.rt_sigaction
 			addr_stack @a1, frame.sa
+			a0 = 2
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
 			a0 = 3
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 15
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			// Fatal crash signals with SA_NODEFER | SA_RESETHAND: SIGILL(4), SIGABRT(6), SIGBUS(7), SIGFPE(8), SIGSEGV(11)
+			addr_stack @a1, frame.sa
+			addr @t0, _host_sigcrash_handler
+			mem64[a1 + 0] = t0
+			t0 = mem64[a1 + 8]
+			movi @t1, _SA_NODEFER | _SA_RESETHAND
+			t0 |= t1
+			mem64[a1 + 8] = t0
+			a0 = 4
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 6
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 7
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 8
+			a2 = 0
+			a3 = 8
+			invoke osproc.rt_sigaction
+			addr_stack @a1, frame.sa
+			a0 = 11
 			a2 = 0
 			a3 = 8
 			invoke osproc.rt_sigaction
@@ -776,7 +1164,7 @@ align 16
 term_clear_signals:
 	do
 		let ptr @ abi.t0, z @ abi.t1
-		addr @ptr, _host_orig_tios_ptr
+		addr @ptr, _host_saved_active
 		z = 0
 		mem64[ptr] = z
 		ret
@@ -785,9 +1173,17 @@ term_clear_signals:
 align 16
 term_install_signals:
 	do
-		let a0 @ abi.arg0, ptr @ abi.t0
-		addr @ptr, _host_orig_tios_ptr
-		mem64[ptr] = a0
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let t0 @ abi.t0, t1 @ abi.t1
+		frame save abi.lr, align 16
+			a1 := a0
+			addr @a0, _host_saved_tios
+			a2 = 72
+			invoke mem_copy
+			addr @t0, _host_saved_active
+			t1 = 1
+			mem64[t0] = t1
+		end
 		ret
 	end
 end
