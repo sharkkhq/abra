@@ -64,7 +64,7 @@ end
 // hydro: const POLL_WRITE: u32 = 2
 // hydro: const POLL_ERR: u32 = 4
 // hydro: const POLL_HUP: u32 = 8
-// hydro: const TLS_VERIFY_NONE: u32 = 1
+// hydro: const TLS_VERIFY_NONE: u32 = 2
 // hydro: const AQUAJET_SCRATCH_SZ: usize = 16384
 
 STDIN_FD           = 0
@@ -77,7 +77,7 @@ POLL_READ          = 1
 POLL_WRITE         = 2
 POLL_ERR           = 4
 POLL_HUP           = 8
-TLS_VERIFY_NONE    = 1
+TLS_VERIFY_NONE    = 2
 AQUAJET_SCRATCH_SZ = 16384
 
 // ============================================================================
@@ -420,6 +420,7 @@ proc_wait:
 		frame save abi.lr, abi.s0, abi.s1, locals(status: i32), align 16
 			pid_s := a0
 			nh_s := a1
+		.retry_wait:
 			t0 = 0
 			mem32[stack + frame.status] = t0:32
 			a0 := pid_s
@@ -430,6 +431,10 @@ proc_wait:
 			end
 			a3 = 0
 			invoke osproc.wait4
+			t0 = -4
+			if r0 == t0 then
+				goto .retry_wait // retry on -EINTR
+			end
 			if r0 <s 0 then
 				r0 = -1
 				goto .done
@@ -623,13 +628,19 @@ proc_spawn_pg:
 				// stdin
 				t0 = mem64[stack + frame.in_r]
 				if t0 >=s 0 then
-					a0 := t0
-					a1 = 0
-					invoke osproc.dup2
+					if t0 ~= 0 then
+						a0 := t0
+						a1 = 0
+						invoke osproc.dup2
+					end
 					a0 = mem64[stack + frame.in_r]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 					a0 = mem64[stack + frame.in_w]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 				else
 					t0 := flags_s
 					t0 &= 16
@@ -637,10 +648,14 @@ proc_spawn_pg:
 						addr @a0, _host_dev_null
 						invoke osfs.open_ro
 						if r0 >=s 0 then
-							a0 := r0
-							a1 = 0
-							invoke osproc.dup2
-							if a0 >s 2 then
+							pid_s := r0 // save fd across dup2 (a0 overlaps r0 on aapcs64)
+							if pid_s ~= 0 then
+								a0 := pid_s
+								a1 = 0
+								invoke osproc.dup2
+							end
+							if pid_s >s 2 then
+								a0 := pid_s
 								invoke osfs.close
 							end
 						end
@@ -649,31 +664,45 @@ proc_spawn_pg:
 				// stdout
 				t0 = mem64[stack + frame.out_w]
 				if t0 >=s 0 then
-					a0 := t0
-					a1 = 1
-					invoke osproc.dup2
+					if t0 ~= 1 then
+						a0 := t0
+						a1 = 1
+						invoke osproc.dup2
+					end
 					t0 := flags_s
 					t0 &= 8
 					if t0 ~= 0 then
 						a0 = mem64[stack + frame.out_w]
-						a1 = 2
-						invoke osproc.dup2
+						if a0 ~= 2 then
+							a1 = 2
+							invoke osproc.dup2
+						end
 					end
 					a0 = mem64[stack + frame.out_r]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 					a0 = mem64[stack + frame.out_w]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 				end
 				// stderr
 				t0 = mem64[stack + frame.err_w]
 				if t0 >=s 0 then
-					a0 := t0
-					a1 = 2
-					invoke osproc.dup2
+					if t0 ~= 2 then
+						a0 := t0
+						a1 = 2
+						invoke osproc.dup2
+					end
 					a0 = mem64[stack + frame.err_r]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 					a0 = mem64[stack + frame.err_w]
-					invoke osfs.close
+					if a0 >s 2 then
+						invoke osfs.close
+					end
 				end
 				a0 = mem64[args_s + 0]
 				a1 = mem64[args_s + 8]

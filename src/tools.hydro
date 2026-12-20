@@ -183,11 +183,13 @@ function _mkdir_parents(path_cstr: *const u8): bool
 	return true
 end
 
-// Atomic write: temp file in same directory + rename. Creates parent dirs.
+// Atomic write: exclusive random temp file in same directory + fsync + rename. Creates parent dirs.
 function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 	if not _mkdir_parents(path_cstr) then
 		return false
 	end
+	local rnd: [8]u8
+	local _rf = host.rand_fill(&rnd[0], 8)
 	local tb: buf.Buf
 	local _d18 = buf.buf_init(&tb, 0)
 	if not buf.buf_push_cstr(&tb, path_cstr) then
@@ -206,7 +208,7 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 		buf.buf_free(&tb)
 		return false
 	end
-	if not buf.buf_push_u64(&tb, host.time_mono_ns()) then
+	if not buf.buf_push_hex(&tb, &rnd[0] as *const u8, 8) then
 		buf.buf_free(&tb)
 		return false
 	end
@@ -215,7 +217,7 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 		return false
 	end
 	local tmp_path = tb.ptr
-	local fd = host.fs_open_write_trunc(tmp_path)
+	local fd = host.fs_open_excl_temp(tmp_path)
 	if fd < 0 then
 		buf.buf_free(&tb)
 		return false
@@ -224,6 +226,9 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 	while off < len do
 		local src = ((data as u64) + (off as u64)) as *const u8
 		local w = host.fd_write(fd, src, len - off)
+		if w == -4 then
+			continue // retry on -EINTR
+		end
 		if w <= 0 then
 			local _d20 = host.fs_close(fd)
 			local _d22 = host.fs_unlink(tmp_path)
@@ -232,6 +237,7 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 		end
 		off = off + (w as usize)
 	end
+	local _fs = host.fs_fsync(fd)
 	local cr = host.fs_close(fd)
 	if cr < 0 then
 		local _d24 = host.fs_unlink(tmp_path)
@@ -263,9 +269,15 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 	local dbuf: [8192]u8
 	local total: u64 = 0
 	local emitted: u64 = 0
+	local byte_capped = false
+	local dir_err = false
 	while true do
 		local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
-		if n <= 0 then
+		if n < 0 then
+			dir_err = true
+			break
+		end
+		if n == 0 then
 			break
 		end
 		local n_usize = n as usize
@@ -288,7 +300,7 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 				end
 				if not skip then
 					total += 1
-					if total >= offset and emitted < limit then
+					if total >= offset and emitted < limit and not byte_capped then
 						local add_len: usize = nlen + 1
 						if dtype == 4 then
 							add_len += 1
@@ -300,6 +312,8 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 							end
 							_p_ch(&out.text, 10)
 							emitted += 1
+						else
+							byte_capped = true
 						end
 					end
 				end
@@ -308,6 +322,13 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 		end
 	end
 	local _d30 = host.fs_close(fd)
+	if dir_err then
+		out.is_error = 1
+		buf.buf_clear(&out.text)
+		_p_str(&out.text, "Error: failed reading directory " as *const u8)
+		_p_str(&out.text, path_cstr)
+		return false
+	end
 	if offset > 1 or emitted < total then
 		local a = offset
 		local b = offset + emitted - 1
@@ -322,7 +343,7 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 		_p_str(&out.text, " of " as *const u8)
 		_p_u64(&out.text, total)
 		_p_str(&out.text, "]\n" as *const u8)
-		if emitted < total then
+		if b > 0 and b < total then
 			out.truncated = 1
 		end
 	end
@@ -677,15 +698,21 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 		return
 	end
 
-	// Spill full output to /tmp/opencode/abra-bash-<pid>-<mono_ns>.log
+	// Spill full output to /tmp/opencode/abra-bash-<pid>-<rand>.log
+	local spill_ok = false
+	local srnd: [6]u8
+	local _srf = host.rand_fill(&srnd[0], 6)
 	_p_str(&out.spill_path, "/tmp/opencode/abra-bash-" as *const u8)
 	_p_i64(&out.spill_path, host.proc_getpid())
 	_p_ch(&out.spill_path, 45)
-	_p_u64(&out.spill_path, host.time_mono_ns())
+	local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 6)
 	_p_str(&out.spill_path, ".log" as *const u8)
 	local _d42 = buf.buf_ensure_nul(&out.spill_path)
 	if out.spill_path.ptr ~= (0 as *u8) then
-		local _d44 = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+		spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+	end
+	if not spill_ok then
+		buf.buf_clear(&out.spill_path)
 	end
 
 	local head_end = total_len
@@ -716,11 +743,13 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 	end
 	_p_str(&out.text, "\n... [truncated " as *const u8)
 	_p_u64(&out.text, omitted as u64)
-	_p_str(&out.text, " bytes; full output saved to " as *const u8)
-	if out.spill_path.len > 0 then
+	if spill_ok and out.spill_path.len > 0 then
+		_p_str(&out.text, " bytes; full output saved to " as *const u8)
 		local _d48 = buf.buf_push_bytes(&out.text, out.spill_path.ptr, out.spill_path.len)
+		_p_str(&out.text, "] ...\n" as *const u8)
+	else
+		_p_str(&out.text, " bytes] ...\n" as *const u8)
 	end
-	_p_str(&out.text, "] ...\n" as *const u8)
 	if total_len > tail_start then
 		local tail_ptr = ((cap.ptr as u64) + (tail_start as u64)) as *const u8
 		local _d50 = buf.buf_push_bytes(&out.text, tail_ptr, total_len - tail_start)
@@ -741,6 +770,19 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		timeout_ns = 18446744073709551615
 	else
 		timeout_ns = tmo_s * 1000000000
+	end
+
+	// Reject embedded NUL bytes in shell command so `/bin/sh -c` cannot silently truncate.
+	local ci: usize = 0
+	while ci < cmd_len do
+		if cmd_ptr[ci] == 0 then
+			out.is_error = 1
+			out.exit_code = 1
+			_p_str(&out.text, "Error: command contains embedded NUL byte\n" as *const u8)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		ci += 1
 	end
 
 	// NUL-terminated command copy.
@@ -791,6 +833,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	local out_r = fds_out[1]
 	if out_r < 0 then
 		local _d54 = host.proc_kill(0 - pid, 9)
+		local _d55 = host.proc_kill(pid, 9)
 		local _d56 = host.proc_wait(pid, 0)
 		out.is_error = 1
 		out.exit_code = 1
@@ -816,14 +859,16 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 			break
 		end
 		local remaining = timeout_ns - elapsed
-		local poll_ms = remaining / 1000000
+		local poll_ms = (remaining + 999999) / 1000000
 		if poll_ms > 50 then
 			poll_ms = 50
 		end
 		local pr = host.poll_fds(&pfds[0], 1, poll_ms as i64, &ready[0])
 		if pr < 0 then
-			local _d60 = host.sleep_ns(10000000)
-			continue
+			if pr == -4 then
+				continue // -EINTR
+			end
+			break
 		end
 		if ready[0] ~= 0 then
 			local n = host.fd_read(out_r, &chunk[0], 8192)
@@ -834,14 +879,17 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 				end
 			elseif n == 0 then
 				break
+			elseif n == -4 or n == -11 then
+				continue // -EINTR / -EAGAIN
 			else
-				local _d62 = host.sleep_ns(1000000)
+				break
 			end
 		end
 	end
 
 	if mem_err then
 		local _d64 = host.proc_kill(0 - pid, 9)
+		local _d65 = host.proc_kill(pid, 9)
 		local _d66 = host.fs_close(out_r)
 		local _d68 = host.proc_wait(pid, 0)
 		buf.buf_free(&cap)
@@ -854,10 +902,12 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 
 	if timed_out then
 		local _d70 = host.proc_kill(0 - pid, 15)
+		local _d71 = host.proc_kill(pid, 15)
 		local _d72 = host.sleep_ns(100000000)
 		local _d74 = host.proc_kill(0 - pid, 9)
-		local _d76 = host.proc_wait(pid, 0)
+		local _d75 = host.proc_kill(pid, 9)
 		local _d78 = host.fs_close(out_r)
+		local _d76 = host.proc_wait(pid, 0)
 		if cap.len > 0 and cap.ptr[cap.len - 1] ~= 10 then
 			_p_ch(&cap, 10)
 		end

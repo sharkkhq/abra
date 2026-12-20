@@ -1,0 +1,2326 @@
+// src/provider.hydro — Abra Multi-Provider LLM Wire Layer
+// Native support for OpenAI Completions, Anthropic Messages, OpenAI Responses,
+// Google Gemini, and Direct GitHub Copilot (short-lived token exchange + seat routing).
+// Zero artificial limits: all buffers use growable buf.Buf.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "http.hydro" as http
+
+// ---- Provider Kinds ----
+
+export const PROV_OPENAI_COMPAT: u32 = 0
+export const PROV_ANTHROPIC: u32 = 1
+export const PROV_OPENAI_RESPONSES: u32 = 2
+export const PROV_GEMINI: u32 = 3
+export const PROV_GITHUB_COPILOT: u32 = 4
+
+// ---- Canonical Wire Structures ----
+
+export struct ToolCallItem
+	id_off: usize
+	id_len: usize
+	name_off: usize
+	name_len: usize
+	args_off: usize
+	args_len: usize
+end
+const assert(sizeof(ToolCallItem) == 48)
+
+export struct LlmReply
+	text: buf.Buf
+	reasoning: buf.Buf
+	tc_pool: buf.Buf
+	tc_items: buf.Buf
+	stop_reason: buf.Buf
+	error_msg: buf.Buf
+	prompt_tokens: u64
+	completion_tokens: u64
+	cached_tokens: u64
+	http_status: u32
+	is_error: u32
+end
+const assert(sizeof(LlmReply) == 176)
+
+export struct ProviderCfg
+	kind: u32
+	enable_chai: u32
+	is_agent_turn: u32
+	insecure_tls: u32
+	base_url: buf.Buf
+	api_key: buf.Buf
+	model: buf.Buf
+	copilot_token: buf.Buf
+	copilot_api_url: buf.Buf
+	copilot_expires_at: u64
+	ca_pem: buf.Buf
+end
+const assert(sizeof(ProviderCfg) == 168)
+
+// Private helpers' structs
+struct TcParts
+	id_ptr: *const u8
+	id_len: usize
+	name_ptr: *const u8
+	name_len: usize
+	args_ptr: *const u8
+	args_len: usize
+end
+const assert(sizeof(TcParts) == 48)
+
+struct NameEntry
+	id_off: usize
+	id_len: usize
+	name_off: usize
+	name_len: usize
+end
+const assert(sizeof(NameEntry) == 32)
+
+region text
+
+// ============================================================================
+// Init / Free / Accessors
+// ============================================================================
+
+export function provider_cfg_init(cfg: *ProviderCfg)
+	if (cfg as u64) == 0 then
+		return
+	end
+	host.mem_zero(cfg as *u8, sizeof(ProviderCfg))
+	cfg.kind = PROV_OPENAI_COMPAT
+	cfg.enable_chai = 0
+	cfg.is_agent_turn = 0
+	cfg.insecure_tls = 0
+	cfg.copilot_expires_at = 0
+	local _b1 = buf.buf_init(&cfg.base_url, 0)
+	local _b2 = buf.buf_init(&cfg.api_key, 0)
+	local _b3 = buf.buf_init(&cfg.model, 0)
+	local _b4 = buf.buf_init(&cfg.copilot_token, 0)
+	local _b5 = buf.buf_init(&cfg.copilot_api_url, 0)
+	local _b6 = buf.buf_init(&cfg.ca_pem, 0)
+end
+
+export function provider_cfg_free(cfg: *ProviderCfg)
+	if (cfg as u64) == 0 then
+		return
+	end
+	buf.buf_free(&cfg.base_url)
+	buf.buf_free(&cfg.api_key)
+	buf.buf_free(&cfg.model)
+	buf.buf_free(&cfg.copilot_token)
+	buf.buf_free(&cfg.copilot_api_url)
+	buf.buf_free(&cfg.ca_pem)
+	cfg.kind = 0
+	cfg.enable_chai = 0
+	cfg.is_agent_turn = 0
+	cfg.insecure_tls = 0
+	cfg.copilot_expires_at = 0
+end
+
+export function llm_reply_init(r: *LlmReply)
+	if (r as u64) == 0 then
+		return
+	end
+	host.mem_zero(r as *u8, sizeof(LlmReply))
+	local _b1 = buf.buf_init(&r.text, 0)
+	local _b2 = buf.buf_init(&r.reasoning, 0)
+	local _b3 = buf.buf_init(&r.tc_pool, 0)
+	local _b4 = buf.buf_init(&r.tc_items, 0)
+	local _b5 = buf.buf_init(&r.stop_reason, 0)
+	local _b6 = buf.buf_init(&r.error_msg, 0)
+	r.prompt_tokens = 0
+	r.completion_tokens = 0
+	r.cached_tokens = 0
+	r.http_status = 0
+	r.is_error = 0
+end
+
+export function llm_reply_free(r: *LlmReply)
+	if (r as u64) == 0 then
+		return
+	end
+	buf.buf_free(&r.text)
+	buf.buf_free(&r.reasoning)
+	buf.buf_free(&r.tc_pool)
+	buf.buf_free(&r.tc_items)
+	buf.buf_free(&r.stop_reason)
+	buf.buf_free(&r.error_msg)
+	r.prompt_tokens = 0
+	r.completion_tokens = 0
+	r.cached_tokens = 0
+	r.http_status = 0
+	r.is_error = 0
+end
+
+function _reply_reset(r: *LlmReply)
+	buf.buf_clear(&r.text)
+	buf.buf_clear(&r.reasoning)
+	buf.buf_clear(&r.tc_pool)
+	buf.buf_clear(&r.tc_items)
+	buf.buf_clear(&r.stop_reason)
+	buf.buf_clear(&r.error_msg)
+	r.prompt_tokens = 0
+	r.completion_tokens = 0
+	r.cached_tokens = 0
+	r.http_status = 0
+	r.is_error = 0
+end
+
+export function llm_reply_tc_count(r: *const LlmReply): usize
+	if (r as u64) == 0 then
+		return 0
+	end
+	return r.tc_items.len / sizeof(ToolCallItem)
+end
+
+export function llm_reply_tc_get(r: *const LlmReply, idx: usize): *const ToolCallItem
+	if (r as u64) == 0 then
+		return 0 as *const ToolCallItem
+	end
+	local n = r.tc_items.len / sizeof(ToolCallItem)
+	if idx >= n then
+		return 0 as *const ToolCallItem
+	end
+	return ((r.tc_items.ptr as u64) + ((idx * sizeof(ToolCallItem)) as u64)) as *const ToolCallItem
+end
+
+// ============================================================================
+// Low-Level Buffer & JSON Helpers
+// ============================================================================
+
+function _ps(out: *buf.Buf, s: *const u8): bool
+	return buf.buf_push_cstr(out, s)
+end
+
+function _push_hdr_kv(out: *buf.Buf, prefix: *const u8, val: *const u8, val_len: usize): bool
+	if not buf.buf_push_cstr(out, prefix) then
+		return false
+	end
+	if not buf.buf_push_bytes(out, val, val_len) then
+		return false
+	end
+	return buf.buf_push_cstr(out, "\r\n" as *const u8)
+end
+
+function _trim_ws_span(src: *const u8, len: usize): (*const u8, usize)
+	if (src as u64) == 0 then
+		return 0 as *const u8, 0
+	end
+	if len == 0 then
+		return src, 0
+	end
+	local s: usize = 0
+	local e = len
+	while s < e and (src[s] == 32 or src[s] == 9 or src[s] == 10 or src[s] == 13) do
+		s += 1
+	end
+	while e > s and (src[e - 1] == 32 or src[e - 1] == 9 or src[e - 1] == 10 or src[e - 1] == 13) do
+		e -= 1
+	end
+	return ((src as u64) + (s as u64)) as *const u8, e - s
+end
+
+function _unwrap_json_array(src: *const u8, len: usize): (*const u8, usize)
+	local p, n = _trim_ws_span(src, len)
+	if (p as u64) == 0 or n < 2 then
+		return 0 as *const u8, 0
+	end
+	if p[0] ~= 91 or p[n - 1] ~= 93 then
+		return 0 as *const u8, 0
+	end
+	local inner = ((p as u64) + 1) as *const u8
+	local ip, il = _trim_ws_span(inner, n - 2)
+	return ip, il
+end
+
+function _synth_call_id(out: *buf.Buf, seq: u32): bool
+	buf.buf_clear(out)
+	if not buf.buf_push_cstr(out, "call_" as *const u8) then
+		return false
+	end
+	return buf.buf_push_u64(out, seq as u64)
+end
+
+function _json_get(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8): i32
+	return json.json_obj_get(doc, obj_idx, key, buf.cstr_len(key))
+end
+
+function _json_tok_string(doc: *const json.JsonDoc, idx: i32, out: *buf.Buf): bool
+	if idx < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(doc, idx)
+	if (tok as u64) == 0 then
+		return false
+	end
+	if tok.kind ~= json.JSON_STR then
+		return false
+	end
+	return json.json_unescape(doc, idx, out)
+end
+
+function _json_append_raw(doc: *const json.JsonDoc, idx: i32, out: *buf.Buf): bool
+	if idx < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(doc, idx)
+	if (tok as u64) == 0 then
+		return false
+	end
+	if tok.kind == json.JSON_STR then
+		return json.json_unescape(doc, idx, out)
+	end
+	local ptr, slen = json.json_raw_slice(doc, idx)
+	if (ptr as u64) == 0 or slen == 0 then
+		return false
+	end
+	return buf.buf_push_bytes(out, ptr, slen)
+end
+
+function _json_field_str(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, out: *buf.Buf): bool
+	local idx = _json_get(doc, obj_idx, key)
+	if idx < 0 then
+		return false
+	end
+	return _json_tok_string(doc, idx, out)
+end
+
+function _json_field_raw(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, out: *buf.Buf): bool
+	local idx = _json_get(doc, obj_idx, key)
+	if idx < 0 then
+		return false
+	end
+	return _json_append_raw(doc, idx, out)
+end
+
+function _json_field_u64(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8): u64
+	local idx = _json_get(doc, obj_idx, key)
+	if idx < 0 then
+		return 0
+	end
+	local v, ok = json.json_as_i64_loose(doc, idx)
+	if not ok or v <= 0 then
+		return 0
+	end
+	return v as u64
+end
+
+// Collect text from a canonical OpenAI message/content field.
+// Supports content as a JSON string or an array of blocks with a "text" field.
+function _collect_content_text(doc: *const json.JsonDoc, msg_idx: i32, out: *buf.Buf): bool
+	local cidx = _json_get(doc, msg_idx, "content" as *const u8)
+	if cidx < 0 then
+		return true
+	end
+	local ctok = json.json_tok_get(doc, cidx)
+	if (ctok as u64) == 0 then
+		return true
+	end
+	if ctok.kind == json.JSON_STR then
+		return json.json_unescape(doc, cidx, out)
+	elseif ctok.kind == json.JSON_ARR then
+		local n = ctok.size
+		local k: u32 = 0
+		local ok = true
+		while k < n do
+			local bi = json.json_arr_get(doc, cidx, k)
+			if bi >= 0 then
+				local tidx = _json_get(doc, bi, "text" as *const u8)
+				if tidx >= 0 then
+					ok = ok and _json_tok_string(doc, tidx, out)
+				end
+			end
+			k += 1
+		end
+		return ok
+	end
+	return true
+end
+
+function _push_tool_call(out: *LlmReply, p: *const TcParts): bool
+	local item: ToolCallItem
+	item.id_off = out.tc_pool.len
+	item.id_len = p.id_len
+	if not buf.buf_push_bytes(&out.tc_pool, p.id_ptr, p.id_len) then
+		return false
+	end
+	item.name_off = out.tc_pool.len
+	item.name_len = p.name_len
+	if not buf.buf_push_bytes(&out.tc_pool, p.name_ptr, p.name_len) then
+		return false
+	end
+	item.args_off = out.tc_pool.len
+	item.args_len = p.args_len
+	if not buf.buf_push_bytes(&out.tc_pool, p.args_ptr, p.args_len) then
+		return false
+	end
+	return buf.buf_push_bytes(&out.tc_items, &item as *const u8, sizeof(ToolCallItem))
+end
+
+function _ensure_args_object(args_buf: *buf.Buf): bool
+	if args_buf.len == 0 then
+		return buf.buf_push_cstr(args_buf, "{}" as *const u8)
+	end
+	return true
+end
+
+// ============================================================================
+// Tool Schema Emission (OpenAI / Anthropic / Responses / Gemini)
+// ============================================================================
+
+function _tool_count(enable_chai: bool): u32
+	if enable_chai then
+		return 5
+	end
+	return 4
+end
+
+function _emit_tool_meta(out: *buf.Buf, which: u32): bool
+	if which == 0 then
+		return buf.buf_push_cstr(out, "\"name\":\"read\",\"description\":\"Read files (text or images) and list directories.\"" as *const u8)
+	elseif which == 1 then
+		return buf.buf_push_cstr(out, "\"name\":\"edit\",\"description\":\"Make exact surgical replacements in files.\"" as *const u8)
+	elseif which == 2 then
+		return buf.buf_push_cstr(out, "\"name\":\"write\",\"description\":\"Create or overwrite files.\"" as *const u8)
+	elseif which == 3 then
+		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run shell commands (supports model-set timeout).\"" as *const u8)
+	elseif which == 4 then
+		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Execute Python 3.12 in an embedded sandbox with access to session tools via `tools.<name>(...)`. Use for multi-step loops, filtering large outputs, math/data processing, or calling deferred tools (`api(...)`). Print or assign `_result` for output.\"" as *const u8)
+	end
+	return false
+end
+
+function _emit_tool_params(out: *buf.Buf, which: u32): bool
+	if which == 0 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path.\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default 2000).\"}},\"required\":[\"path\"]}" as *const u8)
+	elseif which == 1 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences (default false).\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}" as *const u8)
+	elseif which == 2 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
+	elseif which == 3 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
+	elseif which == 4 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+	end
+	return false
+end
+
+function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
+	if which == 0 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File or directory path.\"},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Maximum lines to return (default 2000).\"}},\"required\":[\"path\"]}" as *const u8)
+	elseif which == 1 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"STRING\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"STRING\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"BOOLEAN\",\"description\":\"Replace all occurrences (default false).\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}" as *const u8)
+	elseif which == 2 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"content\":{\"type\":\"STRING\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
+	elseif which == 3 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"STRING\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
+	elseif which == 4 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+	end
+	return false
+end
+
+function _emit_tools_openai(out: *buf.Buf, enable_chai: bool): bool
+	if not buf.buf_push_byte(out, 91) then
+		return false
+	end
+	local count = _tool_count(enable_chai)
+	local i: u32 = 0
+	while i < count do
+		if i > 0 then
+			if not buf.buf_push_byte(out, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(out, "{\"type\":\"function\",\"function\":{" as *const u8) then
+			return false
+		end
+		if not _emit_tool_meta(out, i) then
+			return false
+		end
+		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+			return false
+		end
+		if not _emit_tool_params(out, i) then
+			return false
+		end
+		if not buf.buf_push_cstr(out, "}}" as *const u8) then
+			return false
+		end
+		i += 1
+	end
+	return buf.buf_push_byte(out, 93)
+end
+
+function _emit_tools_anthropic(out: *buf.Buf, enable_chai: bool): bool
+	if not buf.buf_push_byte(out, 91) then
+		return false
+	end
+	local count = _tool_count(enable_chai)
+	local i: u32 = 0
+	while i < count do
+		if i > 0 then
+			if not buf.buf_push_byte(out, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_byte(out, 123) then
+			return false
+		end
+		if not _emit_tool_meta(out, i) then
+			return false
+		end
+		if not buf.buf_push_cstr(out, ",\"input_schema\":" as *const u8) then
+			return false
+		end
+		if not _emit_tool_params(out, i) then
+			return false
+		end
+		if not buf.buf_push_byte(out, 125) then
+			return false
+		end
+		i += 1
+	end
+	return buf.buf_push_byte(out, 93)
+end
+
+function _emit_tools_responses(out: *buf.Buf, enable_chai: bool): bool
+	if not buf.buf_push_byte(out, 91) then
+		return false
+	end
+	local count = _tool_count(enable_chai)
+	local i: u32 = 0
+	while i < count do
+		if i > 0 then
+			if not buf.buf_push_byte(out, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(out, "{\"type\":\"function\"," as *const u8) then
+			return false
+		end
+		if not _emit_tool_meta(out, i) then
+			return false
+		end
+		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+			return false
+		end
+		if not _emit_tool_params(out, i) then
+			return false
+		end
+		if not buf.buf_push_byte(out, 125) then
+			return false
+		end
+		i += 1
+	end
+	return buf.buf_push_byte(out, 93)
+end
+
+function _emit_tools_gemini(out: *buf.Buf, enable_chai: bool): bool
+	if not buf.buf_push_cstr(out, "[{\"functionDeclarations\":[" as *const u8) then
+		return false
+	end
+	local count = _tool_count(enable_chai)
+	local i: u32 = 0
+	while i < count do
+		if i > 0 then
+			if not buf.buf_push_byte(out, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_byte(out, 123) then
+			return false
+		end
+		if not _emit_tool_meta(out, i) then
+			return false
+		end
+		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+			return false
+		end
+		if not _emit_tool_params_gemini(out, i) then
+			return false
+		end
+		if not buf.buf_push_byte(out, 125) then
+			return false
+		end
+		i += 1
+	end
+	return buf.buf_push_cstr(out, "]}]" as *const u8)
+end
+
+export function provider_build_tools_openai(out: *buf.Buf, enable_chai: bool): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	return _emit_tools_openai(out, enable_chai)
+end
+
+export function provider_build_tools_anthropic(out: *buf.Buf, enable_chai: bool): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	return _emit_tools_anthropic(out, enable_chai)
+end
+
+// ============================================================================
+// URL / Headers / Copilot Token Exchange
+// ============================================================================
+
+function _build_url(cfg: *ProviderCfg, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local base_ptr: *const u8 = 0 as *const u8
+	local base_len: usize = 0
+	if cfg.kind == PROV_GITHUB_COPILOT then
+		base_ptr = cfg.copilot_api_url.ptr as *const u8
+		base_len = cfg.copilot_api_url.len
+	else
+		base_ptr = cfg.base_url.ptr as *const u8
+		base_len = cfg.base_url.len
+	end
+	if (base_ptr as u64) == 0 or base_len == 0 then
+		return false
+	end
+	while base_len > 0 and base_ptr[base_len - 1] == 47 do
+		base_len -= 1
+	end
+	if base_len == 0 then
+		return false
+	end
+	if not buf.buf_push_bytes(out, base_ptr, base_len) then
+		return false
+	end
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+		return buf.buf_push_cstr(out, "/chat/completions" as *const u8)
+	elseif cfg.kind == PROV_ANTHROPIC then
+		return buf.buf_push_cstr(out, "/v1/messages" as *const u8)
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		return buf.buf_push_cstr(out, "/responses" as *const u8)
+	elseif cfg.kind == PROV_GEMINI then
+		if not buf.buf_push_cstr(out, "/v1beta/models/" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_bytes(out, cfg.model.ptr as *const u8, cfg.model.len) then
+			return false
+		end
+		return buf.buf_push_cstr(out, ":generateContent" as *const u8)
+	end
+	return false
+end
+
+function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local ok = true
+	if cfg.kind == PROV_OPENAI_COMPAT then
+		if cfg.api_key.len > 0 then
+			ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
+		end
+		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
+		return ok
+	elseif cfg.kind == PROV_ANTHROPIC then
+		ok = _push_hdr_kv(out, "x-api-key: " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
+		ok = ok and buf.buf_push_cstr(out, "anthropic-version: 2023-06-01\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(out, "content-type: application/json\r\n" as *const u8)
+		return ok
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		if cfg.api_key.len > 0 then
+			ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
+		end
+		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
+		return ok
+	elseif cfg.kind == PROV_GEMINI then
+		if cfg.api_key.len > 0 then
+			ok = _push_hdr_kv(out, "x-goog-api-key: " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
+		end
+		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
+		return ok
+	elseif cfg.kind == PROV_GITHUB_COPILOT then
+		ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.copilot_token.ptr as *const u8, cfg.copilot_token.len)
+		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(out, "Editor-Version: abra/0.1.0\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(out, "Editor-Plugin-Version: abra/0.1.0\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(out, "Copilot-Integration-Id: vscode-chat\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(out, "Openai-Intent: conversation-panel\r\n" as *const u8)
+		if cfg.is_agent_turn ~= 0 then
+			ok = ok and buf.buf_push_cstr(out, "X-Initiator: agent\r\n" as *const u8)
+		else
+			ok = ok and buf.buf_push_cstr(out, "X-Initiator: user\r\n" as *const u8)
+		end
+		return ok
+	end
+	return false
+end
+
+export function copilot_exchange_token(cfg: *ProviderCfg): bool
+	if (cfg as u64) == 0 then
+		return false
+	end
+	local now = host.time_real_ns() / 1000000000
+	if cfg.copilot_token.len > 0 and cfg.copilot_expires_at > now and (cfg.copilot_expires_at - now) > 60 then
+		if cfg.copilot_api_url.len == 0 then
+			local _def = buf.buf_push_cstr(&cfg.copilot_api_url, "https://api.githubcopilot.com" as *const u8)
+		end
+		return true
+	end
+	if cfg.api_key.len == 0 then
+		return false
+	end
+	if cfg.insecure_tls == 0 and cfg.ca_pem.len == 0 then
+		local _ca = http.http_load_system_ca(&cfg.ca_pem)
+	end
+
+	local hdrs: buf.Buf
+	local _i1 = buf.buf_init(&hdrs, 0)
+	defer buf.buf_free(&hdrs)
+	local okh = _push_hdr_kv(&hdrs, "Authorization: token " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
+	okh = okh and buf.buf_push_cstr(&hdrs, "Accept: application/json\r\n" as *const u8)
+	okh = okh and buf.buf_push_cstr(&hdrs, "Editor-Version: abra/0.1.0\r\n" as *const u8)
+	okh = okh and buf.buf_push_cstr(&hdrs, "Editor-Plugin-Version: abra/0.1.0\r\n" as *const u8)
+	if not okh then
+		return false
+	end
+
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+
+	local url = "https://api.github.com/copilot_internal/v2/token" as *const u8
+	local opts: http.HttpReqOpts
+	opts.method = "GET" as *const u8
+	opts.method_len = 3
+	opts.url = url
+	opts.url_len = buf.cstr_len(url)
+	opts.extra_headers = hdrs.ptr as *const u8
+	opts.extra_headers_len = hdrs.len
+	opts.body = 0 as *const u8
+	opts.body_len = 0
+	opts.insecure_tls = cfg.insecure_tls
+	if cfg.insecure_tls == 0 and cfg.ca_pem.len > 0 then
+		opts.ca_pem_ptr = cfg.ca_pem.ptr as *const u8
+		opts.ca_pem_len = cfg.ca_pem.len
+	else
+		opts.ca_pem_ptr = 0 as *const u8
+		opts.ca_pem_len = 0
+	end
+
+	local rc = http.http_request(&opts, &resp)
+	if rc ~= 0 then
+		return false
+	end
+	if resp.status_code < 200 or resp.status_code >= 300 then
+		return false
+	end
+	if resp.body.len == 0 then
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, resp.body.ptr as *const u8, resp.body.len) then
+		return false
+	end
+
+	local tok_idx = _json_get(&doc, 0, "token" as *const u8)
+	if tok_idx < 0 then
+		return false
+	end
+	local tok_tok = json.json_tok_get(&doc, tok_idx)
+	if (tok_tok as u64) == 0 or tok_tok.kind ~= json.JSON_STR then
+		return false
+	end
+	buf.buf_clear(&cfg.copilot_token)
+	if not json.json_unescape(&doc, tok_idx, &cfg.copilot_token) then
+		buf.buf_clear(&cfg.copilot_token)
+		return false
+	end
+	if cfg.copilot_token.len == 0 then
+		return false
+	end
+
+	local exp_idx = _json_get(&doc, 0, "expires_at" as *const u8)
+	local exp_val: u64 = 0
+	if exp_idx >= 0 then
+		local ev, eok = json.json_as_i64_loose(&doc, exp_idx)
+		if eok and ev > 0 then
+			exp_val = ev as u64
+		end
+	end
+	cfg.copilot_expires_at = exp_val
+
+	buf.buf_clear(&cfg.copilot_api_url)
+	local got_api = false
+	local eps_idx = _json_get(&doc, 0, "endpoints" as *const u8)
+	if eps_idx >= 0 then
+		local api_idx = _json_get(&doc, eps_idx, "api" as *const u8)
+		if api_idx >= 0 then
+			local api_tok = json.json_tok_get(&doc, api_idx)
+			if (api_tok as u64) ~= 0 and api_tok.kind == json.JSON_STR then
+				if json.json_unescape(&doc, api_idx, &cfg.copilot_api_url) then
+					if cfg.copilot_api_url.len > 0 then
+						got_api = true
+					end
+				end
+			end
+		end
+	end
+	if not got_api then
+		buf.buf_clear(&cfg.copilot_api_url)
+		if not buf.buf_push_cstr(&cfg.copilot_api_url, "https://api.githubcopilot.com" as *const u8) then
+			return false
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Request Body Builders
+// ============================================================================
+
+function _build_body_openai(
+	cfg: *ProviderCfg,
+	sys_ptr: *const u8,
+	sys_len: usize,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	out: *buf.Buf
+): bool
+	buf.buf_clear(out)
+	local ok = buf.buf_push_cstr(out, "{\"model\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr as *const u8, cfg.model.len)
+	ok = ok and buf.buf_push_cstr(out, ",\"messages\":[{\"role\":\"system\",\"content\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
+	ok = ok and buf.buf_push_byte(out, 125)
+	local inner_p, inner_len = _unwrap_json_array(msg_ptr, msg_len)
+	if msg_len > 0 and (inner_p as u64) == 0 then
+		return false
+	end
+	if inner_len > 0 then
+		ok = ok and buf.buf_push_byte(out, 44)
+		ok = ok and buf.buf_push_bytes(out, inner_p, inner_len)
+	end
+	ok = ok and buf.buf_push_cstr(out, "],\"tools\":" as *const u8)
+	if not ok then
+		return false
+	end
+	if not _emit_tools_openai(out, cfg.enable_chai ~= 0) then
+		return false
+	end
+	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
+end
+
+// ---- Anthropic message translation ----
+
+function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_idx: i32): bool
+	local root = json.json_tok_get(doc, arr_idx)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+		return false
+	end
+	local count = root.size
+
+	local role_buf: buf.Buf
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local content_buf: buf.Buf
+	local args_buf: buf.Buf
+	local _i1 = buf.buf_init(&role_buf, 0)
+	local _i2 = buf.buf_init(&id_buf, 0)
+	local _i3 = buf.buf_init(&name_buf, 0)
+	local _i4 = buf.buf_init(&content_buf, 0)
+	local _i5 = buf.buf_init(&args_buf, 0)
+	defer buf.buf_free(&role_buf)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&content_buf)
+	defer buf.buf_free(&args_buf)
+
+	local cur_role: u32 = 0
+	local emitted_msgs: u32 = 0
+	local blocks: u32 = 0
+	local i: u32 = 0
+	while i < count do
+		local mi = json.json_arr_get(doc, arr_idx, i)
+		if mi < 0 then
+			return false
+		end
+		buf.buf_clear(&role_buf)
+		local _grole = _json_field_str(doc, mi, "role" as *const u8, &role_buf)
+		local is_assistant = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "assistant" as *const u8, 9)
+		local is_tool = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "tool" as *const u8, 4)
+		local is_system = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "system" as *const u8, 6)
+		if not is_system then
+			local target: u32 = 1
+			if is_assistant then
+				target = 2
+			end
+			if target ~= cur_role then
+				if cur_role ~= 0 then
+					if not buf.buf_push_cstr(out, "]}" as *const u8) then
+						return false
+					end
+				end
+				if emitted_msgs > 0 then
+					if not buf.buf_push_byte(out, 44) then
+						return false
+					end
+				end
+				if target == 2 then
+					if not buf.buf_push_cstr(out, "{\"role\":\"assistant\",\"content\":[" as *const u8) then
+						return false
+					end
+				else
+					if not buf.buf_push_cstr(out, "{\"role\":\"user\",\"content\":[" as *const u8) then
+						return false
+					end
+				end
+				cur_role = target
+				emitted_msgs += 1
+				blocks = 0
+			end
+
+			if target == 2 then
+				// Assistant text content
+				buf.buf_clear(&content_buf)
+				local _ctx = _collect_content_text(doc, mi, &content_buf)
+				if content_buf.len > 0 then
+					if blocks > 0 then
+						if not buf.buf_push_byte(out, 44) then
+							return false
+						end
+					end
+					if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":" as *const u8) then
+						return false
+					end
+					if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+						return false
+					end
+					if not buf.buf_push_byte(out, 125) then
+						return false
+					end
+					blocks += 1
+				end
+				// Assistant tool_calls
+				local tcs = _json_get(doc, mi, "tool_calls" as *const u8)
+				if tcs >= 0 then
+					local tcs_tok = json.json_tok_get(doc, tcs)
+					if (tcs_tok as u64) ~= 0 and tcs_tok.kind == json.JSON_ARR then
+						local tc_count = tcs_tok.size
+						local k: u32 = 0
+						while k < tc_count do
+							local tci = json.json_arr_get(doc, tcs, k)
+							if tci >= 0 then
+								buf.buf_clear(&id_buf)
+								buf.buf_clear(&name_buf)
+								buf.buf_clear(&args_buf)
+								local _gid = _json_field_str(doc, tci, "id" as *const u8, &id_buf)
+								local fn_idx = _json_get(doc, tci, "function" as *const u8)
+								local src_idx = tci
+								if fn_idx >= 0 then
+									src_idx = fn_idx
+								end
+								local _gn = _json_field_str(doc, src_idx, "name" as *const u8, &name_buf)
+								local _ga = _json_field_raw(doc, src_idx, "arguments" as *const u8, &args_buf)
+								if not _ensure_args_object(&args_buf) then
+									return false
+								end
+								if blocks > 0 then
+									if not buf.buf_push_byte(out, 44) then
+										return false
+									end
+								end
+								if not buf.buf_push_cstr(out, "{\"type\":\"tool_use\",\"id\":" as *const u8) then
+									return false
+								end
+								if not buf.buf_push_json_str(out, id_buf.ptr as *const u8, id_buf.len) then
+									return false
+								end
+								if not buf.buf_push_cstr(out, ",\"name\":" as *const u8) then
+									return false
+								end
+								if not buf.buf_push_json_str(out, name_buf.ptr as *const u8, name_buf.len) then
+									return false
+								end
+								if not buf.buf_push_cstr(out, ",\"input\":" as *const u8) then
+									return false
+								end
+								if not buf.buf_push_bytes(out, args_buf.ptr as *const u8, args_buf.len) then
+									return false
+								end
+								if not buf.buf_push_byte(out, 125) then
+									return false
+								end
+								blocks += 1
+							end
+							k += 1
+						end
+					end
+				end
+				if blocks == 0 then
+					if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":\"\"}" as *const u8) then
+						return false
+					end
+					blocks = 1
+				end
+			else
+				if is_tool then
+					buf.buf_clear(&id_buf)
+					local _gtid = _json_field_str(doc, mi, "tool_call_id" as *const u8, &id_buf)
+					buf.buf_clear(&content_buf)
+					local _gtx = _collect_content_text(doc, mi, &content_buf)
+					if blocks > 0 then
+						if not buf.buf_push_byte(out, 44) then
+							return false
+						end
+					end
+					if not buf.buf_push_cstr(out, "{\"type\":\"tool_result\",\"tool_use_id\":" as *const u8) then
+						return false
+					end
+					if not buf.buf_push_json_str(out, id_buf.ptr as *const u8, id_buf.len) then
+						return false
+					end
+					if not buf.buf_push_cstr(out, ",\"content\":" as *const u8) then
+						return false
+					end
+					if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+						return false
+					end
+					if not buf.buf_push_byte(out, 125) then
+						return false
+					end
+					blocks += 1
+				else
+					local cidx = _json_get(doc, mi, "content" as *const u8)
+					if cidx >= 0 then
+						local ctok = json.json_tok_get(doc, cidx)
+						if (ctok as u64) ~= 0 then
+							if ctok.kind == json.JSON_STR then
+								buf.buf_clear(&content_buf)
+								if json.json_unescape(doc, cidx, &content_buf) and content_buf.len > 0 then
+									if blocks > 0 then
+										if not buf.buf_push_byte(out, 44) then
+											return false
+										end
+									end
+									if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+										return false
+									end
+									if not buf.buf_push_byte(out, 125) then
+										return false
+									end
+									blocks += 1
+								end
+							elseif ctok.kind == json.JSON_ARR then
+								local bcount = ctok.size
+								local k: u32 = 0
+								while k < bcount do
+									local bi = json.json_arr_get(doc, cidx, k)
+									if bi >= 0 then
+										buf.buf_clear(&role_buf)
+										local _gbt = _json_field_str(doc, bi, "type" as *const u8, &role_buf)
+										buf.buf_clear(&content_buf)
+										if buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "text" as *const u8, 4) then
+											if _json_field_str(doc, bi, "text" as *const u8, &content_buf) and content_buf.len > 0 then
+												if blocks > 0 then
+													if not buf.buf_push_byte(out, 44) then
+														return false
+													end
+												end
+												if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":" as *const u8) then
+													return false
+												end
+												if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+													return false
+												end
+												if not buf.buf_push_byte(out, 125) then
+													return false
+												end
+												blocks += 1
+											end
+										end
+									end
+									k += 1
+								end
+							end
+						end
+					end
+					if blocks == 0 then
+						if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":\"\"}" as *const u8) then
+							return false
+						end
+						blocks = 1
+					end
+				end
+			end
+		end
+		i += 1
+	end
+	if cur_role ~= 0 then
+		if not buf.buf_push_cstr(out, "]}" as *const u8) then
+			return false
+		end
+	end
+	return true
+end
+
+function _build_body_anthropic(
+	cfg: *ProviderCfg,
+	sys_ptr: *const u8,
+	sys_len: usize,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	out: *buf.Buf
+): bool
+	buf.buf_clear(out)
+	local ok = buf.buf_push_cstr(out, "{\"model\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr as *const u8, cfg.model.len)
+	ok = ok and buf.buf_push_cstr(out, ",\"max_tokens\":8192,\"system\":[{\"type\":\"text\",\"text\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
+	ok = ok and buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[" as *const u8)
+	if not ok then
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+		if not json.json_parse(&doc, msg_ptr, msg_len) then
+			return false
+		end
+		local root = json.json_tok_get(&doc, 0)
+		if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+			return false
+		end
+		if not _emit_anthropic_messages(out, &doc, 0) then
+			return false
+		end
+	end
+
+	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
+		return false
+	end
+	if not _emit_tools_anthropic(out, cfg.enable_chai ~= 0) then
+		return false
+	end
+	return buf.buf_push_byte(out, 125)
+end
+
+// ---- OpenAI Responses input translation ----
+
+function _emit_responses_input(out: *buf.Buf, doc: *const json.JsonDoc, arr_idx: i32): bool
+	local root = json.json_tok_get(doc, arr_idx)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+		return false
+	end
+	local count = root.size
+
+	local role_buf: buf.Buf
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local content_buf: buf.Buf
+	local args_buf: buf.Buf
+	local _i1 = buf.buf_init(&role_buf, 0)
+	local _i2 = buf.buf_init(&id_buf, 0)
+	local _i3 = buf.buf_init(&name_buf, 0)
+	local _i4 = buf.buf_init(&content_buf, 0)
+	local _i5 = buf.buf_init(&args_buf, 0)
+	defer buf.buf_free(&role_buf)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&content_buf)
+	defer buf.buf_free(&args_buf)
+
+	local emitted: u32 = 0
+	local i: u32 = 0
+	while i < count do
+		local mi = json.json_arr_get(doc, arr_idx, i)
+		if mi < 0 then
+			return false
+		end
+		buf.buf_clear(&role_buf)
+		local _grole = _json_field_str(doc, mi, "role" as *const u8, &role_buf)
+		local is_assistant = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "assistant" as *const u8, 9)
+		local is_tool = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "tool" as *const u8, 4)
+		local is_system = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "system" as *const u8, 6)
+		if not is_system then
+			if is_tool then
+				buf.buf_clear(&id_buf)
+				local _gtid = _json_field_str(doc, mi, "tool_call_id" as *const u8, &id_buf)
+				buf.buf_clear(&content_buf)
+				local _gtx = _collect_content_text(doc, mi, &content_buf)
+				if emitted > 0 then
+					if not buf.buf_push_byte(out, 44) then
+						return false
+					end
+				end
+				if not buf.buf_push_cstr(out, "{\"type\":\"function_call_output\",\"call_id\":" as *const u8) then
+					return false
+				end
+				if not buf.buf_push_json_str(out, id_buf.ptr as *const u8, id_buf.len) then
+					return false
+				end
+				if not buf.buf_push_cstr(out, ",\"output\":" as *const u8) then
+					return false
+				end
+				if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+					return false
+				end
+				if not buf.buf_push_byte(out, 125) then
+					return false
+				end
+				emitted += 1
+			else
+				buf.buf_clear(&content_buf)
+				local _ctx = _collect_content_text(doc, mi, &content_buf)
+				if content_buf.len > 0 or not is_assistant then
+					if emitted > 0 then
+						if not buf.buf_push_byte(out, 44) then
+							return false
+						end
+					end
+					if is_assistant then
+						if not buf.buf_push_cstr(out, "{\"role\":\"assistant\",\"content\":" as *const u8) then
+							return false
+						end
+					else
+						if not buf.buf_push_cstr(out, "{\"role\":\"user\",\"content\":" as *const u8) then
+							return false
+						end
+					end
+					if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+						return false
+					end
+					if not buf.buf_push_byte(out, 125) then
+						return false
+					end
+					emitted += 1
+				end
+				if is_assistant then
+					local tcs = _json_get(doc, mi, "tool_calls" as *const u8)
+					if tcs >= 0 then
+						local tcs_tok = json.json_tok_get(doc, tcs)
+						if (tcs_tok as u64) ~= 0 and tcs_tok.kind == json.JSON_ARR then
+							local tc_count = tcs_tok.size
+							local k: u32 = 0
+							while k < tc_count do
+								local tci = json.json_arr_get(doc, tcs, k)
+								if tci >= 0 then
+									buf.buf_clear(&id_buf)
+									buf.buf_clear(&name_buf)
+									buf.buf_clear(&args_buf)
+									local _gid = _json_field_str(doc, tci, "id" as *const u8, &id_buf)
+									if id_buf.len == 0 then
+										if not _synth_call_id(&id_buf, k) then
+											return false
+										end
+									end
+									local fn_idx = _json_get(doc, tci, "function" as *const u8)
+									local src_idx = tci
+									if fn_idx >= 0 then
+										src_idx = fn_idx
+									end
+									local _gn = _json_field_str(doc, src_idx, "name" as *const u8, &name_buf)
+									local _ga = _json_field_raw(doc, src_idx, "arguments" as *const u8, &args_buf)
+									if not _ensure_args_object(&args_buf) then
+										return false
+									end
+									if emitted > 0 then
+										if not buf.buf_push_byte(out, 44) then
+											return false
+										end
+									end
+									if not buf.buf_push_cstr(out, "{\"type\":\"function_call\",\"call_id\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_json_str(out, id_buf.ptr as *const u8, id_buf.len) then
+										return false
+									end
+									if not buf.buf_push_cstr(out, ",\"name\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_json_str(out, name_buf.ptr as *const u8, name_buf.len) then
+										return false
+									end
+									if not buf.buf_push_cstr(out, ",\"arguments\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_json_str(out, args_buf.ptr as *const u8, args_buf.len) then
+										return false
+									end
+									if not buf.buf_push_byte(out, 125) then
+										return false
+									end
+									emitted += 1
+								end
+								k += 1
+							end
+						end
+					end
+				end
+			end
+		end
+		i += 1
+	end
+	return true
+end
+
+function _build_body_responses(
+	cfg: *ProviderCfg,
+	sys_ptr: *const u8,
+	sys_len: usize,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	out: *buf.Buf
+): bool
+	buf.buf_clear(out)
+	local ok = buf.buf_push_cstr(out, "{\"model\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr as *const u8, cfg.model.len)
+	ok = ok and buf.buf_push_cstr(out, ",\"instructions\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
+	ok = ok and buf.buf_push_cstr(out, ",\"input\":[" as *const u8)
+	if not ok then
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+		if not json.json_parse(&doc, msg_ptr, msg_len) then
+			return false
+		end
+		local root = json.json_tok_get(&doc, 0)
+		if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+			return false
+		end
+		if not _emit_responses_input(out, &doc, 0) then
+			return false
+		end
+	end
+
+	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
+		return false
+	end
+	if not _emit_tools_responses(out, cfg.enable_chai ~= 0) then
+		return false
+	end
+	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
+end
+
+// ---- Gemini contents translation + tool call id->name map ----
+
+function _map_put(
+	entries: *buf.Buf,
+	pool: *buf.Buf,
+	id_ptr: *const u8,
+	id_len: usize,
+	name_ptr: *const u8,
+	name_len: usize
+): bool
+	if id_len == 0 then
+		return true
+	end
+	local e: NameEntry
+	e.id_off = pool.len
+	e.id_len = id_len
+	if not buf.buf_push_bytes(pool, id_ptr, id_len) then
+		return false
+	end
+	e.name_off = pool.len
+	e.name_len = name_len
+	if not buf.buf_push_bytes(pool, name_ptr, name_len) then
+		return false
+	end
+	return buf.buf_push_bytes(entries, &e as *const u8, sizeof(NameEntry))
+end
+
+function _map_find(
+	entries: *const buf.Buf,
+	pool: *const buf.Buf,
+	id_ptr: *const u8,
+	id_len: usize
+): (*const u8, usize)
+	if id_len == 0 or entries.len == 0 then
+		return 0 as *const u8, 0
+	end
+	local n = entries.len / sizeof(NameEntry)
+	local arr = entries.ptr as *const NameEntry
+	local k: usize = 0
+	while k < n do
+		local ilen = arr[k].id_len
+		if ilen == id_len then
+			local ip = ((pool.ptr as u64) + (arr[k].id_off as u64)) as *const u8
+			if buf.bytes_eq(ip, id_len, id_ptr, id_len) then
+				local np = ((pool.ptr as u64) + (arr[k].name_off as u64)) as *const u8
+				return np, arr[k].name_len
+			end
+		end
+		k += 1
+	end
+	return 0 as *const u8, 0
+end
+
+function _emit_gemini_contents(out: *buf.Buf, doc: *const json.JsonDoc, arr_idx: i32): bool
+	local root = json.json_tok_get(doc, arr_idx)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+		return false
+	end
+	local count = root.size
+
+	local role_buf: buf.Buf
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local content_buf: buf.Buf
+	local args_buf: buf.Buf
+	local map_pool: buf.Buf
+	local map_entries: buf.Buf
+	local _i1 = buf.buf_init(&role_buf, 0)
+	local _i2 = buf.buf_init(&id_buf, 0)
+	local _i3 = buf.buf_init(&name_buf, 0)
+	local _i4 = buf.buf_init(&content_buf, 0)
+	local _i5 = buf.buf_init(&args_buf, 0)
+	local _i6 = buf.buf_init(&map_pool, 0)
+	local _i7 = buf.buf_init(&map_entries, 0)
+	defer buf.buf_free(&role_buf)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&content_buf)
+	defer buf.buf_free(&args_buf)
+	defer buf.buf_free(&map_pool)
+	defer buf.buf_free(&map_entries)
+
+	local cur_role: u32 = 0
+	local emitted_msgs: u32 = 0
+	local parts: u32 = 0
+	local i: u32 = 0
+	while i < count do
+		local mi = json.json_arr_get(doc, arr_idx, i)
+		if mi < 0 then
+			return false
+		end
+		buf.buf_clear(&role_buf)
+		local _grole = _json_field_str(doc, mi, "role" as *const u8, &role_buf)
+		local is_assistant = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "assistant" as *const u8, 9)
+		local is_tool = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "tool" as *const u8, 4)
+		local is_system = buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "system" as *const u8, 6)
+		if not is_system then
+			local target: u32 = 1
+			if is_assistant then
+				target = 2
+			end
+			if target ~= cur_role then
+				if cur_role ~= 0 then
+					if not buf.buf_push_cstr(out, "]}" as *const u8) then
+						return false
+					end
+				end
+				if emitted_msgs > 0 then
+					if not buf.buf_push_byte(out, 44) then
+						return false
+					end
+				end
+				if target == 2 then
+					if not buf.buf_push_cstr(out, "{\"role\":\"model\",\"parts\":[" as *const u8) then
+						return false
+					end
+				else
+					if not buf.buf_push_cstr(out, "{\"role\":\"user\",\"parts\":[" as *const u8) then
+						return false
+					end
+				end
+				cur_role = target
+				emitted_msgs += 1
+				parts = 0
+			end
+
+			if is_tool then
+				buf.buf_clear(&id_buf)
+				local _gtid = _json_field_str(doc, mi, "tool_call_id" as *const u8, &id_buf)
+				buf.buf_clear(&name_buf)
+				local got_name = _json_field_str(doc, mi, "name" as *const u8, &name_buf)
+				if not got_name or name_buf.len == 0 then
+					buf.buf_clear(&name_buf)
+					local np, nl = _map_find(&map_entries, &map_pool, id_buf.ptr as *const u8, id_buf.len)
+					if (np as u64) ~= 0 and nl > 0 then
+						local _mn = buf.buf_push_bytes(&name_buf, np, nl)
+					end
+					if name_buf.len == 0 then
+						local _md = buf.buf_push_cstr(&name_buf, "tool" as *const u8)
+					end
+				end
+				buf.buf_clear(&content_buf)
+				local _gtx = _collect_content_text(doc, mi, &content_buf)
+				if parts > 0 then
+					if not buf.buf_push_byte(out, 44) then
+						return false
+					end
+				end
+				if not buf.buf_push_cstr(out, "{\"functionResponse\":{\"name\":" as *const u8) then
+					return false
+				end
+				if not buf.buf_push_json_str(out, name_buf.ptr as *const u8, name_buf.len) then
+					return false
+				end
+				if not buf.buf_push_cstr(out, ",\"response\":{\"result\":" as *const u8) then
+					return false
+				end
+				if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+					return false
+				end
+				if not buf.buf_push_cstr(out, "}}}" as *const u8) then
+					return false
+				end
+				parts += 1
+			else
+				local cidx = _json_get(doc, mi, "content" as *const u8)
+				if cidx >= 0 then
+					local ctok = json.json_tok_get(doc, cidx)
+					if (ctok as u64) ~= 0 then
+						if ctok.kind == json.JSON_STR then
+							buf.buf_clear(&content_buf)
+							if json.json_unescape(doc, cidx, &content_buf) and content_buf.len > 0 then
+								if parts > 0 then
+									if not buf.buf_push_byte(out, 44) then
+										return false
+									end
+								end
+								if not buf.buf_push_cstr(out, "{\"text\":" as *const u8) then
+									return false
+								end
+								if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+									return false
+								end
+								if not buf.buf_push_byte(out, 125) then
+									return false
+								end
+								parts += 1
+							end
+						elseif ctok.kind == json.JSON_ARR then
+							local bcount = ctok.size
+							local k: u32 = 0
+							while k < bcount do
+								local bi = json.json_arr_get(doc, cidx, k)
+								if bi >= 0 then
+									buf.buf_clear(&content_buf)
+									if _json_field_str(doc, bi, "text" as *const u8, &content_buf) and content_buf.len > 0 then
+										if parts > 0 then
+											if not buf.buf_push_byte(out, 44) then
+												return false
+											end
+										end
+										if not buf.buf_push_cstr(out, "{\"text\":" as *const u8) then
+											return false
+										end
+										if not buf.buf_push_json_str(out, content_buf.ptr as *const u8, content_buf.len) then
+											return false
+										end
+										if not buf.buf_push_byte(out, 125) then
+											return false
+										end
+										parts += 1
+									end
+								end
+								k += 1
+							end
+						end
+					end
+				end
+
+				if is_assistant then
+					local tcs = _json_get(doc, mi, "tool_calls" as *const u8)
+					if tcs >= 0 then
+						local tcs_tok = json.json_tok_get(doc, tcs)
+						if (tcs_tok as u64) ~= 0 and tcs_tok.kind == json.JSON_ARR then
+							local tc_count = tcs_tok.size
+							local k: u32 = 0
+							while k < tc_count do
+								local tci = json.json_arr_get(doc, tcs, k)
+								if tci >= 0 then
+									buf.buf_clear(&id_buf)
+									buf.buf_clear(&name_buf)
+									buf.buf_clear(&args_buf)
+									local _gid = _json_field_str(doc, tci, "id" as *const u8, &id_buf)
+									if id_buf.len == 0 then
+										if not _synth_call_id(&id_buf, k) then
+											return false
+										end
+									end
+									local fn_idx = _json_get(doc, tci, "function" as *const u8)
+									local src_idx = tci
+									if fn_idx >= 0 then
+										src_idx = fn_idx
+									end
+									local _gn = _json_field_str(doc, src_idx, "name" as *const u8, &name_buf)
+									local _ga = _json_field_raw(doc, src_idx, "arguments" as *const u8, &args_buf)
+									if not _ensure_args_object(&args_buf) then
+										return false
+									end
+									if not _map_put(&map_entries, &map_pool, id_buf.ptr as *const u8, id_buf.len, name_buf.ptr as *const u8, name_buf.len) then
+										return false
+									end
+									if parts > 0 then
+										if not buf.buf_push_byte(out, 44) then
+											return false
+										end
+									end
+									if not buf.buf_push_cstr(out, "{\"functionCall\":{\"name\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_json_str(out, name_buf.ptr as *const u8, name_buf.len) then
+										return false
+									end
+									if not buf.buf_push_cstr(out, ",\"args\":" as *const u8) then
+										return false
+									end
+									if not buf.buf_push_bytes(out, args_buf.ptr as *const u8, args_buf.len) then
+										return false
+									end
+									if not buf.buf_push_cstr(out, "}}" as *const u8) then
+										return false
+									end
+									parts += 1
+								end
+								k += 1
+							end
+						end
+					end
+				end
+				if parts == 0 then
+					if not buf.buf_push_cstr(out, "{\"text\":\"\"}" as *const u8) then
+						return false
+					end
+					parts = 1
+				end
+			end
+		end
+		i += 1
+	end
+	if cur_role ~= 0 then
+		if not buf.buf_push_cstr(out, "]}" as *const u8) then
+			return false
+		end
+	end
+	return true
+end
+
+function _build_body_gemini(
+	cfg: *ProviderCfg,
+	sys_ptr: *const u8,
+	sys_len: usize,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	out: *buf.Buf
+): bool
+	buf.buf_clear(out)
+	local ok = buf.buf_push_cstr(out, "{\"systemInstruction\":{\"parts\":[{\"text\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
+	ok = ok and buf.buf_push_cstr(out, "}]},\"contents\":[" as *const u8)
+	if not ok then
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+		if not json.json_parse(&doc, msg_ptr, msg_len) then
+			return false
+		end
+		local root = json.json_tok_get(&doc, 0)
+		if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+			return false
+		end
+		if not _emit_gemini_contents(out, &doc, 0) then
+			return false
+		end
+	end
+
+	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
+		return false
+	end
+	if not _emit_tools_gemini(out, cfg.enable_chai ~= 0) then
+		return false
+	end
+	return buf.buf_push_byte(out, 125)
+end
+
+// ============================================================================
+// Response Parsers
+// ============================================================================
+
+function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
+	local eidx = _json_get(doc, 0, "error" as *const u8)
+	if eidx < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(doc, eidx)
+	if (tok as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(&out.error_msg)
+	if tok.kind == json.JSON_STR then
+		local _e1 = json.json_unescape(doc, eidx, &out.error_msg)
+	elseif tok.kind == json.JSON_OBJ then
+		local midx = _json_get(doc, eidx, "message" as *const u8)
+		if midx >= 0 then
+			local _e2 = _json_append_raw(doc, midx, &out.error_msg)
+		else
+			local ptr, slen = json.json_raw_slice(doc, eidx)
+			if (ptr as u64) ~= 0 and slen > 0 then
+				local _e3 = buf.buf_push_bytes(&out.error_msg, ptr, slen)
+			end
+		end
+	else
+		local ptr2, slen2 = json.json_raw_slice(doc, eidx)
+		if (ptr2 as u64) ~= 0 and slen2 > 0 then
+			local _e4 = buf.buf_push_bytes(&out.error_msg, ptr2, slen2)
+		end
+	end
+	if out.error_msg.len == 0 then
+		local _e5 = buf.buf_push_cstr(&out.error_msg, "provider error" as *const u8)
+	end
+	out.is_error = 1
+	return true
+end
+
+function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local args_buf: buf.Buf
+	local _i1 = buf.buf_init(&id_buf, 0)
+	local _i2 = buf.buf_init(&name_buf, 0)
+	local _i3 = buf.buf_init(&args_buf, 0)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&args_buf)
+
+	local choices = _json_get(doc, 0, "choices" as *const u8)
+	if choices >= 0 then
+		local c0 = json.json_arr_get(doc, choices, 0)
+		if c0 >= 0 then
+			local fr = _json_get(doc, c0, "finish_reason" as *const u8)
+			if fr >= 0 then
+				local _sr = _json_tok_string(doc, fr, &out.stop_reason)
+			end
+			local msg = _json_get(doc, c0, "message" as *const u8)
+			if msg >= 0 then
+				local _tx = _collect_content_text(doc, msg, &out.text)
+				if not _json_field_str(doc, msg, "reasoning_content" as *const u8, &out.reasoning) then
+					local _rz = _json_field_str(doc, msg, "reasoning" as *const u8, &out.reasoning)
+				end
+				local tcs = _json_get(doc, msg, "tool_calls" as *const u8)
+				if tcs >= 0 then
+					local tcs_tok = json.json_tok_get(doc, tcs)
+					if (tcs_tok as u64) ~= 0 and tcs_tok.kind == json.JSON_ARR then
+						local tc_count = tcs_tok.size
+						local k: u32 = 0
+						while k < tc_count do
+							local tci = json.json_arr_get(doc, tcs, k)
+							if tci >= 0 then
+								buf.buf_clear(&id_buf)
+								buf.buf_clear(&name_buf)
+								buf.buf_clear(&args_buf)
+								local _gid = _json_field_str(doc, tci, "id" as *const u8, &id_buf)
+								if id_buf.len == 0 then
+									if not _synth_call_id(&id_buf, k) then
+										return false
+									end
+								end
+								local fn_idx = _json_get(doc, tci, "function" as *const u8)
+								local src_idx = tci
+								if fn_idx >= 0 then
+									src_idx = fn_idx
+								end
+								local _gn = _json_field_str(doc, src_idx, "name" as *const u8, &name_buf)
+								local _ga = _json_field_raw(doc, src_idx, "arguments" as *const u8, &args_buf)
+								if not _ensure_args_object(&args_buf) then
+									return false
+								end
+								local parts: TcParts
+								parts.id_ptr = id_buf.ptr as *const u8
+								parts.id_len = id_buf.len
+								parts.name_ptr = name_buf.ptr as *const u8
+								parts.name_len = name_buf.len
+								parts.args_ptr = args_buf.ptr as *const u8
+								parts.args_len = args_buf.len
+								if not _push_tool_call(out, &parts) then
+									return false
+								end
+							end
+							k += 1
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local usage = _json_get(doc, 0, "usage" as *const u8)
+	if usage >= 0 then
+		out.prompt_tokens = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
+		out.completion_tokens = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
+		local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
+		if cached == 0 then
+			local ptd = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
+			if ptd >= 0 then
+				cached = _json_field_u64(doc, ptd, "cached_tokens" as *const u8)
+			end
+		end
+		if cached == 0 then
+			cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
+		end
+		out.cached_tokens = cached
+	end
+	return true
+end
+
+function _parse_anthropic(doc: *const json.JsonDoc, out: *LlmReply): bool
+	local _sr = _json_field_str(doc, 0, "stop_reason" as *const u8, &out.stop_reason)
+
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local args_buf: buf.Buf
+	local type_buf: buf.Buf
+	local _i1 = buf.buf_init(&id_buf, 0)
+	local _i2 = buf.buf_init(&name_buf, 0)
+	local _i3 = buf.buf_init(&args_buf, 0)
+	local _i4 = buf.buf_init(&type_buf, 0)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&args_buf)
+	defer buf.buf_free(&type_buf)
+
+	local cidx = _json_get(doc, 0, "content" as *const u8)
+	if cidx >= 0 then
+		local ctok = json.json_tok_get(doc, cidx)
+		if (ctok as u64) ~= 0 and ctok.kind == json.JSON_ARR then
+			local n = ctok.size
+			local k: u32 = 0
+			while k < n do
+				local bi = json.json_arr_get(doc, cidx, k)
+				if bi >= 0 then
+					buf.buf_clear(&type_buf)
+					local _tg = _json_field_str(doc, bi, "type" as *const u8, &type_buf)
+					if buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "text" as *const u8, 4) then
+						local _tx = _json_field_str(doc, bi, "text" as *const u8, &out.text)
+					elseif buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "thinking" as *const u8, 8) then
+						local _th = _json_field_str(doc, bi, "thinking" as *const u8, &out.reasoning)
+					elseif buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "tool_use" as *const u8, 8) then
+						buf.buf_clear(&id_buf)
+						buf.buf_clear(&name_buf)
+						buf.buf_clear(&args_buf)
+						local _gid = _json_field_str(doc, bi, "id" as *const u8, &id_buf)
+						local _gn = _json_field_str(doc, bi, "name" as *const u8, &name_buf)
+						local got_input = _json_field_raw(doc, bi, "input" as *const u8, &args_buf)
+						if not got_input or not _ensure_args_object(&args_buf) then
+							if not _ensure_args_object(&args_buf) then
+								return false
+							end
+						end
+						local parts: TcParts
+						parts.id_ptr = id_buf.ptr as *const u8
+						parts.id_len = id_buf.len
+						parts.name_ptr = name_buf.ptr as *const u8
+						parts.name_len = name_buf.len
+						parts.args_ptr = args_buf.ptr as *const u8
+						parts.args_len = args_buf.len
+						if not _push_tool_call(out, &parts) then
+							return false
+						end
+					end
+				end
+				k += 1
+			end
+		end
+	end
+
+	local usage = _json_get(doc, 0, "usage" as *const u8)
+	if usage >= 0 then
+		out.prompt_tokens = _json_field_u64(doc, usage, "input_tokens" as *const u8)
+		out.completion_tokens = _json_field_u64(doc, usage, "output_tokens" as *const u8)
+		out.cached_tokens = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
+	end
+	return true
+end
+
+function _parse_responses(doc: *const json.JsonDoc, out: *LlmReply): bool
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local args_buf: buf.Buf
+	local type_buf: buf.Buf
+	local text_buf: buf.Buf
+	local _i1 = buf.buf_init(&id_buf, 0)
+	local _i2 = buf.buf_init(&name_buf, 0)
+	local _i3 = buf.buf_init(&args_buf, 0)
+	local _i4 = buf.buf_init(&type_buf, 0)
+	local _i5 = buf.buf_init(&text_buf, 0)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&args_buf)
+	defer buf.buf_free(&type_buf)
+	defer buf.buf_free(&text_buf)
+
+	local oarr = _json_get(doc, 0, "output" as *const u8)
+	if oarr >= 0 then
+		local otok = json.json_tok_get(doc, oarr)
+		if (otok as u64) ~= 0 and otok.kind == json.JSON_ARR then
+			local n = otok.size
+			local k: u32 = 0
+			while k < n do
+				local item = json.json_arr_get(doc, oarr, k)
+				if item >= 0 then
+					buf.buf_clear(&type_buf)
+					local _tg = _json_field_str(doc, item, "type" as *const u8, &type_buf)
+					if buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "message" as *const u8, 7) then
+						local cont = _json_get(doc, item, "content" as *const u8)
+						if cont >= 0 then
+							local ctok = json.json_tok_get(doc, cont)
+							if (ctok as u64) ~= 0 then
+								if ctok.kind == json.JSON_STR then
+									local _t1 = json.json_unescape(doc, cont, &out.text)
+								elseif ctok.kind == json.JSON_ARR then
+									local bn = ctok.size
+									local j: u32 = 0
+									while j < bn do
+										local blk = json.json_arr_get(doc, cont, j)
+										if blk >= 0 then
+											local _t2 = _json_field_str(doc, blk, "text" as *const u8, &out.text)
+										end
+										j += 1
+									end
+								end
+							end
+						end
+					elseif buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "reasoning" as *const u8, 9) then
+						local summ = _json_get(doc, item, "summary" as *const u8)
+						if summ >= 0 then
+							local stok = json.json_tok_get(doc, summ)
+							if (stok as u64) ~= 0 and stok.kind == json.JSON_ARR then
+								local sn = stok.size
+								local j: u32 = 0
+								while j < sn do
+									local si = json.json_arr_get(doc, summ, j)
+									if si >= 0 then
+										local _r1 = _json_field_str(doc, si, "text" as *const u8, &out.reasoning)
+									end
+									j += 1
+								end
+							end
+						end
+						local rcont = _json_get(doc, item, "content" as *const u8)
+						if rcont >= 0 then
+							local rtok = json.json_tok_get(doc, rcont)
+							if (rtok as u64) ~= 0 and rtok.kind == json.JSON_ARR then
+								local rn = rtok.size
+								local j: u32 = 0
+								while j < rn do
+									local ri = json.json_arr_get(doc, rcont, j)
+									if ri >= 0 then
+										local _r2 = _json_field_str(doc, ri, "text" as *const u8, &out.reasoning)
+									end
+									j += 1
+								end
+							end
+						end
+					elseif buf.bytes_eq(type_buf.ptr as *const u8, type_buf.len, "function_call" as *const u8, 13) then
+						buf.buf_clear(&id_buf)
+						buf.buf_clear(&name_buf)
+						buf.buf_clear(&args_buf)
+						if not _json_field_str(doc, item, "call_id" as *const u8, &id_buf) then
+							local _gid = _json_field_str(doc, item, "id" as *const u8, &id_buf)
+						end
+						if id_buf.len == 0 then
+							if not _synth_call_id(&id_buf, k) then
+								return false
+							end
+						end
+						local _gn = _json_field_str(doc, item, "name" as *const u8, &name_buf)
+						local _ga = _json_field_raw(doc, item, "arguments" as *const u8, &args_buf)
+						if not _ensure_args_object(&args_buf) then
+							return false
+						end
+						local parts: TcParts
+						parts.id_ptr = id_buf.ptr as *const u8
+						parts.id_len = id_buf.len
+						parts.name_ptr = name_buf.ptr as *const u8
+						parts.name_len = name_buf.len
+						parts.args_ptr = args_buf.ptr as *const u8
+						parts.args_len = args_buf.len
+						if not _push_tool_call(out, &parts) then
+							return false
+						end
+					end
+				end
+				k += 1
+			end
+		end
+	end
+
+	if out.text.len == 0 then
+		local ot = _json_get(doc, 0, "output_text" as *const u8)
+		if ot >= 0 then
+			local _otx = _json_tok_string(doc, ot, &out.text)
+		end
+	end
+
+	local usage = _json_get(doc, 0, "usage" as *const u8)
+	if usage >= 0 then
+		local pt = _json_field_u64(doc, usage, "input_tokens" as *const u8)
+		if pt == 0 then
+			pt = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
+		end
+		out.prompt_tokens = pt
+		local ct = _json_field_u64(doc, usage, "output_tokens" as *const u8)
+		if ct == 0 then
+			ct = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
+		end
+		out.completion_tokens = ct
+		local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
+		if cached == 0 then
+			local det = _json_get(doc, usage, "input_tokens_details" as *const u8)
+			if det >= 0 then
+				cached = _json_field_u64(doc, det, "cached_tokens" as *const u8)
+			end
+		end
+		if cached == 0 then
+			local det2 = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
+			if det2 >= 0 then
+				cached = _json_field_u64(doc, det2, "cached_tokens" as *const u8)
+			end
+		end
+		if cached == 0 then
+			cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
+		end
+		out.cached_tokens = cached
+	end
+
+	local got_reason = false
+	local inc = _json_get(doc, 0, "incomplete_details" as *const u8)
+	if inc >= 0 then
+		got_reason = _json_field_str(doc, inc, "reason" as *const u8, &out.stop_reason)
+	end
+	if not got_reason then
+		if not _json_field_str(doc, 0, "status" as *const u8, &out.stop_reason) then
+			local _s2 = _json_field_str(doc, 0, "stop_reason" as *const u8, &out.stop_reason)
+		end
+	end
+	return true
+end
+
+function _parse_gemini(doc: *const json.JsonDoc, out: *LlmReply): bool
+	local id_buf: buf.Buf
+	local name_buf: buf.Buf
+	local args_buf: buf.Buf
+	local text_buf: buf.Buf
+	local _i1 = buf.buf_init(&id_buf, 0)
+	local _i2 = buf.buf_init(&name_buf, 0)
+	local _i3 = buf.buf_init(&args_buf, 0)
+	local _i4 = buf.buf_init(&text_buf, 0)
+	defer buf.buf_free(&id_buf)
+	defer buf.buf_free(&name_buf)
+	defer buf.buf_free(&args_buf)
+	defer buf.buf_free(&text_buf)
+
+	local cands = _json_get(doc, 0, "candidates" as *const u8)
+	if cands >= 0 then
+		local c0 = json.json_arr_get(doc, cands, 0)
+		if c0 >= 0 then
+			local _fr = _json_field_str(doc, c0, "finishReason" as *const u8, &out.stop_reason)
+			local content = _json_get(doc, c0, "content" as *const u8)
+			if content >= 0 then
+				local parts_idx = _json_get(doc, content, "parts" as *const u8)
+				if parts_idx >= 0 then
+					local ptok = json.json_tok_get(doc, parts_idx)
+					if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR then
+						local n = ptok.size
+						local k: u32 = 0
+						while k < n do
+							local pi = json.json_arr_get(doc, parts_idx, k)
+							if pi >= 0 then
+								local fc = _json_get(doc, pi, "functionCall" as *const u8)
+								if fc >= 0 then
+									buf.buf_clear(&id_buf)
+									buf.buf_clear(&name_buf)
+									buf.buf_clear(&args_buf)
+									local _gid = _json_field_str(doc, fc, "id" as *const u8, &id_buf)
+									if id_buf.len == 0 then
+										if not _synth_call_id(&id_buf, k) then
+											return false
+										end
+									end
+									local _gn = _json_field_str(doc, fc, "name" as *const u8, &name_buf)
+									local got_args = _json_field_raw(doc, fc, "args" as *const u8, &args_buf)
+									if not got_args or not _ensure_args_object(&args_buf) then
+										if not _ensure_args_object(&args_buf) then
+											return false
+										end
+									end
+									local parts: TcParts
+									parts.id_ptr = id_buf.ptr as *const u8
+									parts.id_len = id_buf.len
+									parts.name_ptr = name_buf.ptr as *const u8
+									parts.name_len = name_buf.len
+									parts.args_ptr = args_buf.ptr as *const u8
+									parts.args_len = args_buf.len
+									if not _push_tool_call(out, &parts) then
+										return false
+									end
+								else
+									local tidx = _json_get(doc, pi, "text" as *const u8)
+									if tidx >= 0 then
+										buf.buf_clear(&text_buf)
+										if _json_tok_string(doc, tidx, &text_buf) and text_buf.len > 0 then
+											local is_thought = false
+											local th = _json_get(doc, pi, "thought" as *const u8)
+											if th >= 0 then
+												local tv, tok_ok = json.json_as_bool_loose(doc, th)
+												if tok_ok and tv then
+													is_thought = true
+												end
+											end
+											if is_thought then
+												local _rp = buf.buf_push_bytes(&out.reasoning, text_buf.ptr as *const u8, text_buf.len)
+											else
+												local _tp = buf.buf_push_bytes(&out.text, text_buf.ptr as *const u8, text_buf.len)
+											end
+										end
+									end
+								end
+							end
+							k += 1
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local um = _json_get(doc, 0, "usageMetadata" as *const u8)
+	if um >= 0 then
+		out.prompt_tokens = _json_field_u64(doc, um, "promptTokenCount" as *const u8)
+		out.completion_tokens = _json_field_u64(doc, um, "candidatesTokenCount" as *const u8)
+		out.cached_tokens = _json_field_u64(doc, um, "cachedContentTokenCount" as *const u8)
+	end
+	return true
+end
+
+// ============================================================================
+// provider_complete — Build, Send with Retries, Parse
+// ============================================================================
+
+export function provider_complete(
+	cfg: *ProviderCfg,
+	system_ptr: *const u8,
+	system_len: usize,
+	messages_json: *const u8,
+	messages_len: usize,
+	out: *LlmReply
+): bool
+	if (cfg as u64) == 0 or (out as u64) == 0 then
+		return false
+	end
+	_reply_reset(out)
+
+	local sys_ptr = system_ptr
+	local sys_len = system_len
+	if (sys_ptr as u64) == 0 then
+		sys_len = 0
+	end
+	local msg_ptr = messages_json
+	local msg_len = messages_len
+	if (msg_ptr as u64) == 0 then
+		msg_len = 0
+	end
+
+	if cfg.kind == PROV_GITHUB_COPILOT then
+		if not copilot_exchange_token(cfg) then
+			buf.buf_clear(&out.error_msg)
+			local _e = buf.buf_push_cstr(&out.error_msg, "copilot token exchange failed" as *const u8)
+			out.is_error = 1
+			out.http_status = 0
+			return false
+		end
+	end
+
+	local url: buf.Buf
+	local hdrs: buf.Buf
+	local body: buf.Buf
+	local _u1 = buf.buf_init(&url, 0)
+	local _u2 = buf.buf_init(&hdrs, 0)
+	local _u3 = buf.buf_init(&body, 0)
+	defer buf.buf_free(&url)
+	defer buf.buf_free(&hdrs)
+	defer buf.buf_free(&body)
+
+	if not _build_url(cfg, &url) then
+		buf.buf_clear(&out.error_msg)
+		local _eu = buf.buf_push_cstr(&out.error_msg, "failed to build request URL" as *const u8)
+		out.is_error = 1
+		out.http_status = 0
+		return false
+	end
+	if not _build_headers(cfg, &hdrs) then
+		buf.buf_clear(&out.error_msg)
+		local _eh = buf.buf_push_cstr(&out.error_msg, "failed to build request headers" as *const u8)
+		out.is_error = 1
+		out.http_status = 0
+		return false
+	end
+
+	local built = false
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+		built = _build_body_openai(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
+	elseif cfg.kind == PROV_ANTHROPIC then
+		built = _build_body_anthropic(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		built = _build_body_responses(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
+	elseif cfg.kind == PROV_GEMINI then
+		built = _build_body_gemini(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
+	end
+	if not built then
+		buf.buf_clear(&out.error_msg)
+		local _eb = buf.buf_push_cstr(&out.error_msg, "failed to build request body" as *const u8)
+		out.is_error = 1
+		out.http_status = 0
+		return false
+	end
+
+	// Cache system CA bundle once per cfg/session for HTTPS.
+	if cfg.insecure_tls == 0 and cfg.ca_pem.len == 0 then
+		local is_https = false
+		if url.len >= 5 and buf.bytes_ieq(url.ptr as *const u8, 5, "https" as *const u8, 5) then
+			is_https = true
+		end
+		if is_https then
+			local _ca = http.http_load_system_ca(&cfg.ca_pem)
+		end
+	end
+
+	local opts: http.HttpReqOpts
+	opts.method = "POST" as *const u8
+	opts.method_len = 4
+	opts.url = url.ptr as *const u8
+	opts.url_len = url.len
+	opts.extra_headers = hdrs.ptr as *const u8
+	opts.extra_headers_len = hdrs.len
+	opts.body = body.ptr as *const u8
+	opts.body_len = body.len
+	opts.insecure_tls = cfg.insecure_tls
+	if cfg.insecure_tls == 0 and cfg.ca_pem.len > 0 then
+		opts.ca_pem_ptr = cfg.ca_pem.ptr as *const u8
+		opts.ca_pem_len = cfg.ca_pem.len
+	else
+		opts.ca_pem_ptr = 0 as *const u8
+		opts.ca_pem_len = 0
+	end
+
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+
+	local retry: u32 = 0
+	while true do
+		local rc = http.http_request(&opts, &resp)
+		if rc < 0 then
+			buf.buf_clear(&out.error_msg)
+			local _p1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
+			local _p2 = buf.buf_push_i64(&out.error_msg, rc as i64)
+			out.is_error = 1
+			out.http_status = 0
+			return false
+		end
+		local st = resp.status_code
+		out.http_status = st
+		if (st == 429 or st == 500 or st == 502 or st == 503 or st == 529) and retry < 3 then
+			retry += 1
+			local delay: u64 = 500000000
+			if retry == 2 then
+				delay = 1000000000
+			elseif retry == 3 then
+				delay = 2000000000
+			end
+			local _sl = host.sleep_ns(delay)
+			continue
+		end
+		break
+	end
+
+	local st2 = resp.status_code
+	if resp.body.len == 0 then
+		buf.buf_clear(&out.error_msg)
+		local okp = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		okp = okp and buf.buf_push_u64(&out.error_msg, st2 as u64)
+		if st2 >= 200 and st2 < 300 then
+			if not buf.buf_push_cstr(&out.error_msg, " with empty body" as *const u8) then
+				okp = false
+			end
+		end
+		out.is_error = 1
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	local parsed = json.json_parse(&doc, resp.body.ptr as *const u8, resp.body.len)
+
+	if parsed then
+		if _fill_error_from_doc(&doc, out) then
+			return false
+		end
+	end
+
+	if st2 < 200 or st2 >= 300 then
+		buf.buf_clear(&out.error_msg)
+		local okh = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		okh = okh and buf.buf_push_u64(&out.error_msg, st2 as u64)
+		if parsed then
+			if not buf.buf_push_cstr(&out.error_msg, " provider error" as *const u8) then
+				okh = false
+			end
+		else
+			if not buf.buf_push_cstr(&out.error_msg, ": " as *const u8) then
+				okh = false
+			else
+				local _ebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, resp.body.len)
+			end
+		end
+		out.is_error = 1
+		return false
+	end
+
+	if not parsed then
+		buf.buf_clear(&out.error_msg)
+		local _eip = buf.buf_push_cstr(&out.error_msg, "invalid JSON response" as *const u8)
+		out.is_error = 1
+		return false
+	end
+
+	local pok = false
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+		pok = _parse_openai_chat(&doc, out)
+	elseif cfg.kind == PROV_ANTHROPIC then
+		pok = _parse_anthropic(&doc, out)
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		pok = _parse_responses(&doc, out)
+	elseif cfg.kind == PROV_GEMINI then
+		pok = _parse_gemini(&doc, out)
+	end
+	if not pok then
+		buf.buf_clear(&out.error_msg)
+		local _epr = buf.buf_push_cstr(&out.error_msg, "failed to parse provider response" as *const u8)
+		out.is_error = 1
+		return false
+	end
+	out.is_error = 0
+	return true
+end
+
+end

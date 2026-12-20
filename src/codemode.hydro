@@ -1,0 +1,691 @@
+// src/codemode.hydro — Abra Embedded Chai Python 3.12 Code Mode
+// Sandboxed Python VM with zero ambient OS/FS/network hooks.
+// Exposes Abra's 4 core tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`),
+// branch KV store (`store`, `load`), and tool discovery (`api`) via native callbacks 10001..10007.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "asm/chai_bridge.asm" as cb
+import "buf.hydro" as buf
+import "tools.hydro" as tools
+
+const NAT_READ:  u32 = 10001
+const NAT_WRITE: u32 = 10002
+const NAT_EDIT:  u32 = 10003
+const NAT_BASH:  u32 = 10004
+const NAT_STORE: u32 = 10005
+const NAT_LOAD:  u32 = 10006
+const NAT_API:   u32 = 10007
+
+const DEFAULT_FUEL:    u64   = 50000000
+const DEFAULT_MAX_MEM: u64   = 134217728
+const INIT_HEAP_BYTES: usize = 262144
+const VM_ALLOC_BYTES:  usize = 4096
+const MAX_OUT_BYTES:   usize = 32768
+
+export struct CodeModeCtx
+	stdout_buf: buf.Buf
+	stderr_buf: buf.Buf
+	spans_buf:  buf.Buf
+	store_keys: buf.Buf
+	store_vals: buf.Buf
+	envp:       *const u64
+	cwd_cstr:   *const u8
+	call_count: u32
+end
+
+const assert(offsetof(CodeModeCtx, stdout_buf) == 0)
+const assert(offsetof(CodeModeCtx, stderr_buf) == 24)
+
+region text
+
+export function codemode_ctx_init(ctx: *CodeModeCtx, envp: *const u64, cwd_cstr: *const u8)
+	local _1 = buf.buf_init(&ctx.stdout_buf, 0)
+	local _2 = buf.buf_init(&ctx.stderr_buf, 0)
+	local _3 = buf.buf_init(&ctx.spans_buf, 0)
+	local _4 = buf.buf_init(&ctx.store_keys, 0)
+	local _5 = buf.buf_init(&ctx.store_vals, 0)
+	ctx.envp = envp
+	ctx.cwd_cstr = cwd_cstr
+	ctx.call_count = 0
+end
+
+export function codemode_ctx_free(ctx: *CodeModeCtx)
+	buf.buf_free(&ctx.stdout_buf)
+	buf.buf_free(&ctx.stderr_buf)
+	buf.buf_free(&ctx.spans_buf)
+	buf.buf_free(&ctx.store_keys)
+	buf.buf_free(&ctx.store_vals)
+	ctx.envp = 0 as *const u64
+	ctx.cwd_cstr = 0 as *const u8
+	ctx.call_count = 0
+end
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+function _raise_cstr(vm: *u8, kind: u32, msg: *const u8): u64
+	local n = buf.cstr_len(msg)
+	return cb.cb_raise(vm, kind, msg, n as u32)
+end
+
+function _push_u32_le(b: *buf.Buf, v: u32): bool
+	local tmp: [4]u8
+	tmp[0] = (v & 255) as u8
+	tmp[1] = ((v >> 8) & 255) as u8
+	tmp[2] = ((v >> 16) & 255) as u8
+	tmp[3] = ((v >> 24) & 255) as u8
+	return buf.buf_push_bytes(b, &tmp[0] as *const u8, 4)
+end
+
+function _read_u32_le(p: *const u8): u32
+	local b0 = p[0] as u32
+	local b1 = (p[1] as u32) << 8
+	local b2 = (p[2] as u32) << 16
+	local b3 = (p[3] as u32) << 24
+	return b0 | b1 | b2 | b3
+end
+
+function _record_span(ctx: *CodeModeCtx, name: *const u8, arg_ptr: *const u8, arg_len: usize)
+	ctx.call_count = ctx.call_count + 1
+	local _1 = buf.buf_push_cstr(&ctx.spans_buf, name)
+	local _2 = buf.buf_push_cstr(&ctx.spans_buf, "(" as *const u8)
+	local show_len = arg_len
+	if show_len > 80 then
+		show_len = 80
+	end
+	local _3 = buf.buf_push_json_str(&ctx.spans_buf, arg_ptr, show_len)
+	if arg_len > 80 then
+		local _4 = buf.buf_push_cstr(&ctx.spans_buf, "..." as *const u8)
+	end
+	local _5 = buf.buf_push_cstr(&ctx.spans_buf, ")\n" as *const u8)
+end
+
+// Case-insensitive ASCII substring search.
+function _icontains(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize): bool
+	if nlen == 0 then
+		return true
+	end
+	if nlen > hlen then
+		return false
+	end
+	local limit = hlen - nlen
+	local i: usize = 0
+	while i <= limit do
+		local j: usize = 0
+		while j < nlen do
+			local ca = hay[i + j]
+			local cb_ch = nd[j]
+			if ca >= 65 and ca <= 90 then
+				ca = ca + 32
+			end
+			if cb_ch >= 65 and cb_ch <= 90 then
+				cb_ch = cb_ch + 32
+			end
+			if ca ~= cb_ch then
+				break
+			end
+			j = j + 1
+		end
+		if j == nlen then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
+function _append_trunc_32k(dst: *buf.Buf, src: *const u8, len: usize, out: *tools.ToolOut)
+	if len == 0 then
+		return
+	end
+	if dst.len >= MAX_OUT_BYTES then
+		out.truncated = 1
+		return
+	end
+	local avail = MAX_OUT_BYTES - dst.len
+	if len <= avail then
+		local _1 = buf.buf_push_bytes(dst, src, len)
+		return
+	end
+	local _2 = buf.buf_push_bytes(dst, src, avail)
+	local omitted = len - avail
+	local _3 = buf.buf_push_cstr(dst, "\n... [truncated " as *const u8)
+	local _4 = buf.buf_push_u64(dst, omitted as u64)
+	local _5 = buf.buf_push_cstr(dst, " bytes]\n" as *const u8)
+	out.truncated = 1
+end
+
+// ============================================================================
+// Native Host Functions (10001..10007)
+// ============================================================================
+
+function _nat_read(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 1 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.read() requires path" as *const u8)
+	end
+	local pptr, plen = cb.cb_val_as_str(args[0])
+	if (pptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.read() path must be str" as *const u8)
+	end
+	local offset: u64 = 1
+	if argc >= 2 then
+		local ov, ok = cb.cb_val_as_i64(args[1])
+		if ok and ov > 0 then
+			offset = ov as u64
+		end
+	end
+	local limit: u64 = 2000
+	if argc >= 3 then
+		local lv, ok = cb.cb_val_as_i64(args[2])
+		if ok and lv > 0 then
+			limit = lv as u64
+		end
+	end
+
+	local pb: buf.Buf
+	local _1 = buf.buf_init(&pb, 0)
+	if not buf.buf_push_bytes(&pb, pptr, plen) or not buf.buf_ensure_nul(&pb) then
+		buf.buf_free(&pb)
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
+	end
+
+	_record_span(ctx, "read" as *const u8, pptr, plen)
+
+	local tout: tools.ToolOut
+	tools.tool_out_init(&tout)
+	local _ok = tools.tool_read(pb.ptr as *const u8, offset, limit, 65536, &tout)
+	buf.buf_free(&pb)
+
+	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	tools.tool_out_free(&tout)
+	return res
+end
+
+function _nat_write(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 2 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() requires path and content" as *const u8)
+	end
+	local pptr, plen = cb.cb_val_as_str(args[0])
+	if (pptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() path must be str" as *const u8)
+	end
+	local cptr, clen = cb.cb_val_as_str(args[1])
+	if (cptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.write() content must be str" as *const u8)
+	end
+
+	local pb: buf.Buf
+	local _1 = buf.buf_init(&pb, 0)
+	if not buf.buf_push_bytes(&pb, pptr, plen) or not buf.buf_ensure_nul(&pb) then
+		buf.buf_free(&pb)
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
+	end
+
+	_record_span(ctx, "write" as *const u8, pptr, plen)
+
+	local tout: tools.ToolOut
+	tools.tool_out_init(&tout)
+	local _ok = tools.tool_write(pb.ptr as *const u8, cptr, clen, &tout)
+	buf.buf_free(&pb)
+
+	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	tools.tool_out_free(&tout)
+	return res
+end
+
+function _nat_edit(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 3 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() requires path, old_text, new_text" as *const u8)
+	end
+	local pptr, plen = cb.cb_val_as_str(args[0])
+	if (pptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() path must be str" as *const u8)
+	end
+	local optr, olen = cb.cb_val_as_str(args[1])
+	if (optr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() old_text must be str" as *const u8)
+	end
+	local nptr, nlen = cb.cb_val_as_str(args[2])
+	if (nptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.edit() new_text must be str" as *const u8)
+	end
+	local repl_all = false
+	if argc >= 4 then
+		local rv, ok = cb.cb_val_as_i64(args[3])
+		if ok and rv ~= 0 then
+			repl_all = true
+		end
+	end
+
+	local pb: buf.Buf
+	local _1 = buf.buf_init(&pb, 0)
+	if not buf.buf_push_bytes(&pb, pptr, plen) or not buf.buf_ensure_nul(&pb) then
+		buf.buf_free(&pb)
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
+	end
+
+	_record_span(ctx, "edit" as *const u8, pptr, plen)
+
+	local tout: tools.ToolOut
+	tools.tool_out_init(&tout)
+	if repl_all then
+		local _ok = tools.tool_edit_all(pb.ptr as *const u8, optr, olen, nptr, nlen, &tout)
+	else
+		local _ok = tools.tool_edit(pb.ptr as *const u8, optr, olen, nptr, nlen, &tout)
+	end
+	buf.buf_free(&pb)
+
+	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	tools.tool_out_free(&tout)
+	return res
+end
+
+function _nat_bash(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 1 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.bash() requires command" as *const u8)
+	end
+	local cptr, clen = cb.cb_val_as_str(args[0])
+	if (cptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.bash() command must be str" as *const u8)
+	end
+	local timeout_s: u64 = 120
+	if argc >= 2 then
+		local tv, ok = cb.cb_val_as_i64(args[1])
+		if ok and tv > 0 then
+			timeout_s = tv as u64
+		end
+	end
+
+	_record_span(ctx, "bash" as *const u8, cptr, clen)
+
+	local tout: tools.ToolOut
+	tools.tool_out_init(&tout)
+	local _ok = tools.tool_bash(cptr, clen, ctx.cwd_cstr, timeout_s, ctx.envp, &tout)
+
+	// Return compact JSON {"exit_code":N,"output":"..."}
+	local jb: buf.Buf
+	local _1 = buf.buf_init(&jb, 0)
+	local _2 = buf.buf_push_cstr(&jb, "{\"exit_code\":" as *const u8)
+	local _3 = buf.buf_push_i64(&jb, tout.exit_code as i64)
+	local _4 = buf.buf_push_cstr(&jb, ",\"output\":" as *const u8)
+	local _5 = buf.buf_push_json_str(&jb, tout.text.ptr as *const u8, tout.text.len)
+	local _6 = buf.buf_push_byte(&jb, 125) // '}'
+
+	local res = cb.cb_str_new(vm, jb.ptr as *const u8, jb.len as u64)
+	buf.buf_free(&jb)
+	tools.tool_out_free(&tout)
+	return res
+end
+
+function _nat_store(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 2 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() requires key and value" as *const u8)
+	end
+	local kptr, klen = cb.cb_val_as_str(args[0])
+	if (kptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() key must be str" as *const u8)
+	end
+	local vptr, vlen = cb.cb_val_as_str(args[1])
+	if (vptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() value must be str" as *const u8)
+	end
+	if not _push_u32_le(&ctx.store_keys, klen as u32) or not buf.buf_push_bytes(&ctx.store_keys, kptr, klen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
+	end
+	if not _push_u32_le(&ctx.store_vals, vlen as u32) or not buf.buf_push_bytes(&ctx.store_vals, vptr, vlen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
+	end
+	return cb.VAL_NONE
+end
+
+function _nat_load(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 1 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "load() requires key" as *const u8)
+	end
+	local kptr, klen = cb.cb_val_as_str(args[0])
+	if (kptr as u64) == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "load() key must be str" as *const u8)
+	end
+
+	local kpos: usize = 0
+	local vpos: usize = 0
+	local found = false
+	local found_ptr: *const u8 = 0 as *const u8
+	local found_len: usize = 0
+
+	while kpos + 4 <= ctx.store_keys.len and vpos + 4 <= ctx.store_vals.len do
+		local khdr = ((ctx.store_keys.ptr as u64) + (kpos as u64)) as *const u8
+		local kl = _read_u32_le(khdr) as usize
+		kpos = kpos + 4
+		if kpos + kl > ctx.store_keys.len then
+			break
+		end
+		local kd = ((ctx.store_keys.ptr as u64) + (kpos as u64)) as *const u8
+		kpos = kpos + kl
+
+		local vhdr = ((ctx.store_vals.ptr as u64) + (vpos as u64)) as *const u8
+		local vl = _read_u32_le(vhdr) as usize
+		vpos = vpos + 4
+		if vpos + vl > ctx.store_vals.len then
+			break
+		end
+		local vd = ((ctx.store_vals.ptr as u64) + (vpos as u64)) as *const u8
+		vpos = vpos + vl
+
+		if buf.bytes_eq(kd, kl, kptr, klen) then
+			found = true
+			found_ptr = vd
+			found_len = vl
+		end
+	end
+
+	if not found then
+		return cb.VAL_NONE
+	end
+	return cb.cb_str_new(vm, found_ptr, found_len as u64)
+end
+
+function _append_api_line(out: *buf.Buf, line: *const u8, qptr: *const u8, qlen: usize)
+	local llen = buf.cstr_len(line)
+	if qlen == 0 or _icontains(line, llen, qptr, qlen) then
+		local _1 = buf.buf_push_bytes(out, line, llen)
+		local _2 = buf.buf_push_byte(out, 10)
+	end
+end
+
+function _nat_api(vm: *u8, args: *const u64, argc: u64): u64
+	local qptr: *const u8 = 0 as *const u8
+	local qlen: usize = 0
+	if argc >= 1 then
+		local qp, ql = cb.cb_val_as_str(args[0])
+		if (qp as u64) ~= 0 then
+			qptr = qp
+			qlen = ql
+		end
+	end
+
+	local ab: buf.Buf
+	local _1 = buf.buf_init(&ab, 0)
+	_append_api_line(&ab, "tools.read(path: str, offset: int = 1, limit: int = 2000) -> str" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "tools.write(path: str, content: str) -> str" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "tools.bash(command: str, timeout: int = 120) -> str  # JSON {\"exit_code\": int, \"output\": str}" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "store(key: str, val: str) -> None" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "load(key: str, default=None) -> str | None" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "api(query: str = \"\") -> str" as *const u8, qptr, qlen)
+
+	local res = cb.cb_str_new(vm, ab.ptr as *const u8, ab.len as u64)
+	buf.buf_free(&ab)
+	return res
+end
+
+// Host dispatch trampoline registered via cb_set_dispatch:
+//   fn(vm: *u8, native_id: u64, args: *const u64, argc: u64) -> Val
+function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64): u64
+	local ctx_u = cb.cb_get_host_ctx(vm)
+	if ctx_u == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "missing CodeModeCtx" as *const u8)
+	end
+	local ctx = ctx_u as *CodeModeCtx
+	if native_id == (NAT_READ as u64) then
+		return _nat_read(vm, ctx, args, argc)
+	elseif native_id == (NAT_WRITE as u64) then
+		return _nat_write(vm, ctx, args, argc)
+	elseif native_id == (NAT_EDIT as u64) then
+		return _nat_edit(vm, ctx, args, argc)
+	elseif native_id == (NAT_BASH as u64) then
+		return _nat_bash(vm, ctx, args, argc)
+	elseif native_id == (NAT_STORE as u64) then
+		return _nat_store(vm, ctx, args, argc)
+	elseif native_id == (NAT_LOAD as u64) then
+		return _nat_load(vm, ctx, args, argc)
+	elseif native_id == (NAT_API as u64) then
+		return _nat_api(vm, args, argc)
+	end
+	return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "unknown host native id" as *const u8)
+end
+
+// ============================================================================
+// Registration & Prelude
+// ============================================================================
+
+function _reg_nat(vm: *u8, name: *const u8, id: u32): bool
+	local n = buf.cstr_len(name)
+	return cb.cb_register_native(vm, name, n as u64, id) == 0
+end
+
+function _register_all_natives(vm: *u8): bool
+	if not _reg_nat(vm, "_abra_read" as *const u8, NAT_READ) then return false end
+	if not _reg_nat(vm, "_abra_write" as *const u8, NAT_WRITE) then return false end
+	if not _reg_nat(vm, "_abra_edit" as *const u8, NAT_EDIT) then return false end
+	if not _reg_nat(vm, "_abra_bash" as *const u8, NAT_BASH) then return false end
+	if not _reg_nat(vm, "_abra_store" as *const u8, NAT_STORE) then return false end
+	if not _reg_nat(vm, "_abra_load" as *const u8, NAT_LOAD) then return false end
+	if not _reg_nat(vm, "_abra_api" as *const u8, NAT_API) then return false end
+	return true
+end
+
+function _eval_prelude(vm: *u8): i32
+	local p = "class _AbraTools:\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
+	local plen = buf.cstr_len(p)
+	local _val, st = cb.cb_eval(vm, p, plen as u64)
+	return st
+end
+
+function _append_error_context(ctx: *CodeModeCtx, dst: *buf.Buf)
+	if ctx.stdout_buf.len > 0 then
+		local _1 = buf.buf_push_cstr(dst, "[stdout before error]\n" as *const u8)
+		local _2 = buf.buf_push_bytes(dst, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len)
+		if ctx.stdout_buf.ptr[ctx.stdout_buf.len - 1] ~= 10 then
+			local _3 = buf.buf_push_byte(dst, 10)
+		end
+	end
+	if ctx.stderr_buf.len > 0 then
+		local _4 = buf.buf_push_cstr(dst, "[stderr before error]\n" as *const u8)
+		local _5 = buf.buf_push_bytes(dst, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len)
+		if ctx.stderr_buf.ptr[ctx.stderr_buf.len - 1] ~= 10 then
+			local _6 = buf.buf_push_byte(dst, 10)
+		end
+	end
+	if ctx.spans_buf.len > 0 then
+		local _7 = buf.buf_push_cstr(dst, "[committed tool calls before error]\n" as *const u8)
+		local _8 = buf.buf_push_bytes(dst, ctx.spans_buf.ptr as *const u8, ctx.spans_buf.len)
+	end
+end
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usize, fuel: u64, max_mem: u64, out: *tools.ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	buf.buf_clear(&out.text)
+	buf.buf_clear(&out.spill_path)
+	out.exit_code = 0
+	out.is_error = 0
+	out.wall_ms = 0
+	out.truncated = 0
+
+	buf.buf_clear(&ctx.stdout_buf)
+	buf.buf_clear(&ctx.stderr_buf)
+	buf.buf_clear(&ctx.spans_buf)
+	ctx.call_count = 0
+
+	local eff_fuel = fuel
+	if eff_fuel == 0 then
+		eff_fuel = DEFAULT_FUEL
+	end
+	local eff_mem = max_mem
+	if eff_mem == 0 then
+		eff_mem = DEFAULT_MAX_MEM
+	end
+
+	local vm = host.vm_alloc(VM_ALLOC_BYTES)
+	if (vm as u64) == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		local _1 = buf.buf_push_cstr(&out.text, "[Chai error: failed to allocate VM]\n" as *const u8)
+		local now0 = host.time_mono_ns()
+		if now0 >= start_ns then out.wall_ms = (now0 - start_ns) / 1000000 end
+		return false
+	end
+
+	local heap = host.vm_alloc(INIT_HEAP_BYTES)
+	if (heap as u64) == 0 then
+		local _f0 = host.vm_free(vm, VM_ALLOC_BYTES)
+		out.is_error = 1
+		out.exit_code = 1
+		local _2 = buf.buf_push_cstr(&out.text, "[Chai error: failed to allocate initial heap]\n" as *const u8)
+		local now1 = host.time_mono_ns()
+		if now1 >= start_ns then out.wall_ms = (now1 - start_ns) / 1000000 end
+		return false
+	end
+
+	local rc = cb.cb_init(vm, heap, INIT_HEAP_BYTES as u64, ctx as u64)
+	if rc ~= 0 then
+		local _f1 = host.vm_free(heap, INIT_HEAP_BYTES)
+		local _f2 = host.vm_free(vm, VM_ALLOC_BYTES)
+		out.is_error = 1
+		out.exit_code = 1
+		local _3 = buf.buf_push_cstr(&out.text, "[Chai error: vm init failed]\n" as *const u8)
+		local now2 = host.time_mono_ns()
+		if now2 >= start_ns then out.wall_ms = (now2 - start_ns) / 1000000 end
+		return false
+	end
+
+	cb.cb_set_max_memory(vm, eff_mem)
+	cb.cb_set_fuel(vm, eff_fuel)
+	cb.cb_set_dispatch(vm, _cm_host_dispatch as u64)
+
+	local ok_all = false
+	if not _register_all_natives(vm) then
+		out.is_error = 1
+		out.exit_code = 1
+		local _4 = buf.buf_push_cstr(&out.text, "[Chai error: failed to register native tools]\n" as *const u8)
+	else
+		local pst = _eval_prelude(vm)
+		if pst ~= cb.CHAI_STATUS_OK then
+			out.is_error = 1
+			out.exit_code = 1
+			local _5 = buf.buf_push_cstr(&out.text, "[Chai error: prelude failed]\n" as *const u8)
+		else
+			// Reset fuel so prelude does not consume user script budget.
+			cb.cb_set_fuel(vm, eff_fuel)
+			local _val, st = cb.cb_eval(vm, code, code_len as u64)
+			if st == cb.CHAI_STATUS_OK then
+				_append_trunc_32k(&out.text, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len, out)
+				if ctx.stderr_buf.len > 0 then
+					_append_trunc_32k(&out.text, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len, out)
+				end
+				ok_all = true
+			elseif st == cb.CHAI_STATUS_FUEL then
+				out.is_error = 1
+				out.exit_code = 1
+				_append_error_context(ctx, &out.text)
+				local _6 = buf.buf_push_cstr(&out.text, "[Chai error: fuel limit exceeded]\n" as *const u8)
+			elseif st == cb.CHAI_STATUS_OOM then
+				out.is_error = 1
+				out.exit_code = 1
+				_append_error_context(ctx, &out.text)
+				local _7 = buf.buf_push_cstr(&out.text, "[Chai error: memory limit exceeded]\n" as *const u8)
+			else
+				out.is_error = 1
+				out.exit_code = 1
+				_append_error_context(ctx, &out.text)
+				local ebuf: [4096]u8
+				local elen = cb.cb_format_exception(vm, &ebuf[0], 4096)
+				if elen > 0 then
+					local _8 = buf.buf_push_bytes(&out.text, &ebuf[0] as *const u8, elen as usize)
+				else
+					local _9 = buf.buf_push_cstr(&out.text, "[Chai error: evaluation failed]\n" as *const u8)
+				end
+			end
+		end
+	end
+
+	cb.cb_destroy(vm)
+	local _fh = host.vm_free(heap, INIT_HEAP_BYTES)
+	local _fv = host.vm_free(vm, VM_ALLOC_BYTES)
+
+	local now_end = host.time_mono_ns()
+	if now_end >= start_ns then
+		out.wall_ms = (now_end - start_ns) / 1000000
+	end
+	return ok_all
+end
+
+// Standalone Chai evaluation for `abra chai -c "..."` (zero host tools, sandboxed).
+export function chai_eval_standalone(code: *const u8, code_len: usize, fuel: u64, max_mem: u64, out: *buf.Buf): i32
+	local ctx: CodeModeCtx
+	codemode_ctx_init(&ctx, 0 as *const u64, 0 as *const u8)
+
+	local eff_fuel = fuel
+	if eff_fuel == 0 then
+		eff_fuel = DEFAULT_FUEL
+	end
+	local eff_mem = max_mem
+	if eff_mem == 0 then
+		eff_mem = DEFAULT_MAX_MEM
+	end
+
+	local vm = host.vm_alloc(VM_ALLOC_BYTES)
+	if (vm as u64) == 0 then
+		codemode_ctx_free(&ctx)
+		local _1 = buf.buf_push_cstr(out, "[Chai error: failed to allocate VM]\n" as *const u8)
+		return cb.CHAI_STATUS_OOM
+	end
+
+	local heap = host.vm_alloc(INIT_HEAP_BYTES)
+	if (heap as u64) == 0 then
+		local _f0 = host.vm_free(vm, VM_ALLOC_BYTES)
+		codemode_ctx_free(&ctx)
+		local _2 = buf.buf_push_cstr(out, "[Chai error: failed to allocate initial heap]\n" as *const u8)
+		return cb.CHAI_STATUS_OOM
+	end
+
+	local rc = cb.cb_init(vm, heap, INIT_HEAP_BYTES as u64, (&ctx) as u64)
+	if rc ~= 0 then
+		local _f1 = host.vm_free(heap, INIT_HEAP_BYTES)
+		local _f2 = host.vm_free(vm, VM_ALLOC_BYTES)
+		codemode_ctx_free(&ctx)
+		local _3 = buf.buf_push_cstr(out, "[Chai error: vm init failed]\n" as *const u8)
+		return rc
+	end
+
+	cb.cb_set_max_memory(vm, eff_mem)
+	cb.cb_set_fuel(vm, eff_fuel)
+
+	local _val, st = cb.cb_eval(vm, code, code_len as u64)
+
+	if ctx.stdout_buf.len > 0 then
+		local _4 = buf.buf_push_bytes(out, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len)
+	end
+	if ctx.stderr_buf.len > 0 then
+		local _5 = buf.buf_push_bytes(out, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len)
+	end
+
+	if st == cb.CHAI_STATUS_FUEL then
+		local _6 = buf.buf_push_cstr(out, "[Chai error: fuel limit exceeded]\n" as *const u8)
+	elseif st == cb.CHAI_STATUS_OOM then
+		local _7 = buf.buf_push_cstr(out, "[Chai error: memory limit exceeded]\n" as *const u8)
+	elseif st ~= cb.CHAI_STATUS_OK then
+		local ebuf: [4096]u8
+		local elen = cb.cb_format_exception(vm, &ebuf[0], 4096)
+		if elen > 0 then
+			local _8 = buf.buf_push_bytes(out, &ebuf[0] as *const u8, elen as usize)
+		else
+			local _9 = buf.buf_push_cstr(out, "[Chai error: evaluation failed]\n" as *const u8)
+		end
+	end
+
+	cb.cb_destroy(vm)
+	local _fh = host.vm_free(heap, INIT_HEAP_BYTES)
+	local _fv = host.vm_free(vm, VM_ALLOC_BYTES)
+	codemode_ctx_free(&ctx)
+	return st
+end
+
+end

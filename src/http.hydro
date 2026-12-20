@@ -396,6 +396,14 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 	end
 	ok = ok and buf.buf_push_cstr(&req, " HTTP/1.1\r\nHost: " as *const u8)
 	ok = ok and buf.buf_push_bytes(&req, host_ptr, host_len)
+	local def_port: u16 = 80
+	if is_https then
+		def_port = 443
+	end
+	if port_u16 ~= def_port then
+		ok = ok and buf.buf_push_byte(&req, 58)
+		ok = ok and buf.buf_push_u64(&req, port_u16 as u64)
+	end
 	ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
 	if opts.body_len > 0 or is_post then
 		ok = ok and buf.buf_push_cstr(&req, "Content-Length: " as *const u8)
@@ -514,8 +522,12 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 						break
 					end
 				end
-				if chunk_done then
+				if chunk_done or proto_err then
 					break
+				end
+				if body_fed == recv_buf.len then
+					buf.buf_clear(&recv_buf)
+					body_fed = 0
 				end
 			else
 				if out.has_clen ~= 0 then
@@ -549,6 +561,10 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 						body_fed = recv_buf.len
 					end
 				end
+				if body_fed == recv_buf.len then
+					buf.buf_clear(&recv_buf)
+					body_fed = 0
+				end
 			end
 		end
 	end
@@ -561,6 +577,13 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 	end
 	if out.is_chunked ~= 0 and not chunk_done then
 		return _ERR_PARSE
+	end
+	local is_head = buf.bytes_ieq(opts.method, opts.method_len, "HEAD" as *const u8, 4)
+	local no_body_status = (out.status_code >= 100 and out.status_code < 200) or out.status_code == 204 or out.status_code == 304
+	if out.is_chunked == 0 and out.has_clen ~= 0 and not is_head and not no_body_status then
+		if (out.body.len as u64) < out.content_length then
+			return _ERR_RECV
+		end
 	end
 	return 0
 end
