@@ -1,0 +1,753 @@
+// asm/host.asm — Abra Portable 6-ABI Host Bridge (0 bytes emitted on import)
+// Unified zero-libc OS, VM, FS, Process, Socket, TLS 1.3, Time, Random,
+// Crypto (BLAKE3, CRC32C), Compression (Corphish), and JSON/TOML/URL/Chunked FFI.
+//
+// All Hydro modules import "asm/host.asm" as host and compile with `-t portable`.
+// Binaries/tests emit `host.rodata` and `host.text` once.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "std/os/io.asm" as osio
+import "std/os/fs.asm" as osfs
+import "std/os/proc.asm" as osproc
+import "std/os/net.asm" as osnet
+import "std/os/poll.asm" as ospoll
+import "std/os/vm.asm" as osvm
+import "std/os/time.asm" as ostime
+import "std/crypto/random.asm" as osrand
+import "std/crypto/sha256.asm" as sha256
+import "std/crypto/sha512.asm" as sha512
+import "std/crypto/blake3.asm" as blake3
+import "std/hash/crc32c.asm" as crc32c
+import "std/enc/codec.asm" as codec
+import "std/compress/corphish/format.asm" as cfmt
+import "std/compress/corphish/aquajet.asm" as caq
+import "std/net/url.asm" as url
+import "std/net/http_chunked.asm" as hchunk
+import "chai/tls_host.asm" as tlshost
+
+if_abi linux
+	import "std/abi/linux.asm" as sys
+	_O_RDONLY = sys.O_RDONLY
+	_O_WRONLY = sys.O_WRONLY
+	_O_CREAT  = sys.O_CREAT
+	_O_TRUNC  = sys.O_TRUNC
+	_O_APPEND = sys.O_APPEND
+	_AT_FDCWD = sys.AT_FDCWD
+	_SIGKILL  = 9
+	_SIGTERM  = 15
+elseif_abi darwin
+	import "std/abi/darwin.asm" as dar
+	_O_RDONLY = dar.O_RDONLY
+	_O_WRONLY = dar.O_WRONLY
+	_O_CREAT  = dar.O_CREAT
+	_O_TRUNC  = dar.O_TRUNC
+	_O_APPEND = dar.O_APPEND
+	_AT_FDCWD = dar.AT_FDCWD
+	_SIGKILL  = 9
+	_SIGTERM  = 15
+end
+
+if_arch x86
+	bits 64
+end
+
+// ---- Portable Constants ----
+// hydro: const STDIN_FD: i64 = 0
+// hydro: const STDOUT_FD: i64 = 1
+// hydro: const STDERR_FD: i64 = 2
+// hydro: const SEEK_SET: u32 = 0
+// hydro: const SEEK_CUR: u32 = 1
+// hydro: const SEEK_END: u32 = 2
+// hydro: const POLL_READ: u32 = 1
+// hydro: const POLL_WRITE: u32 = 2
+// hydro: const POLL_ERR: u32 = 4
+// hydro: const POLL_HUP: u32 = 8
+// hydro: const TLS_VERIFY_NONE: u32 = 1
+// hydro: const AQUAJET_SCRATCH_SZ: usize = 16384
+
+STDIN_FD           = 0
+STDOUT_FD          = 1
+STDERR_FD          = 2
+SEEK_SET           = 0
+SEEK_CUR           = 1
+SEEK_END           = 2
+POLL_READ          = 1
+POLL_WRITE         = 2
+POLL_ERR           = 4
+POLL_HUP           = 8
+TLS_VERIFY_NONE    = 1
+AQUAJET_SCRATCH_SZ = 16384
+
+// ============================================================================
+// Hydro Typed FFI Surface (Zero-Byte Aliases + Portable Wrappers)
+// ============================================================================
+
+// ---- Virtual Memory ----
+// hydro: function vm_alloc(size: usize): *u8
+alias vm_alloc = osvm.alloc_rw
+// hydro: function vm_remap(ptr: *u8, old_size: usize, new_size: usize): *u8
+alias vm_remap = osvm.remap
+// hydro: function vm_free(ptr: *u8, size: usize): i64
+alias vm_free = osvm.free
+
+// ---- Stdio / FD I/O ----
+// hydro: function fd_read(fd: i64, buf: *u8, len: usize): isize
+alias fd_read = osio.read
+// hydro: function fd_write(fd: i64, buf: *const u8, len: usize): isize
+alias fd_write = osio.write
+// hydro: function fd_write_all(fd: i64, buf: *const u8, len: usize): i64
+alias fd_write_all = osio.write_all
+// hydro: function fd_isatty(fd: i64): i64
+alias fd_isatty = osio.isatty
+
+// ---- Filesystem ----
+// hydro: function fs_open_ro(path: *const u8): i64
+alias fs_open_ro = osfs.open_ro
+// hydro: function fs_open_rw_create(path: *const u8): i64
+alias fs_open_rw_create = osfs.open_rw_create
+// hydro: function fs_open_write_trunc(path: *const u8): i64
+alias fs_open_write_trunc = osfs.open_write_trunc
+// hydro: function fs_open_excl_temp(path: *const u8): i64
+alias fs_open_excl_temp = osfs.open_excl_temp
+// hydro: function fs_close(fd: i64): i64
+alias fs_close = osfs.close
+// hydro: function fs_pread(fd: i64, dst: *u8, len: usize, offset: u64): isize
+alias fs_pread = osfs.pread
+// hydro: function fs_pwrite(fd: i64, src: *const u8, len: usize, offset: u64): isize
+alias fs_pwrite = osfs.pwrite
+// hydro: function fs_seek(fd: i64, offset: i64, whence: u32): i64
+alias fs_seek = osfs.seek
+// hydro: function fs_fsync(fd: i64): i64
+alias fs_fsync = osfs.flush
+// hydro: function fs_ftruncate(fd: i64, size: u64): i64
+alias fs_ftruncate = osfs.ftruncate
+// hydro: function fs_file_size(path: *const u8): i64
+alias fs_file_size = osfs.file_size
+// hydro: function fs_handle_size(fd: i64): i64
+alias fs_handle_size = osfs.handle_size
+// hydro: function fs_exists(path: *const u8): u64
+alias fs_exists = osfs.exists
+// hydro: function fs_is_dir(path: *const u8): i64
+alias fs_is_dir = osfs.is_dir
+// hydro: function fs_mkdir(path: *const u8, mode: u32): i64
+alias fs_mkdir = osfs.mkdir
+// hydro: function fs_unlink(path: *const u8): i64
+alias fs_unlink = osfs.unlink
+// hydro: function fs_rename(old_path: *const u8, new_path: *const u8): i64
+alias fs_rename = osfs.rename
+// hydro: function fs_getcwd(buf: *u8, size: usize): isize
+alias fs_getcwd = osfs.getcwd
+// hydro: function fs_chdir(path: *const u8): i64
+alias fs_chdir = osfs.chdir
+// hydro: function fs_read_buf(path: *const u8, dst: *u8, cap: usize): isize
+alias fs_read_buf = osfs.read_file_buf
+// hydro: function fs_write_all(path: *const u8, src: *const u8, len: usize): i64
+alias fs_write_all = osfs.write_file_all
+// hydro: function fs_mmap_ro(path: *const u8, max_size: usize): (i64, u64)
+alias fs_mmap_ro = osfs.mmap_file_ro
+// hydro: function fs_unmap_ro(addr: u64, len: usize): i64
+alias fs_unmap_ro = osfs.unmap_file_ro
+// hydro: function fs_getdents64(fd: i32, buf: *u8, len: usize): isize
+alias fs_getdents64 = osfs.getdents64
+
+// ---- Time & Random ----
+// hydro: function time_mono_ns(): u64
+alias time_mono_ns = ostime.clock_monotonic_ns
+// hydro: function time_real_ns(): u64
+alias time_real_ns = ostime.clock_realtime_ns
+// hydro: function sleep_ns(duration_ns: u64): i64
+alias sleep_ns = ostime.sleep_ns
+// hydro: function rand_fill(dst: *u8, len: usize): i64
+alias rand_fill = osrand.fill_bytes
+
+// ---- Networking & TLS 1.3 ----
+// hydro: function net_resolve_ipv4(host_cstr: *const u8): i64
+alias net_resolve_ipv4 = osnet.resolve_ipv4
+// hydro: function net_tcp_connect(ipv4_net: u32, port_host: u16): i64
+alias net_tcp_connect = osnet.tcp_connect
+// hydro: function net_tcp_listen(ipv4_net: u32, port_host: u16, backlog: i32): i64
+alias net_tcp_listen = osnet.tcp_listen
+// hydro: function net_tcp_accept(listen_fd: i64, nonblock: u32): i64
+alias net_tcp_accept = osnet.tcp_accept
+// hydro: function net_set_nonblock(fd: i64, enable: u32): i64
+alias net_set_nonblock = osnet.set_nonblock
+// hydro: function net_send_all(fd: i64, buf: *const u8, len: usize): isize
+alias net_send_all = osnet.send_all
+// hydro: function net_recv_some(fd: i64, buf: *u8, len: usize): isize
+alias net_recv_some = osnet.recv_some
+// hydro: function net_close(fd: i32): i32
+alias net_close = osnet.close
+// hydro: function tls_connect(args: *const u64): i64
+alias tls_connect = tlshost.tls_connect
+// hydro: function tls_send(handle: u64, data: *const u8, len: usize): i64
+alias tls_send = tlshost.tls_send
+// hydro: function tls_recv(handle: u64, out: *u8, out_cap: usize): i64
+alias tls_recv = tlshost.tls_recv
+// hydro: function tls_close(handle: u64): i64
+alias tls_close = tlshost.tls_close
+
+// ---- Crypto & Compression ----
+// hydro: function blake3_hash(data: *const u8, len: usize, out: *u8, out_len: usize)
+alias blake3_hash = blake3.hash
+// hydro: function crc32c_hash(src: *const u8, len: usize): u32
+alias crc32c_hash = crc32c.hash
+// hydro: function crc32c_update(crc: u32, src: *const u8, len: usize): u32
+alias crc32c_update = crc32c.update
+
+// ---- Process & Poll ----
+// hydro: function proc_kill(pid: i64, sig: i64): i64
+alias proc_kill = osproc.kill
+// hydro: function proc_getpid(): i64
+alias proc_getpid = osproc.getpid
+// hydro: function proc_sigpipe_set(ignore: u64): i64
+alias proc_sigpipe_set = osproc.sigpipe_set
+// hydro: function proc_exit(code: i64)
+alias proc_exit = osproc.exit
+
+// ---- Custom Portable Wrappers (Contracts) ----
+
+// hydro: function proc_spawn_pg(args: *const u64, envp: *const u64): i64
+// args[0]=exe_cstr, args[1]=argv, args[2]=envp_override_or_0, args[3]=cwd_or_0,
+// args[4]=flags (bit0:in_pipe, bit1:out_pipe, bit2:err_pipe, bit3:merge_err_to_out, bit4:in_null, bit7:setsid),
+// args[5]=out_fds (*i64[3] -> [in_w, out_r, err_r])
+contract proc_spawn_pg
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function proc_wait(pid: i64, nohang: i64): i64
+// Returns: exit code (0..255), -2 if still running (nohang=1), -(sig)-1000 if signaled, -1 on error
+contract proc_wait
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function poll_fds(fds: *const i64, count: u64, timeout_ms: i64, out_ready: *u32): i64
+// Polls up to 16 fds for POLL_READ; writes 1/0 into out_ready[i]; returns ready count or -errno
+contract poll_fds
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function aquajet_compress(src: *const u8, src_len: usize, dst: *u8, dst_cap: usize, scratch: *u8): (usize, bool)
+contract aquajet_compress
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0, abi.ret1
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function aquajet_decompress(src: *const u8, src_len: usize, dst: *u8, dst_cap: usize): (usize, bool)
+contract aquajet_decompress
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0, abi.ret1
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function url_parse(src: *const u8, len: usize, out_u32_12: *u32): bool
+contract url_parse
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function chunk_init(dec_u64_3: *u64)
+alias chunk_init = hchunk.init
+// hydro: function chunk_feed(dec_u64_3: *u64, in_ptr: *const u8, in_len: usize, out_ptr: *u8, out_cap: usize, consumed_out: *usize): (usize, i64)
+alias chunk_feed = hchunk.feed
+
+// hydro: function mem_copy(dst: *u8, src: *const u8, len: usize)
+contract mem_copy
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function mem_zero(dst: *u8, len: usize)
+contract mem_zero
+	inputs    abi.arg0, abi.arg1
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// ============================================================================
+// Regions
+// ============================================================================
+
+region rodata, align=16
+	emit_once sha512.rodata
+	emit_once codec.rodata
+	emit_once crc32c.rodata
+	emit_once tlshost.rodata
+_host_dev_null:
+	byte "/dev/null", 0
+end
+
+region text, align=16
+	emit_once smem.text
+	emit_once osio.text
+	emit_once osfs.text
+	emit_once osproc.text
+	emit_once osnet.text
+	emit_once ospoll.text
+	emit_once osvm.text
+	emit_once ostime.text
+	emit_once osrand.text
+	emit_once sha256.text
+	emit_once sha512.text
+	emit_once blake3.text
+	emit_once crc32c.text
+	emit_once codec.text
+	emit_once caq.text
+	emit_once url.text
+	emit_once hchunk.text
+	emit_once tlshost.text
+
+align 16
+mem_copy:
+	do
+		let dst @ abi.arg0, src @ abi.arg1, len @ abi.arg2
+		let i @ abi.t0, b @ abi.t1
+		i = 0
+		while i <u len do
+			b = mem8[src + i]
+			mem8[dst + i] = b
+			i += 1
+		end
+		ret
+	end
+
+align 16
+mem_zero:
+	do
+		let dst @ abi.arg0, len @ abi.arg1
+		let i @ abi.t0, z @ abi.t1
+		i = 0
+		z = 0
+		while i <u len do
+			mem8[dst + i] = z
+			i += 1
+		end
+		ret
+	end
+
+align 16
+url_parse:
+	do
+		frame save abi.lr, align 16
+			invoke url.parse
+		end
+		ret
+	end
+
+align 16
+aquajet_compress:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+		let t0 @ abi.t0
+		frame save abi.lr, locals(p: caq.AquaJetParams, rep: u32[3]), align 16
+			mem64[stack + frame.p + caq.AquaJetParams.src] = a0
+			mem64[stack + frame.p + caq.AquaJetParams.src_len] = a1
+			mem64[stack + frame.p + caq.AquaJetParams.dst] = a2
+			mem64[stack + frame.p + caq.AquaJetParams.dst_cap] = a3
+			mem64[stack + frame.p + caq.AquaJetParams.scratch] = a4
+			movi @t0, AQUAJET_SCRATCH_SZ
+			mem64[stack + frame.p + caq.AquaJetParams.scratch_len] = t0
+			t0 = 0
+			mem64[stack + frame.p + caq.AquaJetParams.hist_base] = t0
+			mem64[stack + frame.p + caq.AquaJetParams.hist_pos] = t0
+			t0 = 1
+			mem32[stack + frame.rep + 0] = t0:32
+			t0 = 4
+			mem32[stack + frame.rep + 4] = t0:32
+			t0 = 8
+			mem32[stack + frame.rep + 8] = t0:32
+			addr_stack @t0, frame.rep
+			mem64[stack + frame.p + caq.AquaJetParams.rep_ptr] = t0
+			addr_stack @a0, frame.p
+			invoke caq.encode_quantum
+		end
+		ret
+	end
+
+align 16
+aquajet_decompress:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let t0 @ abi.t0
+		frame save abi.lr, locals(p: caq.AquaJetParams, rep: u32[3]), align 16
+			mem64[stack + frame.p + caq.AquaJetParams.src] = a0
+			mem64[stack + frame.p + caq.AquaJetParams.src_len] = a1
+			mem64[stack + frame.p + caq.AquaJetParams.dst] = a2
+			mem64[stack + frame.p + caq.AquaJetParams.dst_cap] = a3
+			t0 = 0
+			mem64[stack + frame.p + caq.AquaJetParams.scratch] = t0
+			mem64[stack + frame.p + caq.AquaJetParams.scratch_len] = t0
+			mem64[stack + frame.p + caq.AquaJetParams.hist_base] = t0
+			mem64[stack + frame.p + caq.AquaJetParams.hist_pos] = t0
+			t0 = 1
+			mem32[stack + frame.rep + 0] = t0:32
+			t0 = 4
+			mem32[stack + frame.rep + 4] = t0:32
+			t0 = 8
+			mem32[stack + frame.rep + 8] = t0:32
+			addr_stack @t0, frame.rep
+			mem64[stack + frame.p + caq.AquaJetParams.rep_ptr] = t0
+			addr_stack @a0, frame.p
+			invoke caq.decode_quantum
+		end
+		ret
+	end
+
+align 16
+proc_wait:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+		let pid_s @ abi.s0, nh_s @ abi.s1
+		frame save abi.lr, abi.s0, abi.s1, locals(status: i32), align 16
+			pid_s := a0
+			nh_s := a1
+			t0 = 0
+			mem32[stack + frame.status] = t0:32
+			a0 := pid_s
+			addr_stack @a1, frame.status
+			a2 = 0
+			if nh_s ~= 0 then
+				a2 = 1 // WNOHANG
+			end
+			a3 = 0
+			invoke osproc.wait4
+			if r0 <s 0 then
+				r0 = -1
+				goto .done
+			end
+			if r0 == 0 then
+				r0 = -2
+				goto .done
+			end
+			t0 = mem32[stack + frame.status]
+			t1 := t0
+			t1 &= 127
+			if t1 == 0 then
+				// WIFEXITED: (status >> 8) & 0xff
+				t0 >>= 8
+				t0 &= 255
+				r0 := t0
+			else
+				// WIFSIGNALED: -(sig) - 1000
+				r0 = 0
+				r0 -= t1
+				r0 -= 1000
+			end
+		.done:
+		end
+		ret
+	end
+
+align 16
+poll_fds:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+		let fds_s @ abi.s0, cnt_s @ abi.s1, tmo_s @ abi.s2, out_s @ abi.s3, i_s @ abi.s4
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(p: ospoll.Poller, evs: ospoll.PollEvent[16]), align 16
+			fds_s := a0
+			cnt_s := a1
+			tmo_s := a2
+			out_s := a3
+			if cnt_s >u 16 then
+				cnt_s = 16
+			end
+			i_s = 0
+			while i_s <u cnt_s do
+				t0 = 0
+				mem32[out_s + i_s * 4] = t0:32
+				i_s += 1
+			end
+			addr_stack @a0, frame.p
+			invoke ospoll.open
+			if r0 <s 0 then
+				goto .done
+			end
+			i_s = 0
+			while i_s <u cnt_s do
+				t0 = mem64[fds_s + i_s * 8]
+				if t0 >=s 0 then
+					addr_stack @a0, frame.p
+					a1 := t0
+					a2 = POLL_READ
+					a3 := i_s
+					invoke ospoll.add
+				end
+				i_s += 1
+			end
+			addr_stack @a0, frame.p
+			addr_stack @a1, frame.evs
+			a2 = 16
+			a3 := tmo_s
+			invoke ospoll.wait
+			cnt_s := r0
+			if cnt_s >s 0 then
+				i_s = 0
+				while i_s <u cnt_s do
+					addr_stack @t0, frame.evs
+					t1 := i_s
+					t1 <<= 4 // * sizeof(PollEvent) == 16
+					t0 += t1
+					t1 = mem64[t0 + ospoll.PollEvent.user_data]
+					if t1 <u 16 then
+						a0 = 1
+						mem32[out_s + t1 * 4] = a0:32
+					end
+					i_s += 1
+				end
+			end
+			addr_stack @a0, frame.p
+			invoke ospoll.close
+			r0 := cnt_s
+		.done:
+		end
+		ret
+	end
+
+align 16
+proc_spawn_pg:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+		let args_s @ abi.s0, envp_s @ abi.s1, flags_s @ abi.s2, pid_s @ abi.s3
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(pair: i32[2], in_r: i64, in_w: i64, out_r: i64, out_w: i64, err_r: i64, err_w: i64), align 16
+			args_s := a0
+			envp_s := a1
+			flags_s = mem64[args_s + 32]
+			t0 = -1
+			mem64[stack + frame.in_r] = t0
+			mem64[stack + frame.in_w] = t0
+			mem64[stack + frame.out_r] = t0
+			mem64[stack + frame.out_w] = t0
+			mem64[stack + frame.err_r] = t0
+			mem64[stack + frame.err_w] = t0
+
+			// Pipe stdin (bit 0)
+			t0 := flags_s
+			t0 &= 1
+			if t0 ~= 0 then
+				addr_stack @a0, frame.pair
+				invoke osproc.pipe_create
+				if r0 <s 0 then
+					pid_s := r0
+					goto .err_close
+				end
+				t0 = mem32[stack + frame.pair + 0]
+				t0 = sext32(t0)
+				mem64[stack + frame.in_r] = t0
+				t0 = mem32[stack + frame.pair + 4]
+				t0 = sext32(t0)
+				mem64[stack + frame.in_w] = t0
+			end
+
+			// Pipe stdout (bit 1)
+			t0 := flags_s
+			t0 &= 2
+			if t0 ~= 0 then
+				addr_stack @a0, frame.pair
+				invoke osproc.pipe_create
+				if r0 <s 0 then
+					pid_s := r0
+					goto .err_close
+				end
+				t0 = mem32[stack + frame.pair + 0]
+				t0 = sext32(t0)
+				mem64[stack + frame.out_r] = t0
+				t0 = mem32[stack + frame.pair + 4]
+				t0 = sext32(t0)
+				mem64[stack + frame.out_w] = t0
+			end
+
+			// Pipe stderr (bit 2, unless merged via bit 3)
+			t0 := flags_s
+			t0 &= 8
+			if t0 == 0 then
+				t0 := flags_s
+				t0 &= 4
+				if t0 ~= 0 then
+					addr_stack @a0, frame.pair
+					invoke osproc.pipe_create
+					if r0 <s 0 then
+						pid_s := r0
+						goto .err_close
+					end
+					t0 = mem32[stack + frame.pair + 0]
+					t0 = sext32(t0)
+					mem64[stack + frame.err_r] = t0
+					t0 = mem32[stack + frame.pair + 4]
+					t0 = sext32(t0)
+					mem64[stack + frame.err_w] = t0
+				end
+			end
+
+			invoke osproc.fork
+			pid_s := r0
+			if pid_s <s 0 then
+				goto .err_close
+			end
+
+			if pid_s == 0 then
+				// ---- Child ----
+				t0 := flags_s
+				t0 &= 128
+				if t0 ~= 0 then
+					invoke osproc.setsid
+				end
+				a0 = mem64[args_s + 24]
+				if a0 ~= 0 then
+					invoke osfs.chdir
+					if r0 <s 0 then
+						a0 = 127
+						invoke osproc.exit
+					end
+				end
+				// stdin
+				t0 = mem64[stack + frame.in_r]
+				if t0 >=s 0 then
+					a0 := t0
+					a1 = 0
+					invoke osproc.dup2
+					a0 = mem64[stack + frame.in_r]
+					invoke osfs.close
+					a0 = mem64[stack + frame.in_w]
+					invoke osfs.close
+				else
+					t0 := flags_s
+					t0 &= 16
+					if t0 ~= 0 then
+						addr @a0, _host_dev_null
+						invoke osfs.open_ro
+						if r0 >=s 0 then
+							a0 := r0
+							a1 = 0
+							invoke osproc.dup2
+							if a0 >s 2 then
+								invoke osfs.close
+							end
+						end
+					end
+				end
+				// stdout
+				t0 = mem64[stack + frame.out_w]
+				if t0 >=s 0 then
+					a0 := t0
+					a1 = 1
+					invoke osproc.dup2
+					t0 := flags_s
+					t0 &= 8
+					if t0 ~= 0 then
+						a0 = mem64[stack + frame.out_w]
+						a1 = 2
+						invoke osproc.dup2
+					end
+					a0 = mem64[stack + frame.out_r]
+					invoke osfs.close
+					a0 = mem64[stack + frame.out_w]
+					invoke osfs.close
+				end
+				// stderr
+				t0 = mem64[stack + frame.err_w]
+				if t0 >=s 0 then
+					a0 := t0
+					a1 = 2
+					invoke osproc.dup2
+					a0 = mem64[stack + frame.err_r]
+					invoke osfs.close
+					a0 = mem64[stack + frame.err_w]
+					invoke osfs.close
+				end
+				a0 = mem64[args_s + 0]
+				a1 = mem64[args_s + 8]
+				a2 = mem64[args_s + 16]
+				if a2 == 0 then
+					a2 := envp_s
+				end
+				invoke osproc.execve
+				a0 = 127
+				invoke osproc.exit
+			end
+
+			// ---- Parent ----
+			t0 = mem64[stack + frame.in_r]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.out_w]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.err_w]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t1 = mem64[args_s + 40]
+			if t1 ~= 0 then
+				t0 = mem64[stack + frame.in_w]
+				mem64[t1 + 0] = t0
+				t0 = mem64[stack + frame.out_r]
+				mem64[t1 + 8] = t0
+				t0 = mem64[stack + frame.err_r]
+				mem64[t1 + 16] = t0
+			end
+			r0 := pid_s
+			goto .done
+
+		.err_close:
+			t0 = mem64[stack + frame.in_r]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.in_w]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.out_r]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.out_w]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.err_r]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			t0 = mem64[stack + frame.err_w]
+			if t0 >=s 0 then
+				a0 := t0
+				invoke osfs.close
+			end
+			r0 := pid_s
+		.done:
+		end
+		ret
+	end
+end

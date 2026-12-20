@@ -1,0 +1,447 @@
+// src/buf.hydro — Zero-Cap Growable Byte Buffer, String/Slice, JSON Escape & Number Utilities
+// Zero artificial limits: all buffers grow dynamically via host.vm_alloc / host.vm_remap.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+
+export struct Buf
+	ptr: *u8
+	len: usize
+	cap: usize
+end
+const assert(sizeof(Buf) == 24)
+
+export struct Slice
+	ptr: *const u8
+	len: usize
+end
+const assert(sizeof(Slice) == 16)
+
+function page_align(n: usize): usize
+	if n == 0 then
+		return 4096
+	end
+	return (n + 4095) & (~4095 as usize)
+end
+
+export function buf_init(b: *Buf, init_cap: usize): bool
+	b.ptr = 0 as *u8
+	b.len = 0
+	b.cap = 0
+	if init_cap == 0 then
+		return true
+	end
+	local cap = page_align(init_cap)
+	local p = host.vm_alloc(cap)
+	if (p as u64) == 0 then
+		return false
+	end
+	b.ptr = p
+	b.cap = cap
+	return true
+end
+
+export function buf_free(b: *Buf)
+	if (b.ptr as u64) ~= 0 and b.cap > 0 then
+		local _ = host.vm_free(b.ptr, b.cap)
+	end
+	b.ptr = 0 as *u8
+	b.len = 0
+	b.cap = 0
+end
+
+export function buf_clear(b: *Buf)
+	b.len = 0
+end
+
+export function buf_reserve(b: *Buf, extra: usize): bool
+	if extra > ((0 as usize) - 1) - b.len then
+		return false
+	end
+	local need = b.len + extra
+	if need <= b.cap then
+		return true
+	end
+	local new_cap = b.cap
+	if new_cap == 0 then
+		new_cap = 4096
+	end
+	while new_cap < need do
+		if new_cap > (((0 as usize) - 1) >> 1) then
+			new_cap = page_align(need)
+			break
+		end
+		new_cap = new_cap << 1
+	end
+	new_cap = page_align(new_cap)
+	if (b.ptr as u64) == 0 then
+		local p = host.vm_alloc(new_cap)
+		if (p as u64) == 0 then
+			return false
+		end
+		b.ptr = p
+		b.cap = new_cap
+		return true
+	end
+	local np = host.vm_remap(b.ptr, b.cap, new_cap)
+	if (np as u64) == 0 then
+		return false
+	end
+	b.ptr = np
+	b.cap = new_cap
+	return true
+end
+
+export function buf_push_byte(b: *Buf, ch: u8): bool
+	if not buf_reserve(b, 1) then
+		return false
+	end
+	b.ptr[b.len] = ch
+	b.len = b.len + 1
+	return true
+end
+
+export function buf_push_bytes(b: *Buf, src: *const u8, len: usize): bool
+	if len == 0 then
+		return true
+	end
+	if not buf_reserve(b, len) then
+		return false
+	end
+	local dst = ((b.ptr as u64) + (b.len as u64)) as *u8
+	host.mem_copy(dst, src, len)
+	b.len = b.len + len
+	return true
+end
+
+export function buf_push_cstr(b: *Buf, s: *const u8): bool
+	local n = cstr_len(s)
+	return buf_push_bytes(b, s, n)
+end
+
+export function buf_ensure_nul(b: *Buf): bool
+	if not buf_reserve(b, 1) then
+		return false
+	end
+	b.ptr[b.len] = 0
+	return true
+end
+
+export function buf_push_u64(b: *Buf, v: u64): bool
+	local tmp: [24]u8
+	local i: usize = 0
+	local n = v
+	if n == 0 then
+		return buf_push_byte(b, 48)
+	end
+	while n > 0 do
+		local d = (n % 10) as u8
+		tmp[i] = 48 + d
+		i = i + 1
+		n = n / 10
+	end
+	if not buf_reserve(b, i) then
+		return false
+	end
+	while i > 0 do
+		i = i - 1
+		b.ptr[b.len] = tmp[i]
+		b.len = b.len + 1
+	end
+	return true
+end
+
+export function buf_push_i64(b: *Buf, v: i64): bool
+	if v < 0 then
+		if not buf_push_byte(b, 45) then
+			return false
+		end
+		local uv = (0 as u64) - (v as u64)
+		return buf_push_u64(b, uv)
+	end
+	return buf_push_u64(b, v as u64)
+end
+
+export function buf_push_hex(b: *Buf, src: *const u8, len: usize): bool
+	if not buf_reserve(b, len * 2) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local byte_v = src[i]
+		local hi = (byte_v >> 4) & 15
+		local lo = byte_v & 15
+		local c_hi: u8 = 48 + hi
+		if hi >= 10 then
+			c_hi = 87 + hi
+		end
+		local c_lo: u8 = 48 + lo
+		if lo >= 10 then
+			c_lo = 87 + lo
+		end
+		b.ptr[b.len] = c_hi
+		b.ptr[b.len + 1] = c_lo
+		b.len = b.len + 2
+		i = i + 1
+	end
+	return true
+end
+
+// Append RFC 8259 JSON-quoted & escaped string ("...")
+export function buf_push_json_str(b: *Buf, src: *const u8, len: usize): bool
+	if not buf_push_byte(b, 34) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = src[i]
+		if c == 34 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 34) then
+				return false
+			end
+		elseif c == 92 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 92) then
+				return false
+			end
+		elseif c == 10 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 110) then
+				return false
+			end
+		elseif c == 13 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 114) then
+				return false
+			end
+		elseif c == 9 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 116) then
+				return false
+			end
+		elseif c == 8 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 98) then
+				return false
+			end
+		elseif c == 12 then
+			if not buf_push_byte(b, 92) or not buf_push_byte(b, 102) then
+				return false
+			end
+		elseif c < 32 then
+			// \u00XX
+			local hi = (c >> 4) & 15
+			local lo = c & 15
+			local ch_hi: u8 = 48 + hi
+			if hi >= 10 then
+				ch_hi = 87 + hi
+			end
+			local ch_lo: u8 = 48 + lo
+			if lo >= 10 then
+				ch_lo = 87 + lo
+			end
+			if not buf_reserve(b, 6) then
+				return false
+			end
+			b.ptr[b.len] = 92
+			b.ptr[b.len + 1] = 117
+			b.ptr[b.len + 2] = 48
+			b.ptr[b.len + 3] = 48
+			b.ptr[b.len + 4] = ch_hi
+			b.ptr[b.len + 5] = ch_lo
+			b.len = b.len + 6
+		else
+			if not buf_push_byte(b, c) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return buf_push_byte(b, 34)
+end
+
+// ---- C-string & Byte Slice Helpers ----
+
+export function cstr_len(s: *const u8): usize
+	if (s as u64) == 0 then
+		return 0
+	end
+	local i: usize = 0
+	while s[i] ~= 0 do
+		i = i + 1
+	end
+	return i
+end
+
+export function bytes_eq(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
+	if alen ~= blen then
+		return false
+	end
+	local i: usize = 0
+	while i < alen do
+		if a[i] ~= b[i] then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+export function bytes_ieq(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
+	if alen ~= blen then
+		return false
+	end
+	local i: usize = 0
+	while i < alen do
+		local ca = a[i]
+		local cb = b[i]
+		if ca >= 65 and ca <= 90 then
+			ca = ca + 32
+		end
+		if cb >= 65 and cb <= 90 then
+			cb = cb + 32
+		end
+		if ca ~= cb then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+export function bytes_starts_with(hay: *const u8, hlen: usize, pfx: *const u8, plen: usize): bool
+	if plen > hlen then
+		return false
+	end
+	return bytes_eq(hay, plen, pfx, plen)
+end
+
+export function bytes_find(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize, start: usize): (usize, bool)
+	if nlen == 0 then
+		if start <= hlen then
+			return start, true
+		end
+		return 0, false
+	end
+	if start >= hlen or nlen > hlen - start then
+		return 0, false
+	end
+	local limit = hlen - nlen
+	local i = start
+	local first = nd[0]
+	while i <= limit do
+		if hay[i] == first then
+			local j: usize = 1
+			while j < nlen and hay[i + j] == nd[j] do
+				j = j + 1
+			end
+			if j == nlen then
+				return i, true
+			end
+		end
+		i = i + 1
+	end
+	return 0, false
+end
+
+export function parse_u64(s: *const u8, len: usize): (u64, bool)
+	if len == 0 then
+		return 0, false
+	end
+	local v: u64 = 0
+	local i: usize = 0
+	while i < len do
+		local c = s[i]
+		if c < 48 or c > 57 then
+			return 0, false
+		end
+		local d = (c - 48) as u64
+		if v > (18446744073709551615 - d) / 10 then
+			return 0, false
+		end
+		v = v * 10 + d
+		i = i + 1
+	end
+	return v, true
+end
+
+export function parse_i64(s: *const u8, len: usize): (i64, bool)
+	if len == 0 then
+		return 0, false
+	end
+	local neg = false
+	local i: usize = 0
+	if s[0] == 45 then
+		neg = true
+		i = 1
+		if len == 1 then
+			return 0, false
+		end
+	elseif s[0] == 43 then
+		i = 1
+		if len == 1 then
+			return 0, false
+		end
+	end
+	local uv, ok = parse_u64(((s as u64) + (i as u64)) as *const u8, len - i)
+	if not ok then
+		return 0, false
+	end
+	if neg then
+		if uv > (9223372036854775808 as u64) then
+			return 0, false
+		end
+		return ((0 as u64) - uv) as i64, true
+	end
+	if uv > (9223372036854775807 as u64) then
+		return 0, false
+	end
+	return uv as i64, true
+end
+
+// Read entire file dynamically into `out` (zero cap). Returns true on success.
+export function read_file_all(path_cstr: *const u8, out: *Buf): bool
+	local fd = host.fs_open_ro(path_cstr)
+	if fd < 0 then
+		return false
+	end
+	local chunk: [8192]u8
+	while true do
+		local n = host.fd_read(fd, &chunk[0], 8192)
+		if n < 0 then
+			local _ = host.fs_close(fd)
+			return false
+		end
+		if n == 0 then
+			break
+		end
+		if not buf_push_bytes(out, &chunk[0] as *const u8, n as usize) then
+			local _ = host.fs_close(fd)
+			return false
+		end
+	end
+	local _ = host.fs_close(fd)
+	return true
+end
+
+// Lookup environment variable from envp (**const u8); returns (val_ptr, val_len) with ptr==0 if absent
+export function env_get(envp: *const u64, key: *const u8, key_len: usize): (*const u8, usize)
+	if (envp as u64) == 0 or key_len == 0 then
+		return 0 as *const u8, 0
+	end
+	local i: usize = 0
+	while true do
+		local entry_u = envp[i]
+		if entry_u == 0 then
+			break
+		end
+		local entry = entry_u as *const u8
+		local j: usize = 0
+		while j < key_len and entry[j] == key[j] do
+			j = j + 1
+		end
+		if j == key_len and entry[key_len] == 61 then
+			local val = (entry_u + ((key_len + 1) as u64)) as *const u8
+			local vlen = cstr_len(val)
+			return val, vlen
+		end
+		i = i + 1
+	end
+	return 0 as *const u8, 0
+end
