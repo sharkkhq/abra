@@ -15,6 +15,7 @@ const _ERR_SEND: i32 = -5
 const _ERR_RECV: i32 = -6
 const _ERR_PARSE: i32 = -7
 const _ERR_OOM: i32 = -8
+export const HTTP_ERR_ABORTED: i32 = -8
 const _ERR_CA: i32 = -9
 
 export struct HttpResp
@@ -222,9 +223,55 @@ export function http_load_system_ca(out: *buf.Buf): bool
 	return false
 end
 
+// Deliver decoded response body bytes: live-stream to `chunk_cb_fn` when 2xx streaming,
+// otherwise append to `out.body`.
+function _deliver_body(
+	out: *HttpResp,
+	live: bool,
+	chunk_cb_fn: u64,
+	chunk_cb_ctx: u64,
+	ptr: *const u8,
+	len: usize
+): i32
+	if len == 0 then
+		return 0
+	end
+	if live then
+		local cb_rc = host.call_stream_cb(chunk_cb_fn, chunk_cb_ctx, ptr, len)
+		if cb_rc ~= 0 then
+			return HTTP_ERR_ABORTED
+		end
+		return 0
+	end
+	if not buf.buf_push_bytes(&out.body, ptr, len) then
+		return _ERR_OOM
+	end
+	return 0
+end
+
 // Perform an HTTP/1.1 (optionally HTTPS/TLS 1.3) request into `out` (caller must have initialized `out`).
 // Returns 0 when an HTTP response was received (inspect out.status_code); negative on failure.
 export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
+	return _http_request_impl(opts, out, 0 as u64, 0 as u64)
+end
+
+// Perform an HTTP request while streaming decoded 2xx response body bytes to `chunk_cb_fn`.
+// Callback returning non-zero stops receiving and returns HTTP_ERR_ABORTED (-8).
+export function http_request_stream(
+	opts: *const HttpReqOpts,
+	out: *HttpResp,
+	chunk_cb_fn: u64,
+	chunk_cb_ctx: u64
+): i32
+	return _http_request_impl(opts, out, chunk_cb_fn, chunk_cb_ctx)
+end
+
+function _http_request_impl(
+	opts: *const HttpReqOpts,
+	out: *HttpResp,
+	chunk_cb_fn: u64,
+	chunk_cb_ctx: u64
+): i32
 	if (opts as u64) == 0 or (out as u64) == 0 then
 		return _ERR_ARG
 	end
@@ -308,6 +355,12 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 		return _ERR_OOM
 	end
 	defer buf.buf_free(&recv_buf)
+
+	local dec_buf: buf.Buf
+	if not buf.buf_init(&dec_buf, 0) then
+		return _ERR_OOM
+	end
+	defer buf.buf_free(&dec_buf)
 
 	// Parsed URL fields from host.url_parse (12 u32 words: Url struct, 48 bytes)
 	local url_words: [12]u32
@@ -475,6 +528,8 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 	local chunk_done = false
 	local header_done = false
 	local body_fed: usize = 0
+	local body_recv: u64 = 0
+	local live = false
 	local proto_err = false
 	local io_err = false
 	local tmp: [8192]u8
@@ -509,6 +564,9 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 				if out.is_chunked ~= 0 then
 					host.chunk_init(&dec[0])
 				end
+				if chunk_cb_fn ~= 0 and out.status_code >= 200 and out.status_code < 300 then
+					live = true
+				end
 				body_fed = hoff + 4
 				if out.is_chunked == 0 and out.has_clen ~= 0 and out.content_length == 0 then
 					break
@@ -520,16 +578,24 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 			if out.is_chunked ~= 0 then
 				while body_fed < recv_buf.len and not chunk_done do
 					local in_len = recv_buf.len - body_fed
-					if not buf.buf_reserve(&out.body, in_len) then
+					buf.buf_clear(&dec_buf)
+					if not buf.buf_reserve(&dec_buf, in_len) then
 						return _ERR_OOM
 					end
-					local out_cap = out.body.cap - out.body.len
-					local out_ptr = ((out.body.ptr as u64) + (out.body.len as u64)) as *u8
+					local out_cap = dec_buf.cap - dec_buf.len
+					local out_ptr = ((dec_buf.ptr as u64) + (dec_buf.len as u64)) as *u8
 					local in_ptr = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
 					local consumed: usize = 0
 					local written, status = host.chunk_feed(&dec[0], in_ptr, in_len, out_ptr, out_cap, &consumed)
-					out.body.len = out.body.len + written
+					dec_buf.len = dec_buf.len + written
 					body_fed = body_fed + consumed
+					if written > 0 then
+						local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
+						if drc ~= 0 then
+							return drc
+						end
+						body_recv = body_recv + (written as u64)
+					end
 					if status == -1 then
 						proto_err = true
 						break
@@ -538,7 +604,7 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 						break
 					elseif consumed == 0 then
 						if status == 0 then
-							if not buf.buf_reserve(&out.body, 1) then
+							if not buf.buf_reserve(&dec_buf, 1) then
 								return _ERR_OOM
 							end
 						end
@@ -560,7 +626,7 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 				end
 			else
 				if out.has_clen ~= 0 then
-					local got_u = out.body.len as u64
+					local got_u = body_recv
 					if got_u < out.content_length then
 						local need_u = out.content_length - got_u
 						local avail_u = (recv_buf.len - body_fed) as u64
@@ -570,12 +636,14 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 						end
 						if take_u > 0 then
 							local bp = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
-							if not buf.buf_push_bytes(&out.body, bp, take_u as usize) then
-								return _ERR_OOM
+							local drc2 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp, take_u as usize)
+							if drc2 ~= 0 then
+								return drc2
 							end
+							body_recv = body_recv + take_u
 							body_fed = body_fed + (take_u as usize)
 						end
-						if (out.body.len as u64) >= out.content_length then
+						if body_recv >= out.content_length then
 							break
 						end
 					else
@@ -584,9 +652,12 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 				else
 					if body_fed < recv_buf.len then
 						local bp2 = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
-						if not buf.buf_push_bytes(&out.body, bp2, recv_buf.len - body_fed) then
-							return _ERR_OOM
+						local take_raw = recv_buf.len - body_fed
+						local drc3 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp2, take_raw)
+						if drc3 ~= 0 then
+							return drc3
 						end
+						body_recv = body_recv + (take_raw as u64)
 						body_fed = recv_buf.len
 					end
 				end
@@ -610,7 +681,7 @@ export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
 	local is_head = buf.bytes_ieq(opts.method, opts.method_len, "HEAD" as *const u8, 4)
 	local no_body_status = (out.status_code >= 100 and out.status_code < 200) or out.status_code == 204 or out.status_code == 304
 	if out.is_chunked == 0 and out.has_clen ~= 0 and not is_head and not no_body_status then
-		if (out.body.len as u64) < out.content_length then
+		if body_recv < out.content_length then
 			return _ERR_RECV
 		end
 	end

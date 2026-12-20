@@ -282,6 +282,47 @@ contract mem_zero
 	stack_net 0
 end
 
+// hydro: function term_raw_enter(orig_tios_64: *u8): i64
+// Enters native-scrollback raw input mode (NO alt-screen, keeps OPOST so \n works naturally).
+contract term_raw_enter
+	inputs    abi.arg0
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function term_raw_leave(orig_tios_64: *const u8): i64
+contract term_raw_leave
+	inputs    abi.arg0
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function term_winsize(out_cols: *u32, out_rows: *u32): i64
+contract term_winsize
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function call_stream_cb(fn_ptr: u64, ctx: u64, ptr: *const u8, len: usize): i32
+contract call_stream_cb
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract _stream_cb_sig
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
 // ============================================================================
 // Regions
 // ============================================================================
@@ -339,6 +380,114 @@ mem_zero:
 		while i <u len do
 			mem8[dst + i] = z
 			i += 1
+		end
+		ret
+	end
+
+align 16
+call_stream_cb:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let fn_s @ abi.s0
+		frame save abi.lr, abi.s0, align 16
+			fn_s := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			invoke_ind @fn_s // advise:contract _stream_cb_sig
+		end
+		ret
+	end
+
+align 16
+term_raw_enter:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+		let orig_s @ abi.s0
+		frame save abi.lr, abi.s0, locals(raw: u8[64]), align 16
+			orig_s := a0
+			// ioctl(0, TCGETS=0x5401, orig_s)
+			a0 = 0
+			movi @a1, 0x5401
+			a2 := orig_s
+			invoke osfs.ioctl
+			if r0 <s 0 then
+				goto .done
+			end
+			// Copy 60 bytes orig -> raw
+			addr_stack @a0, frame.raw
+			a1 := orig_s
+			a2 = 60
+			invoke mem_copy
+			// c_iflag (+0): clear ICRNL(0x100) | INLCR(0x40) | IXON(0x400) | BRKINT(0x2)
+			t0 = mem32[stack + frame.raw + 0]
+			movi @t1, 0xFFFFFABD
+			t0 &= t1
+			mem32[stack + frame.raw + 0] = t0:32
+			// c_lflag (+12): clear ISIG(0x1) | ICANON(0x2) | ECHO(0x8) | ECHONL(0x40) | IEXTEN(0x8000)
+			t0 = mem32[stack + frame.raw + 12]
+			movi @t1, 0xFFFF7FB4
+			t0 &= t1
+			mem32[stack + frame.raw + 12] = t0:32
+			// c_cc[VMIN=6] (+23) = 1, c_cc[VTIME=5] (+22) = 0
+			t0 = 0
+			mem8[stack + frame.raw + 22] = t0
+			t0 = 1
+			mem8[stack + frame.raw + 23] = t0
+			// ioctl(0, TCSETS=0x5402, &raw)
+			a0 = 0
+			movi @a1, 0x5402
+			addr_stack @a2, frame.raw
+			invoke osfs.ioctl
+		.done:
+		end
+		ret
+	end
+
+align 16
+term_raw_leave:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		frame save abi.lr, align 16
+			a2 := a0
+			a0 = 0
+			movi @a1, 0x5402
+			invoke osfs.ioctl
+		end
+		ret
+	end
+
+align 16
+term_winsize:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, t0 @ abi.t0
+		let cols_s @ abi.s0, rows_s @ abi.s1
+		frame save abi.lr, abi.s0, abi.s1, locals(ws: u16[4]), align 16
+			cols_s := a0
+			rows_s := a1
+			a0 = 1
+			movi @a1, 0x5413 // TIOCGWINSZ
+			addr_stack @a2, frame.ws
+			invoke osfs.ioctl
+			if r0 <s 0 then
+				t0 = 80
+				mem32[cols_s] = t0:32
+				t0 = 24
+				mem32[rows_s] = t0:32
+			else
+				t0 = mem16[stack + frame.ws + 0] // ws_row
+				if t0 == 0 then
+					t0 = 24
+				end
+				mem32[rows_s] = t0:32
+				t0 = mem16[stack + frame.ws + 2] // ws_col
+				if t0 == 0 then
+					t0 = 80
+				end
+				mem32[cols_s] = t0:32
+			end
 		end
 		ret
 	end

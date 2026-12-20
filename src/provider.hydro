@@ -57,8 +57,12 @@ export struct ProviderCfg
 	copilot_api_url: buf.Buf
 	copilot_expires_at: u64
 	ca_pem: buf.Buf
+	stream_cb_fn: u64
+	stream_cb_ctx: u64
+	aborted: u32
+	_pad_stream: u32
 end
-const assert(sizeof(ProviderCfg) == 168)
+const assert(sizeof(ProviderCfg) == 192)
 
 // Private helpers' structs
 struct TcParts
@@ -79,6 +83,34 @@ struct NameEntry
 end
 const assert(sizeof(NameEntry) == 32)
 
+// Incremental SSE tool-call accumulator (one per OpenAI tool_calls[].index).
+struct SseTcAcc
+	index: u32
+	_pad: u32
+	id: buf.Buf
+	name: buf.Buf
+	args: buf.Buf
+end
+const assert(sizeof(SseTcAcc) == 80)
+
+// Live SSE streaming state shared with the HTTP chunk callback.
+struct SseStream
+	cfg: *ProviderCfg
+	out: *LlmReply
+	line_buf: buf.Buf
+	delta_buf: buf.Buf
+	tmp_buf: buf.Buf
+	tc_accs: buf.Buf
+	doc: json.JsonDoc
+	cb_fn: u64
+	cb_ctx: u64
+	raw_bytes: u64
+	aborted: u32
+	has_error: u32
+	got_chunk: u32
+	done: u32
+end
+
 region text
 
 // ============================================================================
@@ -95,6 +127,10 @@ export function provider_cfg_init(cfg: *ProviderCfg)
 	cfg.is_agent_turn = 0
 	cfg.insecure_tls = 0
 	cfg.copilot_expires_at = 0
+	cfg.stream_cb_fn = 0
+	cfg.stream_cb_ctx = 0
+	cfg.aborted = 0
+	cfg._pad_stream = 0
 	local _b1 = buf.buf_init(&cfg.base_url, 0)
 	local _b2 = buf.buf_init(&cfg.api_key, 0)
 	local _b3 = buf.buf_init(&cfg.model, 0)
@@ -118,6 +154,10 @@ export function provider_cfg_free(cfg: *ProviderCfg)
 	cfg.is_agent_turn = 0
 	cfg.insecure_tls = 0
 	cfg.copilot_expires_at = 0
+	cfg.stream_cb_fn = 0
+	cfg.stream_cb_ctx = 0
+	cfg.aborted = 0
+	cfg._pad_stream = 0
 end
 
 export function llm_reply_init(r: *LlmReply)
@@ -846,6 +886,9 @@ function _build_body_openai(
 	end
 	if not _emit_tools_openai(out, cfg.enable_chai ~= 0) then
 		return false
+	end
+	if cfg.stream_cb_fn ~= 0 then
+		return buf.buf_push_cstr(out, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}" as *const u8)
 	end
 	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
 end
@@ -1733,6 +1776,25 @@ function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
 	return true
 end
 
+function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
+	if usage < 0 then
+		return
+	end
+	out.prompt_tokens = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
+	out.completion_tokens = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
+	local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
+	if cached == 0 then
+		local ptd = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
+		if ptd >= 0 then
+			cached = _json_field_u64(doc, ptd, "cached_tokens" as *const u8)
+		end
+	end
+	if cached == 0 then
+		cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
+	end
+	out.cached_tokens = cached
+end
+
 function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 	local id_buf: buf.Buf
 	local name_buf: buf.Buf
@@ -1806,21 +1868,7 @@ function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 	end
 
 	local usage = _json_get(doc, 0, "usage" as *const u8)
-	if usage >= 0 then
-		out.prompt_tokens = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
-		out.completion_tokens = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
-		local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
-		if cached == 0 then
-			local ptd = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
-			if ptd >= 0 then
-				cached = _json_field_u64(doc, ptd, "cached_tokens" as *const u8)
-			end
-		end
-		if cached == 0 then
-			cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
-		end
-		out.cached_tokens = cached
-	end
+	_capture_openai_usage(doc, usage, out)
 	return true
 end
 
@@ -2155,6 +2203,469 @@ function _parse_gemini(doc: *const json.JsonDoc, out: *LlmReply): bool
 end
 
 // ============================================================================
+// Live SSE Streaming Helpers (OpenAI chat completions)
+// ============================================================================
+
+function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply): bool
+	st.cfg = cfg
+	st.out = out
+	st.cb_fn = cfg.stream_cb_fn
+	st.cb_ctx = cfg.stream_cb_ctx
+	st.raw_bytes = 0
+	st.aborted = 0
+	st.has_error = 0
+	st.got_chunk = 0
+	st.done = 0
+	json.json_doc_init(&st.doc)
+	local o1 = buf.buf_init(&st.line_buf, 0)
+	local o2 = buf.buf_init(&st.delta_buf, 0)
+	local o3 = buf.buf_init(&st.tmp_buf, 0)
+	local o4 = buf.buf_init(&st.tc_accs, 0)
+	if not o1 or not o2 or not o3 or not o4 then
+		return false
+	end
+	return true
+end
+
+function _tc_acc_at(accs: *buf.Buf, pos: usize): *SseTcAcc
+	return ((accs.ptr as u64) + ((pos * sizeof(SseTcAcc)) as u64)) as *SseTcAcc
+end
+
+function _sse_state_free(st: *SseStream)
+	local n = st.tc_accs.len / sizeof(SseTcAcc)
+	local k: usize = 0
+	while k < n do
+		local e = _tc_acc_at(&st.tc_accs, k)
+		buf.buf_free(&e.id)
+		buf.buf_free(&e.name)
+		buf.buf_free(&e.args)
+		k += 1
+	end
+	buf.buf_free(&st.tc_accs)
+	buf.buf_free(&st.tmp_buf)
+	buf.buf_free(&st.delta_buf)
+	buf.buf_free(&st.line_buf)
+	json.json_doc_free(&st.doc)
+end
+
+function _sse_fail(st: *SseStream, msg: *const u8)
+	buf.buf_clear(&st.out.error_msg)
+	local _sf = buf.buf_push_cstr(&st.out.error_msg, msg)
+	st.out.is_error = 1
+	st.has_error = 1
+end
+
+function _tc_find_slot(accs: *buf.Buf, index: u32): i32
+	local n = accs.len / sizeof(SseTcAcc)
+	local k: usize = 0
+	while k < n do
+		local e = _tc_acc_at(accs, k)
+		if e.index == index then
+			return k as i32
+		end
+		k += 1
+	end
+	return -1
+end
+
+function _tc_get_or_add(accs: *buf.Buf, index: u32): i32
+	local found = _tc_find_slot(accs, index)
+	if found >= 0 then
+		return found
+	end
+	local e: SseTcAcc
+	e.index = index
+	e._pad = 0
+	local o1 = buf.buf_init(&e.id, 0)
+	local o2 = buf.buf_init(&e.name, 0)
+	local o3 = buf.buf_init(&e.args, 0)
+	if not o1 or not o2 or not o3 then
+		buf.buf_free(&e.id)
+		buf.buf_free(&e.name)
+		buf.buf_free(&e.args)
+		return -1
+	end
+	local pos = accs.len / sizeof(SseTcAcc)
+	if not buf.buf_push_bytes(accs, &e as *const u8, sizeof(SseTcAcc)) then
+		buf.buf_free(&e.id)
+		buf.buf_free(&e.name)
+		buf.buf_free(&e.args)
+		return -1
+	end
+	return pos as i32
+end
+
+function _sse_flush_tools(st: *SseStream): bool
+	local n = st.tc_accs.len / sizeof(SseTcAcc)
+	local remaining = n
+	local emitted: u32 = 0
+	while remaining > 0 do
+		local best_slot: i32 = -1
+		local best_idx: u32 = 0
+		local k: usize = 0
+		while k < n do
+			local e = _tc_acc_at(&st.tc_accs, k)
+			if e.index ~= 0xFFFFFFFF then
+				if best_slot < 0 or e.index < best_idx then
+					best_slot = k as i32
+					best_idx = e.index
+				end
+			end
+			k += 1
+		end
+		if best_slot < 0 then
+			break
+		end
+		local e2 = _tc_acc_at(&st.tc_accs, best_slot as usize)
+		e2.index = 0xFFFFFFFF
+		remaining -= 1
+		if e2.id.len == 0 then
+			if not _synth_call_id(&e2.id, emitted) then
+				return false
+			end
+		end
+		if not _ensure_args_object(&e2.args) then
+			return false
+		end
+		local parts: TcParts
+		parts.id_ptr = e2.id.ptr as *const u8
+		parts.id_len = e2.id.len
+		parts.name_ptr = e2.name.ptr as *const u8
+		parts.name_len = e2.name.len
+		parts.args_ptr = e2.args.ptr as *const u8
+		parts.args_len = e2.args.len
+		if not _push_tool_call(st.out, &parts) then
+			return false
+		end
+		emitted += 1
+	end
+	return true
+end
+
+function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
+	if llen == 0 then
+		return 0
+	end
+	if line[0] == 58 then
+		return 0
+	end
+	if llen < 5 then
+		return 0
+	end
+	if line[0] ~= 100 or line[1] ~= 97 or line[2] ~= 116 or line[3] ~= 97 or line[4] ~= 58 then
+		return 0
+	end
+	local v: usize = 5
+	if v < llen and line[v] == 32 then
+		v += 1
+	end
+	local e = llen
+	while e > v and (line[e - 1] == 32 or line[e - 1] == 9) do
+		e -= 1
+	end
+	if e <= v then
+		return 0
+	end
+	local payload = ((line as u64) + (v as u64)) as *const u8
+	local plen = e - v
+	if plen == 6 and buf.bytes_eq(payload, 6, "[DONE]" as *const u8, 6) then
+		st.done = 1
+		return 0
+	end
+	if not json.json_parse(&st.doc, payload, plen) then
+		return 0
+	end
+	if _fill_error_from_doc(&st.doc, st.out) then
+		st.has_error = 1
+		return 1
+	end
+	st.got_chunk = 1
+
+	local choices = _json_get(&st.doc, 0, "choices" as *const u8)
+	if choices >= 0 then
+		local c0 = json.json_arr_get(&st.doc, choices, 0)
+		if c0 >= 0 then
+			local fr = _json_get(&st.doc, c0, "finish_reason" as *const u8)
+			if fr >= 0 then
+				local frtok = json.json_tok_get(&st.doc, fr)
+				if (frtok as u64) ~= 0 and frtok.kind == json.JSON_STR then
+					buf.buf_clear(&st.out.stop_reason)
+					local _frs = json.json_unescape(&st.doc, fr, &st.out.stop_reason)
+				end
+			end
+			local delta = _json_get(&st.doc, c0, "delta" as *const u8)
+			if delta >= 0 then
+				local cidx = _json_get(&st.doc, delta, "content" as *const u8)
+				if cidx >= 0 then
+					local ctok = json.json_tok_get(&st.doc, cidx)
+					if (ctok as u64) ~= 0 and ctok.kind == json.JSON_STR then
+						buf.buf_clear(&st.delta_buf)
+						if json.json_unescape(&st.doc, cidx, &st.delta_buf) and st.delta_buf.len > 0 then
+							if not buf.buf_push_bytes(&st.out.text, st.delta_buf.ptr as *const u8, st.delta_buf.len) then
+								_sse_fail(st, "stream decode failed" as *const u8)
+								return 1
+							end
+							local urc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.delta_buf.ptr as *const u8, st.delta_buf.len)
+							if urc ~= 0 then
+								st.aborted = 1
+								st.cfg.aborted = 1
+								return 1
+							end
+						end
+					end
+				end
+				local ridx = _json_get(&st.doc, delta, "reasoning_content" as *const u8)
+				if ridx < 0 then
+					ridx = _json_get(&st.doc, delta, "reasoning" as *const u8)
+				end
+				if ridx >= 0 then
+					local rtok = json.json_tok_get(&st.doc, ridx)
+					if (rtok as u64) ~= 0 and rtok.kind == json.JSON_STR then
+						if not json.json_unescape(&st.doc, ridx, &st.out.reasoning) then
+							_sse_fail(st, "stream decode failed" as *const u8)
+							return 1
+						end
+					end
+				end
+				local tcs = _json_get(&st.doc, delta, "tool_calls" as *const u8)
+				if tcs >= 0 then
+					local tctok = json.json_tok_get(&st.doc, tcs)
+					if (tctok as u64) ~= 0 and tctok.kind == json.JSON_ARR then
+						local n = tctok.size
+						local k: u32 = 0
+						while k < n do
+							local tci = json.json_arr_get(&st.doc, tcs, k)
+							if tci >= 0 then
+								local idx_u: u32 = k
+								local iidx = _json_get(&st.doc, tci, "index" as *const u8)
+								if iidx >= 0 then
+									local iv, iok = json.json_as_i64_loose(&st.doc, iidx)
+									if iok and iv >= 0 then
+										idx_u = iv as u32
+									end
+								end
+								local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+								if slot < 0 then
+									_sse_fail(st, "stream tool-call allocation failed" as *const u8)
+									return 1
+								end
+								local acc = _tc_acc_at(&st.tc_accs, slot as usize)
+								local _gid = _json_field_str(&st.doc, tci, "id" as *const u8, &acc.id)
+								local fn_idx = _json_get(&st.doc, tci, "function" as *const u8)
+								local src_idx = tci
+								if fn_idx >= 0 then
+									src_idx = fn_idx
+								end
+								local _gnm = _json_field_str(&st.doc, src_idx, "name" as *const u8, &acc.name)
+								local _gar = _json_field_raw(&st.doc, src_idx, "arguments" as *const u8, &acc.args)
+							end
+							k += 1
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local usage = _json_get(&st.doc, 0, "usage" as *const u8)
+	_capture_openai_usage(&st.doc, usage, st.out)
+	return 0
+end
+
+function _sse_chunk_cb(ctx: u64, ptr: *const u8, len: usize): i32
+	local st = ctx as *SseStream
+	if (st as u64) == 0 then
+		return 1
+	end
+	st.raw_bytes = st.raw_bytes + (len as u64)
+	if len == 0 then
+		return 0
+	end
+	if not buf.buf_push_bytes(&st.line_buf, ptr, len) then
+		_sse_fail(st, "stream line buffer allocation failed" as *const u8)
+		return 1
+	end
+	local start: usize = 0
+	while true do
+		local nl, found = buf.bytes_find(st.line_buf.ptr as *const u8, st.line_buf.len, "\n" as *const u8, 1, start)
+		if not found then
+			break
+		end
+		local le = nl
+		if le > start and st.line_buf.ptr[le - 1] == 13 then
+			le -= 1
+		end
+		local lp = ((st.line_buf.ptr as u64) + (start as u64)) as *const u8
+		local hrc = _sse_handle_line(st, lp, le - start)
+		if hrc ~= 0 then
+			return hrc
+		end
+		start = nl + 1
+	end
+	if start > 0 then
+		local rem = st.line_buf.len - start
+		if rem > 0 then
+			host.mem_copy(st.line_buf.ptr, ((st.line_buf.ptr as u64) + (start as u64)) as *const u8, rem)
+		end
+		st.line_buf.len = rem
+	end
+	return 0
+end
+
+function _sse_flush_tail(st: *SseStream): i32
+	if st.line_buf.len == 0 then
+		return 0
+	end
+	local le = st.line_buf.len
+	if st.line_buf.ptr[le - 1] == 13 then
+		le -= 1
+	end
+	local hrc = _sse_handle_line(st, st.line_buf.ptr as *const u8, le)
+	st.line_buf.len = 0
+	return hrc
+end
+
+function _mark_reply_aborted(out: *LlmReply)
+	buf.buf_clear(&out.stop_reason)
+	local _sa = buf.buf_push_cstr(&out.stop_reason, "aborted" as *const u8)
+	out.is_error = 0
+end
+
+function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+	local state: SseStream
+	if not _sse_state_init(&state, cfg, out) then
+		buf.buf_clear(&out.error_msg)
+		local _so = buf.buf_push_cstr(&out.error_msg, "out of memory" as *const u8)
+		out.is_error = 1
+		out.http_status = 0
+		return false
+	end
+	defer _sse_state_free(&state)
+
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+
+	local cb_fn_u = _sse_chunk_cb as u64
+	local state_ptr: *SseStream = &state
+	local state_u = state_ptr as u64
+
+	local retry: u32 = 0
+	local last_rc: i32 = 0
+	while true do
+		last_rc = http.http_request_stream(opts, &resp, cb_fn_u, state_u)
+		if resp.status_code ~= 0 then
+			out.http_status = resp.status_code
+		end
+		if state.aborted ~= 0 or state.has_error ~= 0 then
+			break
+		end
+		if last_rc < 0 then
+			buf.buf_clear(&out.error_msg)
+			local _sp1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
+			local _sp2 = buf.buf_push_i64(&out.error_msg, last_rc as i64)
+			out.is_error = 1
+			out.http_status = 0
+			return false
+		end
+		local stc = resp.status_code
+		out.http_status = stc
+		if (stc == 429 or stc == 500 or stc == 502 or stc == 503 or stc == 529) and retry < 3 then
+			retry += 1
+			local delay: u64 = 500000000
+			if retry == 2 then
+				delay = 1000000000
+			elseif retry == 3 then
+				delay = 2000000000
+			end
+			local _ssleep = host.sleep_ns(delay)
+			continue
+		end
+		break
+	end
+
+	if state.has_error ~= 0 then
+		return false
+	end
+	if state.aborted ~= 0 then
+		_mark_reply_aborted(out)
+		return true
+	end
+
+	if last_rc == 0 then
+		local trc = _sse_flush_tail(&state)
+		if trc ~= 0 then
+			if state.has_error ~= 0 then
+				return false
+			end
+			if state.aborted ~= 0 then
+				_mark_reply_aborted(out)
+				return true
+			end
+			_sse_fail(&state, "stream decode failed" as *const u8)
+			return false
+		end
+	end
+
+	local st2 = resp.status_code
+	out.http_status = st2
+	if st2 < 200 or st2 >= 300 then
+		if resp.body.len == 0 then
+			buf.buf_clear(&out.error_msg)
+			local okp = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+			okp = okp and buf.buf_push_u64(&out.error_msg, st2 as u64)
+			out.is_error = 1
+			return false
+		end
+		local errdoc: json.JsonDoc
+		json.json_doc_init(&errdoc)
+		defer json.json_doc_free(&errdoc)
+		local parsed = json.json_parse(&errdoc, resp.body.ptr as *const u8, resp.body.len)
+		if parsed then
+			if _fill_error_from_doc(&errdoc, out) then
+				return false
+			end
+		end
+		buf.buf_clear(&out.error_msg)
+		local okh = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		okh = okh and buf.buf_push_u64(&out.error_msg, st2 as u64)
+		okh = okh and buf.buf_push_cstr(&out.error_msg, ": " as *const u8)
+		local show_len = resp.body.len
+		if show_len > 512 then
+			show_len = 512
+		end
+		local _sebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, show_len)
+		out.is_error = 1
+		return false
+	end
+
+	if state.raw_bytes == 0 then
+		buf.buf_clear(&out.error_msg)
+		local okz = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		okz = okz and buf.buf_push_u64(&out.error_msg, st2 as u64)
+		if not buf.buf_push_cstr(&out.error_msg, " with empty body" as *const u8) then
+			okz = false
+		end
+		out.is_error = 1
+		return false
+	end
+	if state.got_chunk == 0 then
+		buf.buf_clear(&out.error_msg)
+		local _seip = buf.buf_push_cstr(&out.error_msg, "invalid JSON response" as *const u8)
+		out.is_error = 1
+		return false
+	end
+	if not _sse_flush_tools(&state) then
+		buf.buf_clear(&out.error_msg)
+		local _setc = buf.buf_push_cstr(&out.error_msg, "failed to assemble streamed tool calls" as *const u8)
+		out.is_error = 1
+		return false
+	end
+	out.is_error = 0
+	return true
+end
+
+// ============================================================================
 // provider_complete — Build, Send with Retries, Parse
 // ============================================================================
 
@@ -2169,6 +2680,7 @@ export function provider_complete(
 	if (cfg as u64) == 0 or (out as u64) == 0 then
 		return false
 	end
+	cfg.aborted = 0
 	_reply_reset(out)
 
 	local sys_ptr = system_ptr
@@ -2264,6 +2776,10 @@ export function provider_complete(
 		opts.ca_pem_len = 0
 	end
 
+	if cfg.stream_cb_fn ~= 0 and (cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT) then
+		return _complete_openai_stream(cfg, &opts, out)
+	end
+
 	local resp: http.HttpResp
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
@@ -2357,8 +2873,25 @@ export function provider_complete(
 		out.is_error = 1
 		return false
 	end
+	if cfg.stream_cb_fn ~= 0 then
+		local crc = host.call_stream_cb(cfg.stream_cb_fn, cfg.stream_cb_ctx, out.text.ptr as *const u8, out.text.len)
+		if crc ~= 0 then
+			cfg.aborted = 1
+		end
+	end
 	out.is_error = 0
 	return true
+end
+
+export function provider_complete_stream(
+	cfg: *ProviderCfg,
+	system_ptr: *const u8,
+	system_len: usize,
+	messages_json: *const u8,
+	messages_len: usize,
+	out: *LlmReply
+): bool
+	return provider_complete(cfg, system_ptr, system_len, messages_json, messages_len, out)
 end
 
 end
