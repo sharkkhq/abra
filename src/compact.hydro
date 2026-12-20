@@ -1,0 +1,549 @@
+// src/compact.hydro — Abra Auto-Compaction, Branch Summarization,
+// Session Relocation (`sessions move`), and Zero-SQLite BM25 Session Search (`sessions.search`)
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "session.hydro" as sess
+
+const ABRA_HDR_SZ: usize = 64
+const TOOL_RESULT_MAX_BYTES: usize = 2000
+const SEARCH_MAX_SNIPPETS: usize = 10
+const SEARCH_SNIPPET_LEN: usize = 160
+const SEARCH_SNIPPET_LEAD: usize = 40
+
+struct TermSpan
+	off: usize
+	len: usize
+end
+const assert(sizeof(TermSpan) == 16)
+
+struct SearchHit
+	node_id: u32
+	_pad: u32
+	score: u64
+	match_pos: usize
+end
+const assert(sizeof(SearchHit) == 24)
+
+region text
+
+// ---- Internal Helpers ----
+
+function pread_exact(fd: i64, dst: *u8, len: usize, off: u64): bool
+	local done: usize = 0
+	while done < len do
+		local p = ((dst as u64) + (done as u64)) as *u8
+		local n = host.fs_pread(fd, p, len - done, off + (done as u64))
+		if n <= 0 then
+			return false
+		end
+		done = done + (n as usize)
+	end
+	return true
+end
+
+function pwrite_exact(fd: i64, src: *const u8, len: usize, off: u64): bool
+	local done: usize = 0
+	while done < len do
+		local p = ((src as u64) + (done as u64)) as *const u8
+		local n = host.fs_pwrite(fd, p, len - done, off + (done as u64))
+		if n <= 0 then
+			return false
+		end
+		done = done + (n as usize)
+	end
+	return true
+end
+
+function is_valid_cut_kind(kind: u8): bool
+	if kind == sess.REC_USER then
+		return true
+	elseif kind == sess.REC_ASSISTANT then
+		return true
+	elseif kind == sess.REC_BRANCH_SUMMARY then
+		return true
+	elseif kind == sess.REC_CUSTOM then
+		return true
+	end
+	return false
+end
+
+function summary_prefix_cstr(kind: u8): *const u8
+	if kind == sess.REC_USER then
+		return "[User]: "
+	elseif kind == sess.REC_ASSISTANT then
+		return "[Assistant]: "
+	elseif kind == sess.REC_TOOL_CALL then
+		return "[ToolCall]: "
+	elseif kind == sess.REC_TOOL_RESULT then
+		return "[ToolResult]: "
+	elseif kind == sess.REC_COMPACTION then
+		return "[Compaction]: "
+	elseif kind == sess.REC_BRANCH_SUMMARY then
+		return "[BranchSummary]: "
+	elseif kind == sess.REC_CUSTOM then
+		return "[Custom]: "
+	elseif kind == sess.REC_SYSTEM then
+		return "[System]: "
+	end
+	return 0 as *const u8
+end
+
+function is_searchable_kind(kind: u8): bool
+	if kind == sess.REC_USER then
+		return true
+	elseif kind == sess.REC_ASSISTANT then
+		return true
+	elseif kind == sess.REC_TOOL_RESULT then
+		return true
+	elseif kind == sess.REC_COMPACTION then
+		return true
+	end
+	return false
+end
+
+function is_space(c: u8): bool
+	return c == 32 or c == 9 or c == 10 or c == 13
+end
+
+function ascii_lower(c: u8): u8
+	if c >= 65 and c <= 90 then
+		return c + 32
+	end
+	return c
+end
+
+// Case-insensitive non-overlapping term occurrence count + first match offset
+function count_term_ci(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize): (u64, usize)
+	if nlen == 0 or nlen > hlen then
+		return 0, 0
+	end
+	local count: u64 = 0
+	local first_pos: usize = 0
+	local first_c = ascii_lower(nd[0])
+	local limit = hlen - nlen
+	local i: usize = 0
+	while i <= limit do
+		if ascii_lower(hay[i]) == first_c then
+			local j: usize = 1
+			while j < nlen and ascii_lower(hay[i + j]) == ascii_lower(nd[j]) do
+				j = j + 1
+			end
+			if j == nlen then
+				if count == 0 then
+					first_pos = i
+				end
+				count = count + 1
+				i = i + nlen
+				continue
+			end
+		end
+		i = i + 1
+	end
+	return count, first_pos
+end
+
+function append_sanitized_snippet(out: *buf.Buf, src: *const u8, len: usize, match_pos: usize): bool
+	if len == 0 then
+		return true
+	end
+	local start: usize = 0
+	if match_pos > SEARCH_SNIPPET_LEAD and match_pos < len then
+		start = match_pos - SEARCH_SNIPPET_LEAD
+	end
+	local avail = len - start
+	local take = avail
+	if take > SEARCH_SNIPPET_LEN then
+		take = SEARCH_SNIPPET_LEN
+	end
+	if not buf.buf_reserve(out, take) then
+		return false
+	end
+	local i: usize = 0
+	while i < take do
+		local c = src[start + i]
+		if c == 10 or c == 13 or c == 9 then
+			c = 32
+		end
+		out.ptr[out.len] = c
+		out.len = out.len + 1
+		i = i + 1
+	end
+	return true
+end
+
+// ---- 1. Token Estimator & Compaction Threshold ----
+
+export function estimate_tokens(byte_len: usize): u64
+	local b = byte_len as u64
+	if b > (18446744073709551615 - 3) then
+		return (b / 4) + 1
+	end
+	return (b + 3) / 4
+end
+
+export function should_compact(projected_tokens: u64, context_window: u64, reserve_tokens: u64): bool
+	if reserve_tokens >= context_window then
+		return projected_tokens > 0
+	end
+	return projected_tokens > (context_window - reserve_tokens)
+end
+
+// ---- 2. Single-Pass Backward Cut-Point Selection ----
+
+export function find_compaction_cut(s: *const sess.Session, branch_ids: *const u32, branch_len: usize, keep_recent_tokens: u64): usize
+	if (s as u64) == 0 or (branch_ids as u64) == 0 or branch_len == 0 or s.node_count == 0 then
+		return 0
+	end
+	local kept: u64 = 0
+	local i = branch_len
+	while i > 0 do
+		i = i - 1
+		local nid = branch_ids[i]
+		if nid == 0 or nid > s.node_count then
+			continue
+		end
+		local nidx = (nid - 1) as usize
+		local tok = estimate_tokens(s.nodes[nidx].raw_len as usize)
+		if kept > 18446744073709551615 - tok then
+			kept = 18446744073709551615
+		else
+			kept = kept + tok
+		end
+		if kept >= keep_recent_tokens and is_valid_cut_kind(s.nodes[nidx].kind) then
+			return i
+		end
+	end
+	return 0
+end
+
+// ---- 3. Summarization Transcript Serializer ----
+
+export function serialize_for_summary(s: *const sess.Session, branch_ids: *const u32, start_idx: usize, end_idx: usize, out: *buf.Buf): bool
+	if (s as u64) == 0 or (out as u64) == 0 then
+		return false
+	end
+	if start_idx >= end_idx then
+		return true
+	end
+	if (branch_ids as u64) == 0 then
+		return false
+	end
+
+	local payload: buf.Buf
+	local _init_ok = buf.buf_init(&payload, 0)
+
+	local i = start_idx
+	while i < end_idx do
+		local nid = branch_ids[i]
+		if nid == 0 or nid > s.node_count then
+			buf.buf_free(&payload)
+			return false
+		end
+		local nidx = (nid - 1) as usize
+		local kind = s.nodes[nidx].kind
+		local pfx = summary_prefix_cstr(kind)
+		if (pfx as u64) ~= 0 then
+			buf.buf_clear(&payload)
+			if not sess.session_read_payload(s, nid, &payload) then
+				buf.buf_free(&payload)
+				return false
+			end
+			if not buf.buf_push_cstr(out, pfx) then
+				buf.buf_free(&payload)
+				return false
+			end
+			if kind == sess.REC_TOOL_RESULT and payload.len > TOOL_RESULT_MAX_BYTES then
+				if not buf.buf_push_bytes(out, payload.ptr as *const u8, TOOL_RESULT_MAX_BYTES) then
+					buf.buf_free(&payload)
+					return false
+				end
+				if not buf.buf_push_bytes(out, "...[", 4) then
+					buf.buf_free(&payload)
+					return false
+				end
+				if not buf.buf_push_u64(out, (payload.len - TOOL_RESULT_MAX_BYTES) as u64) then
+					buf.buf_free(&payload)
+					return false
+				end
+				if not buf.buf_push_bytes(out, " bytes truncated]", 17) then
+					buf.buf_free(&payload)
+					return false
+				end
+			else
+				if not buf.buf_push_bytes(out, payload.ptr as *const u8, payload.len) then
+					buf.buf_free(&payload)
+					return false
+				end
+			end
+			if not buf.buf_push_byte(out, 10) then
+				buf.buf_free(&payload)
+				return false
+			end
+		end
+		i = i + 1
+	end
+
+	buf.buf_free(&payload)
+	return true
+end
+
+// ---- 4. Branch Common Ancestor ----
+
+export function find_common_ancestor(s: *const sess.Session, leaf_a: u32, leaf_b: u32): u32
+	if (s as u64) == 0 or leaf_a == 0 or leaf_b == 0 then
+		return 0
+	end
+	if leaf_a > s.node_count or leaf_b > s.node_count then
+		return 0
+	end
+	if leaf_a == leaf_b then
+		return leaf_a
+	end
+
+	local path_a: buf.Buf
+	local path_b: buf.Buf
+	local _a = buf.buf_init(&path_a, 0)
+	local _b = buf.buf_init(&path_b, 0)
+
+	if not sess.session_branch_path(s, leaf_a, &path_a) then
+		buf.buf_free(&path_a)
+		buf.buf_free(&path_b)
+		return 0
+	end
+	if not sess.session_branch_path(s, leaf_b, &path_b) then
+		buf.buf_free(&path_a)
+		buf.buf_free(&path_b)
+		return 0
+	end
+
+	local len_a = path_a.len / 4
+	local len_b = path_b.len / 4
+	local min_len = len_a
+	if len_b < min_len then
+		min_len = len_b
+	end
+
+	local ids_a = path_a.ptr as *const u32
+	local ids_b = path_b.ptr as *const u32
+	local common: u32 = 0
+	local i: usize = 0
+	while i < min_len do
+		if ids_a[i] == ids_b[i] then
+			common = ids_a[i]
+		else
+			break
+		end
+		i = i + 1
+	end
+
+	buf.buf_free(&path_a)
+	buf.buf_free(&path_b)
+	return common
+end
+
+// ---- 5. Clean Session Relocation ----
+
+export function session_relocate_file(path_cstr: *const u8, new_project_id8: *const u8): bool
+	if (path_cstr as u64) == 0 or (new_project_id8 as u64) == 0 then
+		return false
+	end
+	if host.fs_exists(path_cstr) == 0 then
+		return false
+	end
+
+	local fd = host.fs_open_rw_create(path_cstr)
+	if fd < 0 then
+		return false
+	end
+
+	local fsz = host.fs_handle_size(fd)
+	if fsz < (ABRA_HDR_SZ as i64) then
+		local _c0 = host.fs_close(fd)
+		return false
+	end
+
+	local hdr: sess.AbraHdr
+	if not pread_exact(fd, &hdr as *u8, ABRA_HDR_SZ, 0) then
+		local _c1 = host.fs_close(fd)
+		return false
+	end
+
+	if hdr.magic ~= sess.ABRA_HDR_MAGIC then
+		local _c2 = host.fs_close(fd)
+		return false
+	end
+
+	host.mem_copy(&hdr.project_id[0], new_project_id8, 8)
+	hdr.updated_ms = host.time_real_ns() / 1000000
+
+	if not pwrite_exact(fd, &hdr as *const u8, ABRA_HDR_SZ, 0) then
+		local _c3 = host.fs_close(fd)
+		return false
+	end
+
+	if host.fs_fsync(fd) < 0 then
+		local _c4 = host.fs_close(fd)
+		return false
+	end
+
+	local _c5 = host.fs_close(fd)
+	return true
+end
+
+// ---- 6. Lightweight Zero-SQLite BM25 / Term-Frequency Session Search ----
+
+export function session_search_file(path_cstr: *const u8, query_ptr: *const u8, query_len: usize, out_snippets: *buf.Buf): u64
+	if (path_cstr as u64) == 0 or (query_ptr as u64) == 0 or query_len == 0 or (out_snippets as u64) == 0 then
+		return 0
+	end
+
+	// Split query into whitespace-separated term spans
+	local terms_buf: buf.Buf
+	local _ti = buf.buf_init(&terms_buf, 0)
+	local qpos: usize = 0
+	while qpos < query_len do
+		while qpos < query_len and is_space(query_ptr[qpos]) do
+			qpos = qpos + 1
+		end
+		if qpos >= query_len then
+			break
+		end
+		local tstart = qpos
+		while qpos < query_len and not is_space(query_ptr[qpos]) do
+			qpos = qpos + 1
+		end
+		local span: TermSpan
+		span.off = tstart
+		span.len = qpos - tstart
+		if not buf.buf_push_bytes(&terms_buf, &span as *const u8, sizeof(TermSpan)) then
+			buf.buf_free(&terms_buf)
+			return 0
+		end
+	end
+
+	local term_count = terms_buf.len / sizeof(TermSpan)
+	if term_count == 0 then
+		buf.buf_free(&terms_buf)
+		return 0
+	end
+
+	local s: sess.Session
+	if not sess.session_open(&s, path_cstr) then
+		buf.buf_free(&terms_buf)
+		return 0
+	end
+
+	local terms = terms_buf.ptr as *const TermSpan
+	local payload: buf.Buf
+	local hits_buf: buf.Buf
+	local _pi = buf.buf_init(&payload, 0)
+	local _hi = buf.buf_init(&hits_buf, 0)
+
+	local total_score: u64 = 0
+	local ni: u32 = 0
+	while ni < s.node_count do
+		local nidx = ni as usize
+		local kind = s.nodes[nidx].kind
+		if is_searchable_kind(kind) then
+			local nid = s.nodes[nidx].id
+			buf.buf_clear(&payload)
+			if sess.session_read_payload(&s, nid, &payload) and payload.len > 0 then
+				local matched_unique: u64 = 0
+				local tf_sum: u64 = 0
+				local best_pos: usize = 0
+				local has_pos = false
+				local dl_norm: u64 = 1 + ((payload.len as u64) / 256)
+
+				local ti: usize = 0
+				while ti < term_count do
+					local t_off = terms[ti].off
+					local t_len = terms[ti].len
+					local t_ptr = ((query_ptr as u64) + (t_off as u64)) as *const u8
+					local tf, mpos = count_term_ci(payload.ptr as *const u8, payload.len, t_ptr, t_len)
+					if tf > 0 then
+						matched_unique = matched_unique + 1
+						if not has_pos or mpos < best_pos then
+							best_pos = mpos
+							has_pos = true
+						end
+						local tf_score = (tf * 300) / (tf + 2 * dl_norm)
+						tf_sum = tf_sum + tf_score + 1
+					end
+					ti = ti + 1
+				end
+
+				if matched_unique > 0 then
+					local node_score = (matched_unique * 100) + tf_sum
+					if term_count > 1 and matched_unique == (term_count as u64) then
+						node_score = node_score + 100
+					end
+					total_score = total_score + node_score
+
+					local hit: SearchHit
+					hit.node_id = nid
+					hit._pad = 0
+					hit.score = node_score
+					hit.match_pos = best_pos
+					local _hp = buf.buf_push_bytes(&hits_buf, &hit as *const u8, sizeof(SearchHit))
+				end
+			end
+		end
+		ni = ni + 1
+	end
+
+	// Emit top matching snippets sorted descending by score
+	local hit_count = hits_buf.len / sizeof(SearchHit)
+	if hit_count > 0 then
+		local hits = hits_buf.ptr as *SearchHit
+		local emit_count = hit_count
+		if emit_count > SEARCH_MAX_SNIPPETS then
+			emit_count = SEARCH_MAX_SNIPPETS
+		end
+
+		local k: usize = 0
+		while k < emit_count do
+			local best = k
+			local j = k + 1
+			while j < hit_count do
+				if hits[j].score > hits[best].score or (hits[j].score == hits[best].score and hits[j].node_id > hits[best].node_id) then
+					best = j
+				end
+				j = j + 1
+			end
+			if best ~= k then
+				local tmp_id = hits[k].node_id
+				local tmp_sc = hits[k].score
+				local tmp_mp = hits[k].match_pos
+				hits[k].node_id = hits[best].node_id
+				hits[k].score = hits[best].score
+				hits[k].match_pos = hits[best].match_pos
+				hits[best].node_id = tmp_id
+				hits[best].score = tmp_sc
+				hits[best].match_pos = tmp_mp
+			end
+
+			local h_id = hits[k].node_id
+			local h_pos = hits[k].match_pos
+			buf.buf_clear(&payload)
+			if sess.session_read_payload(&s, h_id, &payload) then
+				local _s1 = buf.buf_push_bytes(out_snippets, "[node #", 7)
+				local _s2 = buf.buf_push_u64(out_snippets, h_id as u64)
+				local _s3 = buf.buf_push_bytes(out_snippets, "] ", 2)
+				local _s4 = append_sanitized_snippet(out_snippets, payload.ptr as *const u8, payload.len, h_pos)
+				local _s5 = buf.buf_push_byte(out_snippets, 10)
+			end
+			k = k + 1
+		end
+	end
+
+	buf.buf_free(&hits_buf)
+	buf.buf_free(&payload)
+	buf.buf_free(&terms_buf)
+	sess.session_close(&s)
+	return total_score
+end
+
+end

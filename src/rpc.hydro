@@ -1,0 +1,184 @@
+// src/rpc.hydro — Bidirectional LF-Delimited JSONL RPC (`--mode rpc`) & JSON Stream (`--mode json`)
+// Strict LF record framing (stdout = protocol JSONL only; stderr = diagnostics).
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+export const RPC_CMD_UNKNOWN:  u32 = 0
+export const RPC_CMD_PROMPT:   u32 = 1
+export const RPC_CMD_ABORT:    u32 = 2
+export const RPC_CMD_STATE:    u32 = 3
+export const RPC_CMD_COMPACT:  u32 = 4
+export const RPC_CMD_SET_MOD:  u32 = 5
+export const RPC_CMD_RELOAD:   u32 = 6
+export const RPC_CMD_SHUTDOWN: u32 = 7
+
+region text
+
+// Emit one complete JSONL line to stdout (`fd = 1`) atomically.
+export function rpc_emit_line(json_ptr: *const u8, json_len: usize): bool
+	local line: buf.Buf
+	if not buf.buf_init(&line, json_len + 2) then
+		return false
+	end
+	defer buf.buf_free(&line)
+	if not buf.buf_push_bytes(&line, json_ptr, json_len) or not buf.buf_push_byte(&line, 10) then
+		return false
+	end
+	return host.fd_write_all(host.STDOUT_FD, line.ptr as *const u8, line.len) == 0
+end
+
+export function rpc_emit_event_text(ev_type: *const u8, text_ptr: *const u8, text_len: usize): bool
+	local b: buf.Buf
+	if not buf.buf_init(&b, text_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&b)
+	if not buf.buf_push_cstr(&b, "{\"type\":") or not buf.buf_push_json_str(&b, ev_type, buf.cstr_len(ev_type)) then
+		return false
+	end
+	if not buf.buf_push_cstr(&b, ",\"text\":") or not buf.buf_push_json_str(&b, text_ptr, text_len) then
+		return false
+	end
+	if not buf.buf_push_byte(&b, 125) then
+		return false
+	end
+	return rpc_emit_line(b.ptr as *const u8, b.len)
+end
+
+export function rpc_emit_tool_event(
+	ev_type: *const u8,
+	tool_ptr: *const u8,
+	tool_len: usize,
+	payload_ptr: *const u8,
+	payload_len: usize,
+	is_error: bool
+): bool
+	local b: buf.Buf
+	if not buf.buf_init(&b, tool_len + payload_len + 128) then
+		return false
+	end
+	defer buf.buf_free(&b)
+	if not buf.buf_push_cstr(&b, "{\"type\":") or not buf.buf_push_json_str(&b, ev_type, buf.cstr_len(ev_type)) then
+		return false
+	end
+	if not buf.buf_push_cstr(&b, ",\"tool\":") or not buf.buf_push_json_str(&b, tool_ptr, tool_len) then
+		return false
+	end
+	if not buf.buf_push_cstr(&b, ",\"output\":") or not buf.buf_push_json_str(&b, payload_ptr, payload_len) then
+		return false
+	end
+	if is_error then
+		if not buf.buf_push_cstr(&b, ",\"isError\":true}") then
+			return false
+		end
+	else
+		if not buf.buf_push_cstr(&b, ",\"isError\":false}") then
+			return false
+		end
+	end
+	return rpc_emit_line(b.ptr as *const u8, b.len)
+end
+
+export function rpc_emit_response(
+	id_ptr: *const u8,
+	id_len: usize,
+	cmd_ptr: *const u8,
+	cmd_len: usize,
+	ok: bool,
+	msg_ptr: *const u8
+): bool
+	local b: buf.Buf
+	if not buf.buf_init(&b, id_len + cmd_len + 192) then
+		return false
+	end
+	defer buf.buf_free(&b)
+	if not buf.buf_push_cstr(&b, "{") then
+		return false
+	end
+	if id_len > 0 and (id_ptr as u64) ~= 0 then
+		if not buf.buf_push_cstr(&b, "\"id\":") or not buf.buf_push_json_str(&b, id_ptr, id_len) or not buf.buf_push_byte(&b, 44) then
+			return false
+		end
+	end
+	if not buf.buf_push_cstr(&b, "\"type\":\"response\",\"command\":") or not buf.buf_push_json_str(&b, cmd_ptr, cmd_len) then
+		return false
+	end
+	if ok then
+		if not buf.buf_push_cstr(&b, ",\"success\":true") then
+			return false
+		end
+	else
+		if not buf.buf_push_cstr(&b, ",\"success\":false") then
+			return false
+		end
+	end
+	if (msg_ptr as u64) ~= 0 and buf.cstr_len(msg_ptr) > 0 then
+		if ok then
+			if not buf.buf_push_cstr(&b, ",\"data\":") or not buf.buf_push_json_str(&b, msg_ptr, buf.cstr_len(msg_ptr)) then
+				return false
+			end
+		else
+			if not buf.buf_push_cstr(&b, ",\"error\":") or not buf.buf_push_json_str(&b, msg_ptr, buf.cstr_len(msg_ptr)) then
+				return false
+			end
+		end
+	end
+	if not buf.buf_push_byte(&b, 125) then
+		return false
+	end
+	return rpc_emit_line(b.ptr as *const u8, b.len)
+end
+
+// Read one LF-terminated line from `fd` into `out` (strips trailing \r).
+// Returns: 1 = got line, 0 = EOF, -1 = read error.
+export function rpc_read_line(fd: i64, rx: *buf.Buf, out: *buf.Buf): i32
+	buf.buf_clear(out)
+	while true do
+		// Check buffered bytes for LF (10)
+		local i: usize = 0
+		while i < rx.len do
+			if rx.ptr[i] == 10 then
+				local line_len = i
+				if line_len > 0 and rx.ptr[line_len - 1] == 13 then
+					line_len = line_len - 1
+				end
+				if not buf.buf_push_bytes(out, rx.ptr as *const u8, line_len) then
+					return -1
+				end
+				local rem = rx.len - (i + 1)
+				if rem > 0 then
+					host.mem_copy(rx.ptr, ((rx.ptr as u64) + ((i + 1) as u64)) as *const u8, rem)
+				end
+				rx.len = rem
+				return 1
+			end
+			i = i + 1
+		end
+		local tmp: [4096]u8
+		local n = host.fd_read(fd, &tmp[0], 4096)
+		if n < 0 then
+			return -1
+		end
+		if n == 0 then
+			if rx.len > 0 then
+				local line_len = rx.len
+				if line_len > 0 and rx.ptr[line_len - 1] == 13 then
+					line_len = line_len - 1
+				end
+				local _p = buf.buf_push_bytes(out, rx.ptr as *const u8, line_len)
+				rx.len = 0
+				return 1
+			end
+			return 0
+		end
+		if not buf.buf_push_bytes(rx, &tmp[0] as *const u8, n as usize) then
+			return -1
+		end
+	end
+	return -1
+end
+
+end
