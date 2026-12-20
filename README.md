@@ -48,9 +48,11 @@ Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, f
 │                              │  │ · Skills, prompts, themes, packages  │  │
 │                              │  └──────────────────────────────────────┘  │
 ├──────────────────────────────┴────────────────────────────────────────────┤
-│  4-Protocol Wire Layer (Sapphire std/net/tls13 + https + json)            │
-│  · OpenAI Completions (OpenAI, Ollama, vLLM, llama.cpp, OpenRouter, ...)  │
-│  · OpenAI Responses  · Anthropic Messages (KV cache)  · Google Gemini     │
+│  Wire Layer & Pure Sapphire SDKs (std/net/tls13 + https + mcp.hydro)      │
+│  · OpenAI Completions / Responses · Anthropic Messages · Google Gemini    │
+│  · Direct GitHub Copilot Provider (OAuth + token exchange + X-Initiator)  │
+│  · Standalone Pure-Sapphire Copilot SDK (< 32 KiB, stdio/tcp/inproc/Chai) │
+│  · Built-in Lightweight MCP Client (stdio + streamable HTTP, 0-token def) │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,15 +61,21 @@ Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, f
 ## Key Highlights
 
 - **4 Core Tools + First-Class Chai Code Mode**: `read`, `edit`, `write`, `bash` do their jobs *exceedingly* well, paired with an embedded `chai` Code Mode tool (`--code-mode hybrid|only|off`) that avoids the small-task tax while delivering Code Mode's **-58% cost / -51% wall time / +16 pt accuracy** wins on multi-step work.
-- **Sub-1,000-Token Immutable Prefix**: Static system prompt (~140 words) + compact schemas stay byte-for-byte identical across turns for maximum KV-cache hit rates (up to 10× cheaper cached input tokens).
-- **Zero-Bloat Extensibility**: Write extensions in plain Python 3.12 (`~/.abra/extensions/*.py`, `.abra/extensions/*.py`), hot-reload in `< 1 ms`, intercept every lifecycle event (`input`, `context`, `before_provider_request`, `tool_call`, `tool_result`, `turn_end`, `agent_settled`, `session_*`), register custom tools/commands/shortcuts/providers/TUI widgets, load Agent Skills (`SKILL.md`), or bridge MCP servers as lazy Code Mode namespaces with **zero** upfront prompt bloat.
+- **Complete Agent Essentials — Ultra-Minimal & Fast**:
+  - **Hierarchical `AGENTS.md` / `CLAUDE.md`** (`AGENTS.override.md` per-dir precedence) + **`SYSTEM.md` / `APPEND_SYSTEM.md`** overrides.
+  - **Tree-Structured JSONL Sessions** (`mmap` flat-arena index, `/tree`, `/fork`, `/clone`, `/label`, `context_edit`).
+  - **Auto-Compaction & Branch Summarization** (single-pass cut point, split-turn handling, overflow/`length` recovery, per-model overrides, `session_before_compact` hook).
+  - **Built-In Lightweight MCP** (built on Sapphire `std/net/mcp.hydro`, stdio + streamable HTTP, lazy background connect, `exposure = "codemode"` default for **0 upfront prompt tokens**).
+  - **Sub-2 ms Plugin Hot Reload (`/reload`)**, **Agent Skills (`SKILL.md`)**, **Prompt Templates (`.md` with `$1`/`$@`/`${1:-default}`)**, and live-reloaded **`.toml` Themes & Keybindings**.
+- **Pure Sapphire/Hydro Copilot SDK & Direct Copilot Provider**: Both a `< 32 KiB` zero-libc standalone implementation of the official Microsoft/GitHub Copilot SDK (Protocol v2 + v3/v4 JSON-RPC 2.0 over `stdio`/`tcp`/`streams`/`inproc` + Chai `import copilot_sdk`) **and** a zero-subprocess direct `api.githubcopilot.com` provider over Sapphire TLS 1.3.
 - **Every Mode Out of the Box**: Retained-mode native-scrollback TUI (`CSI ?2026h/l` synchronized output), one-shot print (`-p`), streaming JSON events (`--mode json`), and bidirectional JSONL RPC (`--mode rpc`) for IDEs, scripts, and custom GUIs (such as [Milotic](https://github.com/sharkkhq/milotic)).
 
 ---
 
 ## Documentation
 
-- **[`docs/SPEC.md`](docs/SPEC.md)** — Complete technical specification for Abra: design principles, system architecture, tool contracts, Chai Code Mode & extension runtime, 4-protocol LLM transport, tree session format, CLI/TUI/RPC interfaces, adaptive local/frontier ergonomics, and phased milestones.
+- **[`docs/SPEC.md`](docs/SPEC.md)** — Complete technical specification for Abra: design principles, 4 tools + Chai Code Mode, hierarchical `AGENTS.md`/`SYSTEM.md`, tree sessions, auto-compaction, built-in MCP, hot-reloadable Chai extensions, skills, prompt templates, TUI/CLI/RPC, and phased milestones.
+- **[`docs/COPILOT_SDK.md`](docs/COPILOT_SDK.md)** — Pure Sapphire + Hydro Copilot SDK (`< 32 KiB`, zero-libc JSON-RPC 2.0 over `std/net/mcp.hydro`) & zero-subprocess Direct GitHub Copilot wire provider specification.
 - **[`docs/RESEARCH.md`](docs/RESEARCH.md)** — Empirical research report covering Pi's architecture & evolution, 2025–2026 agent harness benchmarks across model scales, Code Mode studies, and LLM programming-language preference data.
 
 ---

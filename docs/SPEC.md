@@ -23,7 +23,7 @@ Abra is a **hyper-minimal, zero-dependency, native coding agent harness** design
 - **No built-in Plan Mode or Todo Tool** (use markdown files `PLAN.md`/`TODO.md` or install an extension).
 - **No built-in Background Bash manager** (use `tmux` or an extension; avoids orphaned process state).
 - **No opaque built-in Sub-Agent orchestration** (run `abra -p` explicitly via `bash` or register a transparent sub-agent tool via extension).
-- **No eager MCP schema dumping into the system prompt** (MCP connects as an extension or deferred Code Mode namespace, paying zero prompt tokens until queried via `api()`).
+- **No eager MCP schema dumping into the system prompt** (built-in MCP defaults to `exposure = "codemode"`, costing **0 upfront prompt tokens** until queried via `api()`, while still supporting `deferred` and `direct` exposure when explicitly requested).
 - **No alternate-screen TUI** (native terminal scrollback only, so scroll, copy/paste, and terminal search always work).
 
 ---
@@ -36,15 +36,17 @@ Abra is compiled into one static native binary using **Hydro** (`src/*.hydro`) f
 
 | Subsystem | Implementation | Sapphire / Chai Building Blocks |
 |---|---|---|
-| **CLI & Config** | `src/cli.hydro`, `src/config.hydro` | `std/cli.asm`, `std/toml.asm`, `std/os/config_dir.asm` |
-| **Wire Transport (4 APIs)** | `src/net.hydro`, `src/sse.hydro`, `src/provider_*.hydro` | `std/net/tls13.asm`, `std/net/https.asm`, `std/net/http.asm`, `std/net/http_chunked.asm`, `std/net/dns.asm`, `std/net/url.asm`, `std/json.asm`, `std/compress/gzip.asm` |
-| **Agent Loop & Guards** | `src/agent.hydro`, `src/meter.hydro`, `src/coerce.hydro` | `std/json.asm`, `std/os/time.asm`, `std/crypto/blake3.asm` (loop signature hashes) |
+| **CLI & Config** | `src/cli.hydro`, `src/config.hydro`, `src/context_files.hydro` | `std/cli.asm`, `std/toml.asm`, `std/os/config_dir.asm`, `std/os/fs.asm` |
+| **Wire Transport (4 APIs + Copilot)** | `src/net.hydro`, `src/sse.hydro`, `src/provider_*.hydro`, `src/provider_copilot.hydro` | `std/net/tls13.asm`, `std/net/https.asm`, `std/net/http.asm`, `std/net/http_chunked.asm`, `std/net/dns.asm`, `std/net/url.asm`, `std/json.asm`, `std/compress/gzip.asm` |
+| **Pure Sapphire Copilot SDK** | `lib/copilot_sdk/{client,session,transport}.hydro`, `copilot_sdk/lib.asm` | `std/net/mcp.hydro` (`Content-Length` + JSON-RPC 2.0), `std/json.asm`, `std/os/proc.asm`, `std/os/net.asm`, `std/os/poll.asm`, optional `std/ffi.asm` |
+| **Agent Loop, Guards & Compaction** | `src/agent.hydro`, `src/meter.hydro`, `src/coerce.hydro`, `src/compact.hydro` | `std/json.asm`, `std/os/time.asm`, `std/crypto/blake3.asm` (loop signature hashes) |
 | **4 Core Tools** | `src/tool_read.hydro`, `src/tool_edit.hydro`, `src/tool_write.hydro`, `src/tool_bash.hydro` | `std/os/fs.asm`, `std/os/proc.asm`, `std/os/poll.asm`, `std/scan.asm`, `std/unicode.asm`, `std/enc/` (base64 for images) |
 | **Chai Code Mode Sandbox** | `src/codemode.hydro`, `asm/chai_bridge.asm` | `chai/lib.asm` (`VmState` 768 B, `chai_init`, `chai_eval`, `chai_register_native`, `chai_set_host_native_hook`, `chai_set_fuel`, `chai_set_max_memory`, `chai_set_output`) |
-| **Chai Extension Runtime** | `src/ext.hydro`, `src/ext_api.hydro`, `src/skills.hydro` | Separate `chai/lib.asm` `VmState` + host hooks, `std/os/fs.asm` (`DirWalker`), `std/regex.asm` |
-| **Session Tree Store** | `src/session.hydro` | `std/json.asm` (`JsonDoc` + `JsonWriter`), `std/os/fs.asm`, `std/crypto/random.asm` |
-| **Retained Scrollback TUI** | `src/tui.hydro`, `src/editor.hydro`, `src/markdown.hydro` | `std/tui/ansi.asm`, `std/tui/term_linux.asm`, `std/tui/vt.asm`, `std/unicode.asm`, `std/os/poll.asm` |
-| **JSONL RPC & MCP Bridge** | `src/rpc.hydro`, `src/mcp_client.hydro` | `std/net/mcp.hydro` (sans-IO NDJSON/LSP + JSON-RPC 2.0 codec!), `std/os/proc.asm` |
+| **Chai Extensions, Hot Reload, Skills & Prompts** | `src/ext.hydro`, `src/ext_api.hydro`, `src/skills.hydro`, `src/prompts.hydro` | Per-extension `chai/lib.asm` `VmState` + host hooks, `std/os/fs.asm` (`DirWalker`), `std/os/watch.asm`, `std/regex.asm` |
+| **Built-in Lightweight MCP Client** | `src/mcp.hydro` | `std/net/mcp.hydro` (sans-IO NDJSON/LSP + JSON-RPC 2.0), `std/os/proc.asm` (stdio), `std/net/https.asm` (streamable HTTP) |
+| **Tree Session Store** | `src/session.hydro` | `std/json.asm` (`JsonDoc` + `JsonWriter`), `std/os/fs.asm`, `std/crypto/random.asm` |
+| **Retained Scrollback TUI & Themes** | `src/tui.hydro`, `src/editor.hydro`, `src/markdown.hydro`, `src/theme.hydro` | `std/tui/ansi.asm`, `std/tui/term_linux.asm`, `std/tui/vt.asm`, `std/unicode.asm`, `std/toml.asm`, `std/os/poll.asm` |
+| **JSONL RPC Server** | `src/rpc.hydro` | `std/net/mcp.hydro` (NDJSON), `std/json.asm`, `std/os/poll.asm` |
 
 ### 2.2 Resource & Binary Budgets
 - **Static binary size:** `< 2.5 MiB` (Chai static binary is ~828 KiB; Sapphire TLS 1.3 + HTTP + JSON + TUI + Abra core add ~1–1.5 MiB).
@@ -215,24 +217,52 @@ Guidelines:
 
 *(Note the fifth guideline: directly mitigates the `LangChoiceBench` / Twist et al. finding that models over-default to Python for user projects — especially when a Python tool is present!)*
 
-### 5.2 KV-Cache Prefix Stability (Manus Invariant)
-1. **Static prefix:** `[System Prompt] + [Tool Declarations] + [AGENTS.md hierarchy] + [Skill Index (name + 1-line description + path)]` is serialized deterministically once at session start and **never mutated in-place**.
+### 5.2 Hierarchical `AGENTS.md`, `SYSTEM.md` & `APPEND_SYSTEM.md` (`src/context_files.hydro`)
+
+All instruction files are resolved in a single fast filesystem walk at startup (and on `/reload`), with zero regex bloat and deterministic ordering:
+
+1. **System Prompt Override (`SYSTEM.md`):**
+   - Trusted `.abra/SYSTEM.md` overrides `~/.abra/SYSTEM.md`, which replaces the built-in ~140-word default prompt (files are **not** combined).
+   - CLI override: `--system-prompt <path|text>` takes highest precedence.
+2. **System Prompt Append (`APPEND_SYSTEM.md`):**
+   - Trusted `.abra/APPEND_SYSTEM.md` overrides `~/.abra/APPEND_SYSTEM.md` (not combined), appended immediately after the base system prompt.
+   - CLI override: `--append-system-prompt <path|text>`.
+3. **Hierarchical Context Files (`AGENTS.md` / `CLAUDE.md`):**
+   - Loaded **without** requiring project trust (disable via `--no-context-files` / `-nc`).
+   - Concatenated broadest → most specific:
+     1. `~/.abra/AGENTS.override.md` (or `AGENTS.md` / `AGENTS.MD` / `CLAUDE.md` / `CLAUDE.MD`)
+     2. Ancestor directories walking down from filesystem/repo root → parent directories → `cwd`
+   - In any single directory, the first match in priority order `AGENTS.override.md > AGENTS.md > AGENTS.MD > CLAUDE.md > CLAUDE.MD` wins (`AGENTS.override.md` replaces only that directory's file, never ancestors or global).
+
+### 5.3 KV-Cache Prefix Stability (Manus Invariant)
+1. **Static prefix:** `[Base/SYSTEM.md] + [APPEND_SYSTEM.md] + [Tool Declarations] + [AGENTS.md hierarchy] + [Skill Index (name + 1-line description + path)]` is serialized deterministically once at session start and **never mutated in-place**.
 2. **No volatile header fields:** Current date/time, working-directory listing, or dynamic telemetry are **never** put inside the system prompt.
-3. **Append-only deltas:** If extensions add/remove tools or skills mid-session, Abra appends a compact delta message (or routes new tools into `chai`'s deferred `api()` registry without touching the static tool array at all — keeping the KV cache 100% hot!).
+3. **Append-only deltas:** If `/reload` or extensions add/remove tools, MCP servers, or skills mid-session, Abra appends a compact `system` delta entry only when the rendered sections actually changed (hashing with `std/crypto/blake3.asm`), keeping the KV cache 100% hot when unchanged.
 4. **Deterministic JSON serialization:** `std/json.asm`'s `JsonWriter` emits identical key ordering on every request.
 
-### 5.3 Per-Turn Telemetry Meter (Freehand-Inspired)
+### 5.4 Per-Turn Telemetry Meter (Freehand-Inspired)
 At the end of each tool-result batch (or user turn envelope — strictly *after* the cached prefix), Abra appends a single compact line (~15 tokens, toggleable via `meter = true|false`):
 ```text
 [turn 4 | ctx 18.4k/200k (9%) | cached 84% | $0.014 | 11.2s]
 ```
 This gives frontier models situational awareness of context budget, cache health, cost, and elapsed time without any hardcoded workflow rules.
 
-### 5.4 Non-Destructive Context Management (`context_edit` + Opt-In Compaction)
-Informed by both **Freehand** and **Hu et al. (2026)** (which showed forced automatic threshold compaction hurts frontier models and repository-level coding):
-- **Auto-compaction is OFF by default** (can be enabled in `abra.toml` or triggered manually via `/compact`, or customized via `session_before_compact` hook).
-- **Append-only `context_edit`:** Both the user (`/prune`) and extensions (or an optional `prune_context` Chai helper) can replace or drop verbose historical tool outputs from future LLM prompts *without mutating raw session history*.
-- **Prompt-cache guard:** Before applying a `context_edit` that modifies an entry inside an active provider prompt-cache prefix, Abra warns (or defers until cache TTL / threshold) so pruning doesn't accidentally cost more in cache-miss re-prefill than it saves!
+### 5.5 Auto-Compaction, Overflow Recovery, Branch Summarization & `context_edit` (`src/compact.hydro`)
+
+Fast, lightweight, deterministic context management that supports both **hands-off automatic compaction** and **Freehand-style manual/self-managed context**:
+
+- **Auto-Compaction (`compaction.enabled = true|false`, default `true` with high reserve, or `false` under `--profile frontier` if desired):**
+  - Triggers when `projected_tokens > context_window - reserve_tokens` (default `reserve_tokens = 16384`, `keep_recent_tokens = 20000`, with exact per-model overrides `[compaction.models."provider/id"]`).
+  - Checked before a new user prompt and between turns (after tool results append, skipped if the run is terminating).
+  - **One-shot overflow / `length` recovery:** If a provider returns a context-overflow error or early `stop_reason = "length"`, Abra omits the aborted attempt via `context_edit`, runs compaction once, and retries cleanly.
+  - **Fast single-pass cut-point selection:** Walks backward over the active branch's projected entries accumulating token estimates until `keep_recent_tokens` is reached. Cuts only on valid boundaries (`user`, `assistant`, `custom_message`, `branch_summary`) — **never** splits a `tool_call` / `tool_result` pair. Handles single oversized user spans (`is_split_turn`) by summarizing the turn prefix cleanly.
+  - **Zero-waste summarization call:** Serializes summarized spans into compact plain text (`[User]: ...`, `[Assistant tools]: ...`), strips thinking blocks, truncates individual tool outputs to 2,000 chars, disables prompt-cache writes on the one-off summarization call, carries forward cumulative `read_files` / `modified_files` lists, and appends one `compaction` entry (`summary`, `first_kept_id`, `tokens_before`, `system_snapshot`, `usage`, `details`).
+  - **Manual & Hookable:** `/compact [focus instructions]` runs on demand; extensions can cancel or supply a custom summary (e.g., via a cheap fast model) through `session_before_compact`.
+- **Branch Summarization (`/tree`):**
+  - When jumping branches via `/tree`, finds the deepest common ancestor in `O(depth)` over the flat arena tree, collects abandoned branch entries up to budget, and optionally appends a `branch_summary` entry (hookable via `session_before_tree`).
+- **Non-Destructive `context_edit` + Prompt-Cache Guard:**
+  - Users (`/prune`) or extensions can append a `context_edit` entry (`target_id`, `replacement: null | string`) to omit or compress noisy past tool outputs on the active branch without altering raw history.
+  - Before pruning inside an active provider KV-cache prefix, Abra warns/defers if cache-invalidation cost would exceed the savings.
 
 ---
 
@@ -252,9 +282,9 @@ Abra uses **one** clean engine with zero-overhead invariants plus optional model
 
 ---
 
-## 7. Multi-Provider LLM Wire Layer (4 Protocols, Zero SDK Bloat)
+## 7. Multi-Provider LLM Wire Layer (4 Protocols + Pure Sapphire Copilot SDK)
 
-Following Pi's *"Four APIs"* principle, Abra implements four native streaming HTTP/TLS 1.3 drivers directly on Sapphire `std/net/tls13.asm` + `std/net/https.asm` + `std/net/http_chunked.asm` + `std/json.asm`:
+Following Pi's *"Four APIs"* principle — plus first-class native **GitHub Copilot** support — Abra implements four native streaming HTTP/TLS 1.3 drivers directly on Sapphire `std/net/tls13.asm` + `std/net/https.asm` + `std/net/http_chunked.asm` + `std/json.asm`, alongside a standalone pure-Sapphire Copilot SDK:
 
 1. **`openai-completions`** — `POST /v1/chat/completions` (SSE). Covers OpenAI, Ollama, vLLM, llama.cpp, LM Studio, OpenRouter, Groq, Cerebras, DeepSeek, Mistral, xAI, Together, Fireworks, and any self-hosted server. Includes explicit per-provider **compat quirk flags** in `models.toml`:
    - `supports_developer_role: bool`
@@ -267,6 +297,9 @@ Following Pi's *"Four APIs"* principle, Abra implements four native streaming HT
 2. **`openai-responses`** — `POST /v1/responses` (SSE). Full support for OpenAI reasoning items, encrypted reasoning replay, and native prompt caching.
 3. **`anthropic-messages`** — `POST /v1/messages` (SSE). Native `cache_control: {"type": "ephemeral"}` breakpoints on the static prefix + trailing turn, extended thinking blocks + signatures, and exact cache read/write token accounting.
 4. **`google-gemini`** — `POST /v1beta/models/{id}:streamGenerateContent?alt=sse`. Native Gemini thought signatures, function calling, and multimodal inline data.
+5. **`github-copilot` (Direct Wire Provider + Pure Sapphire/Hydro Copilot SDK)** — **See [`docs/COPILOT_SDK.md`](COPILOT_SDK.md) for the complete specification:**
+   - **Direct Provider (`src/provider_copilot.hydro`):** Zero-subprocess GitHub OAuth Device Flow / token chain (`COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` / `~/.abra/auth.toml` / `hosts.json`) → short-lived token exchange (`api.github.com/copilot_internal/v2/token`) → `/models` discovery → direct streaming to `api.githubcopilot.com/{chat/completions,responses,messages}` with billing-accurate `X-Initiator: user|agent`, `Copilot-Vision-Request`, and `/usage` quota inspection.
+   - **Standalone Pure Sapphire/Hydro Copilot SDK (`lib/copilot_sdk/`):** `< 32 KiB`, zero-libc, zero-global implementation of the official Microsoft/GitHub Copilot SDK Protocol v2 + v3/v4 JSON-RPC 2.0 (`Content-Length` framing over `std/net/mcp.hydro`) supporting `stdio`, `tcp`, arbitrary streams, and optional `in-process` C ABI — reusable by any Sapphire/Hydro program and exposed to Chai extensions as `import copilot_sdk`.
 
 ### Key Transport Features
 - **Cross-provider mid-session context handoff:** Switching models mid-session (`/model` or `Ctrl+P`) automatically translates canonical internal `AgentMessage` records into the target wire format (e.g., converting Anthropic thinking blocks to `<thinking>` text blocks for non-Anthropic providers, remapping tool call IDs, preserving native signed blobs when returning to the same provider).
@@ -306,25 +339,55 @@ Every entry after line 1 (`session` header) has `{ "type", "id", "parent_id", "t
 
 Because the tree is append-only, `/tree` navigation, `/fork`, `/clone`, HTML/Markdown export, and post-hoc benchmark/eval replay work with zero data loss.
 
+### 8.1 Fast Flat-Arena Tree Representation (`src/session.hydro`)
+- Zero SQLite, zero ORM, zero per-node heap churn: a session file is loaded in a single linear pass (`mmap_file_ro` via `std/os/fs.asm`) into a flat growable `EntryNode[]` arena (`id: u64`, `parent_idx: i32`, `first_child: i32`, `next_sibling: i32`, `file_off: u64`, `byte_len: u32`, `kind: u8`).
+- Rebuilding the active LLM projection walks leaf → root in `O(branch_depth)` (microseconds even on 10,000-entry sessions), honoring the latest `compaction` boundary and applying branch-relative `context_edit` overrides.
+- `/tree` renders a compact ASCII branch navigator with bookmark labels (`/label`), token counts, and one-key branch switching + optional branch summarization.
+
 ---
 
-## 9. Extensibility Out the Wazoo
+## 9. Extensibility, Built-In MCP, Skills, Prompt Templates & Hot Reload
 
-Abra's extensibility is **first-class and zero-friction** because **Chai (Python 3.12) is embedded right inside `abra`**. Users — and the agent itself — can write extensions in plain Python and hot-reload them instantly via `/reload`.
+Abra's extensibility is **first-class, zero-dependency, and instantaneous** because **Chai (Python 3.12)** is embedded right inside `abra` and Sapphire `std/net/mcp.hydro` provides freestanding JSON-RPC 2.0 / MCP framing.
 
-### 9.1 Five Composable Extension Layers
+### 9.1 Five Composable Resource Layers (Fastest Minimal Implementations)
 
-1. **Chai Python Extensions (`.py`)** — auto-discovered from `~/.abra/extensions/` (global) and `.abra/extensions/` (project-local, gated by project trust), or loaded ad-hoc via `abra -e ./ext.py`.
-2. **Agent Skills (`SKILL.md`)** — full compatibility with the open [Agent Skills specification](https://agentskills.io/specification) (`~/.abra/skills/`, `.abra/skills/`, `~/.agents/skills/`, `.agents/skills/`). Only `name`, `description`, and `path` appear in the startup index (progressive disclosure); users can force-load with `/skill:<name>`.
-3. **Prompt Templates (`.md`)** — Markdown files in `~/.abra/prompts/` or `.abra/prompts/` exposed as `/template-name <args>` slash commands with `$1`, `$@` argument substitution.
-4. **Themes (`.toml`)** — live-reloadable color palettes in `~/.abra/themes/` (`dark`, `light`, custom RGB/ANSI themes).
+1. **Chai Python Extensions (`.py`)** — auto-discovered from `~/.abra/extensions/*.py` (or `*/index.py`) and trusted `.abra/extensions/`, or loaded ad-hoc via `abra -e ./ext.py`. Each extension runs in its own isolated **768-byte `VmState`** so a buggy extension cannot corrupt core or sibling extensions.
+2. **Agent Skills (`SKILL.md`) (`src/skills.hydro`)** — full [Agent Skills specification](https://agentskills.io/specification) compatibility across `~/.abra/skills/`, `.abra/skills/`, `~/.agents/skills/`, and ancestor `.agents/skills/` up to repo root.
+   - Parsed by a ~100-line zero-alloc frontmatter scanner in Hydro (`name`, `description`, `disable-model-invocation`).
+   - Progressive disclosure: only `name`, 1-line `description`, and path enter the static index; full `SKILL.md` is read on demand or force-invoked via `/skill:<name> [args]`.
+3. **Prompt Templates (`.md`) (`src/prompts.hydro`)** — direct `.md` files in `~/.abra/prompts/` and trusted `.abra/prompts/` become `/filename` slash commands.
+   - Frontmatter supports `description` and `argument-hint`.
+   - Zero-alloc shell-quoting expander supports `$1`, `$2`, ..., `$@`, `$ARGUMENTS`, `${1:-default}`, `${@:-default}`, `${@:N}`, and `${@:N:L}`.
+4. **Themes & Keybindings (`.toml`) (`src/theme.hydro`)** — live-reloaded `~/.abra/themes/*.toml` (`dark`, `light`, custom RGB/ANSI palettes) and `~/.abra/keybindings.toml` parsed via `std/toml.asm`.
 5. **Abra Packages (`abra-pkg.toml`)** — bundle extensions, skills, prompts, and themes into one directory or git repo (`abra install git:github.com/user/pkg@v1`, `abra install ./local-pkg`, `abra list`, `abra remove`, `abra update`).
 
-*(For ultra-low-level or foreign-language integrations, Abra also supports **native `.abi3.so` C/Sapphire extensions** via Chai's CPython Stable ABI loader and **out-of-process RPC/MCP servers** bridged as extensions!)*
+*(For native C/Sapphire speed, Abra also supports `.abi3.so` C-extensions via Chai's Stable ABI loader and out-of-process RPC/MCP servers.)*
 
-### 9.2 Chai Python Extension API (`abra` Host Module)
+### 9.2 Sub-2 ms Plugin & Resource Hot Reload (`/reload`)
+Hot reload works cleanly without restarting the session or losing conversation state:
+1. Emits `session_shutdown(reason="reload")` to active extensions.
+2. Destroys every extension's `VmState` + segmented heap cleanly (zero memory leaks, `< 0.2 ms`).
+3. Re-reads `abra.toml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, hierarchical `AGENTS.md`, `mcp.toml`/`mcp.json`, themes, keybindings, prompt templates, skills, and extensions.
+4. Spawns fresh per-extension `VmState`s, runs `setup(abra)`, and emits `session_start(reason="reload")` + `resources_discover(reason="reload")`.
+5. Hashes the rebuilt static prompt/tool snapshot (`blake3`): emits an append-only `system` delta entry **only if anything actually changed**, preserving provider KV-cache hits when tweaking UI-only extensions or themes.
+6. Optional `watch_extensions = true` uses `std/os/watch.asm` (`inotify` / `kqueue`) to auto-reload on file save while idle.
 
-Every extension defines `def setup(abra):` (loaded in its own isolated extension `VmState` or shared extension runtime with host hooks):
+### 9.3 Built-In Ultra-Light MCP Support (`src/mcp.hydro` on `std/net/mcp.hydro`)
+First-class MCP client built directly on Sapphire's freestanding sans-IO `std/net/mcp.hydro` (NDJSON + JSON-RPC 2.0), `std/os/proc.asm` (stdio), and `std/net/https.asm` (streamable HTTP; legacy SSE rejected):
+- **Configuration:** `~/.abra/mcp.toml` (or Pi/Claude-compatible `mcp.json`) and trusted project `.abra/mcp.toml` / `mcp.json` (project entries can override just `enabled`/`exposure`/`tool_exposure` of user-level servers). Supports `${ENV_VAR}` and `!command` secret resolution.
+- **CLI & Interactive Management:** `abra mcp add|remove|list|login|logout` and interactive `/mcp` status/reconnect/exposure viewer; `--no-mcp` disables MCP for one run.
+- **Zero Upfront Prompt Bloat (`exposure`):**
+  - `"codemode"` *(default)*: **0 tool schemas declared in the system prompt.** Only a 1-line namespace summary is indexed; scripts in `chai` discover signatures on demand via `api("<server>")` and call `tools.mcp__<server>__<tool>(...)`.
+  - `"deferred"`: Discoverable via on-demand `tool_search` and promoted for the active branch.
+  - `"direct"`: Declared directly alongside built-in tools (for small, high-frequency toolsets).
+  - `"hidden"`: Connected/configured but unreachable.
+  - Per-tool glob overrides via `tool_exposure = { "search_*" = "direct", "delete_*" = "hidden" }`.
+- **Fast Non-Blocking Startup & Clean Lifecycle:** Servers connect lazily in the background on session start (never slowing `< 5 ms` TUI boot). Turn 1 waits only for `direct` servers (up to 10s); `codemode` calls wait lazily if a server is still connecting. Supports both classic `initialize` and stateless MCP `2026-07-28`, exposes MCP resources (`list_mcp_resources`, `read_mcp_resource`), sends every MCP call through Abra's `tool_call`/`tool_result` extension pipeline, and kills stdio process groups cleanly (`SIGTERM` → `SIGKILL`).
+
+### 9.4 Chai Python Extension API (`abra` Host Module)
+
+Every extension defines `def setup(abra):` (loaded in its own isolated 768-byte extension `VmState` with host hooks):
 
 ```python
 # ~/.abra/extensions/permission_gate.py
@@ -351,30 +414,31 @@ def setup(abra):
         ctx.ui.notify("Checkpoint saved", "info")
 ```
 
-### 9.3 Complete Lifecycle Event Hooks
+### 9.5 Complete Lifecycle Event Hooks
 
 | Phase | Events | Capability |
 |---|---|---|
-| **Startup / Trust** | `project_trust`, `resources_discover` | Approve/deny `.abra` project configs; contribute dynamic skills/prompts/themes |
-| **Session** | `session_start`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_before_tree`, `session_tree`, `session_shutdown` | Persist/restore state (`abra.append_entry`), cancel switches, customize compaction |
+| **Startup / Trust** | `project_trust`, `resources_discover`, `mcp_servers_change` | Approve/deny `.abra` project configs; contribute dynamic skills/prompts/themes/MCP servers |
+| **Session** | `session_start`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_compact_failed`, `session_before_tree`, `session_tree`, `session_shutdown` | Persist/restore state (`abra.append_entry`), cancel switches, customize compaction/branch summary |
 | **Input** | `input`, `user_bash` | Intercept/transform user prompts (`!cmd` expansion, macros) or route `!` commands (e.g. over SSH/container) |
 | **Agent / Turns** | `before_agent_start`, `agent_start`, `turn_start`, `turn_end`, `agent_end`, `agent_before_settle`, `agent_settled` | Append context, request continuations (e.g., finish gates), trigger desktop notifications |
 | **Model / Wire** | `context`, `before_provider_headers`, `before_provider_request`, `after_provider_response`, `provider_stream_event`, `model_select`, `thinking_select` | Inspect/transform context or wire payloads, inject OAuth/proxy headers, virtual model routing |
 | **Tools** | `tool_execution_start`, `tool_call`, `tool_execution_update`, `tool_result`, `tool_execution_end` | Gate/block calls, mutate inputs, override built-in tools, rewrite outputs, custom TUI rendering |
 
-### 9.4 Tool Exposure Modes (Solving Context Bloat Permanently)
-When an extension registers a tool via `@abra.tool(...)`, it specifies `exposure`:
+### 9.6 Tool Exposure Modes (Solving Context Bloat Permanently)
+When an extension or MCP server registers a tool, it specifies `exposure`:
+- `"codemode"` *(default for MCP servers)* — **0 tokens** in static tool declarations; callable inside `chai` via `api("namespace")` + `tools.<name>(...)`.
+- `"deferred"` *(default for extension tools)* — **0 tokens** upfront; discoverable via `chai` `api()` or `tool_search`.
 - `"direct"` — declared directly in the LLM's tool schema list (use sparingly for high-frequency tools).
-- `"deferred"` *(default for extensions & MCP servers)* — **costs 0 tokens** in the static tool schema list! Listed only by 1-line namespace summary (or completely on-demand) and immediately callable inside `chai` via `api("namespace")` + `tools.<name>(...)`.
+- `"hidden"` — registered but unreachable.
 
-### 9.5 First-Party Optional Extensions (Shipped as Reference Examples, Disabled by Default)
+### 9.7 First-Party Optional Extensions (Shipped as Reference Examples, Disabled by Default)
 To prove the extensibility model and keep core minimal, Abra ships clean Python example extensions users can enable with one line in `abra.toml`:
 - `permission_gate.py` — interactive confirmation for destructive commands / protected paths (`.env`, `.git/`).
 - `plan_mode.py` — `/plan` toggle restricting tools to read-only + `PLAN.md` workflow.
-- `mcp_bridge.py` — connects stdio/HTTP MCP servers (using Sapphire's `std/net/mcp.hydro`) and registers every MCP server as a **deferred `chai` namespace** (zero upfront prompt bloat!).
 - `git_checkpoint.py` — automatic per-turn git checkpoints + rollback on `/tree` branch switch.
 - `finish_gate.py` — Mingbird-style artifact/verification gate for small local models.
-- `subagent.py` — explicit observable `spawn_agent` tool backed by `abra --mode rpc`.
+- `subagent.py` — explicit observable `spawn_agent` tool backed by `abra --mode rpc` (or `copilot_sdk`).
 - `ssh_remote.py` — routes `read`, `edit`, `write`, `bash` transparently over SSH into a remote host or container.
 
 ---
@@ -388,13 +452,18 @@ abra "fix the failing test in src/"     # Interactive TUI seeded with initial pr
 abra -p "summarize git log -n 10"       # Non-interactive print mode (stdout = final text)
 abra -c                                 # Continue most recent session in current directory
 abra -r                                 # Resume session (interactive picker)
-abra --model anthropic/claude-sonnet-5  # Explicit provider/model selection
+abra --provider github-copilot --model gemini-4-neon
 abra --code-mode hybrid|only|off        # Configure Chai Code Mode
 abra --profile auto|frontier|local      # Model-tier ergonomic profile
 abra --tools read,grep,find,ls          # Restrict active tool set
+abra --system-prompt ./SYSTEM.md        # Override system prompt
+abra --no-context-files                 # Disable AGENTS.md/CLAUDE.md hierarchy
+abra --no-mcp                           # Disable MCP servers for this run
 abra -e ./my_ext.py                     # Load ad-hoc Chai Python extension
 abra --mode json -p "..."               # Streaming JSONL event output on stdout
 abra --mode rpc [--no-session]          # Long-lived bidirectional JSONL RPC subprocess
+abra login github-copilot               # OAuth device flow / provider login
+abra mcp add|remove|list|login|logout   # Manage stdio / streamable-HTTP MCP servers
 abra chai [-c "..." | script.py]        # Direct access to embedded Chai Python 3.12 runtime
 abra install <git|path>                 # Install an Abra package
 abra list | remove | update             # Manage installed packages
@@ -407,9 +476,9 @@ Built directly on Sapphire `std/tui/` (`ansi.asm`, `term_linux.asm`, `vt.asm`) a
 - **Core UI elements (minimal, uncluttered):**
   - Clean streaming Markdown renderer (headings, fenced code blocks, inline code, tables, diffs with red/green hunks).
   - Collapsible tool call cards (`Ctrl+O` to expand/collapse full tool output & Code Mode traces).
-  - Multi-line input editor with bracketed paste, `@path` fuzzy file completion, `/command` completion, `!cmd` direct shell passthrough, and message queuing while the agent streams (steer or follow-up).
+  - Multi-line input editor with bracketed paste, `@path` fuzzy file completion, `/command` + `/skill:` + prompt-template completion, `!cmd` direct shell passthrough, and message queuing while the agent streams (steer or follow-up).
   - Single-line status footer: `model · thinking · ctx% · $cost · branch · extension statuses`.
-  - Built-in slash commands: `/model`, `/thinking`, `/new`, `/resume`, `/tree`, `/fork`, `/compact`, `/prune`, `/reload`, `/name`, `/export`, `/help`.
+  - Built-in slash commands: `/model`, `/thinking`, `/login`, `/usage`, `/mcp`, `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/label`, `/compact`, `/prune`, `/reload`, `/name`, `/export`, `/help`.
 
 ### 10.3 Bidirectional JSONL RPC (`--mode rpc`)
 Strict LF-delimited JSONL on stdin/stdout (stdout reserved strictly for protocol records; diagnostics to stderr), modeled directly on Pi's proven RPC contract:
@@ -419,20 +488,28 @@ Strict LF-delimited JSONL on stdin/stdout (stdout reserved strictly for protocol
 
 ---
 
-## 11. Configuration (`~/.abra/abra.toml` & `.abra/abra.toml`)
+## 11. Configuration (`~/.abra/abra.toml`, `mcp.toml` & Project `.abra/`)
 
-Human-readable TOML parsed via Sapphire `std/toml.asm`:
+Human-readable TOML parsed via Sapphire `std/toml.asm` (plus Pi/Claude-compatible `mcp.json` support):
 
 ```toml
 [default]
-provider = "anthropic"
-model = "claude-sonnet-5"
+provider = "github-copilot"
+model = "gemini-4-neon"
 thinking = "medium"           # off | low | medium | high
 code_mode = "hybrid"          # hybrid | only | off
 profile = "auto"              # auto | frontier | local
 meter = true
-auto_compact = false
 theme = "dark"
+watch_extensions = false      # optional std/os/watch.asm auto /reload
+
+[compaction]
+enabled = true                # set false for manual/context_edit-only frontier mode
+reserve_tokens = 16384
+keep_recent_tokens = 20000
+
+[compaction.models."anthropic/claude-opus-5-5"]
+reserve_tokens = 32768
 
 [chai]
 fuel = 50000000               # uncatchable bytecode op limit per invocation
@@ -450,13 +527,18 @@ base_url = "http://127.0.0.1:11434/v1"
 api_key = "ollama"
 compat = { supports_developer_role = false, max_tokens_field = "max_tokens", supports_store = false }
 
+[mcp.servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+exposure = "codemode"         # codemode (default) | deferred | direct | hidden
+
 [packages]
 enabled = [
-  # "git:github.com/sharkkhq/abra-mcp@v1",
+  # "git:github.com/sharkkhq/abra-extras@v1",
 ]
 ```
 
-Project-local `.abra/abra.toml`, `.abra/extensions/`, and `.abra/skills/` are loaded only after explicit project trust (stored in `~/.abra/trust.toml`, overridable by user-level `project_trust` hooks).
+Project-local `.abra/abra.toml`, `.abra/mcp.toml`, `.abra/SYSTEM.md`, `.abra/APPEND_SYSTEM.md`, `.abra/extensions/`, `.abra/skills/`, and `.abra/prompts/` are loaded only after explicit project trust (stored in `~/.abra/trust.toml`, overridable by user-level `project_trust` hooks). Hierarchical `AGENTS.md` / `CLAUDE.md` files load automatically without requiring trust (`--no-context-files` disables).
 
 ---
 
@@ -466,38 +548,39 @@ Abra draws a crisp, honest boundary between **agent execution** and **sandboxed 
 
 1. **Agent Core (YOLO by default):** When running locally, `bash`, `read`, `edit`, and `write` act with the invoking user's OS permissions — matching Pi's honest thesis that once an agent can write and run code, OS/container isolation is the only real security boundary. Policy gates (`permission_gate.py`, path allowlists, container routing via `ssh_remote.py`) are cleanly composable via `tool_call` hooks.
 2. **Code Mode Sandbox (Capability-confined):** Model-written Python inside `chai` has **zero ambient filesystem, network, or process syscalls**. It can only reach the outside world through `tools.*` (which still pass through every extension hook) and cannot escape `fuel` or `max_memory` bounds (`CHAI_STATUS_FUEL`/`CHAI_STATUS_OOM` are uncatchable in Chai).
-3. **Project Trust Gate:** Untrusted repositories cannot auto-execute `.abra/extensions/*.py` or `.abra/abra.toml` packages until the user explicitly trusts the directory.
+3. **Project Trust Gate:** Untrusted repositories cannot auto-execute `.abra/extensions/*.py`, `.abra/mcp.*`, `.abra/SYSTEM.md`, or `.abra/abra.toml` packages until the user explicitly trusts the directory.
 4. **Zero-libc Memory Safety Discipline:** All Sapphire assembly is contract-verified (`sapphire check --profile strict`), Hydro enforces explicit bounds/pointer types with `const assert` struct layouts, and zero third-party C/npm dependency chains eliminate supply-chain attack surface.
 
 ---
 
 ## 13. Phased Implementation Roadmap
 
-### Milestone 0 — Vertical Slice (`abra -p` + 4 Core Tools + 1 Wire API)
+### Milestone 0 — Vertical Slice (`abra -p` + 4 Core Tools + Direct Copilot & OpenAI Wire)
 - Repo layout (`sapphire.toml`, `Makefile`, `src/*.hydro`, `asm/*.asm`), dual-arch CI (`aapcs64` + `sysv_x64`).
-- TLS 1.3 + HTTP/1.1 SSE streaming client on `std/net/tls13.asm` + `std/net/https.asm` (`openai-completions` first, tested against local Ollama/llama.cpp & cloud APIs).
-- Core agent loop + sub-1,000-token immutable prompt + 4 core tools (`read`, `edit`, `write`, `bash`) with head+tail truncation, spill-to-disk, loose arg coercion, and signature loop guard.
-- Append-only JSONL session log (`session`, `system`, `message`, `usage`).
-- **Gate:** `sapphire check --profile strict` clean across `sysv_x64` & `aapcs64`; end-to-end `-p` coding task passing on both a local open model and a cloud model.
+- TLS 1.3 + HTTP/1.1 SSE streaming client on `std/net/tls13.asm` + `std/net/https.asm`: `openai-completions` + **Direct GitHub Copilot provider** (`src/provider_copilot.hydro`: OAuth device flow, `copilot_internal/v2/token` exchange, `/models`, `X-Initiator: user|agent`).
+- Core agent loop + sub-1,000-token immutable prompt + hierarchical `AGENTS.md` + `SYSTEM.md` / `APPEND_SYSTEM.md` + 4 core tools (`read`, `edit`, `write`, `bash`) with head+tail truncation, spill-to-disk, loose arg coercion, and signature loop guard.
+- Append-only flat-arena JSONL tree session store (`session`, `system`, `message`, `usage`).
+- **Gate:** `sapphire check --profile strict` clean across `sysv_x64` & `aapcs64`; end-to-end `-p` coding task passing on both a local open model and GitHub Copilot.
 
-### Milestone 1 — Embedded Chai Code Mode (`chai` Tool)
-- Link `chai/lib.asm` zero-byte library into Abra (`abra chai` CLI + isolated `VmState` per Code Mode call).
+### Milestone 1 — Embedded Chai Code Mode (`chai` Tool) & Pure Sapphire Copilot SDK
+- Link `chai/lib.asm` zero-byte library into Abra (`abra chai` CLI + isolated 768 B `VmState` per Code Mode call).
 - Implement `asm/chai_bridge.asm` + `src/codemode.hydro`: `tools.*`, `api()`, `search_tools()`, `store()`/`load()`, `emit_image()`, `gather()`, uncatchable fuel/memory limits, partial-execution span reporting, and `--code-mode hybrid|only|off`.
-- **Gate:** Differential tests verifying zero ambient OS access, uncatchable infinite-loop fuel kill, uncatchable OOM kill, branch-scoped `store`/`load`, and multi-step tool orchestration.
+- Implement standalone **`lib/copilot_sdk/`** (`copilot_sdk/lib.asm` + `client/session/transport.hydro`, `< 32 KiB`, protocol v2 + v3/v4 JSON-RPC 2.0 on `std/net/mcp.hydro` over `stdio`, `tcp`, `streams`, optional `inproc`) + Chai `import copilot_sdk` binding.
+- **Gate:** Differential tests verifying Chai sandbox isolation, uncatchable fuel/OOM kills, branch-scoped `store`/`load`, and end-to-end `copilot_sdk` round trips against a mock & live Copilot runtime server.
 
-### Milestone 2 — All 4 Wire Protocols, Cross-Provider Handoff & Full Session Tree
+### Milestone 2 — All 4 Wire Protocols, Cross-Provider Handoff, Auto-Compaction & Tree Navigation
 - Add `anthropic-messages` (with KV-cache breakpoints + extended thinking), `openai-responses`, and `google-gemini`.
 - Cross-provider context translation, progressive partial JSON argument streaming, clean `AbortSignal` cancellation, retry backoff, and per-turn telemetry meter.
-- Full session tree (`/tree`, `/fork`, `/clone`, `context_edit` with prompt-cache guard, `/compact`).
+- Full session tree (`/tree`, `/fork`, `/clone`, `/label`), auto-compaction + overflow/`length` recovery + branch summarization (`src/compact.hydro`), and `context_edit` with prompt-cache guard.
 
-### Milestone 3 — Retained-Mode Scrollback TUI & JSONL RPC Mode
-- Retained-mode scrollback renderer on `std/tui/` with `CSI ?2026h/l` synchronized output, Markdown + syntax/diff highlighting, collapsible tool/Code Mode cards, `@` file & `/` command autocomplete, message queuing.
+### Milestone 3 — Built-In Lightweight MCP, Skills, Prompt Templates, Themes & Hot Reload
+- Built-in MCP client (`src/mcp.hydro` on `std/net/mcp.hydro`): stdio + streamable HTTP, lazy background connect, `codemode`/`deferred`/`direct`/`hidden` exposure, MCP `2026-07-28` + classic `initialize`, resources, `abra mcp` & `/mcp`.
+- Agent Skills (`SKILL.md` zero-alloc scanner + `/skill:<name>`), Prompt Templates (`.md` with shell-quoting `$1`/`$@`/`${1:-default}`), and live-reloaded `.toml` themes & keybindings.
+- Per-extension 768 B `VmState` runtime (`setup(abra)`), full lifecycle hooks, sub-2 ms `/reload`, optional `std/os/watch.asm` auto-reload, project trust gate, `abra install` packages, and reference Python extensions (`permission_gate.py`, `plan_mode.py`, `git_checkpoint.py`, `finish_gate.py`, `subagent.py`, `ssh_remote.py`).
+
+### Milestone 4 — Retained-Mode Scrollback TUI & JSONL RPC Mode
+- Retained-mode scrollback renderer on `std/tui/` with `CSI ?2026h/l` synchronized output, Markdown + syntax/diff highlighting, collapsible tool/Code Mode cards, `@` file / `/` command / `/skill:` autocomplete, and streaming message queuing.
 - Full bidirectional `--mode rpc` and `--mode json` protocols.
-
-### Milestone 4 — Chai Extension Runtime, Skills, Packages & Reference Extensions
-- Host-privileged Chai `VmState` for `.py` extensions (`setup(abra)`), full lifecycle event bus, `@abra.tool` (direct + deferred exposure), `@abra.command`, UI dialogs/widgets (TUI + RPC), `/reload`, and project trust gate.
-- Agent Skills (`SKILL.md`), prompt templates, live themes, and `abra install` package manager.
-- Ship reference Python extensions: `permission_gate.py`, `plan_mode.py`, `mcp_bridge.py` (on `std/net/mcp.hydro`), `git_checkpoint.py`, `finish_gate.py`, `subagent.py`.
 
 ### Milestone 5 — Benchmarks, Cross-OS Packaging & Polish
 - Cross-OS builds (`sysv_x64`, `aapcs64`, `darwin_a64`, `win64_x64`).
