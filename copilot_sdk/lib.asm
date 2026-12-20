@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "std/net/mcp.asm" as mcp
 import "abra/buf.asm" as buf
+import "abra/json.asm" as json
 import "abra/copilot_sdk.asm" as impl
 
 alias TRANSPORT_FDS                  = impl.TRANSPORT_FDS
@@ -26,11 +27,13 @@ alias copilot_session_send_and_wait  = impl.copilot_session_send_and_wait
 alias copilot_session_destroy        = impl.copilot_session_destroy
 
 region rodata, align=16
+	emit_once mcp.rodata
 	emit_once impl.rodata
 end
 
 region text, align=16
 	emit_once mcp.text
 	emit_once buf.text
+	emit_once json.text
 	emit_once impl.text
 end

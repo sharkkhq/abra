@@ -7,6 +7,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "json.hydro" as json
 import "std/net/mcp.hydro" as mcp
 
 export const TRANSPORT_FDS:   u32 = 0
@@ -140,9 +141,8 @@ end
 function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, raw: *const u8): bool
 	local mptr = ((raw as u64) + msg.method.off) as *const u8
 	local mlen = msg.method.len as usize
-	local res_json: *const u8 = "{}"
-	local is_perm = buf.bytes_eq(mptr, mlen, "permission.request", 18)
-	if is_perm then
+	local res_json: *const u8 = 0 as *const u8
+	if buf.bytes_eq(mptr, mlen, "permission.request", 18) then
 		if c.perm_policy == PERM_APPROVE then
 			res_json = "{\"result\":{\"kind\":\"approved\"}}"
 		else
@@ -153,6 +153,28 @@ function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, r
 	elseif buf.bytes_eq(mptr, mlen, "tool.call", 9) then
 		res_json = "{\"textResultForLLM\":\"tool handler not registered\",\"resultType\":\"failure\"}"
 	end
+	local rbuf: buf.Buf
+	if not buf.buf_init(&rbuf, (msg.id_str.len as usize) + 512) then
+		return false
+	end
+	defer buf.buf_free(&rbuf)
+	if (res_json as u64) == 0 then
+		// Unknown server-to-client RPC: return JSON-RPC -32601 Method not found (fail closed).
+		local edesc: mcp.ErrorDesc
+		edesc.id_kind = msg.id_kind
+		edesc._pad = 0
+		edesc.id_int = msg.id_int
+		edesc.id_str = ((raw as u64) + msg.id_str.off) as *const u8
+		edesc.id_str_len = msg.id_str.len
+		edesc.code = -32601
+		edesc.msg = "method not found"
+		edesc.msg_len = 16
+		local en = mcp.encode_error(&edesc, rbuf.ptr, rbuf.cap as u64)
+		if en <= 0 then
+			return false
+		end
+		return send_framed(c, rbuf.ptr as *const u8, en as usize)
+	end
 	local desc: mcp.ResultDesc
 	desc.id_kind = msg.id_kind
 	desc._pad = 0
@@ -161,11 +183,6 @@ function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, r
 	desc.id_str_len = msg.id_str.len
 	desc.result_json = res_json
 	desc.result_len = buf.cstr_len(res_json) as u64
-	local rbuf: buf.Buf
-	if not buf.buf_init(&rbuf, 512) then
-		return false
-	end
-	defer buf.buf_free(&rbuf)
 	local n = mcp.encode_result(&desc, rbuf.ptr, rbuf.cap as u64)
 	if n <= 0 then
 		return false
@@ -173,92 +190,44 @@ function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, r
 	return send_framed(c, rbuf.ptr as *const u8, n as usize)
 end
 
-// Extract a simple JSON string field `"key":"value"` from a flat/nested JSON object slice (fast zero-alloc scan)
-function find_json_str_field(json: *const u8, len: usize, key: *const u8, key_len: usize, out: *buf.Buf): bool
-	local pat: buf.Buf
-	if not buf.buf_init(&pat, key_len + 4) then
+// Structural JSON string field extraction (RFC 8259 via json.hydro — immune to substring injection).
+function json_str_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local idx = json.json_obj_get(doc, obj_idx, key, key_len)
+	if idx < 0 then
 		return false
 	end
-	defer buf.buf_free(&pat)
-	if not buf.buf_push_byte(&pat, 34) or not buf.buf_push_bytes(&pat, key, key_len) or not buf.buf_push_byte(&pat, 34) then
-		return false
-	end
-	local pos, found = buf.bytes_find(json, len, pat.ptr as *const u8, pat.len, 0)
-	if not found then
-		return false
-	end
-	local i = pos + pat.len
-	while i < len and (json[i] == 32 or json[i] == 9 or json[i] == 10 or json[i] == 13) do
-		i = i + 1
-	end
-	if i >= len or json[i] ~= 58 then
-		return false
-	end
-	i = i + 1
-	while i < len and (json[i] == 32 or json[i] == 9 or json[i] == 10 or json[i] == 13) do
-		i = i + 1
-	end
-	if i >= len or json[i] ~= 34 then
-		return false
-	end
-	i = i + 1
-	while i < len do
-		local ch = json[i]
-		if ch == 34 then
-			return true
-		end
-		if ch == 92 and i + 1 < len then
-			i = i + 1
-			local esc = json[i]
-			if esc == 110 then
-				local _ = buf.buf_push_byte(out, 10)
-			elseif esc == 114 then
-				local _ = buf.buf_push_byte(out, 13)
-			elseif esc == 116 then
-				local _ = buf.buf_push_byte(out, 9)
-			else
-				local _ = buf.buf_push_byte(out, esc)
-			end
-		else
-			local _ = buf.buf_push_byte(out, ch)
-		end
-		i = i + 1
-	end
-	return false
+	return json.json_unescape(doc, idx, out)
 end
 
-function handle_v3_permission_broadcast(c: *CopilotClient, params: *const u8, plen: usize): bool
+function handle_v3_permission_doc(c: *CopilotClient, doc: *const json.JsonDoc, ev_idx: i32, sess_ptr: *const u8, sess_len: usize): bool
 	local req_id: buf.Buf
-	local sess_id: buf.Buf
 	local rpc_params: buf.Buf
 	if not buf.buf_init(&req_id, 64) then
 		return false
 	end
 	defer buf.buf_free(&req_id)
-	if not buf.buf_init(&sess_id, 64) then
-		return false
-	end
-	defer buf.buf_free(&sess_id)
 	if not buf.buf_init(&rpc_params, 256) then
 		return false
 	end
 	defer buf.buf_free(&rpc_params)
 
-	if not find_json_str_field(params, plen, "requestId", 9, &req_id) then
+	local data_idx = json.json_obj_get(doc, ev_idx, "data", 4)
+	local got_req = false
+	if data_idx >= 0 then
+		got_req = json_str_field(doc, data_idx, "requestId", 9, &req_id)
+	end
+	if not got_req then
+		got_req = json_str_field(doc, ev_idx, "requestId", 9, &req_id)
+	end
+	if not got_req then
 		return false
 	end
-	local _sid = find_json_str_field(params, plen, "sessionId", 9, &sess_id)
 
-	if not buf.buf_push_cstr(&rpc_params, "{\"sessionId\":") then
+	if not buf.buf_push_cstr(&rpc_params, "{\"sessionId\":") or not buf.buf_push_json_str(&rpc_params, sess_ptr, sess_len) then
 		return false
 	end
-	if not buf.buf_push_json_str(&rpc_params, sess_id.ptr as *const u8, sess_id.len) then
-		return false
-	end
-	if not buf.buf_push_cstr(&rpc_params, ",\"requestId\":") then
-		return false
-	end
-	if not buf.buf_push_json_str(&rpc_params, req_id.ptr as *const u8, req_id.len) then
+	if not buf.buf_push_cstr(&rpc_params, ",\"requestId\":") or not buf.buf_push_json_str(&rpc_params, req_id.ptr as *const u8, req_id.len) then
 		return false
 	end
 	if c.perm_policy == PERM_APPROVE then
@@ -284,7 +253,7 @@ function handle_v3_permission_broadcast(c: *CopilotClient, params: *const u8, pl
 	req.params_len = rpc_params.len as u64
 
 	local out_req: buf.Buf
-	if not buf.buf_init(&out_req, rpc_params.len + 128) then
+	if not buf.buf_init(&out_req, rpc_params.len + 256) then
 		return false
 	end
 	defer buf.buf_free(&out_req)
@@ -370,15 +339,24 @@ end
 
 export function copilot_client_stop(c: *CopilotClient)
 	if c.connected ~= 0 then
-		if c.wr_fd >= 0 and c.wr_fd ~= c.rd_fd then
-			local _ = host.fs_close(c.wr_fd)
-		end
-		if c.rd_fd >= 0 then
-			local _ = host.fs_close(c.rd_fd)
+		if c.transport ~= TRANSPORT_FDS then
+			if c.wr_fd >= 0 and c.wr_fd ~= c.rd_fd then
+				local _c1 = host.fs_close(c.wr_fd)
+			end
+			if c.rd_fd >= 0 then
+				local _c2 = host.fs_close(c.rd_fd)
+			end
 		end
 		if c.child_pid > 0 then
-			local _k = host.proc_kill(0 - c.child_pid, 15)
-			local _w = host.proc_wait(c.child_pid, 0)
+			local _k1 = host.proc_kill(0 - c.child_pid, 15)
+			local _k2 = host.proc_kill(c.child_pid, 15)
+			local _sl = host.sleep_ns(50000000)
+			local wr = host.proc_wait(c.child_pid, 1)
+			if wr == -2 then
+				local _k3 = host.proc_kill(0 - c.child_pid, 9)
+				local _k4 = host.proc_kill(c.child_pid, 9)
+				local _w2 = host.proc_wait(c.child_pid, 0)
+			end
 		end
 		c.connected = 0
 		c.rd_fd = -1
@@ -461,10 +439,25 @@ export function copilot_call_raw(
 		elseif msg.kind == mcp.NOTIFICATION then
 			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
 			local p_len = msg.params.len as usize
-			local _, is_perm = buf.bytes_find(p_ptr, p_len, "\"permission.requested\"", 22, 0)
-			if is_perm then
-				local _ = handle_v3_permission_broadcast(c, p_ptr, p_len)
+			local pdoc: json.JsonDoc
+			json.json_doc_init(&pdoc)
+			if json.json_parse(&pdoc, p_ptr, p_len) and pdoc.count > 0 then
+				local ev_idx = json.json_obj_get(&pdoc, 0, "event", 5)
+				if ev_idx < 0 then
+					ev_idx = 0
+				end
+				local etype: buf.Buf
+				local sid_b: buf.Buf
+				if buf.buf_init(&etype, 64) and buf.buf_init(&sid_b, 64) then
+					if json_str_field(&pdoc, ev_idx, "type", 4, &etype) and buf.bytes_eq(etype.ptr as *const u8, etype.len, "permission.requested", 20) then
+						local _s = json_str_field(&pdoc, 0, "sessionId", 9, &sid_b)
+						local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, sid_b.ptr as *const u8, sid_b.len)
+					end
+					buf.buf_free(&etype)
+					buf.buf_free(&sid_b)
+				end
 			end
+			json.json_doc_free(&pdoc)
 		end
 	end
 	return -1
@@ -510,7 +503,13 @@ export function copilot_session_create(
 	if copilot_call_raw(c, "session.create", 14, params.ptr as *const u8, params.len, &res) ~= 0 then
 		return -1
 	end
-	if not find_json_str_field(res.ptr as *const u8, res.len, "sessionId", 9, out_session_id) then
+	local rdoc: json.JsonDoc
+	json.json_doc_init(&rdoc)
+	defer json.json_doc_free(&rdoc)
+	if not json.json_parse(&rdoc, res.ptr as *const u8, res.len) or rdoc.count == 0 then
+		return -1
+	end
+	if not json_str_field(&rdoc, 0, "sessionId", 9, out_session_id) then
 		return -1
 	end
 	return 0
@@ -573,36 +572,57 @@ export function copilot_session_send_and_wait(
 		elseif msg.kind == mcp.NOTIFICATION then
 			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
 			local p_len = msg.params.len as usize
-			local p_pos, is_perm = buf.bytes_find(p_ptr, p_len, "\"permission.requested\"", 22, 0)
-			if is_perm then
-				local _pb = handle_v3_permission_broadcast(c, p_ptr, p_len)
-				continue
-			end
-			local d_pos, is_delta = buf.bytes_find(p_ptr, p_len, "\"assistant.message_delta\"", 25, 0)
-			if is_delta then
-				buf.buf_clear(&chunk)
-				if find_json_str_field(p_ptr, p_len, "deltaContent", 12, &chunk) or find_json_str_field(p_ptr, p_len, "content", 7, &chunk) then
-					local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
-					got_deltas = true
+			local pdoc: json.JsonDoc
+			json.json_doc_init(&pdoc)
+			if json.json_parse(&pdoc, p_ptr, p_len) and pdoc.count > 0 then
+				local ev_idx = json.json_obj_get(&pdoc, 0, "event", 5)
+				if ev_idx < 0 then
+					ev_idx = 0
 				end
-				continue
-			end
-			local m_pos, is_msg = buf.bytes_find(p_ptr, p_len, "\"assistant.message\"", 19, 0)
-			if is_msg and not got_deltas then
-				buf.buf_clear(&chunk)
-				if find_json_str_field(p_ptr, p_len, "content", 7, &chunk) then
-					local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+				local etype: buf.Buf
+				local sid_b: buf.Buf
+				if buf.buf_init(&etype, 64) and buf.buf_init(&sid_b, 64) then
+					local has_sid = json_str_field(&pdoc, 0, "sessionId", 9, &sid_b)
+					local match_sid = (not has_sid) or buf.bytes_eq(sid_b.ptr as *const u8, sid_b.len, session_id, session_id_len)
+					if match_sid and json_str_field(&pdoc, ev_idx, "type", 4, &etype) then
+						local et_p = etype.ptr as *const u8
+						local et_l = etype.len
+						if buf.bytes_eq(et_p, et_l, "permission.requested", 20) then
+							local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, session_id, session_id_len)
+						elseif buf.bytes_eq(et_p, et_l, "assistant.message_delta", 23) then
+							local data_idx = json.json_obj_get(&pdoc, ev_idx, "data", 4)
+							if data_idx < 0 then
+								data_idx = ev_idx
+							end
+							if json_str_field(&pdoc, data_idx, "deltaContent", 12, &chunk) or json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
+								local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+								got_deltas = true
+							end
+						elseif buf.bytes_eq(et_p, et_l, "assistant.message", 17) and not got_deltas then
+							local data_idx = json.json_obj_get(&pdoc, ev_idx, "data", 4)
+							if data_idx < 0 then
+								data_idx = ev_idx
+							end
+							if json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
+								local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+							end
+						elseif buf.bytes_eq(et_p, et_l, "session.idle", 12) then
+							buf.buf_free(&etype)
+							buf.buf_free(&sid_b)
+							json.json_doc_free(&pdoc)
+							return 0
+						elseif buf.bytes_eq(et_p, et_l, "session.error", 13) then
+							buf.buf_free(&etype)
+							buf.buf_free(&sid_b)
+							json.json_doc_free(&pdoc)
+							return -1
+						end
+					end
+					buf.buf_free(&etype)
+					buf.buf_free(&sid_b)
 				end
-				continue
 			end
-			local i_pos, is_idle = buf.bytes_find(p_ptr, p_len, "\"session.idle\"", 14, 0)
-			if is_idle then
-				return 0
-			end
-			local e_pos, is_err = buf.bytes_find(p_ptr, p_len, "\"session.error\"", 15, 0)
-			if is_err then
-				return -1
-			end
+			json.json_doc_free(&pdoc)
 		end
 	end
 	return -1

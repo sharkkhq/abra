@@ -332,10 +332,15 @@ function _nat_store(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u6
 	if (vptr as u64) == 0 then
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() value must be str" as *const u8)
 	end
+	local prev_klen = ctx.store_keys.len
+	local prev_vlen = ctx.store_vals.len
 	if not _push_u32_le(&ctx.store_keys, klen as u32) or not buf.buf_push_bytes(&ctx.store_keys, kptr, klen) then
+		ctx.store_keys.len = prev_klen
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
 	end
 	if not _push_u32_le(&ctx.store_vals, vlen as u32) or not buf.buf_push_bytes(&ctx.store_vals, vptr, vlen) then
+		ctx.store_keys.len = prev_klen
+		ctx.store_vals.len = prev_vlen
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
 	end
 	return cb.VAL_NONE
@@ -475,24 +480,25 @@ function _eval_prelude(vm: *u8): i32
 	return st
 end
 
-function _append_error_context(ctx: *CodeModeCtx, dst: *buf.Buf)
+function _append_error_context(ctx: *CodeModeCtx, out: *tools.ToolOut)
+	local dst = &out.text
 	if ctx.stdout_buf.len > 0 then
 		local _1 = buf.buf_push_cstr(dst, "[stdout before error]\n" as *const u8)
-		local _2 = buf.buf_push_bytes(dst, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len)
-		if ctx.stdout_buf.ptr[ctx.stdout_buf.len - 1] ~= 10 then
+		_append_trunc_32k(dst, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len, out)
+		if dst.len > 0 and dst.ptr[dst.len - 1] ~= 10 then
 			local _3 = buf.buf_push_byte(dst, 10)
 		end
 	end
 	if ctx.stderr_buf.len > 0 then
 		local _4 = buf.buf_push_cstr(dst, "[stderr before error]\n" as *const u8)
-		local _5 = buf.buf_push_bytes(dst, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len)
-		if ctx.stderr_buf.ptr[ctx.stderr_buf.len - 1] ~= 10 then
+		_append_trunc_32k(dst, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len, out)
+		if dst.len > 0 and dst.ptr[dst.len - 1] ~= 10 then
 			local _6 = buf.buf_push_byte(dst, 10)
 		end
 	end
 	if ctx.spans_buf.len > 0 then
-		local _7 = buf.buf_push_cstr(dst, "[committed tool calls before error]\n" as *const u8)
-		local _8 = buf.buf_push_bytes(dst, ctx.spans_buf.ptr as *const u8, ctx.spans_buf.len)
+		local _7 = buf.buf_push_cstr(dst, "[tool calls before error]\n" as *const u8)
+		_append_trunc_32k(dst, ctx.spans_buf.ptr as *const u8, ctx.spans_buf.len, out)
 	end
 end
 
@@ -584,17 +590,17 @@ export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usiz
 			elseif st == cb.CHAI_STATUS_FUEL then
 				out.is_error = 1
 				out.exit_code = 1
-				_append_error_context(ctx, &out.text)
+				_append_error_context(ctx, out)
 				local _6 = buf.buf_push_cstr(&out.text, "[Chai error: fuel limit exceeded]\n" as *const u8)
 			elseif st == cb.CHAI_STATUS_OOM then
 				out.is_error = 1
 				out.exit_code = 1
-				_append_error_context(ctx, &out.text)
+				_append_error_context(ctx, out)
 				local _7 = buf.buf_push_cstr(&out.text, "[Chai error: memory limit exceeded]\n" as *const u8)
 			else
 				out.is_error = 1
 				out.exit_code = 1
-				_append_error_context(ctx, &out.text)
+				_append_error_context(ctx, out)
 				local ebuf: [4096]u8
 				local elen = cb.cb_format_exception(vm, &ebuf[0], 4096)
 				if elen > 0 then

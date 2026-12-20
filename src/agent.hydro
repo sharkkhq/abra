@@ -1,0 +1,1051 @@
+// src/agent.hydro — Abra Core Agent Loop, Tool Dispatcher, CLI, TUI & RPC Driver
+// Minimal, zero-cap, contract-verified portable Hydro orchestration layer.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "tools.hydro" as tools
+import "session.hydro" as sess
+import "config.hydro" as cfgmod
+import "provider.hydro" as prov
+import "codemode.hydro" as cm
+import "compact.hydro" as comp
+import "prompts.hydro" as prompts
+import "tui.hydro" as tui
+import "rpc.hydro" as rpc
+
+export const MODE_TUI:   u32 = 0
+export const MODE_PRINT: u32 = 1
+export const MODE_JSON:  u32 = 2
+export const MODE_RPC:   u32 = 3
+
+export struct AgentState
+	mode:             u32
+	verbose:          u32
+	trust_project:    u32
+	no_context_files: u32
+	no_session:       u32
+	has_session:      u32
+	turn_count:       u64
+	total_in_tok:     u64
+	total_out_tok:    u64
+	total_cached_tok: u64
+	repeat_count:     u32
+	_pad0:            u32
+	last_sig_hash:    [32]u8
+	envp:             *const u64
+	cwd:              buf.Buf
+	home:             buf.Buf
+	sys_prompt:       buf.Buf
+	sys_override:     buf.Buf
+	messages:         buf.Buf // comma-separated JSON objects (no outer [])
+	msg_count:        u64
+	sess_path:        buf.Buf
+	p_cfg:            prov.ProviderCfg
+	cm_ctx:           cm.CodeModeCtx
+	session:          sess.Session
+end
+
+region text
+
+function print_stderr(s: *const u8)
+	local _w = host.fd_write_all(host.STDERR_FD, s, buf.cstr_len(s))
+end
+
+function print_stdout(s: *const u8)
+	local _w = host.fd_write_all(host.STDOUT_FD, s, buf.cstr_len(s))
+end
+
+function agent_init(a: *AgentState, envp: *const u64): bool
+	host.mem_zero(a as *u8, sizeof(AgentState))
+	a.envp = envp
+	prov.provider_cfg_init(&a.p_cfg)
+	a.p_cfg.enable_chai = 1 // hybrid Code Mode by default
+
+	local ok = buf.buf_init(&a.cwd, 512)
+	ok = ok and buf.buf_init(&a.home, 256)
+	ok = ok and buf.buf_init(&a.sys_prompt, 4096)
+	ok = ok and buf.buf_init(&a.sys_override, 0)
+	ok = ok and buf.buf_init(&a.messages, 8192)
+	ok = ok and buf.buf_init(&a.sess_path, 256)
+	if not ok then
+		return false
+	end
+
+	// Read cwd
+	local cwd_tmp: [4096]u8
+	local clen = host.fs_getcwd(&cwd_tmp[0], 4096)
+	if clen > 0 then
+		local _c = buf.buf_push_bytes(&a.cwd, &cwd_tmp[0] as *const u8, buf.cstr_len(&cwd_tmp[0] as *const u8))
+	else
+		local _c = buf.buf_push_cstr(&a.cwd, ".")
+	end
+	local _cn = buf.buf_ensure_nul(&a.cwd)
+
+	// Read HOME
+	local hp, hl = buf.env_get(envp, "HOME", 4)
+	if (hp as u64) ~= 0 and hl > 0 then
+		local _h = buf.buf_push_bytes(&a.home, hp, hl)
+		local _hn = buf.buf_ensure_nul(&a.home)
+	end
+
+	cm.codemode_ctx_init(&a.cm_ctx, envp, a.cwd.ptr as *const u8)
+	return true
+end
+
+function agent_free(a: *AgentState)
+	if a.has_session ~= 0 then
+		sess.session_close(&a.session)
+		a.has_session = 0
+	end
+	cm.codemode_ctx_free(&a.cm_ctx)
+	prov.provider_cfg_free(&a.p_cfg)
+	buf.buf_free(&a.cwd)
+	buf.buf_free(&a.home)
+	buf.buf_free(&a.sys_prompt)
+	buf.buf_free(&a.sys_override)
+	buf.buf_free(&a.messages)
+	buf.buf_free(&a.sess_path)
+end
+
+function agent_rebuild_system_prompt(a: *AgentState): bool
+	buf.buf_clear(&a.sys_prompt)
+	if a.sys_override.len > 0 then
+		if not buf.buf_push_bytes(&a.sys_prompt, a.sys_override.ptr as *const u8, a.sys_override.len) then
+			return false
+		end
+		return buf.buf_ensure_nul(&a.sys_prompt)
+	end
+	local flags: u32 = 0
+	if a.p_cfg.enable_chai ~= 0 then
+		flags = flags | 1
+	end
+	if a.trust_project ~= 0 then
+		flags = flags | 2
+	end
+	if a.no_context_files ~= 0 then
+		flags = flags | 4
+	end
+	return cfgmod.build_system_prompt(
+		a.home.ptr as *const u8, a.home.len,
+		a.cwd.ptr as *const u8, a.cwd.len,
+		flags, &a.sys_prompt
+	)
+end
+
+function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
+	if a.msg_count > 0 then
+		if not buf.buf_push_byte(&a.messages, 44) then
+			return false
+		end
+	end
+	if not buf.buf_push_bytes(&a.messages, obj_ptr, obj_len) then
+		return false
+	end
+	a.msg_count = a.msg_count + 1
+	return true
+end
+
+function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, text_len + 64) then
+		return false
+	end
+	defer buf.buf_free(&obj)
+	if not buf.buf_push_cstr(&obj, "{\"role\":\"user\",\"content\":") then
+		return false
+	end
+	if not buf.buf_push_json_str(&obj, text_ptr, text_len) or not buf.buf_push_byte(&obj, 125) then
+		return false
+	end
+	if a.has_session ~= 0 then
+		local _nid = sess.session_append(&a.session, sess.REC_USER, 0, a.session.hdr.leaf_id, text_ptr, text_len)
+	end
+	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+function agent_append_assistant_msg(a: *AgentState, reply: *const prov.LlmReply): bool
+	local tc_cnt = prov.llm_reply_tc_count(reply)
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, reply.text.len + reply.tc_pool.len + 256) then
+		return false
+	end
+	defer buf.buf_free(&obj)
+
+	if not buf.buf_push_cstr(&obj, "{\"role\":\"assistant\",\"content\":") then
+		return false
+	end
+	if reply.text.len > 0 then
+		if not buf.buf_push_json_str(&obj, reply.text.ptr as *const u8, reply.text.len) then
+			return false
+		end
+	else
+		if not buf.buf_push_cstr(&obj, "null") then
+			return false
+		end
+	end
+	if tc_cnt > 0 then
+		if not buf.buf_push_cstr(&obj, ",\"tool_calls\":[") then
+			return false
+		end
+		local i: usize = 0
+		while i < tc_cnt do
+			if i > 0 then
+				if not buf.buf_push_byte(&obj, 44) then
+					return false
+				end
+			end
+			local tc = prov.llm_reply_tc_get(reply, i)
+			local id_p = ((reply.tc_pool.ptr as u64) + (tc.id_off as u64)) as *const u8
+			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
+			local ag_p = ((reply.tc_pool.ptr as u64) + (tc.args_off as u64)) as *const u8
+			if not buf.buf_push_cstr(&obj, "{\"id\":") or not buf.buf_push_json_str(&obj, id_p, tc.id_len) then
+				return false
+			end
+			if not buf.buf_push_cstr(&obj, ",\"type\":\"function\",\"function\":{\"name\":") or not buf.buf_push_json_str(&obj, nm_p, tc.name_len) then
+				return false
+			end
+			if not buf.buf_push_cstr(&obj, ",\"arguments\":") or not buf.buf_push_json_str(&obj, ag_p, tc.args_len) then
+				return false
+			end
+			if not buf.buf_push_cstr(&obj, "}}") then
+				return false
+			end
+			i = i + 1
+		end
+		if not buf.buf_push_byte(&obj, 93) then
+			return false
+		end
+	end
+	if not buf.buf_push_byte(&obj, 125) then
+		return false
+	end
+	if a.has_session ~= 0 and reply.text.len > 0 then
+		local _nid = sess.session_append(&a.session, sess.REC_ASSISTANT, 0, a.session.hdr.leaf_id, reply.text.ptr as *const u8, reply.text.len)
+	end
+	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+function agent_append_tool_result(a: *AgentState, id_ptr: *const u8, id_len: usize, res_ptr: *const u8, res_len: usize): bool
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, res_len + id_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&obj)
+	if not buf.buf_push_cstr(&obj, "{\"role\":\"tool\",\"tool_call_id\":") or not buf.buf_push_json_str(&obj, id_ptr, id_len) then
+		return false
+	end
+	if not buf.buf_push_cstr(&obj, ",\"content\":") or not buf.buf_push_json_str(&obj, res_ptr, res_len) then
+		return false
+	end
+	if not buf.buf_push_byte(&obj, 125) then
+		return false
+	end
+	if a.has_session ~= 0 then
+		local _nid = sess.session_append(&a.session, sess.REC_TOOL_RESULT, 0, a.session.hdr.leaf_id, res_ptr, res_len)
+	end
+	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+// Helper: extract unescaped string arg from JSON object into `out` (NUL-terminated)
+function extract_str_arg(doc: *const json.JsonDoc, root: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local idx = json.json_obj_get(doc, root, key, key_len)
+	if idx < 0 then
+		return false
+	end
+	if not json.json_unescape(doc, idx, out) then
+		return false
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+// Dispatch one tool call (`read`, `write`, `edit`, `bash`, `chai`) with case-insensitive name
+// normalization, loose arg coercion, and signature-level repeat-loop detection.
+function dispatch_tool(
+	a: *AgentState,
+	name_ptr: *const u8,
+	name_len: usize,
+	args_ptr: *const u8,
+	args_len: usize,
+	out: *tools.ToolOut
+)
+	// Signature repeat-loop guard (Mingbird / Harness Leverage finding)
+	local sig_in: buf.Buf
+	if buf.buf_init(&sig_in, name_len + args_len + 2) then
+		local _s1 = buf.buf_push_bytes(&sig_in, name_ptr, name_len)
+		local _s2 = buf.buf_push_byte(&sig_in, 58)
+		local _s3 = buf.buf_push_bytes(&sig_in, args_ptr, args_len)
+		local h: [32]u8
+		host.blake3_hash(sig_in.ptr as *const u8, sig_in.len, &h[0], 32)
+		buf.buf_free(&sig_in)
+		if buf.bytes_eq(&h[0] as *const u8, 32, &a.last_sig_hash[0] as *const u8, 32) then
+			a.repeat_count = a.repeat_count + 1
+		else
+			host.mem_copy(&a.last_sig_hash[0], &h[0] as *const u8, 32)
+			a.repeat_count = 1
+		end
+		if a.repeat_count >= 4 then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
+			return
+		end
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
+		out.is_error = 1
+		local _e = buf.buf_push_cstr(&out.text, "Error: invalid JSON tool arguments")
+		return
+	end
+
+	local s1: buf.Buf
+	local s2: buf.Buf
+	local s3: buf.Buf
+	local _i1 = buf.buf_init(&s1, 256)
+	local _i2 = buf.buf_init(&s2, 256)
+	local _i3 = buf.buf_init(&s3, 256)
+	defer buf.buf_free(&s1)
+	defer buf.buf_free(&s2)
+	defer buf.buf_free(&s3)
+
+	if buf.bytes_ieq(name_ptr, name_len, "read", 4) then
+		if not extract_str_arg(&doc, 0, "path", 4, &s1) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: read requires 'path'")
+			return
+		end
+		local offset: u64 = 1
+		local limit: u64 = 2000
+		local oi = json.json_obj_get(&doc, 0, "offset", 6)
+		if oi >= 0 then
+			local ov, ook = json.json_as_i64_loose(&doc, oi)
+			if ook and ov > 0 then
+				offset = ov as u64
+			end
+		end
+		local li = json.json_obj_get(&doc, 0, "limit", 5)
+		if li >= 0 then
+			local lv, lok = json.json_as_i64_loose(&doc, li)
+			if lok and lv > 0 then
+				limit = lv as u64
+			end
+		end
+		local _r = tools.tool_read(s1.ptr as *const u8, offset, limit, 65536, out)
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "write", 5) then
+		if not extract_str_arg(&doc, 0, "path", 4, &s1) or not extract_str_arg(&doc, 0, "content", 7, &s2) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: write requires 'path' and 'content'")
+			return
+		end
+		local _w = tools.tool_write(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, out)
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "edit", 4) then
+		if not extract_str_arg(&doc, 0, "path", 4, &s1) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires 'path'")
+			return
+		end
+		local has_old = extract_str_arg(&doc, 0, "old_text", 8, &s2)
+		if not has_old then
+			has_old = extract_str_arg(&doc, 0, "oldText", 7, &s2)
+		end
+		local has_new = extract_str_arg(&doc, 0, "new_text", 8, &s3)
+		if not has_new then
+			has_new = extract_str_arg(&doc, 0, "newText", 7, &s3)
+		end
+		if not has_old or not has_new then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires 'old_text' and 'new_text'")
+			return
+		end
+		local rep_all = false
+		local ri = json.json_obj_get(&doc, 0, "replace_all", 11)
+		if ri >= 0 then
+			local rv, rok = json.json_as_bool_loose(&doc, ri)
+			if rok then
+				rep_all = rv
+			end
+		end
+		if rep_all then
+			local _e1 = tools.tool_edit_all(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
+		else
+			local _e2 = tools.tool_edit(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
+		end
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "bash", 4) or buf.bytes_ieq(name_ptr, name_len, "shell", 5) then
+		if not extract_str_arg(&doc, 0, "command", 7, &s1) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: bash requires 'command'")
+			return
+		end
+		local tmo: u64 = 120
+		local ti = json.json_obj_get(&doc, 0, "timeout", 7)
+		if ti >= 0 then
+			local tv, tok = json.json_as_i64_loose(&doc, ti)
+			if tok and tv > 0 then
+				tmo = tv as u64
+			end
+		end
+		local cwd_p: *const u8 = a.cwd.ptr as *const u8
+		if extract_str_arg(&doc, 0, "cwd", 3, &s2) and s2.len > 0 then
+			cwd_p = s2.ptr as *const u8
+		end
+		local _b = tools.tool_bash(s1.ptr as *const u8, s1.len, cwd_p, tmo, a.envp, out)
+		// Append exit code footer cleanly so the model always sees exact exit status
+		local _f1 = buf.buf_push_cstr(&out.text, "\n[exit ")
+		local _f2 = buf.buf_push_i64(&out.text, out.exit_code as i64)
+		local _f3 = buf.buf_push_cstr(&out.text, " | ")
+		local _f4 = buf.buf_push_u64(&out.text, out.wall_ms)
+		local _f5 = buf.buf_push_cstr(&out.text, "ms]")
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "chai", 4) or buf.bytes_ieq(name_ptr, name_len, "python", 6) or buf.bytes_ieq(name_ptr, name_len, "code", 4) then
+		if a.p_cfg.enable_chai == 0 then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: chai Code Mode is disabled (--code-mode off)")
+			return
+		end
+		if not extract_str_arg(&doc, 0, "code", 4, &s1) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: chai requires 'code'")
+			return
+		end
+		local _cm = cm.codemode_eval(&a.cm_ctx, s1.ptr as *const u8, s1.len, 50000000, 134217728, out)
+		return
+	end
+
+	out.is_error = 1
+	local _u1 = buf.buf_push_cstr(&out.text, "Error: unknown tool '")
+	local _u2 = buf.buf_push_bytes(&out.text, name_ptr, name_len)
+	local _u3 = buf.buf_push_byte(&out.text, 39)
+end
+
+// Run one complete user prompt through the agent loop until the model finishes.
+export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
+		return -1
+	end
+	a.repeat_count = 0
+
+	local msg_arr: buf.Buf
+	if not buf.buf_init(&msg_arr, 8192) then
+		return -1
+	end
+	defer buf.buf_free(&msg_arr)
+
+	local first_turn = true
+	while true do
+		a.turn_count = a.turn_count + 1
+		if first_turn then
+			a.p_cfg.is_agent_turn = 0
+			first_turn = false
+		else
+			a.p_cfg.is_agent_turn = 1
+		end
+
+		// Wrap messages into JSON array `[...]`
+		buf.buf_clear(&msg_arr)
+		if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, a.messages.ptr as *const u8, a.messages.len) or not buf.buf_push_byte(&msg_arr, 93) then
+			return -1
+		end
+
+		local t0 = host.time_mono_ns()
+		local reply: prov.LlmReply
+		prov.llm_reply_init(&reply)
+		local ok = prov.provider_complete(
+			&a.p_cfg,
+			a.sys_prompt.ptr as *const u8, a.sys_prompt.len,
+			msg_arr.ptr as *const u8, msg_arr.len,
+			&reply
+		)
+		local wall_ms = (host.time_mono_ns() - t0) / 1000000
+
+		if not ok or reply.is_error ~= 0 then
+			if a.mode == MODE_JSON or a.mode == MODE_RPC then
+				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
+			else
+				print_stderr("abra error: ")
+				if reply.error_msg.len > 0 then
+					local _ew = host.fd_write_all(host.STDERR_FD, reply.error_msg.ptr as *const u8, reply.error_msg.len)
+				end
+				print_stderr("\n")
+			end
+			prov.llm_reply_free(&reply)
+			return -1
+		end
+
+		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
+		a.total_out_tok = a.total_out_tok + reply.completion_tokens
+		a.total_cached_tok = a.total_cached_tok + reply.cached_tokens
+
+		if not agent_append_assistant_msg(a, &reply) then
+			prov.llm_reply_free(&reply)
+			return -1
+		end
+
+		local tc_cnt = prov.llm_reply_tc_count(&reply)
+		if a.mode == MODE_JSON or a.mode == MODE_RPC then
+			if reply.text.len > 0 then
+				local _rt = rpc.rpc_emit_event_text("assistant_message", reply.text.ptr as *const u8, reply.text.len)
+			end
+		elseif a.mode == MODE_TUI then
+			if reply.text.len > 0 then
+				local _tw = host.fd_write_all(host.STDOUT_FD, reply.text.ptr as *const u8, reply.text.len)
+				print_stdout("\n")
+			end
+			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
+		elseif a.verbose ~= 0 then
+			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
+		end
+
+		if tc_cnt == 0 then
+			buf.buf_clear(out_final)
+			if reply.text.len > 0 then
+				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
+			end
+			prov.llm_reply_free(&reply)
+			if a.mode == MODE_JSON or a.mode == MODE_RPC then
+				local _rs = rpc.rpc_emit_event_text("agent_settled", "", 0)
+			end
+			return 0
+		end
+
+		// Execute tool calls in order
+		local i: usize = 0
+		while i < tc_cnt do
+			local tc = prov.llm_reply_tc_get(&reply, i)
+			local id_p = ((reply.tc_pool.ptr as u64) + (tc.id_off as u64)) as *const u8
+			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
+			local ag_p = ((reply.tc_pool.ptr as u64) + (tc.args_off as u64)) as *const u8
+
+			local tout: tools.ToolOut
+			tools.tool_out_init(&tout)
+			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
+
+			// Append compact Freehand telemetry meter on last tool result of turn
+			if i + 1 == tc_cnt then
+				local _m1 = buf.buf_push_cstr(&tout.text, "\n[turn ")
+				local _m2 = buf.buf_push_u64(&tout.text, a.turn_count)
+				local _m3 = buf.buf_push_cstr(&tout.text, " | in ")
+				local _m4 = buf.buf_push_u64(&tout.text, reply.prompt_tokens)
+				local _m5 = buf.buf_push_cstr(&tout.text, " | cached ")
+				local _m6 = buf.buf_push_u64(&tout.text, reply.cached_tokens)
+				local _m7 = buf.buf_push_cstr(&tout.text, " | ")
+				local _m8 = buf.buf_push_u64(&tout.text, wall_ms)
+				local _m9 = buf.buf_push_cstr(&tout.text, "ms]")
+			end
+
+			if a.mode == MODE_JSON or a.mode == MODE_RPC then
+				local _te = rpc.rpc_emit_tool_event("tool_result", nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0)
+			elseif a.mode == MODE_TUI or a.verbose ~= 0 then
+				tui.tui_print_tool_card(nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0, tout.wall_ms)
+			end
+
+			local _ar = agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len)
+			tools.tool_out_free(&tout)
+			i = i + 1
+		end
+		prov.llm_reply_free(&reply)
+	end
+	return 0
+end
+
+function print_help()
+	print_stdout("abra 0.1.0 — hyper-minimal native agent harness (Sapphire + Hydro + Chai)\n\n")
+	print_stdout("Usage:\n")
+	print_stdout("  abra [options] [prompt]                 Interactive TUI (or seeded prompt)\n")
+	print_stdout("  abra -p \"<prompt>\" [options]            One-shot print mode\n")
+	print_stdout("  abra --mode json -p \"<prompt>\"          Streaming JSONL events on stdout\n")
+	print_stdout("  abra --mode rpc                         Bidirectional JSONL RPC on stdin/stdout\n")
+	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
+	print_stdout("  abra sessions export <file.abra>        Stream ABRA1 session as Pi JSONL\n")
+	print_stdout("  abra sessions relocate <file> <proj>    Relocate session to new project ID\n")
+	print_stdout("  abra sessions search <file> <query>     BM25 search over ABRA1 session\n\n")
+	print_stdout("Options:\n")
+	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot>\n")
+	print_stdout("  --model <id>              Model ID (default per provider)\n")
+	print_stdout("  --base-url <url>          Override API base URL\n")
+	print_stdout("  --code-mode <hybrid|off>  Enable/disable embedded Chai Code Mode (default: hybrid)\n")
+	print_stdout("  --session <path.abra>     Persist session in ABRA1 binary tree file\n")
+	print_stdout("  --no-session              Ephemeral run\n")
+	print_stdout("  --system-prompt <file>    Override system prompt from file\n")
+	print_stdout("  --no-context-files        Skip hierarchical AGENTS.md/NOTES.md\n")
+	print_stdout("  --trust                   Trust project-local .abra/ overrides\n")
+	print_stdout("  --insecure                Skip TLS verification (local dev only)\n")
+	print_stdout("  --verbose                 Print tool cards & telemetry meter in -p mode\n")
+	print_stdout("  --version, -V             Show version\n")
+	print_stdout("  --help, -h                Show help\n")
+end
+
+function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_len: usize): bool
+	local env_key: *const u8 = "DEEPSEEK_API_KEY"
+	local env_key_len: usize = 16
+	local def_url: *const u8 = "https://api.deepseek.com/v1"
+	local def_model: *const u8 = "deepseek-chat"
+
+	if prov_len == 0 then
+		// Auto-detect from available env vars
+		local k1, l1 = buf.env_get(a.envp, "DEEPSEEK_API_KEY", 16)
+		local k2, l2 = buf.env_get(a.envp, "ANTHROPIC_API_KEY", 17)
+		local k3, l3 = buf.env_get(a.envp, "OPENAI_API_KEY", 14)
+		local k4, l4 = buf.env_get(a.envp, "COPILOT_GITHUB_TOKEN", 20)
+		if (k1 as u64) ~= 0 and l1 > 0 then
+			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+			env_key = "DEEPSEEK_API_KEY"
+			env_key_len = 16
+			def_url = "https://api.deepseek.com/v1"
+			def_model = "deepseek-chat"
+		elseif (k2 as u64) ~= 0 and l2 > 0 then
+			a.p_cfg.kind = prov.PROV_ANTHROPIC
+			env_key = "ANTHROPIC_API_KEY"
+			env_key_len = 17
+			def_url = "https://api.anthropic.com"
+			def_model = "claude-sonnet-4-5"
+		elseif (k3 as u64) ~= 0 and l3 > 0 then
+			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+			env_key = "OPENAI_API_KEY"
+			env_key_len = 14
+			def_url = "https://api.openai.com/v1"
+			def_model = "gpt-5"
+		elseif (k4 as u64) ~= 0 and l4 > 0 then
+			a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
+			env_key = "COPILOT_GITHUB_TOKEN"
+			env_key_len = 20
+			def_url = "https://api.githubcopilot.com"
+			def_model = "gpt-4o"
+		end
+	elseif buf.bytes_ieq(prov_name, prov_len, "deepseek", 8) then
+		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+		env_key = "DEEPSEEK_API_KEY"
+		env_key_len = 16
+		def_url = "https://api.deepseek.com/v1"
+		def_model = "deepseek-chat"
+	elseif buf.bytes_ieq(prov_name, prov_len, "openai", 6) then
+		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+		env_key = "OPENAI_API_KEY"
+		env_key_len = 14
+		def_url = "https://api.openai.com/v1"
+		def_model = "gpt-5"
+	elseif buf.bytes_ieq(prov_name, prov_len, "openai-responses", 16) then
+		a.p_cfg.kind = prov.PROV_OPENAI_RESPONSES
+		env_key = "OPENAI_API_KEY"
+		env_key_len = 14
+		def_url = "https://api.openai.com/v1"
+		def_model = "gpt-5"
+	elseif buf.bytes_ieq(prov_name, prov_len, "anthropic", 9) then
+		a.p_cfg.kind = prov.PROV_ANTHROPIC
+		env_key = "ANTHROPIC_API_KEY"
+		env_key_len = 17
+		def_url = "https://api.anthropic.com"
+		def_model = "claude-sonnet-4-5"
+	elseif buf.bytes_ieq(prov_name, prov_len, "gemini", 6) or buf.bytes_ieq(prov_name, prov_len, "google", 6) then
+		a.p_cfg.kind = prov.PROV_GEMINI
+		env_key = "GEMINI_API_KEY"
+		env_key_len = 14
+		def_url = "https://generativelanguage.googleapis.com"
+		def_model = "gemini-2.5-flash"
+	elseif buf.bytes_ieq(prov_name, prov_len, "github-copilot", 14) or buf.bytes_ieq(prov_name, prov_len, "copilot", 7) then
+		a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
+		env_key = "COPILOT_GITHUB_TOKEN"
+		env_key_len = 20
+		def_url = "https://api.githubcopilot.com"
+		def_model = "gpt-4o"
+	end
+
+	if a.p_cfg.base_url.len == 0 then
+		local _u = buf.buf_push_cstr(&a.p_cfg.base_url, def_url)
+	end
+	if a.p_cfg.model.len == 0 then
+		local _m = buf.buf_push_cstr(&a.p_cfg.model, def_model)
+	end
+	if a.p_cfg.api_key.len == 0 then
+		local kp, kl = buf.env_get(a.envp, env_key, env_key_len)
+		if (kp as u64) == 0 and a.p_cfg.kind == prov.PROV_GITHUB_COPILOT then
+			local kp2, kl2 = buf.env_get(a.envp, "GH_TOKEN", 8)
+			kp = kp2
+			kl = kl2
+			if (kp as u64) == 0 then
+				local kp3, kl3 = buf.env_get(a.envp, "GITHUB_TOKEN", 12)
+				kp = kp3
+				kl = kl3
+			end
+		end
+		if (kp as u64) ~= 0 and kl > 0 then
+			local _k = buf.buf_push_bytes(&a.p_cfg.api_key, kp, kl)
+		end
+	end
+	return true
+end
+
+function run_subcmd_chai(argc: i64, argv: *const u64): i64
+	if argc >= 4 then
+		local flag = argv[2] as *const u8
+		local code = argv[3] as *const u8
+		if buf.bytes_eq(flag, buf.cstr_len(flag), "-c", 2) then
+			local out: buf.Buf
+			if not buf.buf_init(&out, 4096) then
+				return 1
+			end
+			defer buf.buf_free(&out)
+			local st = cm.chai_eval_standalone(code, buf.cstr_len(code), 50000000, 134217728, &out)
+			if out.len > 0 then
+				local _w = host.fd_write_all(host.STDOUT_FD, out.ptr as *const u8, out.len)
+			end
+			if st == 0 then
+				return 0
+			end
+			return 1
+		end
+	end
+	print_stderr("Usage: abra chai -c \"<python code>\"\n")
+	return 2
+end
+
+function run_subcmd_sessions(argc: i64, argv: *const u64): i64
+	if argc < 4 then
+		print_stderr("Usage: abra sessions <export|relocate|search> <file.abra> [arg]\n")
+		return 2
+	end
+	local sub = argv[2] as *const u8
+	local slen = buf.cstr_len(sub)
+	local path = argv[3] as *const u8
+
+	if buf.bytes_eq(sub, slen, "export", 6) then
+		local s: sess.Session
+		if not sess.session_open(&s, path) then
+			print_stderr("Error: cannot open ABRA1 session file\n")
+			return 1
+		end
+		local out: buf.Buf
+		if not buf.buf_init(&out, 8192) then
+			sess.session_close(&s)
+			return 1
+		end
+		local ok = sess.session_export_jsonl(&s, &out)
+		sess.session_close(&s)
+		if ok and out.len > 0 then
+			local _w = host.fd_write_all(host.STDOUT_FD, out.ptr as *const u8, out.len)
+		end
+		buf.buf_free(&out)
+		if ok then
+			return 0
+		end
+		return 1
+	elseif buf.bytes_eq(sub, slen, "relocate", 8) and argc >= 5 then
+		local key = argv[4] as *const u8
+		local pid8: [8]u8
+		sess.session_compute_project_id(key, buf.cstr_len(key), &pid8[0])
+		if comp.session_relocate_file(path, &pid8[0] as *const u8) then
+			print_stdout("Relocated session cleanly.\n")
+			return 0
+		end
+		print_stderr("Error: relocate failed\n")
+		return 1
+	elseif buf.bytes_eq(sub, slen, "search", 6) and argc >= 5 then
+		local q = argv[4] as *const u8
+		local out: buf.Buf
+		if not buf.buf_init(&out, 4096) then
+			return 1
+		end
+		defer buf.buf_free(&out)
+		local score = comp.session_search_file(path, q, buf.cstr_len(q), &out)
+		if score > 0 and out.len > 0 then
+			local _w = host.fd_write_all(host.STDOUT_FD, out.ptr as *const u8, out.len)
+			return 0
+		end
+		print_stdout("No matches.\n")
+		return 0
+	end
+	print_stderr("Unknown sessions subcommand\n")
+	return 2
+end
+
+function run_rpc_loop(a: *AgentState): i64
+	local rx: buf.Buf
+	local line: buf.Buf
+	local final: buf.Buf
+	local _b1 = buf.buf_init(&rx, 4096)
+	local _b2 = buf.buf_init(&line, 1024)
+	local _b3 = buf.buf_init(&final, 4096)
+	defer buf.buf_free(&rx)
+	defer buf.buf_free(&line)
+	defer buf.buf_free(&final)
+
+	while true do
+		local r = rpc.rpc_read_line(host.STDIN_FD, &rx, &line)
+		if r <= 0 then
+			break
+		end
+		if line.len == 0 then
+			continue
+		end
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		if not json.json_parse(&doc, line.ptr as *const u8, line.len) or doc.count == 0 then
+			local _er = rpc.rpc_emit_response(0 as *const u8, 0, "parse", 5, false, "invalid JSON")
+			json.json_doc_free(&doc)
+			continue
+		end
+		local id_b: buf.Buf
+		local ty_b: buf.Buf
+		local msg_b: buf.Buf
+		local _i1 = buf.buf_init(&id_b, 64)
+		local _i2 = buf.buf_init(&ty_b, 64)
+		local _i3 = buf.buf_init(&msg_b, 256)
+		local _g1 = extract_str_arg(&doc, 0, "id", 2, &id_b)
+		local _g2 = extract_str_arg(&doc, 0, "type", 4, &ty_b)
+
+		if buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "prompt", 6) then
+			if extract_str_arg(&doc, 0, "message", 7, &msg_b) then
+				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "prompt", 6, true, "started")
+				local _rc = agent_run_prompt(a, msg_b.ptr as *const u8, msg_b.len, &final)
+			else
+				local _er = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "prompt", 6, false, "missing message")
+			end
+		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "get_state", 9) then
+			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "get_state", 9, true, a.p_cfg.model.ptr as *const u8)
+		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "reload", 6) then
+			local _rb = agent_rebuild_system_prompt(a)
+			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, _rb, "reloaded")
+		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "set_model", 9) then
+			if extract_str_arg(&doc, 0, "model", 5, &msg_b) then
+				buf.buf_clear(&a.p_cfg.model)
+				local _pm = buf.buf_push_bytes(&a.p_cfg.model, msg_b.ptr as *const u8, msg_b.len)
+				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, true, "ok")
+			else
+				local _er = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, false, "missing model")
+			end
+		else
+			local _er = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, ty_b.ptr as *const u8, ty_b.len, false, "unknown command")
+		end
+
+		buf.buf_free(&id_b)
+		buf.buf_free(&ty_b)
+		buf.buf_free(&msg_b)
+		json.json_doc_free(&doc)
+	end
+	return 0
+end
+
+export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
+	local _sp = host.proc_sigpipe_set(1)
+
+	if argc >= 2 then
+		local a1 = argv[1] as *const u8
+		local l1 = buf.cstr_len(a1)
+		if buf.bytes_eq(a1, l1, "--help", 6) or buf.bytes_eq(a1, l1, "-h", 2) then
+			print_help()
+			return 0
+		elseif buf.bytes_eq(a1, l1, "--version", 9) or buf.bytes_eq(a1, l1, "-V", 2) then
+			print_stdout("abra 0.1.0 (Sapphire + Hydro + Chai Python 3.12)\n")
+			return 0
+		elseif buf.bytes_eq(a1, l1, "chai", 4) then
+			return run_subcmd_chai(argc, argv)
+		elseif buf.bytes_eq(a1, l1, "sessions", 8) then
+			return run_subcmd_sessions(argc, argv)
+		end
+	end
+
+	local a: AgentState
+	if not agent_init(&a, envp) then
+		print_stderr("Error: out of memory initializing abra\n")
+		return 1
+	end
+	defer agent_free(&a)
+
+	local prov_name: *const u8 = 0 as *const u8
+	local prov_len: usize = 0
+	local prompt_arg: buf.Buf
+	local _pi = buf.buf_init(&prompt_arg, 256)
+	defer buf.buf_free(&prompt_arg)
+
+	local i: i64 = 1
+	while i < argc do
+		local arg = argv[i as usize] as *const u8
+		local alen = buf.cstr_len(arg)
+		if buf.bytes_eq(arg, alen, "-p", 2) or buf.bytes_eq(arg, alen, "--print", 7) then
+			if a.mode == MODE_TUI then
+				a.mode = MODE_PRINT
+			end
+			if i + 1 < argc then
+				local nxt = argv[(i + 1) as usize] as *const u8
+				if nxt[0] ~= 45 then
+					i = i + 1
+					buf.buf_clear(&prompt_arg)
+					local _pp = buf.buf_push_cstr(&prompt_arg, nxt)
+				end
+			end
+		elseif buf.bytes_eq(arg, alen, "--provider", 10) and i + 1 < argc then
+			i = i + 1
+			prov_name = argv[i as usize] as *const u8
+			prov_len = buf.cstr_len(prov_name)
+		elseif buf.bytes_eq(arg, alen, "--model", 7) and i + 1 < argc then
+			i = i + 1
+			buf.buf_clear(&a.p_cfg.model)
+			local _pm = buf.buf_push_cstr(&a.p_cfg.model, argv[i as usize] as *const u8)
+		elseif buf.bytes_eq(arg, alen, "--base-url", 10) and i + 1 < argc then
+			i = i + 1
+			buf.buf_clear(&a.p_cfg.base_url)
+			local _pu = buf.buf_push_cstr(&a.p_cfg.base_url, argv[i as usize] as *const u8)
+		elseif buf.bytes_eq(arg, alen, "--code-mode", 11) and i + 1 < argc then
+			i = i + 1
+			local cmv = argv[i as usize] as *const u8
+			if buf.bytes_ieq(cmv, buf.cstr_len(cmv), "off", 3) then
+				a.p_cfg.enable_chai = 0
+			else
+				a.p_cfg.enable_chai = 1
+			end
+		elseif buf.bytes_eq(arg, alen, "--mode", 6) and i + 1 < argc then
+			i = i + 1
+			local mv = argv[i as usize] as *const u8
+			local mvl = buf.cstr_len(mv)
+			if buf.bytes_ieq(mv, mvl, "json", 4) then
+				a.mode = MODE_JSON
+			elseif buf.bytes_ieq(mv, mvl, "rpc", 3) then
+				a.mode = MODE_RPC
+			elseif buf.bytes_ieq(mv, mvl, "print", 5) then
+				a.mode = MODE_PRINT
+			else
+				a.mode = MODE_TUI
+			end
+		elseif buf.bytes_eq(arg, alen, "--session", 9) and i + 1 < argc then
+			i = i + 1
+			buf.buf_clear(&a.sess_path)
+			local _ps = buf.buf_push_cstr(&a.sess_path, argv[i as usize] as *const u8)
+			local _pn = buf.buf_ensure_nul(&a.sess_path)
+		elseif buf.bytes_eq(arg, alen, "--system-prompt", 15) and i + 1 < argc then
+			i = i + 1
+			buf.buf_clear(&a.sys_override)
+			local _sr = buf.read_file_all(argv[i as usize] as *const u8, &a.sys_override)
+		elseif buf.bytes_eq(arg, alen, "--no-session", 12) then
+			a.no_session = 1
+		elseif buf.bytes_eq(arg, alen, "--no-context-files", 18) or buf.bytes_eq(arg, alen, "-nc", 3) then
+			a.no_context_files = 1
+		elseif buf.bytes_eq(arg, alen, "--trust", 7) then
+			a.trust_project = 1
+		elseif buf.bytes_eq(arg, alen, "--insecure", 10) then
+			a.p_cfg.insecure_tls = 1
+		elseif buf.bytes_eq(arg, alen, "--verbose", 9) or buf.bytes_eq(arg, alen, "-v", 2) then
+			a.verbose = 1
+		elseif alen > 0 and arg[0] ~= 45 then
+			if prompt_arg.len > 0 then
+				local _sp2 = buf.buf_push_byte(&prompt_arg, 32)
+			end
+			local _pa = buf.buf_push_bytes(&prompt_arg, arg, alen)
+		end
+		i = i + 1
+	end
+
+	local _cp = configure_provider_defaults(&a, prov_name, prov_len)
+	if not agent_rebuild_system_prompt(&a) then
+		print_stderr("Error: failed building system prompt\n")
+		return 1
+	end
+
+	if a.no_session == 0 and a.sess_path.len > 0 then
+		local pid8: [8]u8
+		sess.session_compute_project_id(a.cwd.ptr as *const u8, a.cwd.len, &pid8[0])
+		if host.fs_exists(a.sess_path.ptr as *const u8) ~= 0 then
+			if sess.session_open(&a.session, a.sess_path.ptr as *const u8) then
+				a.has_session = 1
+			end
+		else
+			if sess.session_create(&a.session, a.sess_path.ptr as *const u8, &pid8[0] as *const u8) then
+				a.has_session = 1
+				local _s0 = sess.session_append(&a.session, sess.REC_SYSTEM, 0, 0, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
+			end
+		end
+	end
+
+	if a.mode == MODE_RPC then
+		return run_rpc_loop(&a)
+	end
+
+	local final: buf.Buf
+	local _fi = buf.buf_init(&final, 4096)
+	defer buf.buf_free(&final)
+
+	if a.mode == MODE_PRINT or a.mode == MODE_JSON then
+		if prompt_arg.len == 0 then
+			print_stderr("Error: -p / --mode json requires a prompt\n")
+			return 2
+		end
+		local rc = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
+		if rc ~= 0 then
+			return 1
+		end
+		if a.mode == MODE_PRINT and final.len > 0 then
+			local _w1 = host.fd_write_all(host.STDOUT_FD, final.ptr as *const u8, final.len)
+			if final.ptr[final.len - 1] ~= 10 then
+				print_stdout("\n")
+			end
+		end
+		return 0
+	end
+
+	// Interactive scrollback TUI loop
+	tui.tui_print_banner(a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+	if prompt_arg.len > 0 then
+		local _r0 = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
+	end
+
+	local line: buf.Buf
+	local _li = buf.buf_init(&line, 512)
+	defer buf.buf_free(&line)
+
+	while true do
+		local rr = tui.tui_read_prompt(&line)
+		if rr <= 0 then
+			break
+		end
+		if line.len == 0 then
+			continue
+		end
+		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
+			break
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
+			print_stdout("Commands: /help /reload /pivot /cd <dir> /model <id> /quit\n")
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			local _rb = agent_rebuild_system_prompt(&a)
+			print_stdout("Reloaded system prompt & project context.\n")
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/pivot", 6) then
+			buf.buf_clear(&a.messages)
+			a.msg_count = 0
+			local _rb = agent_rebuild_system_prompt(&a)
+			print_stdout("Pivoted cleanly: fresh conversation context.\n")
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/cd ", 4) and line.len > 4 then
+			local ndir = ((line.ptr as u64) + 4) as *const u8
+			if host.fs_chdir(ndir) == 0 then
+				buf.buf_clear(&a.cwd)
+				local tmp_c: [4096]u8
+				if host.fs_getcwd(&tmp_c[0], 4096) > 0 then
+					local _c1 = buf.buf_push_cstr(&a.cwd, &tmp_c[0] as *const u8)
+					local _c2 = buf.buf_ensure_nul(&a.cwd)
+					a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
+					local _rb = agent_rebuild_system_prompt(&a)
+					print_stdout("Switched project directory.\n")
+				end
+			else
+				print_stderr("Error: cannot chdir\n")
+			end
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) and line.len > 7 then
+			buf.buf_clear(&a.p_cfg.model)
+			local _nm = buf.buf_push_bytes(&a.p_cfg.model, ((line.ptr as u64) + 7) as *const u8, line.len - 7)
+			print_stdout("Model switched.\n")
+			continue
+		end
+		local _rp = agent_run_prompt(&a, line.ptr as *const u8, line.len, &final)
+	end
+	return 0
+end
+
+end

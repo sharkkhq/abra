@@ -196,6 +196,15 @@ function _ps(out: *buf.Buf, s: *const u8): bool
 end
 
 function _push_hdr_kv(out: *buf.Buf, prefix: *const u8, val: *const u8, val_len: usize): bool
+	// Reject CRLF / NUL to prevent HTTP header injection.
+	local i: usize = 0
+	while i < val_len do
+		local c = val[i]
+		if c == 13 or c == 10 or c == 0 then
+			return false
+		end
+		i += 1
+	end
 	if not buf.buf_push_cstr(out, prefix) then
 		return false
 	end
@@ -761,7 +770,8 @@ export function copilot_exchange_token(cfg: *ProviderCfg): bool
 			local api_tok = json.json_tok_get(&doc, api_idx)
 			if (api_tok as u64) ~= 0 and api_tok.kind == json.JSON_STR then
 				if json.json_unescape(&doc, api_idx, &cfg.copilot_api_url) then
-					if cfg.copilot_api_url.len > 0 then
+					// Require https:// scheme to prevent TLS downgrade or credential exfiltration.
+					if cfg.copilot_api_url.len > 8 and buf.bytes_starts_with(cfg.copilot_api_url.ptr as *const u8, cfg.copilot_api_url.len, "https://" as *const u8, 8) then
 						got_api = true
 					end
 				end
@@ -1352,8 +1362,9 @@ function _map_find(
 	end
 	local n = entries.len / sizeof(NameEntry)
 	local arr = entries.ptr as *const NameEntry
-	local k: usize = 0
-	while k < n do
+	local k = n
+	while k > 0 do
+		k -= 1
 		local ilen = arr[k].id_len
 		if ilen == id_len then
 			local ip = ((pool.ptr as u64) + (arr[k].id_off as u64)) as *const u8
@@ -1362,7 +1373,6 @@ function _map_find(
 				return np, arr[k].name_len
 			end
 		end
-		k += 1
 	end
 	return 0 as *const u8, 0
 end
@@ -1661,8 +1671,14 @@ function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
 		return false
 	end
 	local tok = json.json_tok_get(doc, eidx)
-	if (tok as u64) == 0 then
+	if (tok as u64) == 0 or tok.kind == json.JSON_NULL then
 		return false
+	end
+	if tok.kind == json.JSON_BOOL then
+		local bv, bok = json.json_as_bool_loose(doc, eidx)
+		if bok and not bv then
+			return false
+		end
 	end
 	buf.buf_clear(&out.error_msg)
 	if tok.kind == json.JSON_STR then
@@ -2281,17 +2297,12 @@ export function provider_complete(
 		buf.buf_clear(&out.error_msg)
 		local okh = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
 		okh = okh and buf.buf_push_u64(&out.error_msg, st2 as u64)
-		if parsed then
-			if not buf.buf_push_cstr(&out.error_msg, " provider error" as *const u8) then
-				okh = false
-			end
-		else
-			if not buf.buf_push_cstr(&out.error_msg, ": " as *const u8) then
-				okh = false
-			else
-				local _ebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, resp.body.len)
-			end
+		okh = okh and buf.buf_push_cstr(&out.error_msg, ": " as *const u8)
+		local show_len = resp.body.len
+		if show_len > 512 then
+			show_len = 512
 		end
+		local _ebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, show_len)
 		out.is_error = 1
 		return false
 	end

@@ -9,12 +9,16 @@ import "buf.hydro" as buf
 
 region text
 
+function push_esc(out: *buf.Buf, seq: *const u8): bool
+	return buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, seq)
+end
+
 export function tui_begin_sync(out: *buf.Buf): bool
-	return buf.buf_push_cstr(out, "\x1b[?2026h")
+	return push_esc(out, "[?2026h")
 end
 
 export function tui_end_sync(out: *buf.Buf): bool
-	return buf.buf_push_cstr(out, "\x1b[?2026l")
+	return push_esc(out, "[?2026l")
 end
 
 export function tui_flush(b: *buf.Buf): bool
@@ -33,14 +37,19 @@ export function tui_print_banner(model_ptr: *const u8, model_len: usize, chai_on
 	end
 	defer buf.buf_free(&b)
 	local _a = tui_begin_sync(&b)
-	local _b = buf.buf_push_cstr(&b, "\x1b[1;36mabra\x1b[0m \x1b[2m· ")
+	local _b1 = push_esc(&b, "[1;36m")
+	local _b2 = buf.buf_push_cstr(&b, "abra")
+	local _b3 = push_esc(&b, "[0m ")
+	local _b4 = push_esc(&b, "[2m")
+	local _b5 = buf.buf_push_cstr(&b, "· ")
 	local _c = buf.buf_push_bytes(&b, model_ptr, model_len)
 	if chai_on then
 		local _d = buf.buf_push_cstr(&b, " · chai:on")
 	else
 		local _d = buf.buf_push_cstr(&b, " · chai:off")
 	end
-	local _e = buf.buf_push_cstr(&b, " · /help /tree /compact /pivot /reload /quit\x1b[0m\n")
+	local _e1 = buf.buf_push_cstr(&b, " · /help /pivot /cd /reload /model /quit")
+	local _e2 = push_esc(&b, "[0m\n")
 	local _f = tui_end_sync(&b)
 	local _g = tui_flush(&b)
 end
@@ -60,16 +69,18 @@ export function tui_print_tool_card(
 	defer buf.buf_free(&b)
 	local _s1 = tui_begin_sync(&b)
 	if is_error then
-		local _h = buf.buf_push_cstr(&b, "\x1b[31m✗ [")
+		local _h = push_esc(&b, "[31m✗ [")
 	else
-		local _h = buf.buf_push_cstr(&b, "\x1b[32m✓ [")
+		local _h = push_esc(&b, "[32m✓ [")
 	end
 	local _t = buf.buf_push_bytes(&b, tool_ptr, tool_len)
 	local _m1 = buf.buf_push_cstr(&b, "] ")
 	local _m2 = buf.buf_push_u64(&b, wall_ms)
-	local _m3 = buf.buf_push_cstr(&b, "ms\x1b[0m")
+	local _m3 = buf.buf_push_cstr(&b, "ms")
+	local _m4 = push_esc(&b, "[0m")
 	if summary_len > 0 then
-		local _sp = buf.buf_push_cstr(&b, " \x1b[2m")
+		local _sp1 = buf.buf_push_byte(&b, 32)
+		local _sp2 = push_esc(&b, "[2m")
 		local show = summary_len
 		if show > 160 then
 			show = 160
@@ -87,7 +98,7 @@ export function tui_print_tool_card(
 		if summary_len > 160 then
 			local _el = buf.buf_push_cstr(&b, "...")
 		end
-		local _r = buf.buf_push_cstr(&b, "\x1b[0m")
+		local _r = push_esc(&b, "[0m")
 	end
 	local _nl = buf.buf_push_byte(&b, 10)
 	local _s2 = tui_end_sync(&b)
@@ -101,7 +112,7 @@ export function tui_print_meter(turn: u64, prompt_tok: u64, comp_tok: u64, cache
 	end
 	defer buf.buf_free(&b)
 	local _s1 = tui_begin_sync(&b)
-	local _p1 = buf.buf_push_cstr(&b, "\x1b[2m[turn ")
+	local _p0 = push_esc(&b, "[2m[turn ")
 	local _p2 = buf.buf_push_u64(&b, turn)
 	local _p3 = buf.buf_push_cstr(&b, " | in ")
 	local _p4 = buf.buf_push_u64(&b, prompt_tok)
@@ -111,7 +122,8 @@ export function tui_print_meter(turn: u64, prompt_tok: u64, comp_tok: u64, cache
 	local _p8 = buf.buf_push_u64(&b, comp_tok)
 	local _p9 = buf.buf_push_cstr(&b, " | ")
 	local _p10 = buf.buf_push_u64(&b, wall_ms)
-	local _p11 = buf.buf_push_cstr(&b, "ms]\x1b[0m\n")
+	local _p11 = buf.buf_push_cstr(&b, "ms]")
+	local _p12 = push_esc(&b, "[0m\n")
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 end
@@ -120,7 +132,13 @@ end
 export function tui_read_prompt(out: *buf.Buf): i32
 	buf.buf_clear(out)
 	if host.fd_isatty(host.STDIN_FD) ~= 0 then
-		local _p = host.fd_write_all(host.STDOUT_FD, "\x1b[1;36m> \x1b[0m", 11)
+		local pb: buf.Buf
+		if buf.buf_init(&pb, 32) then
+			local _e1 = push_esc(&pb, "[1;36m> ")
+			local _e2 = push_esc(&pb, "[0m")
+			local _fl = tui_flush(&pb)
+			buf.buf_free(&pb)
+		end
 	end
 	local ch: u8 = 0
 	while true do

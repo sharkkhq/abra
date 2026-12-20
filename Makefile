@@ -24,6 +24,8 @@ HYDRO_MODS := \
 	abra/compact.asm \
 	abra/provider.asm \
 	abra/codemode.asm \
+	abra/tui.asm \
+	abra/rpc.asm \
 	abra/agent.asm
 
 .PHONY: all hydro check cli test clean
@@ -74,7 +76,13 @@ abra/provider.asm: src/provider.hydro src/buf.hydro src/json.hydro src/http.hydr
 abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/agent.asm: src/agent.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/codemode.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro asm/host.asm | abra
+abra/tui.asm: src/tui.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/rpc.asm: src/rpc.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/agent.asm: src/agent.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/codemode.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/rpc.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 check: hydro

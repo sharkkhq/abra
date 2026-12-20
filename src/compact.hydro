@@ -36,6 +36,9 @@ function pread_exact(fd: i64, dst: *u8, len: usize, off: u64): bool
 	while done < len do
 		local p = ((dst as u64) + (done as u64)) as *u8
 		local n = host.fs_pread(fd, p, len - done, off + (done as u64))
+		if n == -4 then
+			continue // retry -EINTR
+		end
 		if n <= 0 then
 			return false
 		end
@@ -49,6 +52,9 @@ function pwrite_exact(fd: i64, src: *const u8, len: usize, off: u64): bool
 	while done < len do
 		local p = ((src as u64) + (done as u64)) as *const u8
 		local n = host.fs_pwrite(fd, p, len - done, off + (done as u64))
+		if n == -4 then
+			continue // retry -EINTR
+		end
 		if n <= 0 then
 			return false
 		end
@@ -371,7 +377,7 @@ export function session_relocate_file(path_cstr: *const u8, new_project_id8: *co
 		return false
 	end
 
-	if hdr.magic ~= sess.ABRA_HDR_MAGIC then
+	if hdr.magic ~= sess.ABRA_HDR_MAGIC or hdr.version ~= sess.ABRA_VERSION then
 		local _c2 = host.fs_close(fd)
 		return false
 	end
