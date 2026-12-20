@@ -1,0 +1,111 @@
+# Abra — Hyper-Minimal, Infinitely Extensible Native Coding Agent Harness
+# Built on Sapphire + Hydro + Embedded Chai (Python 3.12)
+
+SAPPHIRE     ?= $(HOME)/Sharkk/sapphire/sapphire
+HYDRO        ?= $(HOME)/Sharkk/sapphire/hydro
+SAPPHIRE_STD ?= $(HOME)/Sharkk/sapphire/std
+CHAI_DIR     ?= $(HOME)/Sharkk/chai
+SAPPHIRE_OPT ?= max
+BUILD_DIR    ?= build
+QEMU_A64     ?= qemu-aarch64
+
+HYDRO_FLAGS  := -t portable -I . -I $(CHAI_DIR) -S $(SAPPHIRE_STD)
+
+HYDRO_MODS := \
+	abra/buf.asm \
+	abra/json.asm \
+	abra/tools.asm \
+	abra/session.asm \
+	abra/http.asm \
+	abra/config.asm \
+	abra/prompts.asm \
+	abra/mcp.asm \
+	abra/copilot_sdk.asm \
+	abra/compact.asm \
+	abra/provider.asm \
+	abra/codemode.asm \
+	abra/agent.asm
+
+.PHONY: all hydro check cli test clean
+
+all: hydro check cli test
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+abra:
+	@mkdir -p abra
+
+hydro: abra $(HYDRO_MODS)
+
+abra/buf.asm: src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/json.asm: src/json.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/tools.asm: src/tools.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/session.asm: src/session.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/config.asm: src/config.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/prompts.asm: src/prompts.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/mcp.asm: src/mcp.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/copilot_sdk.asm: src/copilot_sdk.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/compact.asm: src/compact.hydro src/buf.hydro src/session.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/provider.asm: src/provider.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/agent.asm: src/agent.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/codemode.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+check: hydro
+	$(SAPPHIRE) check --profile fast --failures-only --check-unemitted --target sysv_x64,aapcs64 asm/host.asm
+	$(SAPPHIRE) check --profile fast --failures-only --check-unemitted --target sysv_x64,aapcs64 asm/chai_bridge.asm
+	$(SAPPHIRE) check --profile fast --failures-only --check-unemitted --target sysv_x64,aapcs64 copilot_sdk/lib.asm
+	$(SAPPHIRE) check --profile fast --failures-only --check-unemitted --target sysv_x64,aapcs64 abra/agent.asm
+
+cli: $(BUILD_DIR)/abra_x64 $(BUILD_DIR)/abra_a64
+
+$(BUILD_DIR)/abra_x64: cli/abra.asm $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target sysv_x64 -o $@ cli/abra.asm
+	@chmod +x $@
+
+$(BUILD_DIR)/abra_a64: cli/abra.asm $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --opt $(SAPPHIRE_OPT) --target aapcs64 -o $@ cli/abra.asm
+	@chmod +x $@
+
+$(BUILD_DIR)/test_suite_x64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
+	$(HYDRO) compile $(HYDRO_FLAGS) tests/test_suite.hydro -o abra/test_suite.asm
+	$(SAPPHIRE) build --target sysv_x64 -o $@ tests/test_suite.asm
+	@chmod +x $@
+
+$(BUILD_DIR)/test_suite_a64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO_MODS) asm/host.asm asm/chai_bridge.asm | $(BUILD_DIR)
+	$(HYDRO) compile $(HYDRO_FLAGS) tests/test_suite.hydro -o abra/test_suite.asm
+	$(SAPPHIRE) build --target aapcs64 -o $@ tests/test_suite.asm
+	@chmod +x $@
+
+test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
+	./$(BUILD_DIR)/test_suite_x64
+	$(QEMU_A64) ./$(BUILD_DIR)/test_suite_a64
+
+clean:
+	rm -rf $(BUILD_DIR) abra/*.asm
