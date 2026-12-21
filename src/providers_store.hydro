@@ -1011,6 +1011,14 @@ export function provider_store_ensure_acp(s: *ProviderStore): bool
 	if (s as u64) == 0 then
 		return false
 	end
+	local exist_acp = provider_store_find(s, "acp" as *const u8, 3)
+	if exist_acp >= 0 then
+		local ep = ((s.items.ptr as u64) + ((exist_acp as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+		if ep.wire == prov.PROV_ACP then
+			return true
+		end
+		return false
+	end
 	local i: usize = 0
 	while i < s.count do
 		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
@@ -1051,18 +1059,27 @@ function _find_provider_with_alias(s: *const ProviderStore, name: *const u8, nam
 		return -1
 	end
 	local idx = provider_store_find(s as *ProviderStore, name, name_len)
+	local is_acp_alias = buf.bytes_ieq(name, name_len, "acp" as *const u8, 3) or buf.bytes_ieq(name, name_len, "acp-gemini" as *const u8, 10)
 	if idx >= 0 then
-		return idx
+		if not is_acp_alias then
+			return idx
+		end
+		local found_p = ((s.items.ptr as u64) + ((idx as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+		if found_p.wire == prov.PROV_ACP then
+			return idx
+		end
 	end
 	if buf.bytes_ieq(name, name_len, "copilot" as *const u8, 7) then
 		return provider_store_find(s as *ProviderStore, "github-copilot" as *const u8, 14)
 	end
-	local is_acp_alias = buf.bytes_ieq(name, name_len, "acp" as *const u8, 3) or buf.bytes_ieq(name, name_len, "acp-gemini" as *const u8, 10)
 	if is_acp_alias then
 		if buf.bytes_ieq(name, name_len, "acp-gemini" as *const u8, 10) then
 			idx = provider_store_find(s as *ProviderStore, "acp" as *const u8, 3)
 			if idx >= 0 then
-				return idx
+				local ap0 = ((s.items.ptr as u64) + ((idx as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+				if ap0.wire == prov.PROV_ACP then
+					return idx
+				end
 			end
 		end
 		local i: usize = 0
@@ -1281,16 +1298,14 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
 			return true
 		end
-		if cfg.base_url.len == 0 or buf.bytes_eq(cfg.base_url.ptr as *const u8, cfg.base_url.len, "acp://agy" as *const u8, 9) then
-			if not _set_cfg_acp_endpoint(cfg) then
-				return false
-			end
-			if not _set_cfg_model(cfg, spec_ptr, spec_len) then
-				return false
-			end
-			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
-			return true
+		if not _set_cfg_acp_endpoint(cfg) then
+			return false
 		end
+		if not _set_cfg_model(cfg, spec_ptr, spec_len) then
+			return false
+		end
+		_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
+		return true
 	end
 
 	if (s as u64) ~= 0 and s.count > 0 then
