@@ -1072,6 +1072,9 @@ def main() -> int:
             rc, out_txt, proc_stats = invoke_harness(hid, ws, home_dir, api_key, trace_path)
         finally:
             wall_s = time.monotonic() - t0
+            # Let proxy finish parsing & flushing the final SSE turn before SIGTERM
+            # (native harnesses like Abra exit <1ms after receiving 0\r\n\r\n).
+            time.sleep(0.15)
             proxy.terminate()
             try:
                 proxy.wait(timeout=3)
