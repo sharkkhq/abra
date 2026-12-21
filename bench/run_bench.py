@@ -816,7 +816,7 @@ def harness_definitions() -> list[dict]:
         },
         {
             "id": "rebellion",
-            "runtime": "Go + SQLite + Cerebra (2.1.8.7)",
+            "runtime": "Go + SQLite + Cerebra (28e3cbc)",
             "footprint_paths": ["/opt/rebellion"],
             "binary_path": "/opt/rebellion/rebellion",
             "version_cmd": ["rebellion", "cli", "-version"],
@@ -963,7 +963,19 @@ wire_api = "responses"
         return run_standard_harness(cmd, ws, env)
 
     if hid == "rebellion":
-        return run_rebellion_in_pty(ws, home_dir, api_key, trace_path)
+        cfg_path = home_dir / ".config/rebellion-cli/config.json"
+        if not cfg_path.exists():
+            cfg_path = setup_rebellion_config(ws, home_dir, api_key)
+        env["DEEPSEEK_API_KEY"] = api_key
+        cmd = [
+            "rebellion",
+            "-config", str(cfg_path),
+            "-cwd", str(ws),
+            "-model", "deepseek-flash",
+            "-allow-all",
+            "-p", PROMPT,
+        ]
+        return run_standard_harness(cmd, ws, env)
 
     raise ValueError(f"unknown harness: {hid}")
 
