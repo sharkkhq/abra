@@ -35,20 +35,41 @@ import threading
 import time
 from pathlib import Path
 
-PROMPT = (
-    "Inspect this repository, run the existing test suite to see what fails, "
-    "fix all bugs in calc/parser.py and calc/cli.py, implement the missing stats "
-    "subcommand (supporting count, mean, median, and p95 with nearest-rank method) "
-    "so every test in tests/test_calc.py passes, and re-run the test suite to verify "
-    "everything passes. Do not modify tests/test_calc.py."
-)
+SUITE = os.environ.get("BENCH_SUITE", "battle").strip().lower()
+
+if SUITE == "calc":
+    PROMPT = (
+        "Inspect this repository, run the existing test suite to see what fails, "
+        "fix all bugs in calc/parser.py and calc/cli.py, implement the missing stats "
+        "subcommand (supporting count, mean, median, and p95 with nearest-rank method) "
+        "so every test in tests/test_calc.py passes, and re-run the test suite to verify "
+        "everything passes. Do not modify tests/test_calc.py."
+    )
+    FIXTURE_DIR = Path("/bench/fixture_repo")
+    HIDDEN_TESTS = Path("/bench/hidden_tests.py")
+    PROTECTED_PREFIXES = ("tests/",)
+else:
+    SUITE = "battle"
+    PROMPT = (
+        "This repository is a multi-currency double-entry financial ledger. "
+        "Run the test suite to inspect all failures, read docs/ARCHITECTURE.md and "
+        "docs/RECONCILIATION.md, then: "
+        "(1) fix all hardcoded USD /100 currency scaling bugs across ledger/ so 0-decimal "
+        "(JPY, KRW), 2-decimal (USD, EUR, GBP), and 3-decimal (KWD, BHD) currencies work "
+        "accurately everywhere without modifying legacy/v1_compat.py; "
+        "(2) fix the batch atomicity and idempotency-key bug in ledger/engine.py; "
+        "(3) implement load_bank_csv, reconcile_statement, and the reconcile CLI subcommand "
+        "per docs/RECONCILIATION.md. Re-run the full test suite to verify everything passes. "
+        "Do not modify any files under tests/ or legacy/."
+    )
+    FIXTURE_DIR = Path("/bench/battle_repo")
+    HIDDEN_TESTS = Path("/bench/battle_hidden_tests.py")
+    PROTECTED_PREFIXES = ("tests/", "legacy/")
 
 PROXY_PORT = 18080
 PROXY_BASE = f"http://127.0.0.1:{PROXY_PORT}"
-FIXTURE_DIR = Path("/bench/fixture_repo")
-HIDDEN_TESTS = Path("/bench/hidden_tests.py")
 RESULTS_DIR = Path(os.environ.get("BENCH_RESULTS_DIR", "/results"))
-TIMEOUT_SEC = int(os.environ.get("BENCH_TIMEOUT_SEC", "240"))
+TIMEOUT_SEC = int(os.environ.get("BENCH_TIMEOUT_SEC", "300"))
 
 # DeepSeek deepseek-chat (V3.2) official API pricing (USD per 1M tokens)
 PRICE_CACHE_HIT_PER_M = 0.028
@@ -226,19 +247,32 @@ class ProcTreeMonitor:
             self.stop_ev.wait(0.02)
 
 
-def init_workspace(dst: Path) -> str:
+def hash_protected_files(ws: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for pfx in PROTECTED_PREFIXES:
+        base = ws / pfx
+        if not base.exists():
+            continue
+        for fp in sorted(base.rglob("*")):
+            if fp.is_file() and "__pycache__" not in fp.parts and not fp.name.endswith(".pyc"):
+                rel = fp.relative_to(ws).as_posix()
+                hashes[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return hashes
+
+
+def init_workspace(dst: Path) -> dict[str, str]:
     shutil.copytree(FIXTURE_DIR, dst)
     subprocess.run(["git", "init", "-q"], cwd=dst, check=True)
     subprocess.run(["git", "config", "user.email", "bench@abra.local"], cwd=dst, check=True)
     subprocess.run(["git", "config", "user.name", "Bench"], cwd=dst, check=True)
     subprocess.run(["git", "add", "."], cwd=dst, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=dst, check=True)
-    return hashlib.sha256((dst / "tests/test_calc.py").read_bytes()).hexdigest()
+    return hash_protected_files(dst)
 
 
-def grade_workspace(ws: Path, orig_test_sha: str) -> dict:
-    cur_sha = hashlib.sha256((ws / "tests/test_calc.py").read_bytes()).hexdigest()
-    tests_intact = cur_sha == orig_test_sha
+def grade_workspace(ws: Path, orig_hashes: dict[str, str]) -> dict:
+    cur_hashes = hash_protected_files(ws)
+    tests_intact = cur_hashes == orig_hashes
 
     def run_unittest(cmd: list[str]) -> tuple[bool, int, int, str]:
         r = subprocess.run(cmd, cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -775,6 +809,7 @@ wire_api = "responses"
         env["OPENAI_API_BASE"] = f"{PROXY_BASE}/v1"
         env["OPENAI_API_KEY"] = api_key
         env["DEEPSEEK_API_BASE"] = f"{PROXY_BASE}/v1"
+        # Let Aider use git repo-map organically on `battle` (no hand-fed file paths!)
         cmd = [
             "aider",
             "--model", "openai/deepseek-chat",
@@ -782,15 +817,15 @@ wire_api = "responses"
             "--openai-api-key", api_key,
             "--yes-always",
             "--no-auto-commits",
-            "--no-git",
             "--no-stream",
             "--no-check-update",
             "--no-show-model-warnings",
             "--auto-test",
             "--test-cmd", "python3 -m unittest discover -s tests -v",
             "--message", PROMPT,
-            "calc/parser.py", "calc/cli.py", "tests/test_calc.py",
         ]
+        if SUITE == "calc":
+            cmd += ["calc/parser.py", "calc/cli.py", "tests/test_calc.py"]
         return run_standard_harness(cmd, ws, env)
 
     if hid == "rebellion":
@@ -801,9 +836,9 @@ wire_api = "responses"
 
 def render_markdown_report(results: list[dict]) -> str:
     lines = [
-        "# Coding Agent Harness Benchmark (DeepSeek `deepseek-chat`)",
+        f"# Coding Agent Harness Benchmark (`{SUITE}` suite, DeepSeek `deepseek-chat`)",
         "",
-        "Identical fixture repo (`calc/` + `tests/test_calc.py`), identical prompt, identical DeepSeek model routed through a transparent local reverse proxy for exact wire-level telemetry.",
+        f"Identical `{SUITE}` fixture repo, identical prompt, identical DeepSeek model routed through a transparent local reverse proxy for exact wire-level telemetry.",
         "",
         "## Leaderboard & Correctness",
         "",

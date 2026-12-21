@@ -24,8 +24,9 @@ podman build -f "$ROOT_DIR/bench/Containerfile" -t "$IMAGE_NAME" "$ROOT_DIR"
 echo "Running benchmark suite in Podman..."
 podman run --rm \
   -e "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY" \
+  -e "BENCH_SUITE=${BENCH_SUITE:-battle}" \
   -e "BENCH_ONLY=${BENCH_ONLY:-}" \
-  -e "BENCH_TIMEOUT_SEC=${BENCH_TIMEOUT_SEC:-240}" \
+  -e "BENCH_TIMEOUT_SEC=${BENCH_TIMEOUT_SEC:-300}" \
   -v "$OUT_DIR:/results:Z" \
   "$IMAGE_NAME"
 
