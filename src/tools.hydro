@@ -979,7 +979,7 @@ end
 function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 	local total_len = cap.len
 	local lines = _line_count(cap.ptr, total_len)
-	if total_len <= 32768 and lines <= 2000 then
+	if total_len <= 12288 and lines <= 250 then
 		if total_len > 0 then
 			local _d40 = buf.buf_push_bytes(&out.text, cap.ptr, total_len)
 		end
@@ -1005,18 +1005,18 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 
 	local head_end = total_len
 	local tail_start: usize = 0
-	if total_len > 32768 then
-		local head_budget: usize = (32768 * 40) / 100
+	if total_len > 12288 then
+		local head_budget: usize = (12288 * 30) / 100
 		head_end = head_budget
-		local tail_budget: usize = 32768 - head_budget
+		local tail_budget: usize = 12288 - head_budget
 		tail_start = total_len - tail_budget
 	end
-	if lines > 2000 then
-		local hl = _offset_after_lines(cap.ptr, total_len, 800)
+	if lines > 250 then
+		local hl = _offset_after_lines(cap.ptr, total_len, 75)
 		if hl < head_end then
 			head_end = hl
 		end
-		local ts = _offset_of_last_lines(cap.ptr, total_len, 1200)
+		local ts = _offset_of_last_lines(cap.ptr, total_len, 175)
 		if ts > tail_start then
 			tail_start = ts
 		end
@@ -1348,9 +1348,9 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	argc += 1
 	argv[argc] = ("--color=never" as *const u8) as u64
 	argc += 1
-	argv[argc] = ("--max-columns=240" as *const u8) as u64
+	argv[argc] = ("--max-columns=160" as *const u8) as u64
 	argc += 1
-	argv[argc] = ("--max-count=50" as *const u8) as u64
+	argv[argc] = ("--max-count=30" as *const u8) as u64
 	argc += 1
 	if req.case_insensitive ~= 0 then
 		argv[argc] = ("-i" as *const u8) as u64
@@ -1554,6 +1554,12 @@ function _grep_skip_name(name: *const u8, nlen: usize): bool
 		return true
 	end
 	if nlen == 11 and buf.bytes_eq(name, nlen, "__pycache__" as *const u8, 11) then
+		return true
+	end
+	if nlen == 4 and buf.bytes_eq(name, nlen, "dist" as *const u8, 4) then
+		return true
+	end
+	if nlen == 6 and buf.bytes_eq(name, nlen, "vendor" as *const u8, 6) then
 		return true
 	end
 	return false
@@ -1859,6 +1865,9 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 
 		while true do
 			local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+			if n == -4 then
+				continue
+			end
 			if n <= 0 then
 				break
 			end
@@ -1889,11 +1898,11 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 							is_dir = true
 						elseif dtype == 8 then
 							is_reg = true
-						elseif dtype == 0 then
+						elseif dtype == 0 and child_path.len < 4096 then
 							local dt = host.fs_is_dir(child_path.ptr)
 							if dt == 1 then
 								is_dir = true
-							elseif dt == 0 then
+							elseif dt == 0 and host.fs_exists(child_path.ptr) ~= 0 then
 								is_reg = true
 							end
 						end
@@ -1977,6 +1986,275 @@ export function tool_grep(req: *const GrepReq, out: *ToolOut): bool
 	buf.buf_free(&rg_path)
 
 	return _grep_native(req, start_ns, out)
+end
+
+// ============================================================================
+// Tool 6 — Fast Native Sorted Repo File Listing
+// ============================================================================
+
+function _list_push_file(pool: *buf.Buf, meta: *buf.Buf, rel_ptr: *const u8, rel_len: usize): bool
+	local off: usize = pool.len
+	if not buf.buf_reserve(meta, 16) then
+		return false
+	end
+	if not buf.buf_push_bytes(pool, rel_ptr, rel_len) then
+		return false
+	end
+	local slot = ((meta.ptr as u64) + (meta.len as u64)) as *usize
+	slot[0] = off
+	slot[1] = rel_len
+	meta.len += 16
+	return true
+end
+
+function _list_entry_less(pool_ptr: *const u8, meta_ptr: *const usize, i: usize, j: usize): bool
+	local off_a = meta_ptr[i * 2]
+	local len_a = meta_ptr[i * 2 + 1]
+	local off_b = meta_ptr[j * 2]
+	local len_b = meta_ptr[j * 2 + 1]
+	local a = ((pool_ptr as u64) + (off_a as u64)) as *const u8
+	local b = ((pool_ptr as u64) + (off_b as u64)) as *const u8
+	local min_len = len_a
+	if len_b < min_len then
+		min_len = len_b
+	end
+	local k: usize = 0
+	while k < min_len do
+		if a[k] ~= b[k] then
+			return a[k] < b[k]
+		end
+		k += 1
+	end
+	return len_a < len_b
+end
+
+function _list_entry_swap(meta_ptr: *usize, i: usize, j: usize)
+	local ia = i * 2
+	local ja = j * 2
+	local toff = meta_ptr[ia]
+	local tlen = meta_ptr[ia + 1]
+	meta_ptr[ia] = meta_ptr[ja]
+	meta_ptr[ia + 1] = meta_ptr[ja + 1]
+	meta_ptr[ja] = toff
+	meta_ptr[ja + 1] = tlen
+end
+
+function _list_sift_down(pool_ptr: *const u8, meta_ptr: *usize, start: usize, end_n: usize)
+	local root = start
+	while true do
+		local left = (root * 2) + 1
+		if left >= end_n then
+			break
+		end
+		local best = root
+		if _list_entry_less(pool_ptr, meta_ptr as *const usize, best, left) then
+			best = left
+		end
+		local right = left + 1
+		if right < end_n and _list_entry_less(pool_ptr, meta_ptr as *const usize, best, right) then
+			best = right
+		end
+		if best == root then
+			break
+		end
+		_list_entry_swap(meta_ptr, root, best)
+		root = best
+	end
+end
+
+function _list_sort_entries(pool_ptr: *const u8, meta_ptr: *usize, count: usize)
+	if count <= 1 then
+		return
+	end
+	local start = count / 2
+	while start > 0 do
+		start -= 1
+		_list_sift_down(pool_ptr, meta_ptr, start, count)
+	end
+	local end_n = count
+	while end_n > 1 do
+		end_n -= 1
+		_list_entry_swap(meta_ptr, 0, end_n)
+		_list_sift_down(pool_ptr, meta_ptr, 0, end_n)
+	end
+end
+
+export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out: *buf.Buf): usize
+	if (out as u64) == 0 then
+		return 0
+	end
+	buf.buf_clear(out)
+	if (cwd_cstr as u64) == 0 or cwd_cstr[0] == 0 or host.fs_is_dir(cwd_cstr) ~= 1 then
+		return 0
+	end
+
+	local root_len = buf.cstr_len(cwd_cstr)
+	while root_len > 1 and cwd_cstr[root_len - 1] == 47 do
+		root_len -= 1
+	end
+
+	local stack_buf: buf.Buf
+	local _lr1 = buf.buf_init(&stack_buf, 0)
+	local offs_buf: buf.Buf
+	local _lr2 = buf.buf_init(&offs_buf, 0)
+	local cur_dir: buf.Buf
+	local _lr3 = buf.buf_init(&cur_dir, 0)
+	local child_path: buf.Buf
+	local _lr4 = buf.buf_init(&child_path, 0)
+	local files_pool: buf.Buf
+	local _lr5 = buf.buf_init(&files_pool, 0)
+	local files_meta: buf.Buf
+	local _lr6 = buf.buf_init(&files_meta, 0)
+
+	if not _stack_push_dir(&stack_buf, &offs_buf, cwd_cstr, root_len) then
+		buf.buf_free(&files_meta)
+		buf.buf_free(&files_pool)
+		buf.buf_free(&child_path)
+		buf.buf_free(&cur_dir)
+		buf.buf_free(&offs_buf)
+		buf.buf_free(&stack_buf)
+		return 0
+	end
+
+	local dbuf: [8192]u8
+	local oom = false
+	while offs_buf.len >= 8 and not oom do
+		local top_off = offs_buf.len - 8
+		local slot = ((offs_buf.ptr as u64) + (top_off as u64)) as *const usize
+		local start_off = slot[0]
+		offs_buf.len = top_off
+
+		local dir_ptr = ((stack_buf.ptr as u64) + (start_off as u64)) as *const u8
+		local dir_len = buf.cstr_len(dir_ptr)
+		buf.buf_clear(&cur_dir)
+		local copy_ok = buf.buf_push_bytes(&cur_dir, dir_ptr, dir_len) and buf.buf_ensure_nul(&cur_dir)
+		stack_buf.len = start_off
+		if not copy_ok then
+			oom = true
+			break
+		end
+
+		local fd = host.fs_open_ro(cur_dir.ptr)
+		if fd < 0 then
+			continue
+		end
+
+		while not oom do
+			local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+			if n == -4 then
+				continue
+			end
+			if n <= 0 then
+				break
+			end
+			local n_usize = n as usize
+			local pos: usize = 0
+			while pos + 19 <= n_usize and not oom do
+				local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+				local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+				if reclen < 19 or pos + reclen > n_usize then
+					break
+				end
+				local dtype = ent[18]
+				local name = ((ent as u64) + 19) as *const u8
+				local nlen = buf.cstr_len(name)
+				if not _grep_skip_name(name, nlen) then
+					buf.buf_clear(&child_path)
+					local cok = buf.buf_push_bytes(&child_path, cur_dir.ptr, cur_dir.len)
+					if cok and cur_dir.len > 0 and cur_dir.ptr[cur_dir.len - 1] ~= 47 then
+						cok = buf.buf_push_byte(&child_path, 47)
+					end
+					if cok then
+						cok = buf.buf_push_bytes(&child_path, name, nlen)
+					end
+					if cok then
+						cok = buf.buf_ensure_nul(&child_path)
+					end
+					if not cok then
+						oom = true
+						break
+					end
+					local is_dir = false
+					local is_reg = false
+					if dtype == 4 then
+						is_dir = true
+					elseif dtype == 8 then
+						is_reg = true
+					elseif dtype == 0 and child_path.len < 4096 then
+						local dt = host.fs_is_dir(child_path.ptr)
+						if dt == 1 then
+							is_dir = true
+						elseif dt == 0 and host.fs_exists(child_path.ptr) ~= 0 then
+							is_reg = true
+						end
+					end
+					if is_dir then
+						if not _stack_push_dir(&stack_buf, &offs_buf, child_path.ptr, child_path.len) then
+							oom = true
+							break
+						end
+					elseif is_reg then
+						local rel_ptr = child_path.ptr as *const u8
+						local rel_len = child_path.len
+						if child_path.len > root_len then
+							local off_r = root_len
+							if child_path.ptr[off_r] == 47 then
+								off_r += 1
+							end
+							rel_ptr = ((child_path.ptr as u64) + (off_r as u64)) as *const u8
+							rel_len = child_path.len - off_r
+						end
+						if rel_len > 0 then
+							if not _list_push_file(&files_pool, &files_meta, rel_ptr, rel_len) then
+								oom = true
+								break
+							end
+						end
+					end
+				end
+				pos += reclen
+			end
+		end
+		local _lr_cl = host.fs_close(fd)
+	end
+
+	buf.buf_free(&child_path)
+	buf.buf_free(&cur_dir)
+	buf.buf_free(&offs_buf)
+	buf.buf_free(&stack_buf)
+
+	local total: usize = files_meta.len / 16
+	if total > 1 then
+		_list_sort_entries(files_pool.ptr as *const u8, files_meta.ptr as *usize, total)
+	end
+
+	local emit_count = total
+	local truncated = false
+	if max_files > 0 and total > max_files then
+		emit_count = max_files
+		truncated = true
+	end
+
+	local meta_u = files_meta.ptr as *const usize
+	local ei: usize = 0
+	while ei < emit_count do
+		local eoff = meta_u[ei * 2]
+		local elen = meta_u[ei * 2 + 1]
+		local eptr = ((files_pool.ptr as u64) + (eoff as u64)) as *const u8
+		if not buf.buf_push_bytes(out, eptr, elen) or not buf.buf_push_byte(out, 10) then
+			break
+		end
+		ei += 1
+	end
+	if truncated then
+		_p_str(out, "... (" as *const u8)
+		_p_u64(out, total as u64)
+		_p_str(out, " files total)\n" as *const u8)
+	end
+
+	buf.buf_free(&files_meta)
+	buf.buf_free(&files_pool)
+	return total
 end
 
 end

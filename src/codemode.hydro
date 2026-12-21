@@ -1,7 +1,7 @@
 // src/codemode.hydro — Abra Embedded Chai Python 3.12 Code Mode
 // Sandboxed Python VM with zero ambient OS/FS/network hooks.
 // Exposes Abra's 4 core tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`),
-// branch KV store (`store`, `load`), and tool discovery (`api`) via native callbacks 10001..10007.
+// branch KV store (`store`, `load`), and tool discovery (`api`) via native callbacks 10001..10008.
 
 module_version 1, 0, 0
 
@@ -17,6 +17,7 @@ const NAT_BASH:  u32 = 10004
 const NAT_STORE: u32 = 10005
 const NAT_LOAD:  u32 = 10006
 const NAT_API:   u32 = 10007
+const NAT_GREP:  u32 = 10008
 
 const DEFAULT_FUEL:    u64   = 50000000
 const DEFAULT_MAX_MEM: u64   = 134217728
@@ -159,7 +160,7 @@ function _append_trunc_32k(dst: *buf.Buf, src: *const u8, len: usize, out: *tool
 end
 
 // ============================================================================
-// Native Host Functions (10001..10007)
+// Native Host Functions (10001..10008)
 // ============================================================================
 
 function _has_nul(p: *const u8, len: usize): bool
@@ -334,6 +335,86 @@ function _nat_bash(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	return res
 end
 
+function _nat_grep(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if argc < 1 then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.grep() requires pattern" as *const u8)
+	end
+	local pptr, plen = cb.cb_val_as_str(args[0])
+	if (pptr as u64) == 0 or _has_nul(pptr, plen) then
+		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.grep() pattern must be valid str" as *const u8)
+	end
+	if plen == 0 then
+		return _raise_cstr(vm, cb.CHAI_EXC_VALUE, "tools.grep() pattern cannot be empty" as *const u8)
+	end
+
+	local path_ptr: *const u8 = 0 as *const u8
+	local path_len: usize = 0
+	if argc >= 2 then
+		local pp, pl = cb.cb_val_as_str(args[1])
+		if (pp as u64) == 0 or _has_nul(pp, pl) then
+			return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.grep() path must be valid str" as *const u8)
+		end
+		path_ptr = pp
+		path_len = pl
+	end
+
+	local glob_ptr: *const u8 = 0 as *const u8
+	local glob_len: usize = 0
+	if argc >= 3 then
+		local gp, gl = cb.cb_val_as_str(args[2])
+		if (gp as u64) == 0 or _has_nul(gp, gl) then
+			return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "tools.grep() glob must be valid str" as *const u8)
+		end
+		glob_ptr = gp
+		glob_len = gl
+	end
+
+	local ci_flag: u32 = 0
+	if argc >= 4 then
+		local civ, cok = cb.cb_val_as_i64(args[3])
+		if cok and civ ~= 0 then
+			ci_flag = 1
+		end
+	end
+
+	_record_span(ctx, "grep" as *const u8, pptr, plen)
+
+	local greq: tools.GrepReq
+	greq.pattern_ptr = pptr
+	greq.pattern_len = plen
+	greq.path_ptr = path_ptr
+	greq.path_len = path_len
+	greq.glob_ptr = glob_ptr
+	greq.glob_len = glob_len
+	greq.cwd_cstr = ctx.cwd_cstr
+	greq.envp = ctx.envp
+	greq.case_insensitive = ci_flag
+	greq._pad = 0
+
+	local tout: tools.ToolOut
+	tools.tool_out_init(&tout)
+	local ok = tools.tool_grep(&greq as *const tools.GrepReq, &tout)
+
+	if not ok or tout.is_error ~= 0 then
+		local exc: u64 = 0
+		if tout.text.len > 0 then
+			local elen = tout.text.len
+			if elen > 0xFFFFFFFF then
+				elen = 0xFFFFFFFF
+			end
+			exc = cb.cb_raise(vm, cb.CHAI_EXC_RUNTIME, tout.text.ptr as *const u8, elen as u32)
+		else
+			exc = _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "grep failed" as *const u8)
+		end
+		tools.tool_out_free(&tout)
+		return exc
+	end
+
+	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	tools.tool_out_free(&tout)
+	return res
+end
+
 function _nat_store(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	if argc < 2 then
 		return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "store() requires key and value" as *const u8)
@@ -435,6 +516,7 @@ function _nat_api(vm: *u8, args: *const u64, argc: u64): u64
 	_append_api_line(&ab, "tools.write(path: str, content: str) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.bash(command: str, timeout: int = 120) -> str  # JSON {\"exit_code\": int, \"output\": str}" as *const u8, qptr, qlen)
+	_append_api_line(&ab, "tools.grep(pattern: str, path: str = '', glob: str = '', case_insensitive: bool = False) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "store(key: str, val: str) -> None" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "load(key: str, default=None) -> str | None" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "api(query: str = \"\") -> str" as *const u8, qptr, qlen)
@@ -466,6 +548,8 @@ function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64)
 		return _nat_load(vm, ctx, args, argc)
 	elseif native_id == (NAT_API as u64) then
 		return _nat_api(vm, args, argc)
+	elseif native_id == (NAT_GREP as u64) then
+		return _nat_grep(vm, ctx, args, argc)
 	end
 	return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "unknown host native id" as *const u8)
 end
@@ -487,11 +571,12 @@ function _register_all_natives(vm: *u8): bool
 	if not _reg_nat(vm, "_abra_store" as *const u8, NAT_STORE) then return false end
 	if not _reg_nat(vm, "_abra_load" as *const u8, NAT_LOAD) then return false end
 	if not _reg_nat(vm, "_abra_api" as *const u8, NAT_API) then return false end
+	if not _reg_nat(vm, "_abra_grep" as *const u8, NAT_GREP) then return false end
 	return true
 end
 
 function _eval_prelude(vm: *u8): i32
-	local p = "class _AbraTools:\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
+	local p = "class _AbraTools:\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
 	local plen = buf.cstr_len(p)
 	local _val, st = cb.cb_eval(vm, p, plen as u64)
 	return st
