@@ -458,8 +458,8 @@ _host_term_restore_kitty_seq:
 	byte 0x1B, "[?1l"
 	byte 0x1B, "]9;4;0", 0x07
 	byte 0x1B, "[0m", 0x1B, "[39;49m"
+	byte 0x1B, "[?1049l"
 	byte 0x1B, "[?25h"
-	byte 0x0D, 0x1B, "[K"
 _HOST_TERM_RESTORE_KITTY_LEN = ($ - _host_term_restore_kitty_seq)
 
 _host_term_restore_nokitty_seq:
@@ -470,8 +470,8 @@ _host_term_restore_nokitty_seq:
 	byte 0x1B, "[?1l"
 	byte 0x1B, "]9;4;0", 0x07
 	byte 0x1B, "[0m", 0x1B, "[39;49m"
+	byte 0x1B, "[?1049l"
 	byte 0x1B, "[?25h"
-	byte 0x0D, 0x1B, "[K"
 _HOST_TERM_RESTORE_NOKITTY_LEN = ($ - _host_term_restore_nokitty_seq)
 end
 

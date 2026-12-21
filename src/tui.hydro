@@ -1,9 +1,9 @@
-// src/tui.hydro — High-Speed, Cross-Terminal Native-Scrollback TUI (Sharkk Edition)
-// Pi-grade: NO alternate screen buffer, YES raw mode (OPOST kept), YES CSI ?2026h/l
-// synchronized differential line rendering, YES Kitty keyboard protocol + modifyOtherKeys
-// negotiation, YES true UTF-8 + unicode_width word wrapping & scrolling viewport,
-// YES bracketed paste with compact pill, YES interactive /command & @file autocomplete,
-// YES chunk-safe sanitized streaming markdown + OSC 9;4 progress + braille spinner.
+// src/tui.hydro — Fullscreen Alternate-Screen Sharkk TUI
+// Alternate screen (CSI ?1049h/l), raw mode (OPOST kept), CSI ?2026h/l synchronized
+// absolute differential rendering, pinned bottom composer/busy/modal dock, retained
+// ANSI-aware wrapping transcript with PgUp/PgDn scrolling, Kitty keyboard protocol +
+// modifyOtherKeys negotiation, bracketed paste with compact pill, interactive /command
+// & @file autocomplete, chunk-safe sanitized streaming markdown + OSC 9;4 progress.
 
 module_version 1, 0, 0
 
@@ -84,6 +84,27 @@ export struct TuiState
 	cached_tokens: u64
 	chai_on: u32
 	_pad: u32
+	tx_pool: buf.Buf
+	tx_offs: buf.Buf
+	tx_cur_line: buf.Buf
+	spinner_label: buf.Buf
+	spinner_elapsed_ms: u64
+	tx_count: u32
+	tx_scroll: u32
+	last_stream_had_bytes: u32
+	alt_active: u32
+end
+
+export struct TuiToolCard
+	tool_ptr: *const u8
+	tool_len: usize
+	arg_ptr: *const u8
+	arg_len: usize
+	err_ptr: *const u8
+	err_len: usize
+	wall_ms: u64
+	is_error: u32
+	_pad: u32
 end
 
 struct CompList
@@ -156,6 +177,22 @@ function push_csi_u32(out: *buf.Buf, n: u32, final_ch: u8): bool
 		return false
 	end
 	return buf.buf_push_byte(out, final_ch)
+end
+
+function push_csi_cup(out: *buf.Buf, row: u32, col: u32): bool
+	if not buf.buf_push_byte(out, 27) or not buf.buf_push_byte(out, 91) then
+		return false
+	end
+	if not buf.buf_push_u64(out, row as u64) then
+		return false
+	end
+	if not buf.buf_push_byte(out, 59) then
+		return false
+	end
+	if not buf.buf_push_u64(out, col as u64) then
+		return false
+	end
+	return buf.buf_push_byte(out, 72)
 end
 
 function send_esc_now(seq: *const u8)
@@ -366,6 +403,31 @@ function push_dashes(out: *buf.Buf, n: u32)
 	end
 end
 
+function push_duration_s(out: *buf.Buf, wall_ms: u64)
+	if wall_ms < 100 then
+		local _d0 = buf.buf_push_cstr(out, "<0.1s")
+	elseif wall_ms < 10000 then
+		local whole = wall_ms / 1000
+		local tenths = (wall_ms % 1000) / 100
+		local _d1 = buf.buf_push_u64(out, whole)
+		local _d2 = buf.buf_push_byte(out, 46)
+		local _d3 = buf.buf_push_u64(out, tenths)
+		local _d4 = buf.buf_push_byte(out, 115)
+	elseif wall_ms < 60000 then
+		local secs = wall_ms / 1000
+		local _d5 = buf.buf_push_u64(out, secs)
+		local _d6 = buf.buf_push_byte(out, 115)
+	else
+		local secs2 = wall_ms / 1000
+		local mins = secs2 / 60
+		local rem = secs2 % 60
+		local _d7 = buf.buf_push_u64(out, mins)
+		local _d8 = buf.buf_push_cstr(out, "m ")
+		local _d9 = buf.buf_push_u64(out, rem)
+		local _d10 = buf.buf_push_byte(out, 115)
+	end
+end
+
 function push_tok_compact(out: *buf.Buf, v: u64)
 	if v >= 1000000 then
 		local whole = v / 1000000
@@ -389,6 +451,10 @@ end
 // ============================================================================
 // Sync / Flush / Sanitization / Public Output Helpers
 // ============================================================================
+
+export function tui_push_duration_s(out: *buf.Buf, wall_ms: u64)
+	push_duration_s(out, wall_ms)
+end
 
 export function tui_begin_sync(out: *buf.Buf): bool
 	return push_esc(out, "[?2026h")
@@ -553,11 +619,13 @@ export function tui_print_tool_card(
 		end
 		local _sm3 = push_esc(&b, "[0m")
 	end
-	local _ms1 = buf.buf_push_byte(&b, 32)
-	local _ms2 = push_esc(&b, "[2m")
-	local _ms3 = buf.buf_push_u64(&b, wall_ms)
-	local _ms4 = buf.buf_push_cstr(&b, "ms")
-	local _ms5 = push_esc(&b, "[0m\n")
+	if wall_ms >= 100 then
+		local _dur1 = buf.buf_push_cstr(&b, "  ")
+		local _dur2 = push_esc(&b, "[2m")
+		push_duration_s(&b, wall_ms)
+		local _dur3 = push_esc(&b, "[0m")
+	end
+	local _nl0 = buf.buf_push_byte(&b, 10)
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 end
@@ -578,8 +646,8 @@ export function tui_print_meter(turn: u64, prompt_tok: u64, comp_tok: u64, cache
 	local _p7 = buf.buf_push_cstr(&b, ") | out ")
 	local _p8 = buf.buf_push_u64(&b, comp_tok)
 	local _p9 = buf.buf_push_cstr(&b, " | ")
-	local _p10 = buf.buf_push_u64(&b, wall_ms)
-	local _p11 = buf.buf_push_cstr(&b, "ms]")
+	push_duration_s(&b, wall_ms)
+	local _p11 = buf.buf_push_byte(&b, 93) // ']'
 	local _p12 = push_esc(&b, "[0m\n")
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
@@ -674,6 +742,10 @@ export function tui_init(t: *TuiState)
 	local _g = buf.buf_init(&t.kill_buf, 0)
 	local _h = buf.buf_init(&t.prev_pool, 0)
 	local _i = buf.buf_init(&t.prev_offs, 0)
+	local _j = buf.buf_init(&t.tx_pool, 0)
+	local _k = buf.buf_init(&t.tx_offs, 0)
+	local _l = buf.buf_init(&t.tx_cur_line, 0)
+	local _m = buf.buf_init(&t.spinner_label, 0)
 end
 
 function drain_stdin_briefly()
@@ -704,9 +776,9 @@ function drain_stdin_briefly()
 end
 
 export function tui_leave(t: *TuiState)
-	if t.is_tty ~= 0 or t.raw_active ~= 0 then
+	if t.raw_active ~= 0 or t.alt_active ~= 0 then
 		local b: buf.Buf
-		if buf.buf_init(&b, 160) then
+		if buf.buf_init(&b, 192) then
 			// 1. End any open synchronized-output frame FIRST so terminal processes all resets immediately
 			local _s0 = push_esc(&b, "[?2026l")
 			// 2. Disable paste, mouse, and focus reporting
@@ -730,9 +802,10 @@ export function tui_leave(t: *TuiState)
 			local _p2 = buf.buf_push_cstr(&b, "]9;4;0")
 			local _p3 = buf.buf_push_byte(&b, 7)
 			t.progress_active = 0
-			// 6. Full SGR + explicit default fg/bg colors + visible cursor
+			// 6. Full SGR + default fg/bg + leave alternate screen + visible cursor
 			local _d = push_esc(&b, "[0m")
 			local _d2 = push_esc(&b, "[39;49m")
+			local _alt = push_esc(&b, "[?1049l")
 			local _e = push_esc(&b, "[?25h")
 			local _f = tui_flush(&b)
 			buf.buf_free(&b)
@@ -750,10 +823,11 @@ export function tui_leave(t: *TuiState)
 		t.prev_rows = 0
 		t.rendered_rows = 0
 	end
+	t.alt_active = 0
 end
 
 export function tui_free(t: *TuiState)
-	if t.raw_active ~= 0 then
+	if t.raw_active ~= 0 or t.alt_active ~= 0 then
 		tui_leave(t)
 	end
 	buf.buf_free(&t.hist_pool)
@@ -765,12 +839,17 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.kill_buf)
 	buf.buf_free(&t.prev_pool)
 	buf.buf_free(&t.prev_offs)
+	buf.buf_free(&t.tx_pool)
+	buf.buf_free(&t.tx_offs)
+	buf.buf_free(&t.tx_cur_line)
+	buf.buf_free(&t.spinner_label)
 end
 
 export function tui_enter(t: *TuiState): bool
 	if host.fd_isatty(host.STDIN_FD) == 0 or host.fd_isatty(host.STDOUT_FD) == 0 then
 		t.is_tty = 0
 		t.raw_active = 0
+		t.alt_active = 0
 		return false
 	end
 	t.is_tty = 1
@@ -780,23 +859,28 @@ export function tui_enter(t: *TuiState): bool
 	end
 	if host.term_raw_enter(&t.orig_tios[0]) < 0 then
 		t.raw_active = 0
+		t.alt_active = 0
 		return false
 	end
 	host.term_install_signals(&t.orig_tios[0] as *const u8)
 	t.raw_active = 1
 	t.kitty_active = 0
 	t.modify_other_keys = 0
+	t.prev_rows = 0
 	t.force_full_redraw = 1
 	local _w1 = host.term_winsize(&t.cols, &t.rows)
 	local b: buf.Buf
-	if buf.buf_init(&b, 64) then
-		// Single atomic write: bracketed paste + Kitty flags=5 (1=disambiguate | 4=alternate keys;
-		// intentionally omit flag 2 key-release events so key-up never leaks to shell on exit!) + query + DA1
+	if buf.buf_init(&b, 96) then
+		// Single atomic write: alt-screen + clear + home + bracketed paste + Kitty flags=5 + query + DA1
+		local _a1 = push_esc(&b, "[?1049h")
+		local _a2 = push_esc(&b, "[2J")
+		local _a3 = push_esc(&b, "[H")
 		local _p1 = push_esc(&b, "[?2004h")
 		local _p2 = push_esc(&b, "[>5u")
 		local _p3 = push_esc(&b, "[?u")
 		local _p4 = push_esc(&b, "[c")
 		if tui_flush(&b) then
+			t.alt_active = 1
 			t.kitty_pushed = 1
 			host.term_set_kitty_pushed(1)
 		end
@@ -1797,14 +1881,7 @@ function read_key_event(t: *TuiState, ev: *KeyEvent)
 		ev.cp = 0
 		ev.mod_mask = 0
 
-		if host.term_take_cont() ~= 0 then
-			// Resumed from SIGTSTP (fg): re-enter raw mode, reinstall SIGTSTP, and force full redraw
-			t.raw_active = 0
-			t.kitty_pushed = 0
-			t.prev_rows = 0
-			t.rendered_rows = 0
-			local _re = tui_enter(t)
-			t.force_full_redraw = 1
+		if handle_sigcont_if_needed(t) then
 			ev.kind = KEY_RESIZE
 			return
 		end
@@ -1815,13 +1892,7 @@ function read_key_event(t: *TuiState, ev: *KeyEvent)
 
 		rdy[0] = 0
 		local pr = host.poll_fds(&fds[0], 1, 50, &rdy[0])
-		if host.term_take_cont() ~= 0 then
-			t.raw_active = 0
-			t.kitty_pushed = 0
-			t.prev_rows = 0
-			t.rendered_rows = 0
-			local _re2 = tui_enter(t)
-			t.force_full_redraw = 1
+		if handle_sigcont_if_needed(t) then
 			ev.kind = KEY_RESIZE
 			return
 		end
@@ -2240,189 +2311,746 @@ function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	end
 end
 
-function erase_composer(t: *TuiState)
-	if t.prev_rows == 0 and t.rendered_rows == 0 then
+function build_composer_top_border(line: *buf.Buf, max_w: u32, above_more: u32, tx_scroll: u32)
+	if above_more > 0 then
+		build_border_line(line, max_w, true, above_more)
 		return
 	end
-	local b: buf.Buf
-	if buf.buf_init(&b, 64) then
-		local _s1 = tui_begin_sync(&b)
-		if t.prev_cur_row > 0 then
-			local _up = push_csi_u32(&b, t.prev_cur_row, 65) // CUU 'A'
+	buf.buf_clear(line)
+	local _c1 = push_esc(line, "[2;36m")
+	if tx_scroll == 0 then
+		push_dashes(line, max_w)
+	else
+		local lbl: buf.Buf
+		if buf.buf_init(&lbl, 64) then
+			local _a = buf.buf_push_byte(&lbl, 32)
+			// '↑' (E2 86 91)
+			local _u1 = buf.buf_push_byte(&lbl, 226)
+			local _u2 = buf.buf_push_byte(&lbl, 134)
+			local _u3 = buf.buf_push_byte(&lbl, 145)
+			local _b = buf.buf_push_byte(&lbl, 32)
+			local _c = buf.buf_push_u64(&lbl, tx_scroll as u64)
+			local _d = buf.buf_push_cstr(&lbl, " lines (PgDn) ")
+			local lw = str_display_width(lbl.ptr as *const u8, lbl.len)
+			if lw + 4 <= max_w then
+				local rem = max_w - lw
+				local ldash = rem / 2
+				local rdash = rem - ldash
+				push_dashes(line, ldash)
+				local _e = buf.buf_push_bytes(line, lbl.ptr as *const u8, lbl.len)
+				push_dashes(line, rdash)
+			else
+				push_dashes(line, max_w)
+			end
+			buf.buf_free(&lbl)
+		else
+			push_dashes(line, max_w)
 		end
-		local _cr = buf.buf_push_byte(&b, 13)
-		local _cl = push_esc(&b, "[J") // ED0
-		local _s2 = tui_end_sync(&b)
-		local _fl = tui_flush(&b)
-		buf.buf_free(&b)
 	end
-	buf.buf_clear(&t.prev_pool)
-	buf.buf_clear(&t.prev_offs)
-	t.prev_rows = 0
-	t.prev_cur_row = 0
-	t.rendered_rows = 0
-	t.force_full_redraw = 1
+	local _c2 = push_esc(line, "[0m")
 end
 
-function ansi_line_vis_width(ptr: *const u8, len: usize): u32
-	local vis: u32 = 0
+// ============================================================================
+// Retained Transcript Buffer & Fullscreen Differential Renderer
+// ============================================================================
+
+function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
+	local off = t.tx_pool.len as u64
+	if len > 0 then
+		if not buf.buf_push_bytes(&t.tx_pool, ptr, len) then
+			return
+		end
+	end
+	local pair: [2]u64
+	pair[0] = off
+	pair[1] = len as u64
+	if not buf.buf_push_bytes(&t.tx_offs, &pair[0] as *const u8, 16) then
+		t.tx_pool.len = off as usize
+		return
+	end
+	t.tx_count = t.tx_count + 1
+end
+
+function tx_get_line(t: *const TuiState, idx: u32): (*const u8, usize)
+	local base = (t.tx_offs.ptr as u64) + (((idx as usize) * 16) as u64)
+	local pair = base as *const u64
+	local off = pair[0] as usize
+	local ln = pair[1] as usize
+	local p = ((t.tx_pool.ptr as u64) + (off as u64)) as *const u8
+	return p, ln
+end
+
+function tx_last_is_blank(t: *const TuiState): bool
+	if t.tx_count == 0 then
+		return true
+	end
+	local _p, ln = tx_get_line(t, t.tx_count - 1)
+	return ln == 0
+end
+
+function tx_ensure_blank(t: *TuiState)
+	if t.tx_count > 0 and not tx_last_is_blank(t as *const TuiState) then
+		tx_push_line(t, "" as *const u8, 0)
+	end
+end
+
+// ANSI-aware line wrapper: skips CSI sequences for display width, preserves active SGR
+// across soft wraps, and always emits [0m at row end when ANSI codes were emitted.
+function handle_sigcont_if_needed(t: *TuiState): bool
+	if host.term_take_cont() == 0 then
+		return false
+	end
+	t.raw_active = 0
+	t.alt_active = 0
+	t.kitty_pushed = 0
+	t.progress_active = 0
+	t.prev_rows = 0
+	t.rendered_rows = 0
+	local _re = tui_enter(t)
+	t.force_full_redraw = 1
+	return true
+end
+
+function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: *FrameLines)
+	if len == 0 then
+		frame_push_line(vis, "" as *const u8, 0)
+		return
+	end
+	local mc = max_w
+	if mc < 1 then
+		mc = 1
+	end
+	local line: buf.Buf
+	if not buf.buf_init(&line, 256) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local last_sgr: [48]u8
+	local last_sgr_len: usize = 0
+	local vcol: u32 = 0
+	local has_ansi = false
 	local i: usize = 0
 	while i < len do
-		local c = ptr[i]
-		if c == 27 and i + 1 < len and ptr[i + 1] == 91 then
-			i = i + 2
-			while i < len and not (ptr[i] >= 64 and ptr[i] <= 126) do
-				i = i + 1
+		if src[i] == 27 and i + 1 < len and src[i + 1] == 91 then
+			local j = i + 2
+			while j < len and not (src[j] >= 64 and src[j] <= 126) do
+				j = j + 1
 			end
-			if i < len then
-				i = i + 1
+			if j < len then
+				j = j + 1
 			end
+			local seq_len = j - i
+			local seq_p = ((src as u64) + (i as u64)) as *const u8
+			local _es = buf.buf_push_bytes(&line, seq_p, seq_len)
+			has_ansi = true
+			if src[j - 1] == 109 then
+				// SGR ('m'): detect reset ([m, [0m, [00m, [0;0m) or accumulate combined style
+				local is_rst = (seq_len == 3)
+					or (seq_len == 4 and src[i + 2] == 48)
+					or (seq_len == 5 and src[i + 2] == 48 and src[i + 3] == 48)
+					or (seq_len == 6 and src[i + 2] == 48 and src[i + 3] == 59 and src[i + 4] == 48)
+				if is_rst then
+					last_sgr_len = 0
+				elseif last_sgr_len + seq_len <= 48 then
+					host.mem_copy(((&last_sgr[0] as u64) + (last_sgr_len as u64)) as *u8, seq_p, seq_len)
+					last_sgr_len = last_sgr_len + seq_len
+				elseif seq_len <= 48 then
+					host.mem_copy(&last_sgr[0], seq_p, seq_len)
+					last_sgr_len = seq_len
+				end
+			end
+			i = j
 			continue
 		end
-		local cp, blen = utf8_decode_at(ptr, len, i)
+		local cp, blen = utf8_decode_at(src, len, i)
 		if blen == 0 then
 			break
 		end
-		vis = vis + cp_display_width(cp)
+		local w = cp_display_width(cp)
+		if vcol + w > mc and vcol > 0 then
+			if has_ansi then
+				local _rst = push_esc(&line, "[0m")
+			end
+			frame_push_line(vis, line.ptr as *const u8, line.len)
+			buf.buf_clear(&line)
+			vcol = 0
+			if last_sgr_len > 0 then
+				local _re = buf.buf_push_bytes(&line, &last_sgr[0] as *const u8, last_sgr_len)
+				has_ansi = true
+			else
+				has_ansi = false
+			end
+		end
+		if cp == 9 then
+			// Expand tab to single space so display width matches terminal cursor column
+			local _tb = buf.buf_push_byte(&line, 32)
+		else
+			local p = ((src as u64) + (i as u64)) as *const u8
+			local _ch = buf.buf_push_bytes(&line, p, blen)
+		end
+		vcol = vcol + w
 		i = i + blen
 	end
-	return vis
+	if has_ansi then
+		local _rst2 = push_esc(&line, "[0m")
+	end
+	frame_push_line(vis, line.ptr as *const u8, line.len)
 end
 
-function flush_frame_diff(t: *TuiState, cur: *const FrameLines, cols: u32, cur_row: u32, cur_col: u32)
+function compose_and_flush_screen(
+	t: *TuiState,
+	dock: *const FrameLines,
+	dock_cur_row: u32,
+	dock_cur_col: u32,
+	show_cursor: bool
+)
+	local cols = t.cols
+	if cols == 0 then
+		cols = 80
+	end
+	local rows = t.rows
+	if rows == 0 then
+		rows = 24
+	end
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+
+	local dock_h = dock.count
+	if dock_h > rows then
+		dock_h = rows
+	end
+	local pane_h = rows - dock_h
+
+	local vis: FrameLines
+	if not frame_init(&vis) then
+		return
+	end
+	defer frame_free(&vis)
+
+	if pane_h > 0 then
+		local need_logical = (pane_h + t.tx_scroll) * 4 + 32
+		local start_idx: u32 = 0
+		if t.tx_count > need_logical then
+			start_idx = t.tx_count - need_logical
+		end
+		local li = start_idx
+		while li < t.tx_count do
+			local lp, ll = tx_get_line(t as *const TuiState, li)
+			wrap_ansi_line_into_frame(lp, ll, max_w, &vis)
+			li = li + 1
+		end
+		if t.tx_cur_line.len > 0 then
+			wrap_ansi_line_into_frame(t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len, max_w, &vis)
+		end
+
+		local max_scroll: u32 = 0
+		if vis.count > pane_h then
+			max_scroll = vis.count - pane_h
+		end
+		if t.tx_scroll > max_scroll then
+			t.tx_scroll = max_scroll
+		end
+	else
+		t.tx_scroll = 0
+	end
+
+	local screen: FrameLines
+	if not frame_init(&screen) then
+		return
+	end
+	defer frame_free(&screen)
+
+	if pane_h > 0 then
+		if vis.count <= pane_h then
+			// Top-align transcript when it fits above the dock
+			local r0: u32 = 0
+			while r0 < pane_h do
+				if r0 < vis.count then
+					local vp, vl = frame_line_get(&vis.pool as *const buf.Buf, &vis.offs as *const buf.Buf, r0)
+					frame_push_line(&screen, vp, vl)
+				else
+					frame_push_line(&screen, "" as *const u8, 0)
+				end
+				r0 = r0 + 1
+			end
+		else
+			local start_vis = vis.count - pane_h - t.tx_scroll
+			local r1: u32 = 0
+			while r1 < pane_h do
+				local vp2, vl2 = frame_line_get(&vis.pool as *const buf.Buf, &vis.offs as *const buf.Buf, start_vis + r1)
+				frame_push_line(&screen, vp2, vl2)
+				r1 = r1 + 1
+			end
+		end
+	end
+
+	local di: u32 = 0
+	while di < dock_h do
+		local dp, dl = frame_line_get(&dock.pool as *const buf.Buf, &dock.offs as *const buf.Buf, di)
+		frame_push_line(&screen, dp, dl)
+		di = di + 1
+	end
+
 	local b: buf.Buf
-	if not buf.buf_init(&b, cur.pool.len + 512) then
+	if not buf.buf_init(&b, screen.pool.len + 512) then
 		return
 	end
 	defer buf.buf_free(&b)
 
 	local _s1 = tui_begin_sync(&b)
+	local full = (t.force_full_redraw ~= 0) or (t.prev_cols ~= cols) or (t.prev_rows ~= rows)
+	local hid_cursor = false
+	local r: u32 = 0
+	while r < rows do
+		local np: *const u8 = "" as *const u8
+		local nl: usize = 0
+		if r < screen.count then
+			local gp, gl = frame_line_get(&screen.pool as *const buf.Buf, &screen.offs as *const buf.Buf, r)
+			np = gp
+			nl = gl
+		end
+		local same = false
+		if not full and r < t.prev_rows then
+			local op, ol = frame_line_get(&t.prev_pool as *const buf.Buf, &t.prev_offs as *const buf.Buf, r)
+			if buf.bytes_eq(np, nl, op, ol) then
+				same = true
+			end
+		end
+		if not same then
+			if not hid_cursor then
+				local _hc = push_esc(&b, "[?25l")
+				hid_cursor = true
+			end
+			local _cup = push_csi_cup(&b, r + 1, 1)
+			if nl > 0 then
+				local _lb = buf.buf_push_bytes(&b, np, nl)
+			end
+			local _el = push_esc(&b, "[K")
+		end
+		r = r + 1
+	end
 
-	local old_rows = t.prev_rows
-	local new_rows = cur.count
-	local cr: u32 = 0
-
-	if t.force_full_redraw ~= 0 or old_rows == 0 or t.prev_cols ~= cols then
-		if old_rows > 0 then
-			local up_rows = t.prev_cur_row
-			if cols > 0 and t.prev_cols > cols and t.prev_cur_row > 0 then
-				// Terminal re-wrapped previous rows across more physical lines when shrunk
-				local phys_up: u32 = 0
-				local pr: u32 = 0
-				while pr < t.prev_cur_row and pr < old_rows do
-					local op0, ol0 = frame_line_get(&t.prev_pool as *const buf.Buf, &t.prev_offs as *const buf.Buf, pr)
-					local vw = ansi_line_vis_width(op0, ol0)
-					local wrapped: u32 = 1
-					if vw > cols then
-						wrapped = (vw + cols - 1) / cols
-					end
-					phys_up = phys_up + wrapped
-					pr = pr + 1
-				end
-				if t.rows > 1 and phys_up > t.rows - 1 then
-					phys_up = t.rows - 1
-				end
-				up_rows = phys_up
-			end
-			if up_rows > 0 then
-				local _up = push_csi_u32(&b, up_rows, 65)
-			end
-			local _cr0 = buf.buf_push_byte(&b, 13)
-			local _ed0 = push_esc(&b, "[J")
+	if show_cursor then
+		local abs_row = pane_h + dock_cur_row + 1
+		if abs_row > rows then
+			abs_row = rows
 		end
-		local r: u32 = 0
-		while r < new_rows do
-			local lp, ll = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
-			if ll > 0 then
-				local _lb = buf.buf_push_bytes(&b, lp, ll)
-			end
-			if r + 1 < new_rows then
-				local _nl = buf.buf_push_byte(&b, 10)
-			end
-			r = r + 1
+		local abs_col = dock_cur_col + 1
+		if abs_col > cols then
+			abs_col = cols
 		end
-		if new_rows > 0 then
-			cr = new_rows - 1
-		else
-			cr = 0
-		end
+		local _ccup = push_csi_cup(&b, abs_row, abs_col)
+		local _sc = push_esc(&b, "[?25h")
 	else
-		// Differential line-by-line update
-		cr = t.prev_cur_row
-		local alloc_rows = old_rows
-		local max_r = old_rows
-		if new_rows > max_r then
-			max_r = new_rows
+		if not hid_cursor then
+			local _hc2 = push_esc(&b, "[?25l")
 		end
-		local r: u32 = 0
-		while r < max_r do
-			local same = false
-			if r < new_rows and r < old_rows then
-				local np, nl = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
-				local op, ol = frame_line_get(&t.prev_pool as *const buf.Buf, &t.prev_offs as *const buf.Buf, r)
-				if buf.bytes_eq(np, nl, op, ol) then
-					same = true
-				end
-			end
-			if not same then
-				if r < alloc_rows then
-					if cr > r then
-						local _mu = push_csi_u32(&b, cr - r, 65) // CUU
-					elseif cr < r then
-						local _md = push_csi_u32(&b, r - cr, 66) // CUD
-					end
-					cr = r
-				else
-					if cr + 1 < alloc_rows then
-						local _md2 = push_csi_u32(&b, (alloc_rows - 1) - cr, 66)
-					end
-					while alloc_rows <= r do
-						local _sc = buf.buf_push_byte(&b, 10)
-						alloc_rows = alloc_rows + 1
-					end
-					cr = r
-				end
-				local _cr1 = buf.buf_push_byte(&b, 13)
-				if r < new_rows then
-					local np2, nl2 = frame_line_get(&cur.pool as *const buf.Buf, &cur.offs as *const buf.Buf, r)
-					if nl2 > 0 then
-						local _lb2 = buf.buf_push_bytes(&b, np2, nl2)
-					end
-				end
-				local _el = push_esc(&b, "[K") // EL0
-			end
-			r = r + 1
-		end
-	end
-
-	// Position hardware cursor on input cell (cur_row, cur_col)
-	if cr > cur_row then
-		local _cuu = push_csi_u32(&b, cr - cur_row, 65)
-	elseif cr < cur_row then
-		local _cud = push_csi_u32(&b, cur_row - cr, 66)
-	end
-	local _cr2 = buf.buf_push_byte(&b, 13)
-	if cur_col > 0 then
-		local _cuf = push_csi_u32(&b, cur_col, 67) // CUF
 	end
 
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 
-	// Snapshot current frame for next differential render
+	// Snapshot current full screen for next differential render (OOM-safe)
 	buf.buf_clear(&t.prev_pool)
 	buf.buf_clear(&t.prev_offs)
-	if cur.pool.len > 0 then
-		local _sp1 = buf.buf_push_bytes(&t.prev_pool, cur.pool.ptr as *const u8, cur.pool.len)
+	local snap_ok = true
+	if screen.pool.len > 0 then
+		snap_ok = buf.buf_push_bytes(&t.prev_pool, screen.pool.ptr as *const u8, screen.pool.len)
 	end
-	if cur.offs.len > 0 then
-		local _sp2 = buf.buf_push_bytes(&t.prev_offs, cur.offs.ptr as *const u8, cur.offs.len)
+	if snap_ok and screen.offs.len > 0 then
+		snap_ok = buf.buf_push_bytes(&t.prev_offs, screen.offs.ptr as *const u8, screen.offs.len)
 	end
-	t.prev_rows = new_rows
-	t.prev_cols = cols
-	t.prev_cur_row = cur_row
-	t.rendered_rows = new_rows
-	t.force_full_redraw = 0
+	if snap_ok and screen.count == rows then
+		t.prev_rows = rows
+		t.prev_cols = cols
+		t.rendered_rows = rows
+		t.force_full_redraw = 0
+	else
+		buf.buf_clear(&t.prev_pool)
+		buf.buf_clear(&t.prev_offs)
+		t.prev_rows = 0
+		t.prev_cols = 0
+		t.rendered_rows = 0
+		t.force_full_redraw = 1
+	end
+end
+
+function render_busy_screen(t: *TuiState, is_streaming: bool)
+	local _sc = handle_sigcont_if_needed(t)
+	if t.raw_active == 0 then
+		return
+	end
+	if host.term_take_winch() ~= 0 then
+		local _ws = host.term_winsize(&t.cols, &t.rows)
+		t.force_full_redraw = 1
+	end
+	local cols = t.cols
+	if cols == 0 then
+		cols = 80
+	end
+	local max_w: u32 = 1
+	if cols > 1 then
+		max_w = cols - 1
+	end
+
+	local dock: FrameLines
+	if not frame_init(&dock) then
+		return
+	end
+	defer frame_free(&dock)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 384) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	// Row 0: top hairline border
+	build_composer_top_border(&line, max_w, 0, t.tx_scroll)
+	frame_push_line(&dock, line.ptr as *const u8, line.len)
+
+	// Row 1: active status / spinner / streaming line
+	buf.buf_clear(&line)
+	if is_streaming then
+		local _st1 = buf.buf_push_cstr(&line, "  ")
+		local _st2 = push_esc(&line, "[36m")
+		// '●' (E2 97 8F)
+		local _st3 = buf.buf_push_byte(&line, 226)
+		local _st4 = buf.buf_push_byte(&line, 151)
+		local _st5 = buf.buf_push_byte(&line, 143)
+		local _st6 = push_esc(&line, "[0m ")
+		local _st7 = push_esc(&line, "[2m")
+		local _st8 = buf.buf_push_cstr(&line, "streaming · esc to abort")
+		local _st9 = push_esc(&line, "[0m")
+	elseif t.spinner_active ~= 0 then
+		local _sp1 = buf.buf_push_cstr(&line, "  ")
+		local _sp2 = push_esc(&line, "[36m")
+		local _sp3 = buf.buf_push_byte(&line, 226)
+		local _sp4 = buf.buf_push_byte(&line, 160)
+		local _sp5 = buf.buf_push_byte(&line, braille_byte3(t.spinner_frame))
+		local _sp6 = push_esc(&line, "[0m ")
+		local _sp7 = push_esc(&line, "[2m")
+		if t.spinner_label.len > 0 then
+			local _sl = tui_sanitize_into(&line, t.spinner_label.ptr as *const u8, t.spinner_label.len, false)
+		else
+			local _sl = buf.buf_push_cstr(&line, "thinking")
+		end
+		if t.spinner_elapsed_ms >= 100 then
+			local _se = buf.buf_push_cstr(&line, " · ")
+			push_duration_s(&line, t.spinner_elapsed_ms)
+		end
+		local _si = buf.buf_push_cstr(&line, " · esc to interrupt")
+		local _sp8 = push_esc(&line, "[0m")
+	else
+		local _id1 = buf.buf_push_cstr(&line, "  ")
+		local _id2 = push_esc(&line, "[2m")
+		local _id3 = buf.buf_push_cstr(&line, "···")
+		local _id4 = push_esc(&line, "[0m")
+	end
+	frame_push_line(&dock, line.ptr as *const u8, line.len)
+
+	// Row 2: bottom hairline border
+	build_border_line(&line, max_w, false, 0)
+	frame_push_line(&dock, line.ptr as *const u8, line.len)
+
+	// Row 3: 1-line Sharkk status footer
+	build_status_footer(t as *const TuiState, &line, max_w)
+	frame_push_line(&dock, line.ptr as *const u8, line.len)
+
+	compose_and_flush_screen(t, &dock as *const FrameLines, 1, 2, false)
+end
+
+// ============================================================================
+// Public Transcript API
+// ============================================================================
+
+export function tui_clear_transcript(t: *TuiState)
+	buf.buf_clear(&t.tx_pool)
+	buf.buf_clear(&t.tx_offs)
+	buf.buf_clear(&t.tx_cur_line)
+	t.tx_count = 0
+	t.tx_scroll = 0
+	t.last_stream_had_bytes = 0
+	t.force_full_redraw = 1
+	if t.raw_active ~= 0 then
+		render_busy_screen(t, false)
+	end
+end
+
+export function tui_append_banner(t: *TuiState, model_ptr: *const u8, model_len: usize, chai_on: bool)
+	if t.raw_active == 0 then
+		tui_print_banner(model_ptr, model_len, chai_on)
+		return
+	end
+	local line: buf.Buf
+	if not buf.buf_init(&line, model_len + 160) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	// Line 0: "  [1;96m◣ abra[0m  [2m<model> · chai:on|off[0m"
+	local _l0a = buf.buf_push_cstr(&line, "  ")
+	local _l0b = push_esc(&line, "[1;96m")
+	local _f1 = buf.buf_push_byte(&line, 226)
+	local _f2 = buf.buf_push_byte(&line, 151)
+	local _f3 = buf.buf_push_byte(&line, 163)
+	local _l0c = buf.buf_push_cstr(&line, " abra")
+	local _l0d = push_esc(&line, "[0m  ")
+	local _l0e = push_esc(&line, "[2m")
+	if (model_ptr as u64) ~= 0 and model_len > 0 then
+		local _m1 = tui_sanitize_into(&line, model_ptr, model_len, false)
+	else
+		local _m2 = buf.buf_push_cstr(&line, "model")
+	end
+	if chai_on then
+		local _ch = buf.buf_push_cstr(&line, " · chai:on")
+	else
+		local _ch = buf.buf_push_cstr(&line, " · chai:off")
+	end
+	local _l0f = push_esc(&line, "[0m")
+	tx_push_line(t, line.ptr as *const u8, line.len)
+
+	// Line 1: "  [2m/provider · /model · /help · PgUp/PgDn scroll · shift+enter newline[0m"
+	buf.buf_clear(&line)
+	local _l1a = buf.buf_push_cstr(&line, "  ")
+	local _l1b = push_esc(&line, "[2m")
+	local _l1c = buf.buf_push_cstr(&line, "/provider · /model · /help · PgUp/PgDn scroll · shift+enter newline")
+	local _l1d = push_esc(&line, "[0m")
+	tx_push_line(t, line.ptr as *const u8, line.len)
+
+	// Line 2: blank line for breathing room
+	tx_push_line(t, "" as *const u8, 0)
+	t.tx_scroll = 0
+	render_busy_screen(t, false)
+end
+
+export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
+	if (card as u64) == 0 then
+		return
+	end
+	local line: buf.Buf
+	if not buf.buf_init(&line, card.tool_len + 192) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local _in = buf.buf_push_cstr(&line, "  ")
+	if card.is_error ~= 0 then
+		local _ic1 = push_esc(&line, "[31m")
+		// '✗' (E2 9C 97)
+		local _x1 = buf.buf_push_byte(&line, 226)
+		local _x2 = buf.buf_push_byte(&line, 156)
+		local _x3 = buf.buf_push_byte(&line, 151)
+		local _ic2 = push_esc(&line, "[0m ")
+		local _t1 = push_esc(&line, "[1;31m")
+	else
+		local _ic1 = push_esc(&line, "[32m")
+		// '✓' (E2 9C 93)
+		local _k1 = buf.buf_push_byte(&line, 226)
+		local _k2 = buf.buf_push_byte(&line, 156)
+		local _k3 = buf.buf_push_byte(&line, 147)
+		local _ic2 = push_esc(&line, "[0m ")
+		local _t1 = push_esc(&line, "[36m")
+	end
+	if (card.tool_ptr as u64) ~= 0 and card.tool_len > 0 then
+		local _tn = tui_sanitize_into(&line, card.tool_ptr, card.tool_len, false)
+	end
+	local _tr = push_esc(&line, "[0m")
+
+	if (card.arg_ptr as u64) ~= 0 and card.arg_len > 0 then
+		local san_arg: buf.Buf
+		if buf.buf_init(&san_arg, card.arg_len + 8) then
+			if tui_sanitize_into(&san_arg, card.arg_ptr, card.arg_len, false) and san_arg.len > 0 then
+				local _sp = buf.buf_push_byte(&line, 32)
+				local _d1 = push_esc(&line, "[2m")
+				local aw = str_display_width(san_arg.ptr as *const u8, san_arg.len)
+				if aw > 64 then
+					local _em = push_trunc_str(&line, san_arg.ptr as *const u8, san_arg.len, 63)
+					// '…' (E2 80 A6)
+					local _e1 = buf.buf_push_byte(&line, 226)
+					local _e2 = buf.buf_push_byte(&line, 128)
+					local _e3 = buf.buf_push_byte(&line, 166)
+				else
+					local _em = push_trunc_str(&line, san_arg.ptr as *const u8, san_arg.len, 64)
+				end
+				local _d2 = push_esc(&line, "[0m")
+			end
+			buf.buf_free(&san_arg)
+		end
+	end
+
+	if card.wall_ms >= 100 then
+		local _w1 = buf.buf_push_cstr(&line, "  ")
+		local _w2 = push_esc(&line, "[2m")
+		push_duration_s(&line, card.wall_ms)
+		local _w3 = push_esc(&line, "[0m")
+	end
+
+	// Optional slim dim error line below on error
+	local err_line: buf.Buf
+	local _ei = buf.buf_init(&err_line, 0)
+	defer buf.buf_free(&err_line)
+	if card.is_error ~= 0 and (card.err_ptr as u64) ~= 0 and card.err_len > 0 then
+		// First line only
+		local flen: usize = 0
+		while flen < card.err_len and card.err_ptr[flen] ~= 10 and card.err_ptr[flen] ~= 13 do
+			flen = flen + 1
+		end
+		if flen > 0 then
+			local san_err: buf.Buf
+			if buf.buf_init(&san_err, flen + 8) then
+				if tui_sanitize_into(&san_err, card.err_ptr, flen, false) and san_err.len > 0 then
+					local _er1 = buf.buf_push_cstr(&err_line, "    ")
+					local _er2 = push_esc(&err_line, "[2;31m")
+					local ew = str_display_width(san_err.ptr as *const u8, san_err.len)
+					if ew > 90 then
+						local _ee = push_trunc_str(&err_line, san_err.ptr as *const u8, san_err.len, 89)
+						local _el1 = buf.buf_push_byte(&err_line, 226)
+						local _el2 = buf.buf_push_byte(&err_line, 128)
+						local _el3 = buf.buf_push_byte(&err_line, 166)
+					else
+						local _ee = push_trunc_str(&err_line, san_err.ptr as *const u8, san_err.len, 90)
+					end
+					local _er3 = push_esc(&err_line, "[0m")
+				end
+				buf.buf_free(&san_err)
+			end
+		end
+	end
+
+	if t.raw_active ~= 0 then
+		tx_push_line(t, line.ptr as *const u8, line.len)
+		if err_line.len > 0 then
+			tx_push_line(t, err_line.ptr as *const u8, err_line.len)
+		end
+		render_busy_screen(t, false)
+	else
+		local _nl1 = buf.buf_push_byte(&line, 10)
+		local _f1 = tui_flush(&line)
+		if err_line.len > 0 then
+			local _nl2 = buf.buf_push_byte(&err_line, 10)
+			local _f2 = tui_flush(&err_line)
+		end
+	end
+end
+
+export function tui_append_notice(t: *TuiState, level: u32, msg_ptr: *const u8, msg_len: usize)
+	if t.raw_active == 0 then
+		tui_notify(level, msg_ptr, msg_len)
+		return
+	end
+	local line: buf.Buf
+	if not buf.buf_init(&line, msg_len + 64) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local _in = buf.buf_push_cstr(&line, "  ")
+	if level == TUI_NOTIFY_OK then
+		local _c1 = push_esc(&line, "[32m")
+		local _g1 = buf.buf_push_byte(&line, 226)
+		local _g2 = buf.buf_push_byte(&line, 156)
+		local _g3 = buf.buf_push_byte(&line, 147)
+	elseif level == TUI_NOTIFY_WARN then
+		local _c2 = push_esc(&line, "[33m")
+		local _g4 = buf.buf_push_byte(&line, 226)
+		local _g5 = buf.buf_push_byte(&line, 150)
+		local _g6 = buf.buf_push_byte(&line, 178)
+	elseif level == TUI_NOTIFY_ERR then
+		local _c3 = push_esc(&line, "[31m")
+		local _g7 = buf.buf_push_byte(&line, 226)
+		local _g8 = buf.buf_push_byte(&line, 156)
+		local _g9 = buf.buf_push_byte(&line, 151)
+	else
+		local _c4 = push_esc(&line, "[36m")
+		local _g10 = buf.buf_push_byte(&line, 226)
+		local _g11 = buf.buf_push_byte(&line, 151)
+		local _g12 = buf.buf_push_byte(&line, 143)
+	end
+	local _sp = buf.buf_push_byte(&line, 32)
+	local _r0 = push_esc(&line, "[0m")
+	if (msg_ptr as u64) ~= 0 and msg_len > 0 then
+		local _sm = tui_sanitize_into(&line, msg_ptr, msg_len, false)
+	end
+	local _r1 = push_esc(&line, "[0m")
+	tx_push_line(t, line.ptr as *const u8, line.len)
+	render_busy_screen(t, false)
+end
+
+export function tui_append_notice_cstr(t: *TuiState, level: u32, msg: *const u8)
+	if (msg as u64) == 0 then
+		tui_append_notice(t, level, msg, 0)
+		return
+	end
+	tui_append_notice(t, level, msg, buf.cstr_len(msg))
+end
+
+export function tui_append_lines(t: *TuiState, ptr: *const u8, len: usize, dim: bool)
+	if (ptr as u64) == 0 or len == 0 then
+		return
+	end
+	local san: buf.Buf
+	if not buf.buf_init(&san, len + 16) then
+		return
+	end
+	defer buf.buf_free(&san)
+	if not tui_sanitize_into(&san, ptr, len, true) then
+		return
+	end
+	if t.raw_active == 0 then
+		if san.len > 0 then
+			if san.ptr[san.len - 1] ~= 10 then
+				local _nl = buf.buf_push_byte(&san, 10)
+			end
+			local _fl = tui_flush(&san)
+		end
+		return
+	end
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, 256) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local i: usize = 0
+	while i < san.len do
+		local start = i
+		while i < san.len and san.ptr[i] ~= 10 do
+			i = i + 1
+		end
+		local seg_len = i - start
+		buf.buf_clear(&line)
+		if seg_len > 0 then
+			local _in = buf.buf_push_cstr(&line, "  ")
+			if dim then
+				local _d1 = push_esc(&line, "[2m")
+			end
+			local seg_p = ((san.ptr as u64) + (start as u64)) as *const u8
+			local _sb = buf.buf_push_bytes(&line, seg_p, seg_len)
+			if dim then
+				local _d2 = push_esc(&line, "[0m")
+			end
+		end
+		tx_push_line(t, line.ptr as *const u8, line.len)
+		if i < san.len and san.ptr[i] == 10 then
+			i = i + 1
+		end
+	end
+	render_busy_screen(t, false)
+end
+
+export function tui_append_blank(t: *TuiState)
+	if t.raw_active == 0 then
+		local nl: u8 = 10
+		local _w = host.fd_write_all(host.STDOUT_FD, &nl as *const u8, 1)
+		return
+	end
+	tx_push_line(t, "" as *const u8, 0)
+	render_busy_screen(t, false)
 end
 
 function render_composer_frame(
@@ -2483,7 +3111,7 @@ function render_composer_frame(
 	local below_more: u32 = 0
 
 	if use_pill then
-		build_border_line(&line, max_w, true, 0)
+		build_composer_top_border(&line, max_w, 0, t.tx_scroll)
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 
 		buf.buf_clear(&line)
@@ -2543,7 +3171,7 @@ function render_composer_frame(
 		below_more = nlines32 - vis_end
 
 		// Top border
-		build_border_line(&line, max_w, true, above_more)
+		build_composer_top_border(&line, max_w, above_more, t.tx_scroll)
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 
 		// Visible editor rows
@@ -2631,44 +3259,83 @@ function render_composer_frame(
 
 	rc.cur_row = cur_row
 	rc.cur_col = cur_col
-	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
+	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, true)
 end
 
-function commit_prompt_to_scrollback(out: *const buf.Buf)
-	local b: buf.Buf
-	if not buf.buf_init(&b, out.len + 64) then
+function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
+	if out.len == 0 then
 		return
 	end
-	defer buf.buf_free(&b)
-	local _s1 = tui_begin_sync(&b)
-	local _p1 = push_esc(&b, "[1;96m")
-	local _p2 = buf.buf_push_byte(&b, 226)
-	local _p3 = buf.buf_push_byte(&b, 157)
-	local _p4 = buf.buf_push_byte(&b, 175)
-	local _p5 = buf.buf_push_byte(&b, 32)
-	local _p6 = push_esc(&b, "[0m")
+	tx_ensure_blank(t)
 
 	local san: buf.Buf
-	if buf.buf_init(&san, out.len + 16) then
-		local _sa = tui_sanitize_into(&san, out.ptr as *const u8, out.len, true)
-		local i: usize = 0
-		while i < san.len do
-			local c = san.ptr[i]
-			if c == 10 then
-				local _nl = buf.buf_push_cstr(&b, "\n  ")
-			elseif c == 9 then
-				local _tb = buf.buf_push_byte(&b, 32)
-			else
-				local _ch = buf.buf_push_byte(&b, c)
-			end
+	if not buf.buf_init(&san, out.len + 16) then
+		return
+	end
+	defer buf.buf_free(&san)
+	local _sa = tui_sanitize_into(&san, out.ptr as *const u8, out.len, true)
+
+	local line: buf.Buf
+	if not buf.buf_init(&line, san.len + 64) then
+		return
+	end
+	defer buf.buf_free(&line)
+
+	local first = true
+	local i: usize = 0
+	while i <= san.len do
+		local start = i
+		while i < san.len and san.ptr[i] ~= 10 do
 			i = i + 1
 		end
-		buf.buf_free(&san)
+		local seg_len = i - start
+		buf.buf_clear(&line)
+		if first then
+			// "  [1;96m❯[0m [1m<line0>[0m"
+			local _p0 = buf.buf_push_cstr(&line, "  ")
+			local _p1 = push_esc(&line, "[1;96m")
+			local _p2 = buf.buf_push_byte(&line, 226)
+			local _p3 = buf.buf_push_byte(&line, 157)
+			local _p4 = buf.buf_push_byte(&line, 175)
+			local _p5 = push_esc(&line, "[0m ")
+			local _p6 = push_esc(&line, "[1m")
+			local j = start
+			while j < i do
+				local c = san.ptr[j]
+				if c == 9 then
+					local _tb = buf.buf_push_byte(&line, 32)
+				else
+					local _ch = buf.buf_push_byte(&line, c)
+				end
+				j = j + 1
+			end
+			local _p7 = push_esc(&line, "[0m")
+			first = false
+		else
+			// "    <lineN>"
+			local _c0 = buf.buf_push_cstr(&line, "    ")
+			local j2 = start
+			while j2 < i do
+				local c2 = san.ptr[j2]
+				if c2 == 9 then
+					local _tb2 = buf.buf_push_byte(&line, 32)
+				else
+					local _ch2 = buf.buf_push_byte(&line, c2)
+				end
+				j2 = j2 + 1
+			end
+		end
+		tx_push_line(t, line.ptr as *const u8, line.len)
+		if i < san.len and san.ptr[i] == 10 then
+			i = i + 1
+		else
+			break
+		end
 	end
 
-	local _end = buf.buf_push_byte(&b, 10)
-	local _s2 = tui_end_sync(&b)
-	local _fl = tui_flush(&b)
+	// Blank line below user prompt for breathing room
+	tx_push_line(t, "" as *const u8, 0)
+	t.tx_scroll = 0
 end
 
 // Read bracketed paste bytes until ESC[201~, normalizing CR/CRLF -> LF and stripping C0/C1/ESC/DEL.
@@ -2803,10 +3470,6 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 	local hc = hist_count(t as *const TuiState)
 	local hist_pos = hc
 	local _ws0 = host.term_winsize(&t.cols, &t.rows)
-	t.prev_rows = 0
-	t.prev_cur_row = 0
-	t.rendered_rows = 0
-	t.force_full_redraw = 1
 
 	local ev: KeyEvent
 	while true do
@@ -2820,10 +3483,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			t.force_full_redraw = 1
 			continue
 		elseif ev.kind == KEY_EOF then
-			erase_composer(t)
 			return TUI_ACT_QUIT
 		elseif ev.kind == KEY_PASTE then
 			read_bracketed_paste(out, &cursor)
+			t.tx_scroll = 0
 			rc.popup_dismissed = 0
 			if count_newlines(out as *const buf.Buf) >= 5 then
 				rc.paste_pill = 1
@@ -2839,18 +3502,21 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				local nl: u8 = 10
 				local _an = buf_insert_bytes(out, cursor, &nl as *const u8, 1)
 				cursor = cursor + 1
+				t.tx_scroll = 0
 				rc.popup_dismissed = 0
 				continue
 			end
 			if cursor > 0 and out.ptr[cursor - 1] == 92 then
 				out.ptr[cursor - 1] = 10
+				t.tx_scroll = 0
 				rc.popup_dismissed = 0
 				continue
 			end
-			erase_composer(t)
+			t.tx_scroll = 0
 			if out.len > 0 then
-				commit_prompt_to_scrollback(out as *const buf.Buf)
+				commit_prompt_to_transcript(t, out as *const buf.Buf)
 				hist_push(t, out.ptr as *const u8, out.len)
+				render_busy_screen(t, false)
 			end
 			local _zn = buf.buf_ensure_nul(out)
 			return TUI_ACT_SUBMIT
@@ -2918,6 +3584,16 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		elseif ev.kind == KEY_END then
 			cursor = logical_eol(out as *const buf.Buf, cursor)
 			continue
+		elseif ev.kind == KEY_UP and (ev.mod_mask & (MOD_SHIFT | MOD_ALT)) ~= 0 then
+			t.tx_scroll = t.tx_scroll + 3
+			continue
+		elseif ev.kind == KEY_DOWN and (ev.mod_mask & (MOD_SHIFT | MOD_ALT)) ~= 0 then
+			if t.tx_scroll > 3 then
+				t.tx_scroll = t.tx_scroll - 3
+			else
+				t.tx_scroll = 0
+			end
+			continue
 		elseif ev.kind == KEY_UP or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_ALT_CHAR and ev.cp == 112) then
 			if cl.count > 0 and rc.popup_dismissed == 0 then
 				cl.selected = (cl.selected + cl.count - 1) % cl.count
@@ -2966,24 +3642,46 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			continue
 		elseif ev.kind == KEY_PGUP then
 			local nlines3 = wlines.len / 24
-			if nlines3 > 1 and rc.paste_pill == 0 then
+			if nlines3 > (rc.max_vis as usize) and rc.paste_pill == 0 then
 				local cvl3, cvc3 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines3, cursor)
 				local tgt: u32 = 0
 				if cvl3 > rc.max_vis then
 					tgt = cvl3 - rc.max_vis
 				end
 				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, tgt as usize, cvc3)
+			else
+				local step_up: u32 = 3
+				if t.rows > 10 then
+					local half_u = (t.rows - 4) / 2
+					if half_u > step_up then
+						step_up = half_u
+					end
+				end
+				t.tx_scroll = t.tx_scroll + step_up
 			end
 			continue
 		elseif ev.kind == KEY_PGDN then
 			local nlines4 = wlines.len / 24
-			if nlines4 > 1 and rc.paste_pill == 0 then
+			if nlines4 > (rc.max_vis as usize) and rc.paste_pill == 0 then
 				local cvl4, cvc4 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines4, cursor)
 				local tgt2 = cvl4 + rc.max_vis
 				if (tgt2 as usize) >= nlines4 then
 					tgt2 = (nlines4 - 1) as u32
 				end
 				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, tgt2 as usize, cvc4)
+			else
+				local step_dn: u32 = 3
+				if t.rows > 10 then
+					local half_d = (t.rows - 4) / 2
+					if half_d > step_dn then
+						step_dn = half_d
+					end
+				end
+				if t.tx_scroll > step_dn then
+					t.tx_scroll = t.tx_scroll - step_dn
+				else
+					t.tx_scroll = 0
+				end
 			end
 			continue
 		elseif ev.kind == KEY_ALT_CHAR then
@@ -3032,13 +3730,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 					rc.paste_pill = 0
 					rc.popup_dismissed = 0
 				else
-					erase_composer(t)
 					return TUI_ACT_QUIT
 				end
 			elseif ev.cp == 100 then
 				// Ctrl+D: quit if empty, else delete forward
 				if out.len == 0 then
-					erase_composer(t)
 					return TUI_ACT_QUIT
 				elseif cursor < out.len then
 					local np2 = utf8_next_pos(out as *const buf.Buf, cursor)
@@ -3103,7 +3799,6 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				t.force_full_redraw = 1
 			elseif ev.cp == 111 then
 				// Ctrl+O: toggle expanded tools preserving draft
-				erase_composer(t)
 				if t.expanded_tools == 0 then
 					t.expanded_tools = 1
 				else
@@ -3120,6 +3815,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				if buf_insert_bytes(out, cursor, &enc[0] as *const u8, elen) then
 					cursor = cursor + elen
 				end
+				t.tx_scroll = 0
 				rc.popup_dismissed = 0
 			end
 			continue
@@ -3147,8 +3843,20 @@ function braille_byte3(frame: u32): u8
 end
 
 export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: usize, elapsed_ms: u64)
+	local _sc = handle_sigcont_if_needed(t)
 	if t.progress_active == 0 then
 		tui_set_progress(t, true)
+	end
+	buf.buf_clear(&t.spinner_label)
+	if (label_ptr as u64) ~= 0 and label_len > 0 then
+		local _sl = buf.buf_push_bytes(&t.spinner_label, label_ptr, label_len)
+	end
+	t.spinner_elapsed_ms = elapsed_ms
+	t.spinner_active = 1
+	if t.raw_active ~= 0 then
+		render_busy_screen(t, false)
+		t.spinner_frame = (t.spinner_frame + 1) % 10
+		return
 	end
 	local b: buf.Buf
 	if not buf.buf_init(&b, label_len + 128) then
@@ -3169,25 +3877,30 @@ export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: 
 		local _lb = buf.buf_push_cstr(&b, "thinking")
 	end
 	local _c3 = push_esc(&b, "[2m")
-	local _e1 = buf.buf_push_cstr(&b, " · ")
-	local secs = elapsed_ms / 1000
-	local tenths = (elapsed_ms % 1000) / 100
-	local _e2 = buf.buf_push_u64(&b, secs)
-	local _e3 = buf.buf_push_byte(&b, 46)
-	local _e4 = buf.buf_push_u64(&b, tenths)
-	local _e5 = buf.buf_push_cstr(&b, "s · esc to interrupt")
+	if elapsed_ms >= 100 then
+		local _e1 = buf.buf_push_cstr(&b, " · ")
+		push_duration_s(&b, elapsed_ms)
+	end
+	local _e5 = buf.buf_push_cstr(&b, " · esc to interrupt")
 	local _c4 = push_esc(&b, "[0m")
 	local _s2 = tui_end_sync(&b)
 	local _fl = tui_flush(&b)
 	t.spinner_frame = (t.spinner_frame + 1) % 10
-	t.spinner_active = 1
 end
 
 export function tui_spinner_clear(t: *TuiState)
+	local _sc = handle_sigcont_if_needed(t)
 	if t.progress_active ~= 0 then
 		tui_set_progress(t, false)
 	end
 	if t.spinner_active == 0 then
+		return
+	end
+	t.spinner_active = 0
+	buf.buf_clear(&t.spinner_label)
+	t.spinner_elapsed_ms = 0
+	if t.raw_active ~= 0 then
+		render_busy_screen(t, false)
 		return
 	end
 	local b: buf.Buf
@@ -3199,10 +3912,10 @@ export function tui_spinner_clear(t: *TuiState)
 		local _fl = tui_flush(&b)
 		buf.buf_free(&b)
 	end
-	t.spinner_active = 0
 end
 
 export function tui_poll_abort(t: *TuiState): bool
+	local _sc = handle_sigcont_if_needed(t)
 	if t.raw_active == 0 then
 		return false
 	end
@@ -3245,10 +3958,9 @@ function md_process_buf(t: *TuiState, b: *buf.Buf, src: *const u8, slen: usize, 
 		local c = src[i]
 
 		if c == 10 then
-			if t.in_code_fence ~= 0 then
-				local _rc = push_esc(b, "[36m")
-			else
-				local _rn = push_esc(b, "[0m")
+			local _rn = push_esc(b, "[0m")
+			local _nl = buf.buf_push_byte(b, 10)
+			if t.in_code_fence == 0 then
 				if t.in_bold ~= 0 then
 					local _rb = push_esc(b, "[1m")
 				end
@@ -3256,7 +3968,6 @@ function md_process_buf(t: *TuiState, b: *buf.Buf, src: *const u8, slen: usize, 
 					local _ri = push_esc(b, "[36m")
 				end
 			end
-			local _nl = buf.buf_push_byte(b, 10)
 			t.at_line_start = 1
 			i = i + 1
 			continue
@@ -3361,6 +4072,23 @@ function md_process_buf(t: *TuiState, b: *buf.Buf, src: *const u8, slen: usize, 
 	end
 end
 
+function tx_stream_feed_bytes(t: *TuiState, data: *const u8, dlen: usize)
+	local i: usize = 0
+	while i < dlen do
+		local c = data[i]
+		if c == 10 then
+			tx_push_line(t, t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len)
+			buf.buf_clear(&t.tx_cur_line)
+		else
+			if t.tx_cur_line.len == 0 then
+				local _in = buf.buf_push_cstr(&t.tx_cur_line, "  ")
+			end
+			local _cb = buf.buf_push_byte(&t.tx_cur_line, c)
+		end
+		i = i + 1
+	end
+end
+
 export function tui_stream_begin(t: *TuiState)
 	if t.spinner_active ~= 0 then
 		tui_spinner_clear(t)
@@ -3371,6 +4099,8 @@ export function tui_stream_begin(t: *TuiState)
 	t.at_line_start = 1
 	t.md_pend_len = 0
 	t.utf8_pend_len = 0
+	t.last_stream_had_bytes = 0
+	buf.buf_clear(&t.tx_cur_line)
 end
 
 // Returns number of trailing incomplete UTF-8 bytes (0..3) at end of [ptr, len).
@@ -3406,11 +4136,9 @@ function utf8_incomplete_tail(ptr: *const u8, len: usize): usize
 end
 
 export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
+	local _sc = handle_sigcont_if_needed(t)
 	if (ptr as u64) == 0 or len == 0 then
 		return
-	end
-	if t.spinner_active ~= 0 then
-		tui_spinner_clear(t)
 	end
 
 	// Reassemble split UTF-8 bytes across SSE chunk boundaries before sanitizing
@@ -3461,10 +4189,26 @@ export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 	defer buf.buf_free(&b)
 
 	md_process_buf(t, &b, src.ptr as *const u8, src.len, false)
-	local _fl = tui_flush(&b)
+	if b.len == 0 then
+		return
+	end
+	if t.spinner_active ~= 0 then
+		tui_spinner_clear(t)
+	end
+	if t.raw_active == 0 then
+		local _fl = tui_flush(&b)
+		return
+	end
+	if t.last_stream_had_bytes == 0 then
+		t.last_stream_had_bytes = 1
+		tx_ensure_blank(t)
+	end
+	tx_stream_feed_bytes(t, b.ptr as *const u8, b.len)
+	render_busy_screen(t, true)
 end
 
 export function tui_stream_end(t: *TuiState)
+	local _sc = handle_sigcont_if_needed(t)
 	local b: buf.Buf
 	if buf.buf_init(&b, 64) then
 		if t.md_pend_len > 0 then
@@ -3472,9 +4216,32 @@ export function tui_stream_end(t: *TuiState)
 			t.md_pend_len = 0
 			md_process_buf(t, &b, &t.md_pend[0] as *const u8, plen, true)
 		end
-		local _r = push_esc(&b, "[0m")
-		local _r2 = push_esc(&b, "[39;49m")
-		local _fl = tui_flush(&b)
+		if t.raw_active == 0 then
+			local _r = push_esc(&b, "[0m")
+			local _r2 = push_esc(&b, "[39;49m")
+			local _fl = tui_flush(&b)
+		else
+			if b.len > 0 then
+				if t.last_stream_had_bytes == 0 then
+					t.last_stream_had_bytes = 1
+					tx_ensure_blank(t)
+				end
+				tx_stream_feed_bytes(t, b.ptr as *const u8, b.len)
+			end
+			if t.tx_cur_line.len > 0 then
+				local _r3 = push_esc(&t.tx_cur_line, "[0m")
+				tx_push_line(t, t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len)
+				buf.buf_clear(&t.tx_cur_line)
+			end
+			if t.last_stream_had_bytes ~= 0 then
+				tx_ensure_blank(t)
+			end
+			if t.progress_active ~= 0 then
+				tui_set_progress(t, false)
+			end
+			t.spinner_active = 0
+			render_busy_screen(t, false)
+		end
 		buf.buf_free(&b)
 	end
 	t.in_code_fence = 0
@@ -3483,6 +4250,7 @@ export function tui_stream_end(t: *TuiState)
 	t.at_line_start = 1
 	t.md_pend_len = 0
 	t.utf8_pend_len = 0
+	t.last_stream_had_bytes = 0
 end
 
 // ============================================================================
@@ -3622,17 +4390,11 @@ function build_title_border(line: *buf.Buf, max_w: u32, title: *const u8, more_c
 	local _c6 = push_esc(line, "[0m")
 end
 
-function reset_inline_frame_state(t: *TuiState)
+function prepare_modal_frame(t: *TuiState)
 	if t.spinner_active ~= 0 then
 		tui_spinner_clear(t)
 	end
 	local _ws = host.term_winsize(&t.cols, &t.rows)
-	buf.buf_clear(&t.prev_pool)
-	buf.buf_clear(&t.prev_offs)
-	t.prev_rows = 0
-	t.prev_cur_row = 0
-	t.rendered_rows = 0
-	t.force_full_redraw = 1
 end
 
 // --- Zero-Cap Menu Model (TuiMenu) ---
@@ -4000,7 +4762,7 @@ function render_select_frame(
 		cur_col = max_w
 	end
 
-	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
+	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, sc.filterable ~= 0)
 end
 
 export function tui_select(
@@ -4014,7 +4776,7 @@ export function tui_select(
 		return -1
 	end
 
-	reset_inline_frame_state(t)
+	prepare_modal_frame(t)
 
 	local query: buf.Buf
 	if not buf.buf_init(&query, 64) then
@@ -4055,14 +4817,14 @@ export function tui_select(
 			t.force_full_redraw = 1
 			continue
 		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return -1
 		elseif ev.kind == KEY_CTRL and (ev.cp == 99 or ev.cp == 100) then
 			// Ctrl+C / Ctrl+D
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return -1
 		elseif ev.kind == KEY_ENTER then
-			erase_composer(t)
+			render_busy_screen(t, false)
 			if mcount == 0 then
 				return -1
 			end
@@ -4351,7 +5113,7 @@ function render_input_frame(
 	if frame.count > 0 and cur_row >= frame.count then
 		cur_row = frame.count - 1
 	end
-	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, cur_col)
+	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, true)
 end
 
 export function tui_input(
@@ -4365,7 +5127,7 @@ export function tui_input(
 		return false
 	end
 
-	reset_inline_frame_state(t)
+	prepare_modal_frame(t)
 
 	// Snapshot initial `out` so Esc / Ctrl+C / EOF restores original value cleanly
 	local orig_snap: buf.Buf
@@ -4400,10 +5162,10 @@ export function tui_input(
 				local _rs = buf.buf_push_bytes(out, orig_snap.ptr as *const u8, orig_snap.len)
 			end
 			local _rn = buf.buf_ensure_nul(out)
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return false
 		elseif ev.kind == KEY_ENTER then
-			erase_composer(t)
+			render_busy_screen(t, false)
 			local _zn = buf.buf_ensure_nul(out)
 			return true
 		elseif ev.kind == KEY_PASTE then
@@ -4454,7 +5216,7 @@ export function tui_input(
 					local _rs2 = buf.buf_push_bytes(out, orig_snap.ptr as *const u8, orig_snap.len)
 				end
 				local _rn2 = buf.buf_ensure_nul(out)
-				erase_composer(t)
+				render_busy_screen(t, false)
 				return false
 			elseif ev.cp == 97 then
 				// Ctrl+A: BOL
@@ -4582,7 +5344,7 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	if frame.count > 0 and cur_row >= frame.count then
 		cur_row = frame.count - 1
 	end
-	flush_frame_diff(t, &frame as *const FrameLines, cols, cur_row, 0)
+	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, 0, false)
 end
 
 export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): bool
@@ -4590,7 +5352,7 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 		return default_yes
 	end
 
-	reset_inline_frame_state(t)
+	prepare_modal_frame(t)
 
 	local choice = default_yes
 	local ev: KeyEvent
@@ -4603,24 +5365,24 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 			t.force_full_redraw = 1
 			continue
 		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return false
 		elseif ev.kind == KEY_CTRL and (ev.cp == 99 or ev.cp == 100) then
 			// Ctrl+C / Ctrl+D
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return false
 		elseif ev.kind == KEY_LEFT or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
 			choice = not choice
 			continue
 		elseif ev.kind == KEY_ENTER then
-			erase_composer(t)
+			render_busy_screen(t, false)
 			return choice
 		elseif ev.kind == KEY_CHAR then
 			if ev.cp == 121 or ev.cp == 89 then
-				erase_composer(t)
+				render_busy_screen(t, false)
 				return true
 			elseif ev.cp == 110 or ev.cp == 78 then
-				erase_composer(t)
+				render_busy_screen(t, false)
 				return false
 			end
 		end

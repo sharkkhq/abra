@@ -392,6 +392,92 @@ function extract_path_arg(doc: *const json.JsonDoc, root: i32, key: *const u8, k
 	return true
 end
 
+function truncate_target_line(out: *buf.Buf)
+	local i: usize = 0
+	while i < out.len do
+		if out.ptr[i] == 10 or out.ptr[i] == 13 then
+			out.len = i
+			break
+		end
+		i = i + 1
+	end
+	local _tn = buf.buf_ensure_nul(out)
+end
+
+// Extract a concise display target (path/command/query/first code line) from tool args.
+function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *const u8, args_len: usize, out: *buf.Buf)
+	buf.buf_clear(out)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) or buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) or buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
+		local _p = extract_str_arg(&doc, 0, "path", 4, out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "bash", 4) or buf.bytes_ieq(tool_ptr, tool_len, "shell", 5) then
+		if extract_str_arg(&doc, 0, "command", 7, out) then
+			truncate_target_line(out)
+		end
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "chai", 4) or buf.bytes_ieq(tool_ptr, tool_len, "python", 6) or buf.bytes_ieq(tool_ptr, tool_len, "code", 4) then
+		if not extract_str_arg(&doc, 0, "code", 4, out) or out.len == 0 then
+			buf.buf_clear(out)
+			local _pf = buf.buf_push_cstr(out, "python")
+			return
+		end
+		local i: usize = 0
+		local ls: usize = 0
+		local le: usize = 0
+		local found = false
+		while i <= out.len do
+			if i == out.len or out.ptr[i] == 10 then
+				local s = ls
+				while s < i and (out.ptr[s] == 32 or out.ptr[s] == 9 or out.ptr[s] == 13) do
+					s = s + 1
+				end
+				local e = i
+				if e > s and out.ptr[e - 1] == 13 then
+					e = e - 1
+				end
+				if e > s then
+					ls = s
+					le = e
+					found = true
+					break
+				end
+				ls = i + 1
+			end
+			i = i + 1
+		end
+		if not found then
+			buf.buf_clear(out)
+			local _pr = buf.buf_push_cstr(out, "python")
+			return
+		end
+		local n = le - ls
+		local j: usize = 0
+		while j < n do
+			out.ptr[j] = out.ptr[ls + j]
+			j = j + 1
+		end
+		out.len = n
+		local _fn = buf.buf_ensure_nul(out)
+		return
+	end
+	if extract_str_arg(&doc, 0, "path", 4, out) then
+		return
+	end
+	if extract_str_arg(&doc, 0, "command", 7, out) then
+		truncate_target_line(out)
+		return
+	end
+	local _q = extract_str_arg(&doc, 0, "query", 5, out)
+end
+
 // Dispatch one tool call (`read`, `write`, `edit`, `bash`, `chai`) with case-insensitive name
 // normalization, loose arg coercion, and signature-level repeat-loop detection.
 function dispatch_tool(
@@ -531,8 +617,8 @@ function dispatch_tool(
 		local _f1 = buf.buf_push_cstr(&out.text, "\n[exit ")
 		local _f2 = buf.buf_push_i64(&out.text, out.exit_code as i64)
 		local _f3 = buf.buf_push_cstr(&out.text, " | ")
-		local _f4 = buf.buf_push_u64(&out.text, out.wall_ms)
-		local _f5 = buf.buf_push_cstr(&out.text, "ms]")
+		tui.tui_push_duration_s(&out.text, out.wall_ms)
+		local _f5 = buf.buf_push_byte(&out.text, 93)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "chai", 4) or buf.bytes_ieq(name_ptr, name_len, "python", 6) or buf.bytes_ieq(name_ptr, name_len, "code", 4) then
 		if a.p_cfg.enable_chai == 0 then
@@ -605,9 +691,8 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		local reply: prov.LlmReply
 		prov.llm_reply_init(&reply)
 		if a.mode == MODE_TUI then
-			tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
 			tui.tui_stream_begin(&a.tui_st)
-			tui.tui_set_progress(&a.tui_st, true)
+			tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
 			a.p_cfg.stream_cb_fn = _tui_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = a as u64
 		else
@@ -631,10 +716,19 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		if not ok or reply.is_error ~= 0 then
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
-			else
-				if a.mode == MODE_TUI then
-					print_stderr("\n")
+			elseif a.mode == MODE_TUI then
+				local emsg: buf.Buf
+				if buf.buf_init(&emsg, reply.error_msg.len + 16) then
+					local _e1 = buf.buf_push_cstr(&emsg, "error: ")
+					if reply.error_msg.len > 0 then
+						local _e2 = buf.buf_push_bytes(&emsg, reply.error_msg.ptr as *const u8, reply.error_msg.len)
+					end
+					tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_ERR, emsg.ptr as *const u8, emsg.len)
+					buf.buf_free(&emsg)
+				else
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "error")
 				end
+			else
 				print_stderr("abra error: ")
 				if reply.error_msg.len > 0 then
 					tui.tui_write_sanitized(host.STDERR_FD, reply.error_msg.ptr as *const u8, reply.error_msg.len, false)
@@ -648,6 +742,9 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
 		a.total_out_tok = a.total_out_tok + reply.completion_tokens
 		a.total_cached_tok = a.total_cached_tok + reply.cached_tokens
+		if a.mode == MODE_TUI then
+			sync_tui_status(a)
+		end
 
 		local tc_cnt = prov.llm_reply_tc_count(&reply)
 		if a.p_cfg.aborted == 0 or reply.text.len > 0 or tc_cnt > 0 then
@@ -662,13 +759,9 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			end
 		elseif a.mode == MODE_TUI then
 			if a.p_cfg.aborted ~= 0 then
-				print_stdout("\n[aborted]\n")
-			elseif reply.text.len > 0 then
-				print_stdout("\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
 			end
-			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
-			sync_tui_status(a)
-		elseif a.verbose ~= 0 then
+		elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
 			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
 		end
 
@@ -692,8 +785,16 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
 			local ag_p = ((reply.tc_pool.ptr as u64) + (tc.args_off as u64)) as *const u8
 
+			local targ: buf.Buf
+			local _ti = buf.buf_init(&targ, 128)
+
 			if a.mode == MODE_TUI then
-				tui.tui_spinner_tick(&a.tui_st, nm_p, tc.name_len, 0)
+				extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ)
+				if targ.len > 0 then
+					tui.tui_spinner_tick(&a.tui_st, targ.ptr as *const u8, targ.len, 0)
+				else
+					tui.tui_spinner_tick(&a.tui_st, nm_p, tc.name_len, 0)
+				end
 				tui.tui_set_progress(&a.tui_st, true)
 			end
 
@@ -716,25 +817,44 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 				local _m5 = buf.buf_push_cstr(&tout.text, " | cached ")
 				local _m6 = buf.buf_push_u64(&tout.text, reply.cached_tokens)
 				local _m7 = buf.buf_push_cstr(&tout.text, " | ")
-				local _m8 = buf.buf_push_u64(&tout.text, wall_ms)
-				local _m9 = buf.buf_push_cstr(&tout.text, "ms]")
+				tui.tui_push_duration_s(&tout.text, wall_ms)
+				local _m9 = buf.buf_push_byte(&tout.text, 93)
 			end
 
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _te = rpc.rpc_emit_tool_event("tool_result", nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0)
-			elseif a.mode == MODE_TUI or a.verbose ~= 0 then
-				tui.tui_print_tool_card(nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0, tout.wall_ms)
-				if a.mode == MODE_TUI and a.tui_st.expanded_tools ~= 0 and tout.text.len > 0 then
-					tui.tui_write_sanitized(host.STDOUT_FD, tout.text.ptr as *const u8, tout.text.len, true)
-					print_stdout("\n")
+			elseif a.mode == MODE_TUI then
+				local card: tui.TuiToolCard
+				card.tool_ptr = nm_p
+				card.tool_len = tc.name_len
+				card.arg_ptr = targ.ptr as *const u8
+				card.arg_len = targ.len
+				if tout.is_error ~= 0 then
+					card.err_ptr = tout.text.ptr as *const u8
+					card.err_len = tout.text.len
+					card.is_error = 1
+				else
+					card.err_ptr = 0 as *const u8
+					card.err_len = 0
+					card.is_error = 0
 				end
+				card.wall_ms = tout.wall_ms
+				card._pad = 0
+				tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
+				if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
+					tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
+				end
+			elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
+				tui.tui_print_tool_card(nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0, tout.wall_ms)
 			end
 
 			if not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
+				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
 				prov.llm_reply_free(&reply)
 				return -1
 			end
+			buf.buf_free(&targ)
 			tools.tool_out_free(&tout)
 			i = i + 1
 		end
@@ -1001,10 +1121,10 @@ function format_saved_desc(a: *const AgentState, p: *const pstore.SavedProvider,
 	end
 end
 
-function notify_provider_active(name: *const u8, name_len: usize, model: *const u8, model_len: usize)
+function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize, model: *const u8, model_len: usize)
 	local msg: buf.Buf
 	if not buf.buf_init(&msg, name_len + model_len + 48) then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_OK, "Provider switched.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Provider switched.")
 		return
 	end
 	defer buf.buf_free(&msg)
@@ -1018,7 +1138,7 @@ function notify_provider_active(name: *const u8, name_len: usize, model: *const 
 		local _p5 = buf.buf_push_byte(&msg, 41)
 	end
 	local _p6 = buf.buf_push_byte(&msg, 46)
-	tui.tui_notify(tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
+	tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
 end
 
 function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
@@ -1042,9 +1162,9 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		if pstore.provider_store_apply(&a.prov_store, sidx as usize, a.envp, &a.p_cfg) then
 			local _sa = pstore.provider_store_set_active(&a.prov_store, np, nl)
 			local _sv = save_provider_store(a)
-			notify_provider_active(np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+			notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		else
-			tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
 		end
 		return
 	end
@@ -1058,11 +1178,11 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		buf.buf_clear(&a.p_cfg.copilot_api_url)
 		a.p_cfg.copilot_expires_at = 0
 		local _cd = configure_provider_defaults(a, np, nl)
-		notify_provider_active(np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+		notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		return
 	end
 
-	tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Unknown provider. Run /provider to add one.")
+	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider. Run /provider to add one.")
 end
 
 function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
@@ -1078,14 +1198,14 @@ function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
 		return
 	end
 	if entry.base_url.len == 0 then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Base URL cannot be empty.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Base URL cannot be empty.")
 		return
 	end
 	if not tui.tui_input(&a.tui_st, "Default model", entry.default_model.ptr as *const u8, false, &entry.default_model) then
 		return
 	end
 	if entry.default_model.len == 0 then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Default model cannot be empty.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Default model cannot be empty.")
 		return
 	end
 	if not tui.tui_input(&a.tui_st, "API key (masked · empty = use env var)", entry.api_key_env.ptr as *const u8, true, &entry.api_key) then
@@ -1093,7 +1213,7 @@ function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
 	end
 
 	if not pstore.provider_store_upsert(&a.prov_store, &entry as *const pstore.SavedProvider) then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Failed to save provider (invalid characters).")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to save provider (invalid characters).")
 		return
 	end
 	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
@@ -1103,10 +1223,10 @@ function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
 		local _ap = pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg)
 	end
 	if not saved_ok then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
 		return
 	end
-	notify_provider_active(entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	notify_provider_active(a, entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 end
 
 function run_custom_provider_wizard(a: *AgentState)
@@ -1118,14 +1238,14 @@ function run_custom_provider_wizard(a: *AgentState)
 		return
 	end
 	if entry.name.len == 0 then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Provider name cannot be empty.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Provider name cannot be empty.")
 		return
 	end
 	local ni: usize = 0
 	while ni < entry.name.len do
 		local nc = entry.name.ptr[ni]
 		if nc < 32 or nc == 127 then
-			tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Provider name contains invalid control characters.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Provider name contains invalid control characters.")
 			return
 		end
 		ni = ni + 1
@@ -1178,7 +1298,7 @@ function run_custom_provider_wizard(a: *AgentState)
 	end
 
 	if not pstore.provider_store_upsert(&a.prov_store, &entry as *const pstore.SavedProvider) then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Failed to save provider.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to save provider.")
 		return
 	end
 	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
@@ -1188,10 +1308,10 @@ function run_custom_provider_wizard(a: *AgentState)
 		local _ap = pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg)
 	end
 	if not saved_ok then
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
 		return
 	end
-	notify_provider_active(entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	notify_provider_active(a, entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 end
 
 function run_remove_provider_wizard(a: *AgentState)
@@ -1238,13 +1358,13 @@ function run_remove_provider_wizard(a: *AgentState)
 			local _m1 = buf.buf_push_cstr(&msg, "Removed provider ")
 			local _m2 = buf.buf_push_bytes(&msg, nm.ptr as *const u8, nm.len)
 			local _m3 = buf.buf_push_byte(&msg, 46)
-			tui.tui_notify(tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
+			tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
 			buf.buf_free(&msg)
 		else
-			tui.tui_notify_cstr(tui.TUI_NOTIFY_OK, "Removed saved provider.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Removed saved provider.")
 		end
 	else
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Failed to remove provider.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to remove provider.")
 	end
 end
 
@@ -1316,9 +1436,9 @@ function handle_cmd_provider(a: *AgentState)
 		if pstore.provider_store_apply(&a.prov_store, cu, a.envp, &a.p_cfg) then
 			local _sa = pstore.provider_store_set_active(&a.prov_store, nm.ptr as *const u8, nm.len)
 			local _sv = save_provider_store(a)
-			notify_provider_active(nm.ptr as *const u8, nm.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+			notify_provider_active(a, nm.ptr as *const u8, nm.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		else
-			tui.tui_notify_cstr(tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
 		end
 	elseif cu < saved_cnt + preset_cnt then
 		local pid = preset_map[cu - saved_cnt]
@@ -1447,10 +1567,10 @@ function handle_cmd_model(a: *AgentState)
 		local _s1 = buf.buf_push_cstr(&msg, "Model switched to ")
 		local _s2 = buf.buf_push_bytes(&msg, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		local _s3 = buf.buf_push_byte(&msg, 46)
-		tui.tui_notify(tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
+		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
 		buf.buf_free(&msg)
 	else
-		tui.tui_notify_cstr(tui.TUI_NOTIFY_OK, "Model switched.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
 	end
 end
 
@@ -1801,7 +1921,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	// Interactive native-scrollback reactive TUI loop
 	local _te = tui.tui_enter(&a.tui_st)
 	sync_tui_status(&a)
-	tui.tui_print_banner(a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+	tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
 	if prompt_arg.len > 0 then
 		local _r0 = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
 	end
@@ -1817,13 +1937,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			break
 		elseif act == tui.TUI_ACT_TOGGLE_EXPAND then
 			if a.tui_st.expanded_tools ~= 0 then
-				print_stdout("[tool output expanded]\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Tool output expanded")
 				if a.tui_st.last_tool_out.len > 0 then
-					tui.tui_write_sanitized(host.STDOUT_FD, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
-					print_stdout("\n")
+					tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
 				end
 			else
-				print_stdout("[tool output collapsed]\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Tool output collapsed")
 			end
 			continue
 		end
@@ -1843,48 +1962,51 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				local _re = tui.tui_enter(&a.tui_st)
 			end
 			tui.tui_save_tool_out(&a.tui_st, shout.text.ptr as *const u8, shout.text.len)
-			if shout.text.len > 0 then
-				tui.tui_write_sanitized(host.STDOUT_FD, shout.text.ptr as *const u8, shout.text.len, true)
-				if shout.text.ptr[shout.text.len - 1] ~= 10 then
-					print_stdout("\n")
-				end
+			local card: tui.TuiToolCard
+			card.tool_ptr = "!"
+			card.tool_len = 1
+			card.arg_ptr = ((line.ptr as u64) + 1) as *const u8
+			card.arg_len = line.len - 1
+			card.err_ptr = 0 as *const u8
+			card.err_len = 0
+			card.wall_ms = shout.wall_ms
+			if shout.exit_code ~= 0 then
+				card.is_error = 1
+			else
+				card.is_error = 0
 			end
-			tui.tui_print_tool_card("!", 1, "", 0, shout.exit_code ~= 0, shout.wall_ms)
+			card._pad = 0
+			tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
+			if shout.text.len > 0 then
+				tui.tui_append_lines(&a.tui_st, shout.text.ptr as *const u8, shout.text.len, false)
+			end
 			tools.tool_out_free(&shout)
 			continue
 		end
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			print_stdout("Commands: /help /provider [name] /model [id] /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\n")
-			print_stdout("Shortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\n")
+			local help_txt: *const u8 = "Commands: /help /provider [name] /model [id] /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\nShortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nScroll: PgUp/PgDn or Shift+Up/Down scroll\n"
+			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
-			local clr: buf.Buf
-			if buf.buf_init(&clr, 16) then
-				local _c1 = buf.buf_push_byte(&clr, 27)
-				local _c2 = buf.buf_push_cstr(&clr, "[2J")
-				local _c3 = buf.buf_push_byte(&clr, 27)
-				local _c4 = buf.buf_push_cstr(&clr, "[H")
-				local _cf = tui.tui_flush(&clr)
-				buf.buf_free(&clr)
-			end
-			tui.tui_print_banner(a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+			tui.tui_clear_transcript(&a.tui_st)
+			tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
 			local _rb = agent_rebuild_system_prompt(&a)
-			print_stdout("Reloaded system prompt & project context.\n")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt & project context.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/pivot", 6) then
 			buf.buf_clear(&a.messages)
 			a.msg_count = 0
 			local _rb = agent_rebuild_system_prompt(&a)
-			print_stdout("Pivoted cleanly: fresh conversation context.\n")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Pivoted cleanly: fresh conversation context.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/compact", 8) then
 			buf.buf_clear(&a.messages)
 			a.msg_count = 0
-			print_stdout("Compacted conversation buffer cleanly.\n")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Compacted conversation buffer cleanly.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tree", 5) then
 			if a.has_session ~= 0 then
@@ -1894,22 +2016,21 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					local _t2 = buf.buf_push_u64(&tb, a.session.node_count as u64)
 					local _t3 = buf.buf_push_cstr(&tb, " | active leaf: #")
 					local _t4 = buf.buf_push_u64(&tb, a.session.hdr.leaf_id as u64)
-					local _t5 = buf.buf_push_byte(&tb, 10)
-					local _tw = host.fd_write_all(host.STDOUT_FD, tb.ptr as *const u8, tb.len)
+					tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, tb.ptr as *const u8, tb.len)
 					buf.buf_free(&tb)
 				end
 			else
-				print_stdout("Ephemeral session (pass --session <file.abra> for persistent tree).\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Ephemeral session (pass --session <file.abra> for persistent tree).")
 			end
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
 			local cmarg = ((line.ptr as u64) + 11) as *const u8
 			if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then
 				a.p_cfg.enable_chai = 0
-				print_stdout("Chai Code Mode OFF (4 core tools).\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Chai Code Mode OFF (4 core tools).")
 			else
 				a.p_cfg.enable_chai = 1
-				print_stdout("Chai Code Mode ON (hybrid).\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Chai Code Mode ON (hybrid).")
 			end
 			local _rb = agent_rebuild_system_prompt(&a)
 			continue
@@ -1923,10 +2044,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					local _c2 = buf.buf_ensure_nul(&a.cwd)
 					a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
 					local _rb = agent_rebuild_system_prompt(&a)
-					print_stdout("Switched project directory.\n")
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Switched project directory.")
 				end
 			else
-				print_stderr("Error: cannot chdir\n")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Error: cannot chdir")
 			end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
@@ -1953,7 +2074,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				buf.buf_clear(&a.p_cfg.model)
 				local _nm = buf.buf_push_bytes(&a.p_cfg.model, ((line.ptr as u64) + (ms as u64)) as *const u8, me - ms)
 				local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
-				tui.tui_notify_cstr(tui.TUI_NOTIFY_OK, "Model switched.")
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
 			end
 			continue
 		end
