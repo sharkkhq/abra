@@ -4,6 +4,7 @@
 
 import "std/host_exe.asm" as host_exe
 import "std/net/mcp.asm" as mcp_std
+import "std/parse/code_scan.asm" as code_scan
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as cb
 import "abra/buf.asm" as buf
@@ -47,6 +48,7 @@ main:
 emit_once host.text
 emit_once cb.text
 emit_once mcp_std.text
+emit_once code_scan.text
 emit_once buf.text
 emit_once json.text
 emit_once tools.text

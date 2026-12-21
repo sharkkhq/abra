@@ -287,9 +287,9 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 			if eok and not is_fs_root then
 				local flist: buf.Buf
 				if buf.buf_init(&flist, 2048) then
-					local nfiles = tools.tool_list_repo_files(a.cwd.ptr as *const u8, 80, &flist)
+					local nfiles = tools.tool_list_repo_map(a.cwd.ptr as *const u8, 80, 4096, &flist)
 					if nfiles > 0 and flist.len > 0 then
-						eok = buf.buf_push_cstr(&enriched, "Files:\n") and buf.buf_push_bytes(&enriched, flist.ptr as *const u8, flist.len)
+						eok = buf.buf_push_cstr(&enriched, "Repo map:\n") and buf.buf_push_bytes(&enriched, flist.ptr as *const u8, flist.len)
 					end
 					buf.buf_free(&flist)
 				end
@@ -915,6 +915,14 @@ function dispatch_tool(
 				limit = lv as u64
 			end
 		end
+		local outline_mode = false
+		local out_i = json.json_obj_get(&doc, 0, "outline", 7)
+		if out_i >= 0 then
+			local obv, obok = json.json_as_bool_loose(&doc, out_i)
+			if obok and obv then
+				outline_mode = true
+			end
+		end
 		local paths_idx = json.json_obj_get(&doc, 0, "paths", 5)
 		if paths_idx >= 0 then
 			local ptok = json.json_tok_get(&doc, paths_idx)
@@ -944,11 +952,15 @@ function dispatch_tool(
 					if not extract_path_at(&doc, cur, &s1) then
 						local _ie = buf.buf_push_cstr(&out.text, "=== (invalid path) ===\nError: read 'paths' entries must be non-empty path strings\n")
 					else
-						local rem = max_total_bytes - out.text.len
-						if rem > 65536 then
-							rem = 65536
+						if outline_mode then
+							local _rr1 = tools.tool_read_outline(s1.ptr as *const u8, &sub_out)
+						else
+							local rem = max_total_bytes - out.text.len
+							if rem > 65536 then
+								rem = 65536
+							end
+							local _rr2 = tools.tool_read(s1.ptr as *const u8, offset, limit, rem, &sub_out)
 						end
-						local _rr = tools.tool_read(s1.ptr as *const u8, offset, limit, rem, &sub_out)
 						out.wall_ms += sub_out.wall_ms
 						if sub_out.truncated ~= 0 then
 							out.truncated = 1
@@ -957,7 +969,22 @@ function dispatch_tool(
 						local _h2 = buf.buf_push_bytes(&out.text, s1.ptr as *const u8, s1.len)
 						local _h3 = buf.buf_push_cstr(&out.text, " ===\n")
 						if sub_out.text.len > 0 then
-							local _tb = buf.buf_push_bytes(&out.text, sub_out.text.ptr as *const u8, sub_out.text.len)
+							if out.text.len >= max_total_bytes then
+								out.truncated = 1
+							else
+								local avail = max_total_bytes - out.text.len
+								local take = sub_out.text.len
+								if take > avail then
+									take = avail
+									while take > 0 and ((sub_out.text.ptr[take] & 0xC0) == 0x80) do
+										take -= 1
+									end
+									out.truncated = 1
+								end
+								if take > 0 then
+									local _tb = buf.buf_push_bytes(&out.text, sub_out.text.ptr as *const u8, take)
+								end
+							end
 						end
 						if out.text.len == 0 or out.text.ptr[out.text.len - 1] ~= 10 then
 							local _nl = buf.buf_push_byte(&out.text, 10)
@@ -980,7 +1007,11 @@ function dispatch_tool(
 			local _e = buf.buf_push_cstr(&out.text, "Error: read requires valid 'path'")
 			return
 		end
-		local _r = tools.tool_read(s1.ptr as *const u8, offset, limit, 65536, out)
+		if outline_mode then
+			local _rou = tools.tool_read_outline(s1.ptr as *const u8, out)
+		else
+			local _r = tools.tool_read(s1.ptr as *const u8, offset, limit, 65536, out)
+		end
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "write", 5) then
 		if not extract_path_arg(&doc, 0, "path", 4, &s1) or not extract_str_arg(&doc, 0, "content", 7, &s2) then

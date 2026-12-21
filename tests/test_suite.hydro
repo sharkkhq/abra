@@ -1543,6 +1543,9 @@ function test_perf_tools(envp: *const u64): i64
 	if not has_sub(&tools_buf, "\"name\":\"read\"") or not has_sub(&tools_buf, "\"paths\":{\"type\":\"array\"") then
 		return fail(name, "read tool schema missing paths array")
 	end
+	if not has_sub(&tools_buf, "\"outline\":{\"type\":\"boolean\"") then
+		return fail(name, "openai read tool schema missing outline boolean")
+	end
 	if not has_sub(&tools_buf, "\"name\":\"edit\"") or not has_sub(&tools_buf, "\"edits\":{\"type\":\"array\"") then
 		return fail(name, "edit tool schema missing edits array")
 	end
@@ -1562,6 +1565,9 @@ function test_perf_tools(envp: *const u64): i64
 	if not has_sub(&tools_buf, "\"files\":{\"type\":\"array\"") then
 		return fail(name, "anthropic edit schema missing files array")
 	end
+	if not has_sub(&tools_buf, "\"outline\":{\"type\":\"boolean\"") then
+		return fail(name, "anthropic read tool schema missing outline boolean")
+	end
 
 	// 12n. tool_edit missing old_text suggests nearest match around line
 	local near_old = "gamma three\nmissing next line\n"
@@ -1570,6 +1576,45 @@ function test_perf_tools(envp: *const u64): i64
 	end
 	if not has_sub(&out.text, "Nearest match around line") then
 		return fail(name, "tool_edit missing old_text lacks nearest match hint")
+	end
+
+	// 12o. tool_list_repo_map: files + key symbols/headings from .py and .md
+	local map_root: *const u8 = "/tmp/opencode/abra_map_test" as *const u8
+	local map_root_len = buf.cstr_len(map_root)
+	cleanup_dir(map_root, map_root_len, envp)
+	defer cleanup_dir(map_root, map_root_len, envp)
+	local _m0 = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+	local _m1 = host.fs_mkdir(map_root, 493)
+	local map_py = "/tmp/opencode/abra_map_test/app.py" as *const u8
+	local map_md = "/tmp/opencode/abra_map_test/README.md" as *const u8
+	local py_src = "class Ledger:\n    def post(self): pass\ndef helper(): pass\n"
+	local md_src = "# Guide\n## Usage\n"
+	if host.fs_is_dir(map_root) ~= 1
+		or host.fs_write_all(map_py, py_src, buf.cstr_len(py_src)) < 0
+		or host.fs_write_all(map_md, md_src, buf.cstr_len(md_src)) < 0 then
+		return fail(name, "failed creating repo map test tree")
+	end
+	local map_out: buf.Buf
+	if not buf.buf_init(&map_out, 512) then
+		return fail(name, "map_out init failed")
+	end
+	defer buf.buf_free(&map_out)
+	local map_cnt = tools.tool_list_repo_map(map_root, 80, 4096, &map_out)
+	if map_cnt == 0 or map_out.len == 0 then
+		return fail(name, "tool_list_repo_map returned empty")
+	end
+	if not has_sub(&map_out, "Ledger") or not has_sub(&map_out, "post") or not has_sub(&map_out, "helper")
+		or not has_sub(&map_out, "# Guide") or not has_sub(&map_out, "## Usage") then
+		return fail(name, "tool_list_repo_map output missing symbols or headings")
+	end
+
+	// 12p. tool_read_outline returns symbol signatures with line numbers
+	local _ol_ok = tools.tool_read_outline(map_py, &out)
+	if not _ol_ok or out.is_error ~= 0 then
+		return fail(name, "tool_read_outline failed")
+	end
+	if not has_sub(&out.text, "1: class Ledger:") or not has_sub(&out.text, "def helper():") then
+		return fail(name, "tool_read_outline output mismatch")
 	end
 
 	pass(name)

@@ -3,6 +3,7 @@
 
 import "std/host_exe.asm" as exe
 import "std/net/mcp.asm" as mcp
+import "std/parse/code_scan.asm" as code_scan
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as chai_bridge
 import "abra/buf.asm" as abuf
@@ -34,6 +35,7 @@ alias main = tsuite.test_main
 emit_once host.text
 emit_once chai_bridge.text
 emit_once mcp.text
+emit_once code_scan.text
 emit_once abuf.text
 emit_once ajson.text
 emit_once atools.text

@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "std/parse/code_scan.asm" as code_scan
 
 export struct ToolOut
 	text: buf.Buf
@@ -2212,20 +2213,7 @@ function _list_sort_entries(pool_ptr: *const u8, meta_ptr: *usize, count: usize)
 	end
 end
 
-export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out: *buf.Buf): usize
-	if (out as u64) == 0 then
-		return 0
-	end
-	buf.buf_clear(out)
-	if (cwd_cstr as u64) == 0 or cwd_cstr[0] == 0 or host.fs_is_dir(cwd_cstr) ~= 1 then
-		return 0
-	end
-
-	local root_len = buf.cstr_len(cwd_cstr)
-	while root_len > 1 and cwd_cstr[root_len - 1] == 47 do
-		root_len -= 1
-	end
-
+function _walk_repo_files_sorted(cwd_cstr: *const u8, root_len: usize, max_files: usize, files_pool: *buf.Buf, files_meta: *buf.Buf): (usize, bool)
 	local stack_buf: buf.Buf
 	local _lr1 = buf.buf_init(&stack_buf, 0)
 	local offs_buf: buf.Buf
@@ -2234,19 +2222,13 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 	local _lr3 = buf.buf_init(&cur_dir, 0)
 	local child_path: buf.Buf
 	local _lr4 = buf.buf_init(&child_path, 0)
-	local files_pool: buf.Buf
-	local _lr5 = buf.buf_init(&files_pool, 0)
-	local files_meta: buf.Buf
-	local _lr6 = buf.buf_init(&files_meta, 0)
 
 	if not _stack_push_dir(&stack_buf, &offs_buf, cwd_cstr, root_len) then
-		buf.buf_free(&files_meta)
-		buf.buf_free(&files_pool)
 		buf.buf_free(&child_path)
 		buf.buf_free(&cur_dir)
 		buf.buf_free(&offs_buf)
 		buf.buf_free(&stack_buf)
-		return 0
+		return 0, false
 	end
 
 	local dbuf: [8192]u8
@@ -2347,7 +2329,7 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 							rel_len = child_path.len - off_r
 						end
 						if rel_len > 0 then
-							if not _list_push_file(&files_pool, &files_meta, rel_ptr, rel_len) then
+							if not _list_push_file(files_pool, files_meta, rel_ptr, rel_len) then
 								oom = true
 								break
 							end
@@ -2376,6 +2358,74 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 	if total > 1 then
 		_list_sort_entries(files_pool.ptr as *const u8, files_meta.ptr as *usize, total)
 	end
+	return total, hit_budget
+end
+
+function _list_emit_footer(out: *buf.Buf, total: usize, hit_budget: bool)
+	if hit_budget then
+		_p_str(out, "... (more than " as *const u8)
+		_p_u64(out, total as u64)
+		_p_str(out, " files)\n" as *const u8)
+	else
+		_p_str(out, "... (" as *const u8)
+		_p_u64(out, total as u64)
+		_p_str(out, " files total)\n" as *const u8)
+	end
+end
+
+function _read_file_capped(path_cstr: *const u8, max_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if max_len == 0 then
+		return true
+	end
+	local fd = host.fs_open_ro(path_cstr)
+	if fd < 0 then
+		return false
+	end
+	if not buf.buf_reserve(out, max_len) then
+		local _rfc_c0 = host.fs_close(fd)
+		return false
+	end
+	while out.len < max_len do
+		local rem = max_len - out.len
+		local dst = ((out.ptr as u64) + (out.len as u64)) as *u8
+		local n = host.fd_read(fd, dst, rem)
+		if n == -4 then
+			continue
+		end
+		if n < 0 then
+			local _rfc_c1 = host.fs_close(fd)
+			return false
+		end
+		if n == 0 then
+			break
+		end
+		out.len += n as usize
+	end
+	local _rfc_c2 = host.fs_close(fd)
+	return true
+end
+
+export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out: *buf.Buf): usize
+	if (out as u64) == 0 then
+		return 0
+	end
+	buf.buf_clear(out)
+	if (cwd_cstr as u64) == 0 or cwd_cstr[0] == 0 or host.fs_is_dir(cwd_cstr) ~= 1 then
+		return 0
+	end
+
+	local root_len = buf.cstr_len(cwd_cstr)
+	while root_len > 1 and cwd_cstr[root_len - 1] == 47 do
+		root_len -= 1
+	end
+
+	local files_pool: buf.Buf
+	local _lr5 = buf.buf_init(&files_pool, 0)
+	local files_meta: buf.Buf
+	local _lr6 = buf.buf_init(&files_meta, 0)
+
+	local total, hit_budget = _walk_repo_files_sorted(cwd_cstr, root_len, max_files, &files_pool, &files_meta)
 
 	local emit_count = total
 	local truncated = false
@@ -2396,20 +2446,277 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 		ei += 1
 	end
 	if truncated then
-		if hit_budget then
-			_p_str(out, "... (more than " as *const u8)
-			_p_u64(out, total as u64)
-			_p_str(out, " files)\n" as *const u8)
-		else
-			_p_str(out, "... (" as *const u8)
-			_p_u64(out, total as u64)
-			_p_str(out, " files total)\n" as *const u8)
-		end
+		_list_emit_footer(out, total, hit_budget)
 	end
 
 	buf.buf_free(&files_meta)
 	buf.buf_free(&files_pool)
 	return total
+end
+
+export function tool_list_repo_map(cwd_cstr: *const u8, max_files: usize, max_bytes: usize, out: *buf.Buf): usize
+	if (out as u64) == 0 then
+		return 0
+	end
+	buf.buf_clear(out)
+	if (cwd_cstr as u64) == 0 or cwd_cstr[0] == 0 or host.fs_is_dir(cwd_cstr) ~= 1 then
+		return 0
+	end
+
+	local root_len = buf.cstr_len(cwd_cstr)
+	while root_len > 1 and cwd_cstr[root_len - 1] == 47 do
+		root_len -= 1
+	end
+
+	local files_pool: buf.Buf
+	local _rm1 = buf.buf_init(&files_pool, 0)
+	local files_meta: buf.Buf
+	local _rm2 = buf.buf_init(&files_meta, 0)
+
+	local total, hit_budget = _walk_repo_files_sorted(cwd_cstr, root_len, max_files, &files_pool, &files_meta)
+
+	local emit_count = total
+	local truncated = false
+	if max_files > 0 and total > max_files then
+		emit_count = max_files
+		truncated = true
+	end
+
+	local full_path: buf.Buf
+	local _rm3 = buf.buf_init(&full_path, 0)
+	local fbuf: buf.Buf
+	local _rm4 = buf.buf_init(&fbuf, 0)
+	local syms: [64]code_scan.CodeSymbol
+	local sum_buf: [160]u8
+
+	local meta_u = files_meta.ptr as *const usize
+	local ei: usize = 0
+	while ei < emit_count do
+		local eoff = meta_u[ei * 2]
+		local elen = meta_u[ei * 2 + 1]
+		local eptr = ((files_pool.ptr as u64) + (eoff as u64)) as *const u8
+		if not buf.buf_push_bytes(out, eptr, elen) then
+			break
+		end
+
+		if max_bytes == 0 or out.len < max_bytes then
+			local lang = code_scan.detect_lang(eptr, elen)
+			if lang ~= code_scan.LANG_UNKNOWN then
+				local sum_cap: usize = 160
+				if max_bytes > 0 then
+					if out.len + 4 >= max_bytes then
+						sum_cap = 0
+					else
+						local avail = max_bytes - out.len - 4
+						if avail < sum_cap then
+							sum_cap = avail
+						end
+					end
+				end
+				if sum_cap >= 8 then
+					buf.buf_clear(&full_path)
+					local pok = buf.buf_push_bytes(&full_path, cwd_cstr, root_len)
+					if pok and root_len > 0 and cwd_cstr[root_len - 1] ~= 47 then
+						pok = buf.buf_push_byte(&full_path, 47)
+					end
+					if pok then
+						pok = buf.buf_push_bytes(&full_path, eptr, elen)
+					end
+					if pok then
+						pok = buf.buf_ensure_nul(&full_path)
+					end
+					if pok then
+						local fsz = host.fs_file_size(full_path.ptr)
+						if fsz > 0 and fsz <= 65536 then
+							if _read_file_capped(full_path.ptr, fsz as usize, &fbuf) and fbuf.len > 0 then
+								local total_syms = code_scan.scan_symbols(fbuf.ptr as *const u8, fbuf.len, lang, &syms[0], 64)
+								local cap_n = total_syms
+								if cap_n > 64 then
+									cap_n = 64
+								end
+								if cap_n > 0 then
+									local slen = code_scan.format_compact_summary(fbuf.ptr as *const u8, fbuf.len, &syms[0] as *const code_scan.CodeSymbol, cap_n, &sum_buf[0], sum_cap)
+									if slen > 0 then
+										local pre_len = out.len
+										local ok_s = buf.buf_push_bytes(out, " (" as *const u8, 2)
+										ok_s = ok_s and buf.buf_push_bytes(out, &sum_buf[0] as *const u8, slen)
+										ok_s = ok_s and buf.buf_push_byte(out, 41)
+										if not ok_s then
+											out.len = pre_len
+											break
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if not buf.buf_push_byte(out, 10) then
+			break
+		end
+		ei += 1
+	end
+	if truncated then
+		_list_emit_footer(out, total, hit_budget)
+	end
+
+	buf.buf_free(&fbuf)
+	buf.buf_free(&full_path)
+	buf.buf_free(&files_meta)
+	buf.buf_free(&files_pool)
+	return total
+end
+
+// ============================================================================
+// Tool 7 — Structural Code Outline
+// ============================================================================
+
+export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+
+	if (path_cstr as u64) == 0 or path_cstr[0] == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: path cannot be empty" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if host.fs_is_dir(path_cstr) == 1 then
+		local ok_d = tool_read(path_cstr, 1, 200, 16384, out)
+		_finish_wall(out, start_ns)
+		return ok_d
+	end
+
+	local fsz = host.fs_file_size(path_cstr)
+	if fsz < 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: could not read " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if fsz > 16777216 then
+		local ok_big = tool_read(path_cstr, 1, 120, 16384, out)
+		_finish_wall(out, start_ns)
+		return ok_big
+	end
+
+	local lang = code_scan.detect_lang(path_cstr, buf.cstr_len(path_cstr))
+	if lang == code_scan.LANG_UNKNOWN then
+		local ok_u = tool_read(path_cstr, 1, 120, 16384, out)
+		_finish_wall(out, start_ns)
+		return ok_u
+	end
+
+	local fb: buf.Buf
+	local _ro_fb = buf.buf_init(&fb, 0)
+	local read_cap: usize = 16777216
+	if fsz > 0 and (fsz as usize) < read_cap then
+		read_cap = fsz as usize
+	end
+	if not _read_file_capped(path_cstr, read_cap, &fb) then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: could not read " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if code_scan.is_binary(fb.ptr as *const u8, fb.len) then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: cannot outline binary file " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local n_syms = code_scan.scan_symbols(fb.ptr as *const u8, fb.len, lang, 0 as *code_scan.CodeSymbol, 0)
+	if n_syms == 0 then
+		buf.buf_free(&fb)
+		local ok_z = tool_read(path_cstr, 1, 120, 16384, out)
+		_finish_wall(out, start_ns)
+		return ok_z
+	end
+
+	if n_syms > 1048576 then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: too many symbols to outline " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local sym_buf: buf.Buf
+	local _ro_sb = buf.buf_init(&sym_buf, 0)
+	if not buf.buf_reserve(&sym_buf, n_syms * 32) then
+		buf.buf_free(&sym_buf)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: out of memory outlining " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local got = code_scan.scan_symbols(fb.ptr as *const u8, fb.len, lang, sym_buf.ptr as *code_scan.CodeSymbol, n_syms)
+	if got > n_syms then
+		got = n_syms
+	end
+
+	local syms_ptr = sym_buf.ptr as *const code_scan.CodeSymbol
+	local si: usize = 0
+	while si < got do
+		local line_no = syms_ptr[si].line as u64
+		local soff = syms_ptr[si].sig_off as usize
+		local slen = syms_ptr[si].sig_len as usize
+		if soff > fb.len then
+			soff = fb.len
+			slen = 0
+		elseif soff + slen > fb.len then
+			slen = fb.len - soff
+		end
+		local sig_ptr = ((fb.ptr as u64) + (soff as u64)) as *const u8
+		local sig_trunc = false
+		if slen > 200 then
+			slen = 200
+			while slen > 0 and ((sig_ptr[slen] & 0xC0) == 0x80) do
+				slen -= 1
+			end
+			sig_trunc = true
+		end
+
+		local proj = _digits10(line_no) + 2 + slen + 1
+		if sig_trunc then
+			proj += 3
+		end
+		if out.text.len + proj > 65536 then
+			out.truncated = 1
+			break
+		end
+
+		_p_u64(&out.text, line_no)
+		_p_str(&out.text, ": " as *const u8)
+		if slen > 0 then
+			local _ro_pb = buf.buf_push_bytes(&out.text, sig_ptr, slen)
+		end
+		if sig_trunc then
+			_p_str(&out.text, "..." as *const u8)
+		end
+		_p_ch(&out.text, 10)
+		si += 1
+	end
+
+	buf.buf_free(&sym_buf)
+	buf.buf_free(&fb)
+	_finish_wall(out, start_ns)
+	return true
 end
 
 end
