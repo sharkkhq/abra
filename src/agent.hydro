@@ -64,6 +64,17 @@ struct _SubTaskMeta
 	_pad:       u32
 end
 
+struct _BashBatchMeta
+	call_idx:  usize
+	cmd_off:   usize
+	cmd_len:   usize
+	cwd_off:   usize
+	timeout_s: u32
+	has_cwd:   u32
+	blocked:   u32
+	_pad:      u32
+end
+
 export struct AgentState
 	mode:             u32
 	verbose:          u32
@@ -110,7 +121,9 @@ export struct AgentState
 	self_exe:           buf.Buf
 	is_subagent:        u32
 	no_subagents:       u32
+	explicit_subagents: u32
 	readonly_mode:      u32
+	in_serve:           u32
 	_pad3:              u32
 end
 
@@ -323,8 +336,12 @@ function sync_tool_flags(a: *AgentState)
 	if a.readonly_mode ~= 0 then
 		a.p_cfg.tool_flags = prov.TOOL_FLAG_READONLY
 		a.p_cfg.enable_chai = 0
-	elseif a.is_subagent == 0 and a.no_subagents == 0 and a.settings.subagents_enabled ~= 0 then
-		a.p_cfg.tool_flags = prov.TOOL_FLAG_SUBAGENT
+	elseif a.is_subagent == 0 and a.no_subagents == 0 then
+		// Explicit --subagents overrides settings.enabled; otherwise interactive TUI & `abra serve`
+		// opt in when settings.enabled is on, while one-shot `-p` stays lean (5 core tools).
+		if a.explicit_subagents ~= 0 or (a.settings.subagents_enabled ~= 0 and (a.mode == MODE_TUI or a.in_serve ~= 0)) then
+			a.p_cfg.tool_flags = prov.TOOL_FLAG_SUBAGENT
+		end
 	end
 end
 
@@ -1133,6 +1150,27 @@ function parse_subagent_task_obj(doc: *const json.JsonDoc, obj_idx: i32, str_poo
 	return buf.buf_push_bytes(meta_buf, &m as *const u8, sizeof(_SubTaskMeta))
 end
 
+// Signature repeat-loop guard (Mingbird / Harness Leverage finding)
+function tool_sig_repeated(a: *AgentState, name_ptr: *const u8, name_len: usize, args_ptr: *const u8, args_len: usize): bool
+	local sig_in: buf.Buf
+	if not buf.buf_init(&sig_in, name_len + args_len + 2) then
+		return false
+	end
+	local _sg1 = buf.buf_push_bytes(&sig_in, name_ptr, name_len)
+	local _sg2 = buf.buf_push_byte(&sig_in, 58)
+	local _sg3 = buf.buf_push_bytes(&sig_in, args_ptr, args_len)
+	local h: [32]u8
+	host.blake3_hash(sig_in.ptr as *const u8, sig_in.len, &h[0], 32)
+	buf.buf_free(&sig_in)
+	if buf.bytes_eq(&h[0] as *const u8, 32, &a.last_sig_hash[0] as *const u8, 32) then
+		a.repeat_count = a.repeat_count + 1
+	else
+		host.mem_copy(&a.last_sig_hash[0], &h[0] as *const u8, 32)
+		a.repeat_count = 1
+	end
+	return a.repeat_count >= 4
+end
+
 // Dispatch one tool call (`read`, `write`, `edit`, `bash`, `grep`, `subagent`, `chai`) with case-insensitive name
 // normalization, loose arg coercion, and signature-level repeat-loop detection.
 function dispatch_tool(
@@ -1151,26 +1189,10 @@ function dispatch_tool(
 		end
 	end
 
-	// Signature repeat-loop guard (Mingbird / Harness Leverage finding)
-	local sig_in: buf.Buf
-	if buf.buf_init(&sig_in, name_len + args_len + 2) then
-		local _s1 = buf.buf_push_bytes(&sig_in, name_ptr, name_len)
-		local _s2 = buf.buf_push_byte(&sig_in, 58)
-		local _s3 = buf.buf_push_bytes(&sig_in, args_ptr, args_len)
-		local h: [32]u8
-		host.blake3_hash(sig_in.ptr as *const u8, sig_in.len, &h[0], 32)
-		buf.buf_free(&sig_in)
-		if buf.bytes_eq(&h[0] as *const u8, 32, &a.last_sig_hash[0] as *const u8, 32) then
-			a.repeat_count = a.repeat_count + 1
-		else
-			host.mem_copy(&a.last_sig_hash[0], &h[0] as *const u8, 32)
-			a.repeat_count = 1
-		end
-		if a.repeat_count >= 4 then
-			out.is_error = 1
-			local _e = buf.buf_push_cstr(&out.text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
-			return
-		end
+	if tool_sig_repeated(a, name_ptr, name_len, args_ptr, args_len) then
+		out.is_error = 1
+		local _e = buf.buf_push_cstr(&out.text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
+		return
 	end
 
 	local doc: json.JsonDoc
@@ -1585,6 +1607,10 @@ function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	return 0
 end
 
+function _noop_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
+	return 0
+end
+
 function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	local a = ctx_u as *AgentState
 	if (a as u64) == 0 or a.sse_out_fd < 0 or len == 0 then
@@ -1778,7 +1804,8 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			a.p_cfg.stream_cb_fn = _server_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = a as u64
 		else
-			a.p_cfg.stream_cb_fn = 0
+			// Always stream SSE even in -p / json / rpc so TTFT is measured on the wire.
+			a.p_cfg.stream_cb_fn = _noop_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = 0
 		end
 		local ok = prov.provider_complete(
@@ -1793,7 +1820,11 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			tui.tui_spinner_clear(&a.tui_st)
 			tui.tui_stream_end(&a.tui_st)
 			a.p_cfg.stream_cb_fn = 0
+			a.p_cfg.stream_cb_ctx = 0
 		elseif a.sse_out_fd >= 0 then
+			a.p_cfg.stream_cb_fn = 0
+			a.p_cfg.stream_cb_ctx = 0
+		else
 			a.p_cfg.stream_cb_fn = 0
 			a.p_cfg.stream_cb_ctx = 0
 		end
@@ -1862,9 +1893,254 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			return 0
 		end
 
-		// Execute tool calls in order
+		// Execute tool calls in order, batching contiguous runs of >=2 bash/shell calls
+		// concurrently while strictly preserving causality with non-bash tools.
 		local i: usize = 0
 		while i < tc_cnt do
+			if a.readonly_mode == 0 and i + 1 < tc_cnt then
+				// Count contiguous valid bash/shell calls starting at i
+				local run_end: usize = i
+				while run_end < tc_cnt do
+					local bb_stc = prov.llm_reply_tc_get(&reply, run_end)
+					local bb_snm = ((reply.tc_pool.ptr as u64) + (bb_stc.name_off as u64)) as *const u8
+					local bb_sag = ((reply.tc_pool.ptr as u64) + (bb_stc.args_off as u64)) as *const u8
+					if not (buf.bytes_ieq(bb_snm, bb_stc.name_len, "bash", 4) or buf.bytes_ieq(bb_snm, bb_stc.name_len, "shell", 5)) then
+						break
+					end
+					local bb_sdoc: json.JsonDoc
+					json.json_doc_init(&bb_sdoc)
+					local bb_stem: buf.Buf
+					local bb_sinit = buf.buf_init(&bb_stem, 64)
+					local bb_svalid = bb_sinit and json.json_parse(&bb_sdoc, bb_sag, bb_stc.args_len) and bb_sdoc.count > 0 and extract_str_arg(&bb_sdoc, 0, "command", 7, &bb_stem)
+					buf.buf_free(&bb_stem)
+					json.json_doc_free(&bb_sdoc)
+					if not bb_svalid then
+						break
+					end
+					run_end = run_end + 1
+				end
+
+				local run_len = run_end - i
+				if run_len >= 2 then
+					local bb_out_buf: buf.Buf
+					local bb_task_buf: buf.Buf
+					local bb_meta_buf: buf.Buf
+					local bb_pool: buf.Buf
+					local bb_alloc_ok = buf.buf_init(&bb_out_buf, 0) and buf.buf_init(&bb_task_buf, 0) and buf.buf_init(&bb_meta_buf, 0) and buf.buf_init(&bb_pool, 0)
+					if bb_alloc_ok then
+						if run_len > (((0 as usize) - 1) / sizeof(tools.ToolOut)) or run_len > (((0 as usize) - 1) / sizeof(tools.BashTask)) or run_len > (((0 as usize) - 1) / sizeof(_BashBatchMeta)) then
+							bb_alloc_ok = false
+						end
+					end
+					if bb_alloc_ok then
+						bb_alloc_ok = buf.buf_reserve(&bb_out_buf, run_len * sizeof(tools.ToolOut)) and buf.buf_reserve(&bb_task_buf, run_len * sizeof(tools.BashTask)) and buf.buf_reserve(&bb_meta_buf, run_len * sizeof(_BashBatchMeta))
+					end
+
+					local bb_outs_inited: usize = 0
+					local bb_batch_ran = false
+					local bb_append_err = false
+					if bb_alloc_ok then
+						local bb_outs = bb_out_buf.ptr as *tools.ToolOut
+						local bb_tasks = bb_task_buf.ptr as *tools.BashTask
+						local bb_meta = bb_meta_buf.ptr as *_BashBatchMeta
+						while bb_outs_inited < run_len do
+							tools.tool_out_init(&bb_outs[bb_outs_inited])
+							bb_outs_inited = bb_outs_inited + 1
+						end
+
+						// Phase 1: parse & stage all commands/cwds into bb_pool BEFORE mutating repeat state.
+						local bb_parse_ok = true
+						local bb_k: usize = 0
+						while bb_k < run_len and bb_parse_ok do
+							local bb_tc2 = prov.llm_reply_tc_get(&reply, i + bb_k)
+							local bb_ag2 = ((reply.tc_pool.ptr as u64) + (bb_tc2.args_off as u64)) as *const u8
+							local bb_doc: json.JsonDoc
+							json.json_doc_init(&bb_doc)
+							local bb_cmd: buf.Buf
+							local bb_cwd: buf.Buf
+							local bb_cmd_ok = buf.buf_init(&bb_cmd, 128)
+							local bb_cwd_ok = buf.buf_init(&bb_cwd, 128)
+							local bb_parsed = bb_cmd_ok and bb_cwd_ok and json.json_parse(&bb_doc, bb_ag2, bb_tc2.args_len) and bb_doc.count > 0 and extract_str_arg(&bb_doc, 0, "command", 7, &bb_cmd)
+							if bb_parsed then
+								local bb_m = &bb_meta[bb_k]
+								bb_m.call_idx = 0
+								bb_m.cmd_off = bb_pool.len
+								bb_m.cmd_len = bb_cmd.len
+								bb_m.cwd_off = 0
+								bb_m.timeout_s = 120
+								bb_m.has_cwd = 0
+								bb_m.blocked = 0
+								bb_m._pad = 0
+								if not buf.buf_push_bytes(&bb_pool, bb_cmd.ptr as *const u8, bb_cmd.len) or not buf.buf_push_byte(&bb_pool, 0) then
+									bb_parse_ok = false
+								end
+								local bb_ti = json.json_obj_get(&bb_doc, 0, "timeout", 7)
+								if bb_parse_ok and bb_ti >= 0 then
+									local bb_tv, bb_tv_ok = json.json_as_i64_loose(&bb_doc, bb_ti)
+									if bb_tv_ok and bb_tv > 0 then
+										if bb_tv > 4294967295 then
+											bb_tv = 4294967295
+										end
+										bb_m.timeout_s = bb_tv as u32
+									end
+								end
+								if bb_parse_ok and extract_path_arg(&bb_doc, 0, "cwd", 3, &bb_cwd) and bb_cwd.len > 0 then
+									bb_m.has_cwd = 1
+									bb_m.cwd_off = bb_pool.len
+									if not buf.buf_push_bytes(&bb_pool, bb_cwd.ptr as *const u8, bb_cwd.len) or not buf.buf_push_byte(&bb_pool, 0) then
+										bb_parse_ok = false
+									end
+								end
+							else
+								bb_parse_ok = false
+							end
+							if bb_cmd_ok then
+								buf.buf_free(&bb_cmd)
+							end
+							if bb_cwd_ok then
+								buf.buf_free(&bb_cwd)
+							end
+							json.json_doc_free(&bb_doc)
+							bb_k = bb_k + 1
+						end
+
+						// Phase 2: commit repeat-loop checks & execute concurrently (no fallback possible now).
+						if bb_parse_ok then
+							local bb_blk_cnt: usize = 0
+							local bb_rk: usize = 0
+							while bb_rk < run_len do
+								local bb_tcr = prov.llm_reply_tc_get(&reply, i + bb_rk)
+								local bb_nmr = ((reply.tc_pool.ptr as u64) + (bb_tcr.name_off as u64)) as *const u8
+								local bb_agr = ((reply.tc_pool.ptr as u64) + (bb_tcr.args_off as u64)) as *const u8
+								if tool_sig_repeated(a, bb_nmr, bb_tcr.name_len, bb_agr, bb_tcr.args_len) then
+									bb_meta[bb_rk].blocked = 1
+									bb_blk_cnt = bb_blk_cnt + 1
+								end
+								bb_rk = bb_rk + 1
+							end
+
+							local bb_task_cnt = run_len - bb_blk_cnt
+							local bb_next_t: usize = 0
+							local bb_next_b: usize = bb_task_cnt
+							local bb_mk: usize = 0
+							while bb_mk < run_len do
+								local bb_mm = &bb_meta[bb_mk]
+								if bb_mm.blocked ~= 0 then
+									local bb_bo = bb_next_b
+									bb_next_b = bb_next_b + 1
+									bb_mm.call_idx = bb_bo
+									bb_outs[bb_bo].is_error = 1
+									local _bb_e = buf.buf_push_cstr(&bb_outs[bb_bo].text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
+								else
+									local bb_to = bb_next_t
+									bb_next_t = bb_next_t + 1
+									bb_mm.call_idx = bb_to
+									local bb_cp = ((bb_pool.ptr as u64) + (bb_mm.cmd_off as u64)) as *const u8
+									local bb_wp: *const u8 = a.cwd.ptr as *const u8
+									if bb_mm.has_cwd ~= 0 then
+										bb_wp = ((bb_pool.ptr as u64) + (bb_mm.cwd_off as u64)) as *const u8
+									end
+									bb_tasks[bb_to].cmd_ptr = bb_cp
+									bb_tasks[bb_to].cmd_len = bb_mm.cmd_len
+									bb_tasks[bb_to].cwd_cstr = bb_wp
+									bb_tasks[bb_to].timeout_sec = bb_mm.timeout_s
+									bb_tasks[bb_to]._pad = 0
+								end
+								bb_mk = bb_mk + 1
+							end
+
+							if a.mode == MODE_TUI then
+								tui.tui_spinner_tick(&a.tui_st, "bash (parallel)", 15, 0)
+							end
+							if bb_task_cnt > 0 then
+								local _bb_run = tools.tool_bash_batch(a.safe_envp.ptr as *const u64, bb_tasks, bb_task_cnt, bb_outs)
+							end
+							if a.mode == MODE_TUI then
+								tui.tui_set_progress(&a.tui_st, false)
+								tui.tui_spinner_clear(&a.tui_st)
+							end
+
+							local bb_fk: usize = 0
+							while bb_fk < bb_task_cnt do
+								local _bf1 = buf.buf_push_cstr(&bb_outs[bb_fk].text, "\n[exit ")
+								local _bf2 = buf.buf_push_i64(&bb_outs[bb_fk].text, bb_outs[bb_fk].exit_code as i64)
+								local _bf3 = buf.buf_push_cstr(&bb_outs[bb_fk].text, " | ")
+								tui.tui_push_duration_s(&bb_outs[bb_fk].text, bb_outs[bb_fk].wall_ms)
+								local _bf5 = buf.buf_push_byte(&bb_outs[bb_fk].text, 93)
+								bb_fk = bb_fk + 1
+							end
+
+							// Emit results for this contiguous run in exact tool_call_id order.
+							local bb_ek: usize = 0
+							while bb_ek < run_len do
+								local bb_tce = prov.llm_reply_tc_get(&reply, i + bb_ek)
+								local bb_ide = ((reply.tc_pool.ptr as u64) + (bb_tce.id_off as u64)) as *const u8
+								local bb_nme = ((reply.tc_pool.ptr as u64) + (bb_tce.name_off as u64)) as *const u8
+								local bb_age = ((reply.tc_pool.ptr as u64) + (bb_tce.args_off as u64)) as *const u8
+								local bb_outp = &bb_outs[bb_meta[bb_ek].call_idx]
+								local bb_targ: buf.Buf
+								local _bti = buf.buf_init(&bb_targ, 128)
+								if a.mode == MODE_TUI then
+									extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
+									tui.tui_save_tool_out(&a.tui_st, bb_outp.text.ptr as *const u8, bb_outp.text.len)
+									local bcard: tui.TuiToolCard
+									bcard.tool_ptr = bb_nme
+									bcard.tool_len = bb_tce.name_len
+									bcard.arg_ptr = bb_targ.ptr as *const u8
+									bcard.arg_len = bb_targ.len
+									if bb_outp.is_error ~= 0 then
+										bcard.err_ptr = bb_outp.text.ptr as *const u8
+										bcard.err_len = bb_outp.text.len
+										bcard.is_error = 1
+									else
+										bcard.err_ptr = 0 as *const u8
+										bcard.err_len = 0
+										bcard.is_error = 0
+									end
+									bcard.wall_ms = bb_outp.wall_ms
+									bcard._pad = 0
+									tui.tui_append_tool_call(&a.tui_st, &bcard as *const tui.TuiToolCard)
+									if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
+										tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
+									end
+								elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+									local _bte = rpc.rpc_emit_tool_event("tool_result", bb_nme, bb_tce.name_len, bb_outp.text.ptr as *const u8, bb_outp.text.len, bb_outp.is_error ~= 0)
+								elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
+									tui.tui_print_tool_card(bb_nme, bb_tce.name_len, bb_outp.text.ptr as *const u8, bb_outp.text.len, bb_outp.is_error ~= 0, bb_outp.wall_ms)
+								end
+								buf.buf_free(&bb_targ)
+								if not agent_append_tool_result(a, bb_ide, bb_tce.id_len, bb_outp.text.ptr as *const u8, bb_outp.text.len) then
+									bb_append_err = true
+									break
+								end
+								bb_ek = bb_ek + 1
+							end
+							bb_batch_ran = true
+						end
+					end
+
+					local bb_cf: usize = 0
+					local bb_cos = bb_out_buf.ptr as *tools.ToolOut
+					while bb_cf < bb_outs_inited do
+						tools.tool_out_free(&bb_cos[bb_cf])
+						bb_cf = bb_cf + 1
+					end
+					buf.buf_free(&bb_out_buf)
+					buf.buf_free(&bb_task_buf)
+					buf.buf_free(&bb_meta_buf)
+					buf.buf_free(&bb_pool)
+
+					if bb_append_err then
+						prov.llm_reply_free(&reply)
+						return -1
+					end
+					if bb_batch_ran then
+						i = run_end
+						continue
+					end
+				end
+			end
+
 			local tc = prov.llm_reply_tc_get(&reply, i)
 			local id_p = ((reply.tc_pool.ptr as u64) + (tc.id_off as u64)) as *const u8
 			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
@@ -1962,6 +2238,7 @@ function print_help()
 	print_stdout("  --agent <name>            Activate named agent (.abra/.agents/.claude/agents)\n")
 	print_stdout("  --no-context-files        Skip hierarchical AGENTS.md/NOTES.md\n")
 	print_stdout("  --no-plugins              Disable Chai plugins\n")
+	print_stdout("  --subagents               Enable subagent tool in -p mode (on by default in TUI/serve)\n")
 	print_stdout("  --no-subagents            Disable subagent tool\n")
 	print_stdout("  --readonly                Read-only mode (only read & grep tools enabled)\n")
 	print_stdout("  --trust                   Trust project-local .abra/ overrides\n")
@@ -1972,13 +2249,11 @@ function print_help()
 end
 
 function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_len: usize): bool
-	local env_key: *const u8 = "DEEPSEEK_API_KEY"
-	local env_key_len: usize = 16
-	local def_url: *const u8 = "https://api.deepseek.com/v1"
-	local def_model: *const u8 = "deepseek-chat"
 	local has_env = false
 	local has_explicit = a.p_cfg.base_url.len > 0 or a.p_cfg.api_key.len > 0
 	local has_store = a.prov_store.count > 0
+	local sel_ptr: *const u8 = "deepseek" as *const u8
+	local sel_len: usize = 8
 
 	if prov_len == 0 then
 		// Auto-detect from available env vars
@@ -1989,46 +2264,28 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		local k5, l5 = buf.env_get(a.envp, "GEMINI_API_KEY", 14)
 		local k6, l6 = buf.env_get(a.envp, "OPENROUTER_API_KEY", 18)
 		if (k1 as u64) ~= 0 and l1 > 0 then
-			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-			env_key = "DEEPSEEK_API_KEY"
-			env_key_len = 16
-			def_url = "https://api.deepseek.com/v1"
-			def_model = "deepseek-chat"
+			sel_ptr = "deepseek" as *const u8
+			sel_len = 8
 			has_env = true
 		elseif (k2 as u64) ~= 0 and l2 > 0 then
-			a.p_cfg.kind = prov.PROV_ANTHROPIC
-			env_key = "ANTHROPIC_API_KEY"
-			env_key_len = 17
-			def_url = "https://api.anthropic.com"
-			def_model = "claude-sonnet-4-5"
+			sel_ptr = "anthropic" as *const u8
+			sel_len = 9
 			has_env = true
 		elseif (k3 as u64) ~= 0 and l3 > 0 then
-			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-			env_key = "OPENAI_API_KEY"
-			env_key_len = 14
-			def_url = "https://api.openai.com/v1"
-			def_model = "gpt-5"
+			sel_ptr = "openai" as *const u8
+			sel_len = 6
 			has_env = true
 		elseif (k4 as u64) ~= 0 and l4 > 0 then
-			a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
-			env_key = "COPILOT_GITHUB_TOKEN"
-			env_key_len = 20
-			def_url = "https://api.githubcopilot.com"
-			def_model = "gpt-4o"
+			sel_ptr = "github-copilot" as *const u8
+			sel_len = 14
 			has_env = true
 		elseif (k5 as u64) ~= 0 and l5 > 0 then
-			a.p_cfg.kind = prov.PROV_GEMINI
-			env_key = "GEMINI_API_KEY"
-			env_key_len = 14
-			def_url = "https://generativelanguage.googleapis.com"
-			def_model = "gemini-2.5-flash"
+			sel_ptr = "gemini" as *const u8
+			sel_len = 6
 			has_env = true
 		elseif (k6 as u64) ~= 0 and l6 > 0 then
-			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-			env_key = "OPENROUTER_API_KEY"
-			env_key_len = 18
-			def_url = "https://openrouter.ai/api/v1"
-			def_model = "anthropic/claude-sonnet-4-5"
+			sel_ptr = "openrouter" as *const u8
+			sel_len = 10
 			has_env = true
 		end
 		if not has_env and not has_explicit and has_store then
@@ -2042,59 +2299,38 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 			a.provider_configured = 0
 			return true
 		end
-	elseif buf.bytes_ieq(prov_name, prov_len, "deepseek", 8) then
-		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-		env_key = "DEEPSEEK_API_KEY"
-		env_key_len = 16
-		def_url = "https://api.deepseek.com/v1"
-		def_model = "deepseek-chat"
-	elseif buf.bytes_ieq(prov_name, prov_len, "openai", 6) then
-		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-		env_key = "OPENAI_API_KEY"
-		env_key_len = 14
-		def_url = "https://api.openai.com/v1"
-		def_model = "gpt-5"
-	elseif buf.bytes_ieq(prov_name, prov_len, "openai-responses", 16) then
-		a.p_cfg.kind = prov.PROV_OPENAI_RESPONSES
-		env_key = "OPENAI_API_KEY"
-		env_key_len = 14
-		def_url = "https://api.openai.com/v1"
-		def_model = "gpt-5"
-	elseif buf.bytes_ieq(prov_name, prov_len, "anthropic", 9) then
-		a.p_cfg.kind = prov.PROV_ANTHROPIC
-		env_key = "ANTHROPIC_API_KEY"
-		env_key_len = 17
-		def_url = "https://api.anthropic.com"
-		def_model = "claude-sonnet-4-5"
-	elseif buf.bytes_ieq(prov_name, prov_len, "gemini", 6) or buf.bytes_ieq(prov_name, prov_len, "google", 6) then
-		a.p_cfg.kind = prov.PROV_GEMINI
-		env_key = "GEMINI_API_KEY"
-		env_key_len = 14
-		def_url = "https://generativelanguage.googleapis.com"
-		def_model = "gemini-2.5-flash"
-	elseif buf.bytes_ieq(prov_name, prov_len, "openrouter", 10) then
-		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
-		env_key = "OPENROUTER_API_KEY"
-		env_key_len = 18
-		def_url = "https://openrouter.ai/api/v1"
-		def_model = "anthropic/claude-sonnet-4-5"
-	elseif buf.bytes_ieq(prov_name, prov_len, "github-copilot", 14) or buf.bytes_ieq(prov_name, prov_len, "copilot", 7) then
-		a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
-		env_key = "COPILOT_GITHUB_TOKEN"
-		env_key_len = 20
-		def_url = "https://api.githubcopilot.com"
-		def_model = "gpt-4o"
+	else
+		sel_ptr = prov_name
+		sel_len = prov_len
 	end
 
+	local wire: u32 = 0
+	local d_url: buf.Buf
+	local d_model: buf.Buf
+	local d_env: buf.Buf
+	local _cd1 = buf.buf_init(&d_url, 0)
+	local _cd2 = buf.buf_init(&d_model, 0)
+	local _cd3 = buf.buf_init(&d_env, 0)
+	defer buf.buf_free(&d_url)
+	defer buf.buf_free(&d_model)
+	defer buf.buf_free(&d_env)
+	if not pstore.provider_builtin_defaults(sel_ptr, sel_len, &wire, &d_url, &d_model, &d_env) then
+		// Unknown provider name keeps historical deepseek fallback defaults.
+		if not pstore.provider_builtin_defaults("deepseek" as *const u8, 8, &wire, &d_url, &d_model, &d_env) then
+			return false
+		end
+	end
+	a.p_cfg.kind = wire
 	if a.p_cfg.base_url.len == 0 then
-		local _u = buf.buf_push_cstr(&a.p_cfg.base_url, def_url)
+		local _cdu = buf.buf_push_bytes(&a.p_cfg.base_url, d_url.ptr as *const u8, d_url.len)
+		local _cdun = buf.buf_ensure_nul(&a.p_cfg.base_url)
 	end
 	if a.p_cfg.model.len == 0 then
-		local _m = buf.buf_push_cstr(&a.p_cfg.model, def_model)
+		local _cdm = buf.buf_push_bytes(&a.p_cfg.model, d_model.ptr as *const u8, d_model.len)
 	end
-	local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
+	local _cdmn = buf.buf_ensure_nul(&a.p_cfg.model)
 	if a.p_cfg.api_key.len == 0 then
-		local kp, kl = buf.env_get(a.envp, env_key, env_key_len)
+		local kp, kl = buf.env_get(a.envp, d_env.ptr as *const u8, d_env.len)
 		if ((kp as u64) == 0 or kl == 0) and a.p_cfg.kind == prov.PROV_GITHUB_COPILOT then
 			local kp2, kl2 = buf.env_get(a.envp, "GH_TOKEN", 8)
 			kp = kp2
@@ -2106,7 +2342,7 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 			end
 		end
 		if (kp as u64) ~= 0 and kl > 0 then
-			local _k = buf.buf_push_bytes(&a.p_cfg.api_key, kp, kl)
+			local _cdk = buf.buf_push_bytes(&a.p_cfg.api_key, kp, kl)
 		end
 	end
 	a.provider_configured = 1
@@ -4175,6 +4411,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	defer agent_free(&a)
 	a.mode = MODE_PRINT
+	a.in_serve = 1
 	resolve_self_exe(&a, argv)
 
 	local host_str: *const u8 = "127.0.0.1"
@@ -4251,8 +4488,12 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.trust_project = 1
 		elseif buf.bytes_eq(arg, alen, "--no-plugins", 12) then
 			a.no_plugins = 1
+		elseif buf.bytes_eq(arg, alen, "--subagents", 11) then
+			a.explicit_subagents = 1
+			a.no_subagents = 0
 		elseif buf.bytes_eq(arg, alen, "--no-subagents", 14) then
 			a.no_subagents = 1
+			a.explicit_subagents = 0
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
 		elseif buf.bytes_eq(arg, alen, "--no-context-files", 18) then
@@ -4741,8 +4982,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 		elseif buf.bytes_eq(arg, alen, "--no-plugins", 12) then
 			a.no_plugins = 1
+		elseif buf.bytes_eq(arg, alen, "--subagents", 11) then
+			a.explicit_subagents = 1
+			a.no_subagents = 0
 		elseif buf.bytes_eq(arg, alen, "--no-subagents", 14) then
 			a.no_subagents = 1
+			a.explicit_subagents = 0
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
 		elseif buf.bytes_eq(arg, alen, "--no-session", 12) then

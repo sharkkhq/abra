@@ -103,6 +103,10 @@ struct SseTcAcc
 end
 const assert(sizeof(SseTcAcc) == 80)
 
+const SSE_MODE_OPENAI: u32 = 0
+const SSE_MODE_ANTHROPIC: u32 = 1
+const SSE_MODE_RESPONSES: u32 = 2
+
 // Live SSE streaming state shared with the HTTP chunk callback.
 struct SseStream
 	cfg: *ProviderCfg
@@ -120,6 +124,8 @@ struct SseStream
 	has_error: u32
 	got_chunk: u32
 	done: u32
+	mode: u32
+	_pad_mode: u32
 end
 
 region text
@@ -482,57 +488,57 @@ end
 
 function _emit_tool_meta(out: *buf.Buf, which: u32): bool
 	if which == 0 then
-		return buf.buf_push_cstr(out, "\"name\":\"read\",\"description\":\"Read one or multiple files (via path or paths[]) or list a directory.\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"read\",\"description\":\"Read file(s) or list directory.\"" as *const u8)
 	elseif which == 1 then
-		return buf.buf_push_cstr(out, "\"name\":\"edit\",\"description\":\"Exact text replacement in one file (path + old_text/new_text or edits[]) or across multiple files (files[]).\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"edit\",\"description\":\"Exact text edit in one or multiple files.\"" as *const u8)
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "\"name\":\"write\",\"description\":\"Create or overwrite files.\"" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run shell commands (supports model-set timeout).\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run shell commands.\"" as *const u8)
 	elseif which == 4 then
-		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Fast ripgrep code search.\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Ripgrep code search.\"" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Execute Python 3.12 in an embedded sandbox with tools.<name>(...). Use ONLY for multi-step loops, heavy math/data processing, or filtering >100-line output; never for simple file reads/edits/tests.\"" as *const u8)
 	elseif which == 6 then
-		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents (supports model '<provider>/<model>', agent persona, and readonly mode).\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents.\"" as *const u8)
 	end
 	return false
 end
 
 function _emit_tool_params(out: *buf.Buf, which: u32): bool
 	if which == 0 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path.\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Multiple file paths to read in one call.\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"Return only symbol signatures and line numbers.\"}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"offset\":{\"type\":\"integer\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines (default 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"Symbol signatures only.\"}}}" as *const u8)
 	elseif which == 1 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences (default false).\"},\"edits\":{\"type\":\"array\",\"description\":\"Batch multiple disjoint replacements in one call.\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}},\"files\":{\"type\":\"array\",\"description\":\"Batch edits/writes across multiple files in one call.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}},\"content\":{\"type\":\"string\",\"description\":\"Full file content to write/create.\"}},\"required\":[\"path\"]}}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}},\"content\":{\"type\":\"string\",\"description\":\"Write full file.\"}},\"required\":[\"path\"]}}}}" as *const u8)
 	elseif which == 2 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"string\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"string\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
 	elseif which == 6 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word label.\"},\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt for a single subagent.\"},\"model\":{\"type\":\"string\",\"description\":\"Optional '<provider>/<model>' override.\"},\"agent\":{\"type\":\"string\",\"description\":\"Optional agent persona name.\"},\"readonly\":{\"type\":\"boolean\",\"description\":\"Restrict subagent to read+grep only.\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run multiple subagents in parallel in one call.\",\"items\":{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"readonly\":{\"type\":\"boolean\"}},\"required\":[\"prompt\"]}}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"readonly\":{\"type\":\"boolean\"}},\"required\":[\"prompt\"]}}},\"required\":[\"tasks\"]}" as *const u8)
 	end
 	return false
 end
 
 function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
 	if which == 0 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File or directory path.\"},\"paths\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"STRING\"},\"description\":\"Multiple file paths to read in one call.\"},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Maximum lines to return (default 2000).\"},\"outline\":{\"type\":\"BOOLEAN\",\"description\":\"Return only symbol signatures and line numbers.\"}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"paths\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"STRING\"}},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Max lines (default 2000).\"},\"outline\":{\"type\":\"BOOLEAN\",\"description\":\"Symbol signatures only.\"}}}" as *const u8)
 	elseif which == 1 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"STRING\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"STRING\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"BOOLEAN\",\"description\":\"Replace all occurrences (default false).\"},\"edits\":{\"type\":\"ARRAY\",\"description\":\"Batch multiple disjoint replacements in one call.\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"}},\"required\":[\"old_text\",\"new_text\"]}},\"files\":{\"type\":\"ARRAY\",\"description\":\"Batch edits/writes across multiple files in one call.\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"},\"edits\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"}},\"required\":[\"old_text\",\"new_text\"]}},\"content\":{\"type\":\"STRING\",\"description\":\"Full file content to write/create.\"}},\"required\":[\"path\"]}}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"},\"replace_all\":{\"type\":\"BOOLEAN\"},\"edits\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"}},\"required\":[\"old_text\",\"new_text\"]}},\"files\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"},\"edits\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"}},\"required\":[\"old_text\",\"new_text\"]}},\"content\":{\"type\":\"STRING\",\"description\":\"Write full file.\"}},\"required\":[\"path\"]}}}}" as *const u8)
 	elseif which == 2 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"content\":{\"type\":\"STRING\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"content\":{\"type\":\"STRING\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"STRING\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"STRING\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"STRING\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"STRING\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\"},\"path\":{\"type\":\"STRING\"},\"glob\":{\"type\":\"STRING\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
 	elseif which == 6 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\",\"description\":\"Short 3-5 word label.\"},\"prompt\":{\"type\":\"STRING\",\"description\":\"Task prompt for a single subagent.\"},\"model\":{\"type\":\"STRING\",\"description\":\"Optional '<provider>/<model>' override.\"},\"agent\":{\"type\":\"STRING\",\"description\":\"Optional agent persona name.\"},\"readonly\":{\"type\":\"BOOLEAN\",\"description\":\"Restrict subagent to read+grep only.\"},\"tasks\":{\"type\":\"ARRAY\",\"description\":\"Run multiple subagents in parallel in one call.\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\"},\"prompt\":{\"type\":\"STRING\"},\"model\":{\"type\":\"STRING\"},\"agent\":{\"type\":\"STRING\"},\"readonly\":{\"type\":\"BOOLEAN\"}},\"required\":[\"prompt\"]}}}}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"tasks\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\"},\"prompt\":{\"type\":\"STRING\"},\"model\":{\"type\":\"STRING\"},\"agent\":{\"type\":\"STRING\"},\"readonly\":{\"type\":\"BOOLEAN\"}},\"required\":[\"prompt\"]}}},\"required\":[\"tasks\"]}" as *const u8)
 	end
 	return false
 end
@@ -1323,6 +1329,9 @@ function _build_body_anthropic(
 	if not _emit_tools_anthropic(out, cfg.enable_chai ~= 0, cfg.tool_flags) then
 		return false
 	end
+	if cfg.stream_cb_fn ~= 0 then
+		return buf.buf_push_cstr(out, ",\"stream\":true}" as *const u8)
+	end
 	return buf.buf_push_byte(out, 125)
 end
 
@@ -1532,6 +1541,9 @@ function _build_body_responses(
 		if not buf.buf_push_json_str(out, cfg.cache_key.ptr as *const u8, cfg.cache_key.len) then
 			return false
 		end
+	end
+	if cfg.stream_cb_fn ~= 0 then
+		return buf.buf_push_cstr(out, ",\"stream\":true}" as *const u8)
 	end
 	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
 end
@@ -1877,8 +1889,8 @@ end
 // Response Parsers
 // ============================================================================
 
-function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
-	local eidx = _json_get(doc, 0, "error" as *const u8)
+function _fill_error_from_obj(doc: *const json.JsonDoc, obj_idx: i32, out: *LlmReply): bool
+	local eidx = _json_get(doc, obj_idx, "error" as *const u8)
 	if eidx < 0 then
 		return false
 	end
@@ -1916,6 +1928,10 @@ function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
 	end
 	out.is_error = 1
 	return true
+end
+
+function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
+	return _fill_error_from_obj(doc, 0, out)
 end
 
 function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
@@ -2083,6 +2099,39 @@ function _parse_anthropic(doc: *const json.JsonDoc, out: *LlmReply): bool
 	return true
 end
 
+function _capture_responses_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
+	if usage < 0 then
+		return
+	end
+	local pt = _json_field_u64(doc, usage, "input_tokens" as *const u8)
+	if pt == 0 then
+		pt = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
+	end
+	out.prompt_tokens = pt
+	local ct = _json_field_u64(doc, usage, "output_tokens" as *const u8)
+	if ct == 0 then
+		ct = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
+	end
+	out.completion_tokens = ct
+	local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
+	if cached == 0 then
+		local det = _json_get(doc, usage, "input_tokens_details" as *const u8)
+		if det >= 0 then
+			cached = _json_field_u64(doc, det, "cached_tokens" as *const u8)
+		end
+	end
+	if cached == 0 then
+		local det2 = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
+		if det2 >= 0 then
+			cached = _json_field_u64(doc, det2, "cached_tokens" as *const u8)
+		end
+	end
+	if cached == 0 then
+		cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
+	end
+	out.cached_tokens = cached
+end
+
 function _parse_responses(doc: *const json.JsonDoc, out: *LlmReply): bool
 	local id_buf: buf.Buf
 	local name_buf: buf.Buf
@@ -2204,35 +2253,7 @@ function _parse_responses(doc: *const json.JsonDoc, out: *LlmReply): bool
 	end
 
 	local usage = _json_get(doc, 0, "usage" as *const u8)
-	if usage >= 0 then
-		local pt = _json_field_u64(doc, usage, "input_tokens" as *const u8)
-		if pt == 0 then
-			pt = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
-		end
-		out.prompt_tokens = pt
-		local ct = _json_field_u64(doc, usage, "output_tokens" as *const u8)
-		if ct == 0 then
-			ct = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
-		end
-		out.completion_tokens = ct
-		local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
-		if cached == 0 then
-			local det = _json_get(doc, usage, "input_tokens_details" as *const u8)
-			if det >= 0 then
-				cached = _json_field_u64(doc, det, "cached_tokens" as *const u8)
-			end
-		end
-		if cached == 0 then
-			local det2 = _json_get(doc, usage, "prompt_tokens_details" as *const u8)
-			if det2 >= 0 then
-				cached = _json_field_u64(doc, det2, "cached_tokens" as *const u8)
-			end
-		end
-		if cached == 0 then
-			cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
-		end
-		out.cached_tokens = cached
-	end
+	_capture_responses_usage(doc, usage, out)
 
 	local got_reason = false
 	local inc = _json_get(doc, 0, "incomplete_details" as *const u8)
@@ -2345,10 +2366,22 @@ function _parse_gemini(doc: *const json.JsonDoc, out: *LlmReply): bool
 end
 
 // ============================================================================
-// Live SSE Streaming Helpers (OpenAI chat completions)
+// Live SSE Streaming Helpers (OpenAI Chat / Anthropic Messages / OpenAI Responses)
 // ============================================================================
 
-function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply): bool
+function _json_field_u32_or(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, def_val: u32): u32
+	local idx = _json_get(doc, obj_idx, key)
+	if idx < 0 then
+		return def_val
+	end
+	local iv, iok = json.json_as_i64_loose(doc, idx)
+	if iok and iv >= 0 then
+		return iv as u32
+	end
+	return def_val
+end
+
+function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply, mode: u32): bool
 	st.cfg = cfg
 	st.out = out
 	st.cb_fn = cfg.stream_cb_fn
@@ -2358,6 +2391,8 @@ function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply): boo
 	st.has_error = 0
 	st.got_chunk = 0
 	st.done = 0
+	st.mode = mode
+	st._pad_mode = 0
 	json.json_doc_init(&st.doc)
 	local o1 = buf.buf_init(&st.line_buf, 0)
 	local o2 = buf.buf_init(&st.event_data, 0)
@@ -2472,8 +2507,26 @@ function _sse_flush_tools(st: *SseStream): bool
 				return false
 			end
 		end
-		if not _ensure_args_object(&e2.args) then
-			return false
+		if e2.args.len == 0 then
+			if not buf.buf_push_cstr(&e2.args, "{}" as *const u8) then
+				return false
+			end
+		else
+			local vdoc: json.JsonDoc
+			json.json_doc_init(&vdoc)
+			local vok = json.json_parse(&vdoc, e2.args.ptr as *const u8, e2.args.len)
+			if vok and vdoc.count > 0 then
+				local vroot = json.json_tok_get(&vdoc, 0)
+				if (vroot as u64) == 0 or vroot.kind ~= json.JSON_OBJ then
+					vok = false
+				end
+			else
+				vok = false
+			end
+			json.json_doc_free(&vdoc)
+			if not vok then
+				return false
+			end
 		end
 		local parts: TcParts
 		parts.id_ptr = e2.id.ptr as *const u8
@@ -2490,23 +2543,35 @@ function _sse_flush_tools(st: *SseStream): bool
 	return true
 end
 
-function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i32
-	if st.done ~= 0 then
+function _sse_emit_text_delta(st: *SseStream, idx: i32): i32
+	if idx < 0 then
 		return 0
 	end
-	if plen == 6 and buf.bytes_eq(payload, 6, "[DONE]" as *const u8, 6) then
-		st.done = 1
+	local tok = json.json_tok_get(&st.doc, idx)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
 		return 0
 	end
-	if not json.json_parse(&st.doc, payload, plen) then
-		return 0
-	end
-	if _fill_error_from_doc(&st.doc, st.out) then
-		st.has_error = 1
+	buf.buf_clear(&st.delta_buf)
+	if not json.json_unescape(&st.doc, idx, &st.delta_buf) then
+		_sse_fail(st, "stream decode failed" as *const u8)
 		return 1
 	end
-	st.got_chunk = 1
+	if st.delta_buf.len > 0 then
+		if not buf.buf_push_bytes(&st.out.text, st.delta_buf.ptr as *const u8, st.delta_buf.len) then
+			_sse_fail(st, "stream decode failed" as *const u8)
+			return 1
+		end
+		local urc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.delta_buf.ptr as *const u8, st.delta_buf.len)
+		if urc ~= 0 then
+			st.aborted = 1
+			st.cfg.aborted = 1
+			return 1
+		end
+	end
+	return 0
+end
 
+function _sse_dispatch_openai(st: *SseStream): i32
 	local choices = _json_get(&st.doc, 0, "choices" as *const u8)
 	if choices >= 0 then
 		local c0 = json.json_arr_get(&st.doc, choices, 0)
@@ -2522,23 +2587,9 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 			local delta = _json_get(&st.doc, c0, "delta" as *const u8)
 			if delta >= 0 then
 				local cidx = _json_get(&st.doc, delta, "content" as *const u8)
-				if cidx >= 0 then
-					local ctok = json.json_tok_get(&st.doc, cidx)
-					if (ctok as u64) ~= 0 and ctok.kind == json.JSON_STR then
-						buf.buf_clear(&st.delta_buf)
-						if json.json_unescape(&st.doc, cidx, &st.delta_buf) and st.delta_buf.len > 0 then
-							if not buf.buf_push_bytes(&st.out.text, st.delta_buf.ptr as *const u8, st.delta_buf.len) then
-								_sse_fail(st, "stream decode failed" as *const u8)
-								return 1
-							end
-							local urc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.delta_buf.ptr as *const u8, st.delta_buf.len)
-							if urc ~= 0 then
-								st.aborted = 1
-								st.cfg.aborted = 1
-								return 1
-							end
-						end
-					end
+				local crc = _sse_emit_text_delta(st, cidx)
+				if crc ~= 0 then
+					return crc
 				end
 				local ridx = _json_get(&st.doc, delta, "reasoning_content" as *const u8)
 				if ridx < 0 then
@@ -2562,14 +2613,7 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 						while k < n do
 							local tci = json.json_arr_get(&st.doc, tcs, k)
 							if tci >= 0 then
-								local idx_u: u32 = k
-								local iidx = _json_get(&st.doc, tci, "index" as *const u8)
-								if iidx >= 0 then
-									local iv, iok = json.json_as_i64_loose(&st.doc, iidx)
-									if iok and iv >= 0 then
-										idx_u = iv as u32
-									end
-								end
+								local idx_u = _json_field_u32_or(&st.doc, tci, "index" as *const u8, k)
 								local slot = _tc_get_or_add(&st.tc_accs, idx_u)
 								if slot < 0 then
 									_sse_fail(st, "stream tool-call allocation failed" as *const u8)
@@ -2587,7 +2631,26 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 								if acc.name.len == 0 then
 									local _gnm = _json_field_str(&st.doc, src_idx, "name" as *const u8, &acc.name)
 								end
-								local _gar = _json_field_raw(&st.doc, src_idx, "arguments" as *const u8, &acc.args)
+								local oa_idx = _json_get(&st.doc, src_idx, "arguments" as *const u8)
+								if oa_idx >= 0 then
+									local oa_tok = json.json_tok_get(&st.doc, oa_idx)
+									if (oa_tok as u64) ~= 0 then
+										if oa_tok.kind == json.JSON_STR then
+											if not json.json_unescape(&st.doc, oa_idx, &acc.args) then
+												_sse_fail(st, "stream decode failed" as *const u8)
+												return 1
+											end
+										elseif oa_tok.kind == json.JSON_OBJ and acc.args.len == 0 then
+											local op_r, ol_r = json.json_raw_slice(&st.doc, oa_idx)
+											if (op_r as u64) ~= 0 and ol_r > 0 then
+												if not buf.buf_push_bytes(&acc.args, op_r, ol_r) then
+													_sse_fail(st, "stream decode failed" as *const u8)
+													return 1
+												end
+											end
+										end
+									end
+								end
 							end
 							k += 1
 						end
@@ -2600,6 +2663,306 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 	local usage = _json_get(&st.doc, 0, "usage" as *const u8)
 	_capture_openai_usage(&st.doc, usage, st.out)
 	return 0
+end
+
+function _sse_dispatch_anthropic(st: *SseStream): i32
+	buf.buf_clear(&st.tmp_buf)
+	if not _json_field_str(&st.doc, 0, "type" as *const u8, &st.tmp_buf) then
+		return 0
+	end
+	local tp = st.tmp_buf.ptr as *const u8
+	local tl = st.tmp_buf.len
+
+	if buf.bytes_eq(tp, tl, "message_start" as *const u8, 13) then
+		local msg = _json_get(&st.doc, 0, "message" as *const u8)
+		if msg >= 0 then
+			local usage = _json_get(&st.doc, msg, "usage" as *const u8)
+			if usage >= 0 then
+				local in_tok = _json_field_u64(&st.doc, usage, "input_tokens" as *const u8)
+				local cache_read = _json_field_u64(&st.doc, usage, "cache_read_input_tokens" as *const u8)
+				local cache_create = _json_field_u64(&st.doc, usage, "cache_creation_input_tokens" as *const u8)
+				st.out.prompt_tokens = in_tok + cache_read + cache_create
+				st.out.cached_tokens = cache_read
+				local init_out = _json_field_u64(&st.doc, usage, "output_tokens" as *const u8)
+				if init_out > 0 then
+					st.out.completion_tokens = init_out
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "content_block_start" as *const u8, 19) then
+		local idx_u = _json_field_u32_or(&st.doc, 0, "index" as *const u8, 0)
+		local cb = _json_get(&st.doc, 0, "content_block" as *const u8)
+		if cb >= 0 then
+			buf.buf_clear(&st.tmp_buf)
+			if _json_field_str(&st.doc, cb, "type" as *const u8, &st.tmp_buf) then
+				local cbp = st.tmp_buf.ptr as *const u8
+				local cbl = st.tmp_buf.len
+				if buf.bytes_eq(cbp, cbl, "tool_use" as *const u8, 8) then
+					local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+					if slot < 0 then
+						_sse_fail(st, "stream tool-call allocation failed" as *const u8)
+						return 1
+					end
+					local acc = _tc_acc_at(&st.tc_accs, slot as usize)
+					buf.buf_clear(&acc.id)
+					buf.buf_clear(&acc.name)
+					buf.buf_clear(&acc.args)
+					local aid_i = _json_get(&st.doc, cb, "id" as *const u8)
+					if aid_i >= 0 and not _json_field_str(&st.doc, cb, "id" as *const u8, &acc.id) then
+						_sse_fail(st, "stream decode failed" as *const u8)
+						return 1
+					end
+					local anm_i = _json_get(&st.doc, cb, "name" as *const u8)
+					if anm_i >= 0 and not _json_field_str(&st.doc, cb, "name" as *const u8, &acc.name) then
+						_sse_fail(st, "stream decode failed" as *const u8)
+						return 1
+					end
+				elseif buf.bytes_eq(cbp, cbl, "text" as *const u8, 4) then
+					local tidx = _json_get(&st.doc, cb, "text" as *const u8)
+					local trc = _sse_emit_text_delta(st, tidx)
+					if trc ~= 0 then
+						return trc
+					end
+				elseif buf.bytes_eq(cbp, cbl, "thinking" as *const u8, 8) then
+					local ath_i = _json_get(&st.doc, cb, "thinking" as *const u8)
+					if ath_i >= 0 then
+						local ath_tok = json.json_tok_get(&st.doc, ath_i)
+						if (ath_tok as u64) ~= 0 and ath_tok.kind == json.JSON_STR then
+							if not json.json_unescape(&st.doc, ath_i, &st.out.reasoning) then
+								_sse_fail(st, "stream decode failed" as *const u8)
+								return 1
+							end
+						end
+					end
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "content_block_delta" as *const u8, 19) then
+		local idx_u = _json_field_u32_or(&st.doc, 0, "index" as *const u8, 0)
+		local delta = _json_get(&st.doc, 0, "delta" as *const u8)
+		if delta >= 0 then
+			buf.buf_clear(&st.tmp_buf)
+			if _json_field_str(&st.doc, delta, "type" as *const u8, &st.tmp_buf) then
+				local dp = st.tmp_buf.ptr as *const u8
+				local dl = st.tmp_buf.len
+				if buf.bytes_eq(dp, dl, "text_delta" as *const u8, 10) then
+					local tidx2 = _json_get(&st.doc, delta, "text" as *const u8)
+					local drc = _sse_emit_text_delta(st, tidx2)
+					if drc ~= 0 then
+						return drc
+					end
+				elseif buf.bytes_eq(dp, dl, "thinking_delta" as *const u8, 14) then
+					local thidx = _json_get(&st.doc, delta, "thinking" as *const u8)
+					if thidx >= 0 then
+						local thtok = json.json_tok_get(&st.doc, thidx)
+						if (thtok as u64) ~= 0 and thtok.kind == json.JSON_STR then
+							if not json.json_unescape(&st.doc, thidx, &st.out.reasoning) then
+								_sse_fail(st, "stream decode failed" as *const u8)
+								return 1
+							end
+						end
+					end
+				elseif buf.bytes_eq(dp, dl, "input_json_delta" as *const u8, 16) then
+					local slot2 = _tc_find_slot(&st.tc_accs, idx_u)
+					if slot2 >= 0 then
+						local acc2 = _tc_acc_at(&st.tc_accs, slot2 as usize)
+						local pidx = _json_get(&st.doc, delta, "partial_json" as *const u8)
+						if pidx >= 0 then
+							local ptok = json.json_tok_get(&st.doc, pidx)
+							if (ptok as u64) ~= 0 and ptok.kind == json.JSON_STR then
+								if not json.json_unescape(&st.doc, pidx, &acc2.args) then
+									_sse_fail(st, "stream decode failed" as *const u8)
+									return 1
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "message_delta" as *const u8, 13) then
+		local mdelta = _json_get(&st.doc, 0, "delta" as *const u8)
+		if mdelta >= 0 then
+			local sr = _json_get(&st.doc, mdelta, "stop_reason" as *const u8)
+			if sr >= 0 then
+				local srtok = json.json_tok_get(&st.doc, sr)
+				if (srtok as u64) ~= 0 and srtok.kind == json.JSON_STR then
+					buf.buf_clear(&st.out.stop_reason)
+					local _asr = json.json_unescape(&st.doc, sr, &st.out.stop_reason)
+				end
+			end
+		end
+		local musage = _json_get(&st.doc, 0, "usage" as *const u8)
+		if musage >= 0 then
+			local ot = _json_field_u64(&st.doc, musage, "output_tokens" as *const u8)
+			if ot > 0 then
+				st.out.completion_tokens = ot
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "message_stop" as *const u8, 12) then
+		st.done = 1
+	elseif buf.bytes_eq(tp, tl, "error" as *const u8, 5) then
+		_sse_fail(st, "provider stream error" as *const u8)
+		return 1
+	end
+	return 0
+end
+
+function _sse_dispatch_responses(st: *SseStream): i32
+	buf.buf_clear(&st.tmp_buf)
+	if not _json_field_str(&st.doc, 0, "type" as *const u8, &st.tmp_buf) then
+		return 0
+	end
+	local tp = st.tmp_buf.ptr as *const u8
+	local tl = st.tmp_buf.len
+
+	if buf.bytes_eq(tp, tl, "response.output_text.delta" as *const u8, 26) then
+		local didx = _json_get(&st.doc, 0, "delta" as *const u8)
+		return _sse_emit_text_delta(st, didx)
+	elseif buf.bytes_eq(tp, tl, "response.reasoning_summary_text.delta" as *const u8, 37) or buf.bytes_eq(tp, tl, "response.reasoning_text.delta" as *const u8, 29) then
+		local ridx = _json_get(&st.doc, 0, "delta" as *const u8)
+		if ridx >= 0 then
+			local rtok = json.json_tok_get(&st.doc, ridx)
+			if (rtok as u64) ~= 0 and rtok.kind == json.JSON_STR then
+				if not json.json_unescape(&st.doc, ridx, &st.out.reasoning) then
+					_sse_fail(st, "stream decode failed" as *const u8)
+					return 1
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "response.output_item.added" as *const u8, 26) then
+		local idx_u = _json_field_u32_or(&st.doc, 0, "output_index" as *const u8, 0)
+		local item = _json_get(&st.doc, 0, "item" as *const u8)
+		if item >= 0 then
+			buf.buf_clear(&st.tmp_buf)
+			if _json_field_str(&st.doc, item, "type" as *const u8, &st.tmp_buf) and buf.bytes_eq(st.tmp_buf.ptr as *const u8, st.tmp_buf.len, "function_call" as *const u8, 13) then
+				local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+				if slot < 0 then
+					_sse_fail(st, "stream tool-call allocation failed" as *const u8)
+					return 1
+				end
+				local acc = _tc_acc_at(&st.tc_accs, slot as usize)
+				buf.buf_clear(&acc.id)
+				buf.buf_clear(&acc.name)
+				buf.buf_clear(&acc.args)
+				local rcid_i = _json_get(&st.doc, item, "call_id" as *const u8)
+				if rcid_i >= 0 then
+					if not _json_field_str(&st.doc, item, "call_id" as *const u8, &acc.id) then
+						_sse_fail(st, "stream decode failed" as *const u8)
+						return 1
+					end
+				end
+				if acc.id.len == 0 then
+					local rid_i = _json_get(&st.doc, item, "id" as *const u8)
+					if rid_i >= 0 and not _json_field_str(&st.doc, item, "id" as *const u8, &acc.id) then
+						_sse_fail(st, "stream decode failed" as *const u8)
+						return 1
+					end
+				end
+				local rnm_i = _json_get(&st.doc, item, "name" as *const u8)
+				if rnm_i >= 0 and not _json_field_str(&st.doc, item, "name" as *const u8, &acc.name) then
+					_sse_fail(st, "stream decode failed" as *const u8)
+					return 1
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "response.function_call_arguments.delta" as *const u8, 38) then
+		local idx_u2 = _json_field_u32_or(&st.doc, 0, "output_index" as *const u8, 0)
+		local slot2 = _tc_find_slot(&st.tc_accs, idx_u2)
+		if slot2 >= 0 then
+			local acc2 = _tc_acc_at(&st.tc_accs, slot2 as usize)
+			local aidx = _json_get(&st.doc, 0, "delta" as *const u8)
+			if aidx >= 0 then
+				local atok = json.json_tok_get(&st.doc, aidx)
+				if (atok as u64) ~= 0 and atok.kind == json.JSON_STR then
+					if not json.json_unescape(&st.doc, aidx, &acc2.args) then
+						_sse_fail(st, "stream decode failed" as *const u8)
+						return 1
+					end
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "response.function_call_arguments.done" as *const u8, 37) then
+		local idx_u3 = _json_field_u32_or(&st.doc, 0, "output_index" as *const u8, 0)
+		local slot3 = _tc_find_slot(&st.tc_accs, idx_u3)
+		if slot3 >= 0 then
+			local acc3 = _tc_acc_at(&st.tc_accs, slot3 as usize)
+			if acc3.args.len == 0 then
+				local rarg_i = _json_get(&st.doc, 0, "arguments" as *const u8)
+				if rarg_i >= 0 then
+					local rarg_tok = json.json_tok_get(&st.doc, rarg_i)
+					if (rarg_tok as u64) ~= 0 and rarg_tok.kind ~= json.JSON_NULL then
+						if not _json_field_raw(&st.doc, 0, "arguments" as *const u8, &acc3.args) then
+							_sse_fail(st, "stream decode failed" as *const u8)
+							return 1
+						end
+					end
+				end
+			end
+		end
+	elseif buf.bytes_eq(tp, tl, "response.completed" as *const u8, 18) or buf.bytes_eq(tp, tl, "response.incomplete" as *const u8, 19) then
+		local robj = _json_get(&st.doc, 0, "response" as *const u8)
+		if robj >= 0 then
+			local usage = _json_get(&st.doc, robj, "usage" as *const u8)
+			_capture_responses_usage(&st.doc, usage, st.out)
+			buf.buf_clear(&st.out.stop_reason)
+			local got_reason = false
+			local inc = _json_get(&st.doc, robj, "incomplete_details" as *const u8)
+			if inc >= 0 then
+				got_reason = _json_field_str(&st.doc, inc, "reason" as *const u8, &st.out.stop_reason)
+			end
+			if not got_reason then
+				if not _json_field_str(&st.doc, robj, "status" as *const u8, &st.out.stop_reason) then
+					local _rsr = _json_field_str(&st.doc, robj, "stop_reason" as *const u8, &st.out.stop_reason)
+				end
+			end
+		end
+		st.done = 1
+	elseif buf.bytes_eq(tp, tl, "response.failed" as *const u8, 15) then
+		local fobj = _json_get(&st.doc, 0, "response" as *const u8)
+		if fobj < 0 or not _fill_error_from_obj(&st.doc, fobj, st.out) then
+			_sse_fail(st, "response failed" as *const u8)
+		else
+			st.has_error = 1
+		end
+		return 1
+	elseif buf.bytes_eq(tp, tl, "error" as *const u8, 5) then
+		buf.buf_clear(&st.out.error_msg)
+		local _rem = _json_field_str(&st.doc, 0, "message" as *const u8, &st.out.error_msg)
+		if st.out.error_msg.len == 0 then
+			local _red = buf.buf_push_cstr(&st.out.error_msg, "provider stream error" as *const u8)
+		end
+		st.out.is_error = 1
+		st.has_error = 1
+		return 1
+	end
+	return 0
+end
+
+function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i32
+	if st.done ~= 0 then
+		return 0
+	end
+	if plen == 6 and buf.bytes_eq(payload, 6, "[DONE]" as *const u8, 6) then
+		st.done = 1
+		return 0
+	end
+	if not json.json_parse(&st.doc, payload, plen) then
+		_sse_fail(st, "malformed stream event" as *const u8)
+		return 1
+	end
+	if _fill_error_from_doc(&st.doc, st.out) then
+		st.has_error = 1
+		return 1
+	end
+	st.got_chunk = 1
+
+	if st.mode == SSE_MODE_ANTHROPIC then
+		return _sse_dispatch_anthropic(st)
+	elseif st.mode == SSE_MODE_RESPONSES then
+		return _sse_dispatch_responses(st)
+	end
+	return _sse_dispatch_openai(st)
 end
 
 // Line-level SSE protocol parser: accumulates data: lines into event_data and
@@ -2715,9 +3078,9 @@ function _mark_reply_aborted(out: *LlmReply)
 	out.is_error = 0
 end
 
-function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply, mode: u32): bool
 	local state: SseStream
-	if not _sse_state_init(&state, cfg, out) then
+	if not _sse_state_init(&state, cfg, out, mode) then
 		buf.buf_clear(&out.error_msg)
 		local _so = buf.buf_push_cstr(&out.error_msg, "out of memory" as *const u8)
 		out.is_error = 1
@@ -2839,6 +3202,15 @@ function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpt
 		out.is_error = 1
 		return false
 	end
+	if state.mode == SSE_MODE_ANTHROPIC or state.mode == SSE_MODE_RESPONSES then
+		if state.done == 0 then
+			_sse_fail(&state, "incomplete SSE stream" as *const u8)
+			return false
+		end
+	elseif state.done == 0 and out.stop_reason.len == 0 then
+		_sse_fail(&state, "incomplete SSE stream" as *const u8)
+		return false
+	end
 	if not _sse_flush_tools(&state) then
 		buf.buf_clear(&out.error_msg)
 		local _setc = buf.buf_push_cstr(&out.error_msg, "failed to assemble streamed tool calls" as *const u8)
@@ -2847,6 +3219,18 @@ function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpt
 	end
 	out.is_error = 0
 	return true
+end
+
+function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+	return _sse_run_stream(cfg, opts, out, SSE_MODE_OPENAI)
+end
+
+function _complete_anthropic_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+	return _sse_run_stream(cfg, opts, out, SSE_MODE_ANTHROPIC)
+end
+
+function _complete_responses_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+	return _sse_run_stream(cfg, opts, out, SSE_MODE_RESPONSES)
 end
 
 // ============================================================================
@@ -2960,8 +3344,14 @@ export function provider_complete(
 		opts.ca_pem_len = 0
 	end
 
-	if cfg.stream_cb_fn ~= 0 and (cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT) then
-		return _complete_openai_stream(cfg, &opts, out)
+	if cfg.stream_cb_fn ~= 0 then
+		if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+			return _complete_openai_stream(cfg, &opts, out)
+		elseif cfg.kind == PROV_ANTHROPIC then
+			return _complete_anthropic_stream(cfg, &opts, out)
+		elseif cfg.kind == PROV_OPENAI_RESPONSES then
+			return _complete_responses_stream(cfg, &opts, out)
+		end
 	end
 
 	local resp: http.HttpResp

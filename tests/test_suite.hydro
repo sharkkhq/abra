@@ -1337,6 +1337,48 @@ function test_providers_store(envp: *const u64): i64
 		return fail(name, "models_json missing openai/")
 	end
 
+	// Builtin models catalog JSON is valid and includes canonical specs
+	local bjson: buf.Buf
+	local _bj_i = buf.buf_init(&bjson, 1024)
+	defer buf.buf_free(&bjson)
+	if not pstore.provider_store_builtin_models_json(&bjson) then
+		return fail(name, "provider_store_builtin_models_json failed")
+	end
+	local bdoc: json.JsonDoc
+	json.json_doc_init(&bdoc)
+	if not json.json_parse(&bdoc, bjson.ptr as *const u8, bjson.len) or bdoc.count == 0 then
+		json.json_doc_free(&bdoc)
+		return fail(name, "builtin models_json did not parse")
+	end
+	json.json_doc_free(&bdoc)
+	if not has_sub(&bjson, "\"deepseek/deepseek-chat\"") then
+		return fail(name, "builtin models_json missing deepseek/deepseek-chat")
+	end
+	if not has_sub(&bjson, "\"github-copilot/claude-sonnet-4-5\"") then
+		return fail(name, "builtin models_json missing github-copilot/claude-sonnet-4-5")
+	end
+
+	// provider_builtin_defaults returns canonical wire kind + base URL
+	local bd_wire: u32 = 0
+	local bd_url: buf.Buf
+	local bd_model: buf.Buf
+	local bd_env: buf.Buf
+	local _bd1 = buf.buf_init(&bd_url, 0)
+	local _bd2 = buf.buf_init(&bd_model, 0)
+	local _bd3 = buf.buf_init(&bd_env, 0)
+	defer buf.buf_free(&bd_url)
+	defer buf.buf_free(&bd_model)
+	defer buf.buf_free(&bd_env)
+	if not pstore.provider_builtin_defaults("anthropic" as *const u8, 9, &bd_wire, &bd_url, &bd_model, &bd_env) then
+		return fail(name, "provider_builtin_defaults(anthropic) failed")
+	end
+	if bd_wire ~= prov.PROV_ANTHROPIC then
+		return fail(name, "provider_builtin_defaults(anthropic) wire mismatch")
+	end
+	if bd_url.len ~= 25 or not buf.bytes_eq(bd_url.ptr as *const u8, bd_url.len, "https://api.anthropic.com" as *const u8, 25) then
+		return fail(name, "provider_builtin_defaults(anthropic) base_url mismatch")
+	end
+
 	pass(name)
 	return 0
 end
@@ -1749,6 +1791,83 @@ function test_perf_tools(envp: *const u64): i64
 	end
 	if not has_sub(&out.text, "1: class Ledger:") or not has_sub(&out.text, "def helper():") then
 		return fail(name, "tool_read_outline output mismatch")
+	end
+
+	// 12q. tool_list_repo_map BFS order: depth-0 z_root.py before depth-1 a_dir/nested.py
+	local bfs_root: *const u8 = "/tmp/opencode/abra_map_bfs_test" as *const u8
+	local bfs_root_len = buf.cstr_len(bfs_root)
+	cleanup_dir(bfs_root, bfs_root_len, envp)
+	defer cleanup_dir(bfs_root, bfs_root_len, envp)
+	local _bfs0 = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+	local _bfs1 = host.fs_mkdir(bfs_root, 493)
+	local _bfs2 = host.fs_mkdir("/tmp/opencode/abra_map_bfs_test/a_dir" as *const u8, 493)
+	local bfs_zsrc: *const u8 = "def z_root_fn(): pass\n" as *const u8
+	local bfs_nsrc: *const u8 = "def nested_fn(): pass\n" as *const u8
+	if host.fs_is_dir(bfs_root) ~= 1
+		or host.fs_write_all("/tmp/opencode/abra_map_bfs_test/z_root.py" as *const u8, bfs_zsrc, buf.cstr_len(bfs_zsrc)) < 0
+		or host.fs_write_all("/tmp/opencode/abra_map_bfs_test/a_dir/nested.py" as *const u8, bfs_nsrc, buf.cstr_len(bfs_nsrc)) < 0 then
+		return fail(name, "failed creating BFS repo map test tree")
+	end
+	local bfs_out: buf.Buf
+	if not buf.buf_init(&bfs_out, 512) then
+		return fail(name, "bfs_out init failed")
+	end
+	defer buf.buf_free(&bfs_out)
+	local bfs_cnt = tools.tool_list_repo_map(bfs_root, 10, 4096, &bfs_out)
+	if bfs_cnt < 2 then
+		return fail(name, "BFS repo map returned too few files")
+	end
+	local bfs_pz, bfs_okz = buf.bytes_find(bfs_out.ptr as *const u8, bfs_out.len, "z_root.py" as *const u8, 9, 0)
+	local bfs_pa, bfs_oka = buf.bytes_find(bfs_out.ptr as *const u8, bfs_out.len, "a_dir/nested.py" as *const u8, 15, 0)
+	if not bfs_okz or not bfs_oka then
+		return fail(name, "BFS repo map missing expected file paths")
+	end
+	if bfs_pz >= bfs_pa then
+		return fail(name, "BFS repo map did not list depth-0 before depth-1")
+	end
+
+	// 12r. tool_bash_batch runs two bash tasks concurrently and keeps outputs aligned
+	local bb_task_buf: buf.Buf
+	local bb_out_buf: buf.Buf
+	if not buf.buf_init(&bb_task_buf, 0) or not buf.buf_init(&bb_out_buf, 0) then
+		buf.buf_free(&bb_task_buf)
+		buf.buf_free(&bb_out_buf)
+		return fail(name, "bash batch bufs init failed")
+	end
+	defer buf.buf_free(&bb_task_buf)
+	defer buf.buf_free(&bb_out_buf)
+	if not buf.buf_reserve(&bb_task_buf, 2 * sizeof(tools.BashTask)) or not buf.buf_reserve(&bb_out_buf, 2 * sizeof(tools.ToolOut)) then
+		return fail(name, "bash batch bufs reserve failed")
+	end
+	local bb_tasks = bb_task_buf.ptr as *tools.BashTask
+	local bb_outs = bb_out_buf.ptr as *tools.ToolOut
+	local bb_cmd0: *const u8 = "echo BATCH_ONE" as *const u8
+	local bb_cmd1: *const u8 = "echo BATCH_TWO" as *const u8
+	bb_tasks[0].cmd_ptr = bb_cmd0
+	bb_tasks[0].cmd_len = buf.cstr_len(bb_cmd0)
+	bb_tasks[0].cwd_cstr = "/tmp/opencode" as *const u8
+	bb_tasks[0].timeout_sec = 10
+	bb_tasks[0]._pad = 0
+	bb_tasks[1].cmd_ptr = bb_cmd1
+	bb_tasks[1].cmd_len = buf.cstr_len(bb_cmd1)
+	bb_tasks[1].cwd_cstr = "/tmp/opencode" as *const u8
+	bb_tasks[1].timeout_sec = 10
+	bb_tasks[1]._pad = 0
+	tools.tool_out_init(&bb_outs[0])
+	tools.tool_out_init(&bb_outs[1])
+	defer tools.tool_out_free(&bb_outs[0])
+	defer tools.tool_out_free(&bb_outs[1])
+	if not tools.tool_bash_batch(envp, bb_tasks, 2, bb_outs) then
+		return fail(name, "tool_bash_batch failed")
+	end
+	if bb_outs[0].exit_code ~= 0 or bb_outs[1].exit_code ~= 0 then
+		return fail(name, "tool_bash_batch task exit_code nonzero")
+	end
+	if not has_sub(&bb_outs[0].text, "BATCH_ONE") then
+		return fail(name, "tool_bash_batch outs[0] missing BATCH_ONE")
+	end
+	if not has_sub(&bb_outs[1].text, "BATCH_TWO") then
+		return fail(name, "tool_bash_batch outs[1] missing BATCH_TWO")
 	end
 
 	pass(name)
