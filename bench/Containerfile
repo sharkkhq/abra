@@ -1,0 +1,69 @@
+# Reproducible Podman benchmark image for comparing coding agent harnesses
+# head-to-head against DeepSeek (`deepseek-chat`) on an identical coding task.
+#
+# NEVER bake API keys into this image! Supply DEEPSEEK_API_KEY at `podman run` time.
+
+FROM docker.io/library/node:22-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    libgomp1 \
+    procps \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ripgrep \
+    sqlite3 \
+    time \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Install Node/TS/Rust-wrapped coding harnesses globally
+RUN npm install -g --no-fund --no-audit \
+    @earendil-works/pi-coding-agent \
+    opencode-ai \
+    @anthropic-ai/claude-code \
+    @openai/codex
+
+# 2. Install Aider in an isolated Python venv
+RUN python3 -m venv /opt/aider-venv \
+    && /opt/aider-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/aider-venv/bin/pip install --no-cache-dir aider-chat \
+    && ln -s /opt/aider-venv/bin/aider /usr/local/bin/aider
+
+# 3. Install custom Rebellion 2.1.8.4 harness
+RUN mkdir -p /opt/rebellion \
+    && curl -fsSL https://rebupdates.thesparkcloud.net/rebellion/2.1.8.4/rebellion-2.1.8.4-linux-amd64.tar.gz \
+       -o /tmp/rebellion.tar.gz \
+    && tar -xzf /tmp/rebellion.tar.gz -C /opt/rebellion \
+    && rm -f /tmp/rebellion.tar.gz \
+    && chmod -R a+rX /opt/rebellion \
+    && chmod +x /opt/rebellion/rebellion \
+    && ln -s /opt/rebellion/rebellion /usr/local/bin/rebellion
+
+# 4. Install Abra (zero-libc native x86_64 static binary)
+COPY build/abra_x64 /usr/local/bin/abra
+RUN chmod +x /usr/local/bin/abra
+
+# 5. Copy benchmark fixture repo, hidden tests, proxy, and orchestrator
+WORKDIR /bench
+COPY bench/fixture_repo /bench/fixture_repo
+COPY bench/hidden_tests.py /bench/hidden_tests.py
+COPY bench/proxy.py /bench/proxy.py
+COPY bench/run_bench.py /bench/run_bench.py
+RUN chmod +x /bench/proxy.py /bench/run_bench.py
+
+# Create non-root user `bench` (Claude Code & Rebellion require non-root execution)
+RUN useradd -m -s /bin/bash -u 1001 bench \
+    && mkdir -p /results \
+    && chown -R bench:bench /bench /results
+
+USER bench
+ENV HOME=/home/bench
+ENV PATH="/usr/local/bin:/opt/rebellion:/opt/aider-venv/bin:${PATH}"
+
+ENTRYPOINT ["python3", "-u", "/bench/run_bench.py"]
