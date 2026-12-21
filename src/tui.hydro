@@ -13,6 +13,15 @@ import "buf.hydro" as buf
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
 export const TUI_ACT_TOGGLE_EXPAND: u32 = 3
+export const TUI_ACT_TAB_NEW: u32 = 10
+export const TUI_ACT_TAB_NEXT: u32 = 11
+export const TUI_ACT_TAB_PREV: u32 = 12
+export const TUI_ACT_TAB_GOTO_BASE: u32 = 20
+
+export const LINE_TAB_NEW: i32 = 10
+export const LINE_TAB_NEXT: i32 = 11
+export const LINE_TAB_PREV: i32 = 12
+export const LINE_TAB_GOTO_BASE: i32 = 20
 
 export const TUI_NOTIFY_INFO: u32 = 0
 export const TUI_NOTIFY_OK: u32   = 1
@@ -93,6 +102,10 @@ export struct TuiState
 	tx_scroll: u32
 	last_stream_had_bytes: u32
 	alt_active: u32
+	tab_titles: buf.Buf
+	tab_flags: buf.Buf
+	tab_count: u32
+	tab_active: u32
 end
 
 export struct TuiToolCard
@@ -746,6 +759,8 @@ export function tui_init(t: *TuiState)
 	local _k = buf.buf_init(&t.tx_offs, 0)
 	local _l = buf.buf_init(&t.tx_cur_line, 0)
 	local _m = buf.buf_init(&t.spinner_label, 0)
+	local _n = buf.buf_init(&t.tab_titles, 0)
+	local _o = buf.buf_init(&t.tab_flags, 0)
 end
 
 function drain_stdin_briefly()
@@ -843,6 +858,164 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tx_offs)
 	buf.buf_free(&t.tx_cur_line)
 	buf.buf_free(&t.spinner_label)
+	buf.buf_free(&t.tab_titles)
+	buf.buf_free(&t.tab_flags)
+end
+
+export function tui_tabs_set(
+	t: *TuiState,
+	active: u32,
+	count: u32,
+	titles_ptr: *const u8,
+	titles_len: usize,
+	flags_ptr: *const u8
+)
+	if (titles_ptr as u64) == 0 and titles_len > 0 then
+		return
+	end
+	local flags_len: usize = 0
+	if (flags_ptr as u64) ~= 0 and count > 0 then
+		flags_len = count as usize
+	end
+
+	local new_titles: buf.Buf
+	if not buf.buf_init(&new_titles, titles_len) then
+		return
+	end
+	local new_flags: buf.Buf
+	if not buf.buf_init(&new_flags, flags_len) then
+		buf.buf_free(&new_titles)
+		return
+	end
+
+	local ok = true
+	if titles_len > 0 then
+		ok = buf.buf_push_bytes(&new_titles, titles_ptr, titles_len)
+	end
+	if ok and flags_len > 0 then
+		ok = buf.buf_push_bytes(&new_flags, flags_ptr, flags_len)
+	end
+	if not ok then
+		buf.buf_free(&new_titles)
+		buf.buf_free(&new_flags)
+		return
+	end
+
+	buf.buf_free(&t.tab_titles)
+	buf.buf_free(&t.tab_flags)
+	t.tab_titles.ptr = new_titles.ptr
+	t.tab_titles.len = new_titles.len
+	t.tab_titles.cap = new_titles.cap
+	t.tab_flags.ptr = new_flags.ptr
+	t.tab_flags.len = new_flags.len
+	t.tab_flags.cap = new_flags.cap
+	t.tab_count = count
+	if count == 0 then
+		t.tab_active = 0
+	elseif active >= count then
+		t.tab_active = count - 1
+	else
+		t.tab_active = active
+	end
+	t.force_full_redraw = 1
+end
+
+export function tui_transcript_export(
+	t: *const TuiState,
+	out_pool: *buf.Buf,
+	out_offs: *buf.Buf,
+	out_count: *u32
+)
+	buf.buf_clear(out_pool)
+	buf.buf_clear(out_offs)
+	local ok = true
+	if t.tx_pool.len > 0 then
+		ok = buf.buf_push_bytes(out_pool, t.tx_pool.ptr as *const u8, t.tx_pool.len)
+	end
+	if ok and t.tx_offs.len > 0 then
+		ok = buf.buf_push_bytes(out_offs, t.tx_offs.ptr as *const u8, t.tx_offs.len)
+	end
+	if ok then
+		if (out_count as u64) ~= 0 then
+			out_count[0] = t.tx_count
+		end
+	else
+		buf.buf_clear(out_pool)
+		buf.buf_clear(out_offs)
+		if (out_count as u64) ~= 0 then
+			out_count[0] = 0
+		end
+	end
+end
+
+export function tui_transcript_import(
+	t: *TuiState,
+	pool_ptr: *const u8,
+	pool_len: usize,
+	offs_ptr: *const u8,
+	offs_len: usize,
+	count: u32
+)
+	if ((pool_ptr as u64) == 0 and pool_len > 0) or ((offs_ptr as u64) == 0 and offs_len > 0) then
+		return
+	end
+	local max_recs: usize = offs_len / 16
+	local eff_count: u32 = count
+	if (eff_count as usize) > max_recs then
+		eff_count = max_recs as u32
+	end
+	local copy_offs_len: usize = (eff_count as usize) * 16
+
+	local new_pool: buf.Buf
+	if not buf.buf_init(&new_pool, pool_len) then
+		return
+	end
+	local new_offs: buf.Buf
+	if not buf.buf_init(&new_offs, copy_offs_len) then
+		buf.buf_free(&new_pool)
+		return
+	end
+
+	local ok = true
+	if pool_len > 0 then
+		ok = buf.buf_push_bytes(&new_pool, pool_ptr, pool_len)
+	end
+	if ok and copy_offs_len > 0 then
+		ok = buf.buf_push_bytes(&new_offs, offs_ptr, copy_offs_len)
+	end
+	if ok and eff_count > 0 then
+		local i: u32 = 0
+		while i < eff_count do
+			local base = (new_offs.ptr as u64) + (((i as usize) * 16) as u64)
+			local pair = base as *const u64
+			local off = pair[0] as usize
+			local ln = pair[1] as usize
+			if off > pool_len or ln > pool_len - off then
+				ok = false
+				break
+			end
+			i = i + 1
+		end
+	end
+	if not ok then
+		buf.buf_free(&new_pool)
+		buf.buf_free(&new_offs)
+		return
+	end
+
+	buf.buf_free(&t.tx_pool)
+	buf.buf_free(&t.tx_offs)
+	t.tx_pool.ptr = new_pool.ptr
+	t.tx_pool.len = new_pool.len
+	t.tx_pool.cap = new_pool.cap
+	t.tx_offs.ptr = new_offs.ptr
+	t.tx_offs.len = new_offs.len
+	t.tx_offs.cap = new_offs.cap
+	t.tx_count = eff_count
+	buf.buf_clear(&t.tx_cur_line)
+	t.tx_scroll = 0
+	t.last_stream_had_bytes = 0
+	t.force_full_redraw = 1
 end
 
 export function tui_enter(t: *TuiState): bool
@@ -1558,7 +1731,7 @@ function decode_csi_u(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
 		if ac >= 65 and ac <= 90 then
 			ac = ac + 32
 		end
-		if ac >= 97 and ac <= 122 then
+		if (ac >= 97 and ac <= 122) or (ac >= 49 and ac <= 57) then
 			ev.kind = KEY_ALT_CHAR
 			ev.cp = ac
 			return
@@ -1647,7 +1820,7 @@ function decode_csi_tilde(pbuf: *const u8, plen: usize, ev: *KeyEvent)
 			if ac >= 65 and ac <= 90 then
 				ac = ac + 32
 			end
-			if ac >= 97 and ac <= 122 then
+			if (ac >= 97 and ac <= 122) or (ac >= 49 and ac <= 57) then
 				ev.kind = KEY_ALT_CHAR
 				ev.cp = ac
 				return
@@ -1864,7 +2037,7 @@ function decode_esc_seq(t: *TuiState, ev: *KeyEvent)
 		ev.kind = KEY_ALT_CHAR
 		ev.cp = (b1 + 32) as u32
 		return
-	elseif b1 >= 97 and b1 <= 122 then
+	elseif (b1 >= 97 and b1 <= 122) or (b1 >= 49 and b1 <= 57) then
 		ev.kind = KEY_ALT_CHAR
 		ev.cp = b1 as u32
 		return
@@ -2498,6 +2671,240 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 	frame_push_line(vis, line.ptr as *const u8, line.len)
 end
 
+function tab_title_at(t: *const TuiState, idx: u32): (*const u8, usize)
+	local len = t.tab_titles.len
+	if len == 0 then
+		return "" as *const u8, 0
+	end
+	local p = t.tab_titles.ptr as *const u8
+	local cur: u32 = 0
+	local start: usize = 0
+	local i: usize = 0
+	while i < len do
+		if p[i] == 10 then
+			if cur == idx then
+				local end_i = i
+				if end_i > start and p[end_i - 1] == 13 then
+					end_i = end_i - 1
+				end
+				return ((p as u64) + (start as u64)) as *const u8, end_i - start
+			end
+			cur = cur + 1
+			start = i + 1
+		end
+		i = i + 1
+	end
+	if cur == idx and start <= len then
+		local end_j = len
+		if end_j > start and p[end_j - 1] == 13 then
+			end_j = end_j - 1
+		end
+		return ((p as u64) + (start as u64)) as *const u8, end_j - start
+	end
+	return "" as *const u8, 0
+end
+
+function tab_flag_at(t: *const TuiState, idx: u32): u8
+	if (idx as usize) < t.tab_flags.len then
+		return t.tab_flags.ptr[idx as usize]
+	end
+	return 0
+end
+
+function tab_format_plain(t: *const TuiState, idx: u32, is_active: bool, out: *buf.Buf)
+	buf.buf_clear(out)
+	if is_active then
+		local _a0 = buf.buf_push_cstr(out, "[ ")
+	else
+		local _i0 = buf.buf_push_byte(out, 32)
+	end
+	local _n0 = buf.buf_push_u64(out, (idx + 1) as u64)
+	local _c0 = buf.buf_push_cstr(out, ": ")
+	local tp, tl = tab_title_at(t, idx)
+	if tl > 0 then
+		local _ts = tui_sanitize_into(out, tp, tl, false)
+	else
+		local _td = buf.buf_push_cstr(out, "tab")
+	end
+	local fl = tab_flag_at(t, idx)
+	if (fl & 1) ~= 0 then
+		local _bs = buf.buf_push_byte(out, 32)
+		// '●' (E2 97 8F)
+		local _b1 = buf.buf_push_byte(out, 226)
+		local _b2 = buf.buf_push_byte(out, 151)
+		local _b3 = buf.buf_push_byte(out, 143)
+	end
+	if (fl & 2) ~= 0 then
+		local _ur = buf.buf_push_cstr(out, " *")
+	end
+	if is_active then
+		local _a1 = buf.buf_push_cstr(out, " ]")
+	else
+		local _i1 = buf.buf_push_byte(out, 32)
+	end
+end
+
+function tab_width_at(widths: *const buf.Buf, idx: u32): u32
+	local off = (idx as usize) * 4
+	if off + 4 > widths.len then
+		return 0
+	end
+	local p = ((widths.ptr as u64) + (off as u64)) as *const u32
+	return p[0]
+end
+
+function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
+	buf.buf_clear(line)
+	local count = t.tab_count
+	if count == 0 or max_w == 0 then
+		return
+	end
+	local active = t.tab_active
+	if active >= count then
+		active = count - 1
+	end
+
+	local widths: buf.Buf
+	if not buf.buf_init(&widths, (count as usize) * 4) then
+		return
+	end
+	defer buf.buf_free(&widths)
+
+	local pill: buf.Buf
+	if not buf.buf_init(&pill, 128) then
+		return
+	end
+	defer buf.buf_free(&pill)
+
+	local all_w: u64 = 0
+	local i: u32 = 0
+	while i < count do
+		tab_format_plain(t, i, i == active, &pill)
+		local w = str_display_width(pill.ptr as *const u8, pill.len)
+		local wv: [1]u32
+		wv[0] = w
+		local _pw = buf.buf_push_bytes(&widths, &wv[0] as *const u8, 4)
+		if i > 0 then
+			all_w = all_w + 1
+		end
+		all_w = all_w + (w as u64)
+		i = i + 1
+	end
+
+	local win_start: u32 = 0
+	local win_end: u32 = count
+	local show_hint = false
+	local max_w64 = max_w as u64
+	if all_w + 10 <= max_w64 then
+		show_hint = true
+	elseif all_w > max_w64 then
+		win_start = active
+		win_end = active + 1
+		local cur_w: u64 = tab_width_at(&widths as *const buf.Buf, active) as u64
+		local expanded = true
+		while expanded do
+			expanded = false
+			if win_end < count then
+				local add_r: u64 = (tab_width_at(&widths as *const buf.Buf, win_end) as u64) + 1
+				local need_l: u64 = 0
+				if win_start > 0 then
+					need_l = 2
+				end
+				local need_r: u64 = 0
+				if win_end + 1 < count then
+					need_r = 2
+				end
+				if cur_w + add_r + need_l + need_r <= max_w64 then
+					cur_w = cur_w + add_r
+					win_end = win_end + 1
+					expanded = true
+				end
+			end
+			if win_start > 0 then
+				local add_l: u64 = (tab_width_at(&widths as *const buf.Buf, win_start - 1) as u64) + 1
+				local need_l2: u64 = 0
+				if win_start - 1 > 0 then
+					need_l2 = 2
+				end
+				local need_r2: u64 = 0
+				if win_end < count then
+					need_r2 = 2
+				end
+				if cur_w + add_l + need_l2 + need_r2 <= max_w64 then
+					cur_w = cur_w + add_l
+					win_start = win_start - 1
+					expanded = true
+				end
+			end
+		end
+	end
+
+	local show_left = win_start > 0
+	local show_right = win_end < count
+	local right_res: u32 = 0
+	if show_right and max_w > 2 then
+		right_res = 2
+	end
+	local used: u32 = 0
+
+	if show_left and used + 2 + right_res < max_w then
+		local _l1 = push_esc(line, "[2m")
+		// '‹' (E2 80 B9)
+		local _l2 = buf.buf_push_byte(line, 226)
+		local _l3 = buf.buf_push_byte(line, 128)
+		local _l4 = buf.buf_push_byte(line, 185)
+		local _l5 = buf.buf_push_byte(line, 32)
+		local _l6 = push_esc(line, "[0m")
+		used = used + 2
+	end
+
+	local idx = win_start
+	while idx < win_end do
+		if idx > win_start then
+			if used + 1 + right_res > max_w then
+				break
+			end
+			local _sp = buf.buf_push_byte(line, 32)
+			used = used + 1
+		end
+		local avail: u32 = 0
+		if used + right_res < max_w then
+			avail = max_w - used - right_res
+		end
+		if avail == 0 then
+			break
+		end
+		tab_format_plain(t, idx, idx == active, &pill)
+		if idx == active then
+			local _a1 = push_esc(line, "[1;96m")
+			local em1 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
+			local _a2 = push_esc(line, "[0m")
+			used = used + em1
+		else
+			local _i1 = push_esc(line, "[2m")
+			local em2 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
+			local _i2 = push_esc(line, "[0m")
+			used = used + em2
+		end
+		idx = idx + 1
+	end
+
+	if show_right and used + 2 <= max_w then
+		local _r1 = push_esc(line, "[2m")
+		local _r2 = buf.buf_push_byte(line, 32)
+		// '›' (E2 80 BA)
+		local _r3 = buf.buf_push_byte(line, 226)
+		local _r4 = buf.buf_push_byte(line, 128)
+		local _r5 = buf.buf_push_byte(line, 186)
+		local _r6 = push_esc(line, "[0m")
+	elseif show_hint and used + 10 <= max_w then
+		push_spaces(line, max_w - used - 10)
+		local _h1 = push_esc(line, "[2m")
+		local _h2 = buf.buf_push_cstr(line, " + Ctrl+T ")
+		local _h3 = push_esc(line, "[0m")
+	end
+end
+
 function compose_and_flush_screen(
 	t: *TuiState,
 	dock: *const FrameLines,
@@ -2518,11 +2925,16 @@ function compose_and_flush_screen(
 		max_w = cols - 1
 	end
 
-	local dock_h = dock.count
-	if dock_h > rows then
-		dock_h = rows
+	local top_bar_h: u32 = 0
+	if t.tab_count > 0 and rows >= 6 then
+		top_bar_h = 1
 	end
-	local pane_h = rows - dock_h
+	local avail_rows = rows - top_bar_h
+	local dock_h = dock.count
+	if dock_h > avail_rows then
+		dock_h = avail_rows
+	end
+	local pane_h = avail_rows - dock_h
 
 	local vis: FrameLines
 	if not frame_init(&vis) then
@@ -2562,6 +2974,17 @@ function compose_and_flush_screen(
 		return
 	end
 	defer frame_free(&screen)
+
+	if top_bar_h > 0 then
+		local tab_line: buf.Buf
+		if buf.buf_init(&tab_line, 256) then
+			build_tab_bar(t as *const TuiState, &tab_line, max_w)
+			frame_push_line(&screen, tab_line.ptr as *const u8, tab_line.len)
+			buf.buf_free(&tab_line)
+		else
+			frame_push_line(&screen, "" as *const u8, 0)
+		end
+	end
 
 	if pane_h > 0 then
 		if vis.count <= pane_h then
@@ -2634,7 +3057,7 @@ function compose_and_flush_screen(
 	end
 
 	if show_cursor then
-		local abs_row = pane_h + dock_cur_row + 1
+		local abs_row = top_bar_h + pane_h + dock_cur_row + 1
 		if abs_row > rows then
 			abs_row = rows
 		end
@@ -3078,15 +3501,21 @@ function render_composer_frame(
 		text_w = cols - 3
 	end
 
-	local max_vis = (rows * 30) / 100
+	local top_h: u32 = 0
+	if t.tab_count > 0 and rows >= 6 then
+		top_h = 1
+	end
+	local eff_rows = rows - top_h
+
+	local max_vis = (eff_rows * 30) / 100
 	if max_vis < 5 then
 		max_vis = 5
 	end
-	// Keep total composer frame (2 borders + editor + footer) within terminal rows
-	if rows <= 4 then
+	// Keep total composer frame (2 borders + editor + footer) within available rows
+	if eff_rows <= 4 then
 		max_vis = 1
-	elseif max_vis > rows - 3 then
-		max_vis = rows - 3
+	elseif max_vis > eff_rows - 3 then
+		max_vis = eff_rows - 3
 	end
 	rc.max_vis = max_vis
 
@@ -3205,11 +3634,11 @@ function render_composer_frame(
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
 
-	// Autocomplete popup below bottom border (capped to remaining viewport rows so frame fits in t.rows)
+	// Autocomplete popup below bottom border (capped to remaining viewport rows so frame fits in t.rows - top_h)
 	if rc.popup_dismissed == 0 and cl.count > 0 then
 		local max_pop: usize = 0
-		if rows > frame.count + 1 then
-			max_pop = (rows - frame.count - 1) as usize
+		if eff_rows > frame.count + 1 then
+			max_pop = (eff_rows - frame.count - 1) as usize
 		end
 		local show_pop = cl.count
 		if show_pop > max_pop then
@@ -3565,14 +3994,20 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_LEFT then
-			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+			if t.tab_count > 0 and (ev.mod_mask & MOD_ALT) ~= 0 and (ev.mod_mask & MOD_CTRL) == 0 then
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_PREV
+			elseif (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 				cursor = word_prev_pos(out as *const buf.Buf, cursor)
 			else
 				cursor = utf8_prev_pos(out as *const buf.Buf, cursor)
 			end
 			continue
 		elseif ev.kind == KEY_RIGHT then
-			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
+			if t.tab_count > 0 and (ev.mod_mask & MOD_ALT) ~= 0 and (ev.mod_mask & MOD_CTRL) == 0 then
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_NEXT
+			elseif (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 				cursor = word_next_pos(out as *const buf.Buf, cursor)
 			else
 				cursor = utf8_next_pos(out as *const buf.Buf, cursor)
@@ -3641,6 +4076,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_PGUP then
+			if t.tab_count > 0 and (ev.mod_mask & MOD_CTRL) ~= 0 and (ev.mod_mask & MOD_ALT) == 0 then
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_PREV
+			end
 			local nlines3 = wlines.len / 24
 			if nlines3 > (rc.max_vis as usize) and rc.paste_pill == 0 then
 				local cvl3, cvc3 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines3, cursor)
@@ -3661,6 +4100,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_PGDN then
+			if t.tab_count > 0 and (ev.mod_mask & MOD_CTRL) ~= 0 and (ev.mod_mask & MOD_ALT) == 0 then
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_NEXT
+			end
 			local nlines4 = wlines.len / 24
 			if nlines4 > (rc.max_vis as usize) and rc.paste_pill == 0 then
 				local cvl4, cvc4 = cursor_to_visual(out as *const buf.Buf, &wlines as *const buf.Buf, nlines4, cursor)
@@ -3700,6 +4143,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				if count_newlines(out as *const buf.Buf) < 5 then
 					rc.paste_pill = 0
 				end
+			elseif ev.cp >= 49 and ev.cp <= 57 and t.tab_count > 0 then
+				// Alt+1..Alt+9: switch directly to tab 0..8
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_GOTO_BASE + (ev.cp - 49)
 			end
 			continue
 		elseif ev.kind == KEY_CTRL then
@@ -3806,6 +4253,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				end
 				t._pad = t._pad | 1
 				return TUI_ACT_TOGGLE_EXPAND
+			elseif ev.cp == 116 and t.tab_count > 0 then
+				// Ctrl+T: open new tab
+				t._pad = t._pad | 1
+				return TUI_ACT_TAB_NEW
 			end
 			continue
 		elseif ev.kind == KEY_CHAR then
@@ -4575,13 +5026,19 @@ function render_select_frame(
 		max_w = cols - 1
 	end
 
+	local top_h: u32 = 0
+	if t.tab_count > 0 and rows >= 6 then
+		top_h = 1
+	end
+	local eff_rows = rows - top_h
+
 	local chrome: usize = 3
 	if sc.filterable ~= 0 then
 		chrome = 4
 	end
 	local avail_rows: usize = 1
-	if (rows as usize) > chrome then
-		avail_rows = (rows as usize) - chrome
+	if (eff_rows as usize) > chrome then
+		avail_rows = (eff_rows as usize) - chrome
 	end
 	local max_vis: usize = 8
 	if avail_rows < max_vis then
@@ -4640,7 +5097,7 @@ function render_select_frame(
 	local cur_col: u32 = 0
 
 	// Optional filter row
-	if sc.filterable ~= 0 and frame.count < rows then
+	if sc.filterable ~= 0 and frame.count < eff_rows then
 		buf.buf_clear(&line)
 		cur_row = frame.count
 		if query.len == 0 then
@@ -4675,7 +5132,7 @@ function render_select_frame(
 
 	// Filtered list viewport
 	if mcount == 0 then
-		if frame.count < rows then
+		if frame.count < eff_rows then
 			buf.buf_clear(&line)
 			local nm_str = "(no matches)"
 			if max_w > 2 then
@@ -4692,7 +5149,7 @@ function render_select_frame(
 		end
 	else
 		local vi = sc.scroll_off
-		while vi < vis_end and frame.count < rows do
+		while vi < vis_end and frame.count < eff_rows do
 			buf.buf_clear(&line)
 			local orig_idx = match_get(matches, vi)
 			local lp, ll = menu_get_label(menu, orig_idx)
@@ -4740,13 +5197,13 @@ function render_select_frame(
 	end
 
 	// Bottom border (only if within viewport rows)
-	if frame.count < rows then
+	if frame.count < eff_rows then
 		build_border_line(&line, max_w, false, below_more)
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
 
 	// Dim footer hint (only if within viewport rows)
-	if frame.count < rows then
+	if frame.count < eff_rows then
 		buf.buf_clear(&line)
 		local _h1 = push_esc(&line, "[2m")
 		local hint = "↑/↓ move · Enter select · Esc cancel"

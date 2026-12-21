@@ -1,0 +1,670 @@
+// src/client.hydro — Remote HTTP/SSE Client for Abra Server
+// Built directly on src/http.hydro; zero-libc, growable buffers, 6-ABI portable.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "http.hydro" as http
+import "json.hydro" as json
+
+export struct RemoteClient
+	base_url: buf.Buf
+	token: buf.Buf
+	insecure: u32
+	_pad: u32
+end
+const assert(sizeof(RemoteClient) == 56)
+
+struct _ReqArgs
+	c:          *const RemoteClient
+	method:     *const u8
+	method_len: usize
+	url:        buf.Buf
+	headers:    buf.Buf
+	body:       *const u8
+	body_len:   usize
+end
+
+struct _SseState
+	cb_fn:     u64
+	cb_ctx:    u64
+	rx:        buf.Buf
+	data:      buf.Buf
+	seen_data: u32
+	aborted:   u32
+end
+
+region text
+
+// ============================================================================
+// Client Lifecycle
+// ============================================================================
+
+export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize, tok_ptr: *const u8, tok_len: usize, insecure: u32): bool
+	if (c as u64) == 0 then
+		return false
+	end
+	if (url_ptr as u64) == 0 or url_len == 0 then
+		return false
+	end
+	if tok_len > 0 and (tok_ptr as u64) == 0 then
+		return false
+	end
+	local is_http = url_len >= 7 and buf.bytes_ieq(url_ptr, 7, "http://" as *const u8, 7)
+	local is_https = url_len >= 8 and buf.bytes_ieq(url_ptr, 8, "https://" as *const u8, 8)
+	if not is_http and not is_https then
+		return false
+	end
+	// Reject control bytes, spaces, non-ASCII, query, and fragment in base URL.
+	local bi: usize = 0
+	while bi < url_len do
+		local bc = url_ptr[bi]
+		if bc <= 32 or bc >= 127 or bc == 63 or bc == 35 then
+			return false
+		end
+		bi = bi + 1
+	end
+	local eff_len = url_len
+	while eff_len > 0 and url_ptr[eff_len - 1] == 47 do
+		eff_len = eff_len - 1
+	end
+	local scheme_len: usize = 7
+	if is_https then
+		scheme_len = 8
+	end
+	if eff_len <= scheme_len then
+		return false
+	end
+	// Reject control bytes in token (header injection safety).
+	local ti: usize = 0
+	while ti < tok_len do
+		local tc = tok_ptr[ti]
+		if tc <= 32 or tc >= 127 then
+			return false
+		end
+		ti = ti + 1
+	end
+
+	host.mem_zero(c as *u8, sizeof(RemoteClient))
+	c.insecure = insecure
+	c._pad = 0
+	if not buf.buf_init(&c.base_url, url_len) then
+		return false
+	end
+	if not buf.buf_init(&c.token, tok_len) then
+		buf.buf_free(&c.base_url)
+		return false
+	end
+	if not buf.buf_push_bytes(&c.base_url, url_ptr, eff_len) then
+		buf.buf_free(&c.base_url)
+		buf.buf_free(&c.token)
+		return false
+	end
+	if tok_len > 0 then
+		if not buf.buf_push_bytes(&c.token, tok_ptr, tok_len) then
+			buf.buf_free(&c.base_url)
+			buf.buf_free(&c.token)
+			return false
+		end
+	end
+	return true
+end
+
+export function client_free(c: *RemoteClient)
+	if (c as u64) == 0 then
+		return
+	end
+	buf.buf_free(&c.base_url)
+	buf.buf_free(&c.token)
+	c.insecure = 0
+	c._pad = 0
+end
+
+// ============================================================================
+// Request Building
+// ============================================================================
+
+function _req_init(r: *_ReqArgs, c: *const RemoteClient, method: *const u8, method_len: usize, accept_sse: u32): bool
+	if (r as u64) == 0 or (c as u64) == 0 or (method as u64) == 0 or method_len == 0 then
+		return false
+	end
+	r.c = c
+	r.method = method
+	r.method_len = method_len
+	r.body = 0 as *const u8
+	r.body_len = 0
+	if not buf.buf_init(&r.url, c.base_url.len + 256) then
+		return false
+	end
+	if not buf.buf_init(&r.headers, c.token.len + 128) then
+		buf.buf_free(&r.url)
+		return false
+	end
+	local ok = buf.buf_push_bytes(&r.url, c.base_url.ptr as *const u8, c.base_url.len)
+	if c.token.len > 0 then
+		ok = ok and buf.buf_push_cstr(&r.headers, "Authorization: Bearer " as *const u8)
+		ok = ok and buf.buf_push_bytes(&r.headers, c.token.ptr as *const u8, c.token.len)
+		ok = ok and buf.buf_push_cstr(&r.headers, "\r\n" as *const u8)
+	end
+	ok = ok and buf.buf_push_cstr(&r.headers, "Content-Type: application/json\r\n" as *const u8)
+	if accept_sse ~= 0 then
+		ok = ok and buf.buf_push_cstr(&r.headers, "Accept: text/event-stream\r\n" as *const u8)
+	end
+	if not ok then
+		buf.buf_free(&r.url)
+		buf.buf_free(&r.headers)
+		return false
+	end
+	return true
+end
+
+function _req_free(r: *_ReqArgs)
+	if (r as u64) == 0 then
+		return
+	end
+	buf.buf_free(&r.url)
+	buf.buf_free(&r.headers)
+end
+
+function _req_url_root(r: *_ReqArgs, path_ptr: *const u8, path_len: usize): bool
+	if (path_ptr as u64) == 0 or path_len == 0 then
+		return false
+	end
+	return buf.buf_push_bytes(&r.url, path_ptr, path_len)
+end
+
+function _req_url_session(r: *_ReqArgs, id_ptr: *const u8, id_len: usize, suffix_cstr: *const u8): bool
+	if (id_ptr as u64) == 0 or id_len == 0 then
+		return false
+	end
+	if id_len == 1 and id_ptr[0] == 46 then
+		return false
+	end
+	if id_len == 2 and id_ptr[0] == 46 and id_ptr[1] == 46 then
+		return false
+	end
+	local i: usize = 0
+	while i < id_len do
+		local c = id_ptr[i]
+		if c <= 32 or c >= 127 or c == 47 or c == 92 or c == 63 or c == 35 or c == 37 then
+			return false
+		end
+		i = i + 1
+	end
+	local ok = buf.buf_push_cstr(&r.url, "/v1/sessions/" as *const u8)
+	ok = ok and buf.buf_push_bytes(&r.url, id_ptr, id_len)
+	if (suffix_cstr as u64) ~= 0 then
+		ok = ok and buf.buf_push_cstr(&r.url, suffix_cstr)
+	end
+	return ok
+end
+
+function _req_make_opts(r: *const _ReqArgs, opts: *http.HttpReqOpts)
+	host.mem_zero(opts as *u8, sizeof(http.HttpReqOpts))
+	opts.method = r.method
+	opts.method_len = r.method_len
+	opts.url = r.url.ptr as *const u8
+	opts.url_len = r.url.len
+	opts.extra_headers = r.headers.ptr as *const u8
+	opts.extra_headers_len = r.headers.len
+	opts.body = r.body
+	opts.body_len = r.body_len
+	opts.insecure_tls = r.c.insecure
+	opts.ca_pem_ptr = 0 as *const u8
+	opts.ca_pem_len = 0
+end
+
+function _req_exec(r: *const _ReqArgs, out: *http.HttpResp): i32
+	local opts: http.HttpReqOpts
+	_req_make_opts(r, &opts)
+	return http.http_request(&opts, out)
+end
+
+function _req_exec_stream(r: *const _ReqArgs, out: *http.HttpResp, cb_fn: u64, cb_ctx: u64): i32
+	local opts: http.HttpReqOpts
+	_req_make_opts(r, &opts)
+	return http.http_request_stream(&opts, out, cb_fn, cb_ctx)
+end
+
+function _resp_ok(resp: *const http.HttpResp): bool
+	return resp.status_code >= 200 and resp.status_code < 300
+end
+
+function _copy_resp_body(resp: *const http.HttpResp, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if resp.body.len > 0 then
+		return buf.buf_push_bytes(out, resp.body.ptr as *const u8, resp.body.len)
+	end
+	return true
+end
+
+// ============================================================================
+// JSON Helpers
+// ============================================================================
+
+function _parse_body_obj(ptr: *const u8, len: usize, doc: *json.JsonDoc): bool
+	json.json_doc_init(doc)
+	if (ptr as u64) == 0 or len == 0 then
+		return false
+	end
+	if not json.json_parse(doc, ptr, len) then
+		return false
+	end
+	local root = json.json_tok_get(doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
+		return false
+	end
+	return true
+end
+
+function _extract_str(body_ptr: *const u8, body_len: usize, key_ptr: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local doc: json.JsonDoc
+	if not _parse_body_obj(body_ptr, body_len, &doc) then
+		json.json_doc_free(&doc)
+		return false
+	end
+	defer json.json_doc_free(&doc)
+	local vidx = json.json_obj_get(&doc, 0, key_ptr, key_len)
+	if vidx < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(&doc, vidx)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+		return false
+	end
+	return json.json_unescape(&doc, vidx, out)
+end
+
+// ============================================================================
+// Public Client Operations
+// ============================================================================
+
+export function client_health(c: *const RemoteClient, out_json: *buf.Buf): bool
+	if (c as u64) == 0 or (out_json as u64) == 0 then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "GET" as *const u8, 3, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/health" as *const u8, 10) then
+		return false
+	end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	return _copy_resp_body(&resp, out_json)
+end
+
+export function client_list_models(c: *const RemoteClient, out_json: *buf.Buf): bool
+	if (c as u64) == 0 or (out_json as u64) == 0 then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "GET" as *const u8, 3, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/models" as *const u8, 10) then
+		return false
+	end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	return _copy_resp_body(&resp, out_json)
+end
+
+export function client_list_sessions(c: *const RemoteClient, out_json: *buf.Buf): bool
+	if (c as u64) == 0 or (out_json as u64) == 0 then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "GET" as *const u8, 3, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/sessions" as *const u8, 12) then
+		return false
+	end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	return _copy_resp_body(&resp, out_json)
+end
+
+export function client_create_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
+	if (c as u64) == 0 or (out_id as u64) == 0 then
+		return false
+	end
+	if title_len > 0 and (title_ptr as u64) == 0 then
+		return false
+	end
+	if model_len > 0 and (model_ptr as u64) == 0 then
+		return false
+	end
+	local body: buf.Buf
+	if not buf.buf_init(&body, title_len + model_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&body)
+	local ok = buf.buf_push_cstr(&body, "{\"title\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(&body, title_ptr, title_len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"model\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(&body, model_ptr, model_len)
+	ok = ok and buf.buf_push_byte(&body, 125)
+	if not ok then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST" as *const u8, 4, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/sessions" as *const u8, 12) then
+		return false
+	end
+	r.body = body.ptr as *const u8
+	r.body_len = body.len
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	return _extract_str(resp.body.ptr as *const u8, resp.body.len, "id" as *const u8, 2, out_id)
+end
+
+export function client_patch_session(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, body_json_ptr: *const u8, body_json_len: usize): bool
+	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "PATCH" as *const u8, 5, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_session(&r, id_ptr, id_len, "" as *const u8) then
+		return false
+	end
+	r.body = body_json_ptr
+	r.body_len = body_json_len
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	return rc == 0 and _resp_ok(&resp)
+end
+
+export function client_delete_session(c: *const RemoteClient, id_ptr: *const u8, id_len: usize): bool
+	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "DELETE" as *const u8, 6, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_session(&r, id_ptr, id_len, "" as *const u8) then
+		return false
+	end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	return rc == 0 and _resp_ok(&resp)
+end
+
+export function client_send_prompt(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, out_text: *buf.Buf): bool
+	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 or (out_text as u64) == 0 then
+		return false
+	end
+	if msg_len > 0 and (msg_ptr as u64) == 0 then
+		return false
+	end
+	local body: buf.Buf
+	if not buf.buf_init(&body, msg_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&body)
+	local ok = buf.buf_push_cstr(&body, "{\"message\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(&body, msg_ptr, msg_len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"stream\":false}" as *const u8)
+	if not ok then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST" as *const u8, 4, 0) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_session(&r, id_ptr, id_len, "/prompt" as *const u8) then
+		return false
+	end
+	r.body = body.ptr as *const u8
+	r.body_len = body.len
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	return _extract_str(resp.body.ptr as *const u8, resp.body.len, "text" as *const u8, 4, out_text)
+end
+
+// ============================================================================
+// SSE Streaming Client
+// ============================================================================
+
+function _sse_state_init(st: *_SseState, cb_fn: u64, cb_ctx: u64): bool
+	if (st as u64) == 0 then
+		return false
+	end
+	st.cb_fn = cb_fn
+	st.cb_ctx = cb_ctx
+	st.seen_data = 0
+	st.aborted = 0
+	if not buf.buf_init(&st.rx, 4096) then
+		return false
+	end
+	if not buf.buf_init(&st.data, 256) then
+		buf.buf_free(&st.rx)
+		return false
+	end
+	return true
+end
+
+function _sse_state_free(st: *_SseState)
+	if (st as u64) == 0 then
+		return
+	end
+	buf.buf_free(&st.rx)
+	buf.buf_free(&st.data)
+end
+
+function _sse_dispatch(st: *_SseState): i32
+	if st.seen_data == 0 then
+		return 0
+	end
+	local rc: i32 = 0
+	if st.cb_fn ~= 0 then
+		rc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.data.ptr as *const u8, st.data.len)
+	end
+	buf.buf_clear(&st.data)
+	st.seen_data = 0
+	if rc ~= 0 then
+		st.aborted = 1
+		return -1
+	end
+	return 0
+end
+
+function _sse_process(st: *_SseState): i32
+	if st.aborted ~= 0 then
+		return -1
+	end
+	local p: usize = 0
+	local failed = false
+	while p < st.rx.len do
+		local nl = p
+		while nl < st.rx.len and st.rx.ptr[nl] ~= 10 do
+			nl = nl + 1
+		end
+		if nl >= st.rx.len then
+			break
+		end
+		local line_end = nl
+		if line_end > p and st.rx.ptr[line_end - 1] == 13 then
+			line_end = line_end - 1
+		end
+		local llen = line_end - p
+		if llen == 0 then
+			p = nl + 1
+			local drc = _sse_dispatch(st)
+			if drc ~= 0 then
+				failed = true
+				break
+			end
+		else
+			local is_data = false
+			if llen >= 5 then
+				if st.rx.ptr[p] == 100 and st.rx.ptr[p + 1] == 97 and st.rx.ptr[p + 2] == 116 and st.rx.ptr[p + 3] == 97 and st.rx.ptr[p + 4] == 58 then
+					is_data = true
+				end
+			end
+			if is_data then
+				local v = p + 5
+				if v < line_end and st.rx.ptr[v] == 32 then
+					v = v + 1
+				end
+				if st.seen_data ~= 0 then
+					if not buf.buf_push_byte(&st.data, 10) then
+						st.aborted = 1
+						failed = true
+						break
+					end
+				end
+				local vlen = line_end - v
+				if vlen > 0 then
+					local vp = ((st.rx.ptr as u64) + (v as u64)) as *const u8
+					if not buf.buf_push_bytes(&st.data, vp, vlen) then
+						st.aborted = 1
+						failed = true
+						break
+					end
+				end
+				st.seen_data = 1
+			end
+			p = nl + 1
+		end
+	end
+	if p > 0 then
+		local rem = st.rx.len - p
+		if rem > 0 then
+			host.mem_copy(st.rx.ptr, ((st.rx.ptr as u64) + (p as u64)) as *const u8, rem)
+		end
+		st.rx.len = rem
+	end
+	if failed then
+		return -1
+	end
+	return 0
+end
+
+function _client_sse_chunk(ctx_u: u64, ptr: *const u8, len: usize): i32
+	local st = ctx_u as *_SseState
+	if (st as u64) == 0 then
+		return 1
+	end
+	if len == 0 then
+		return 0
+	end
+	if not buf.buf_push_bytes(&st.rx, ptr, len) then
+		st.aborted = 1
+		return -1
+	end
+	return _sse_process(st)
+end
+
+export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, sse_cb_fn: u64, sse_ctx: u64): bool
+	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
+		return false
+	end
+	if msg_len > 0 and (msg_ptr as u64) == 0 then
+		return false
+	end
+	local body: buf.Buf
+	if not buf.buf_init(&body, msg_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&body)
+	local ok = buf.buf_push_cstr(&body, "{\"message\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(&body, msg_ptr, msg_len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"stream\":true}" as *const u8)
+	if not ok then
+		return false
+	end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST" as *const u8, 4, 1) then
+		return false
+	end
+	defer _req_free(&r)
+	if not _req_url_session(&r, id_ptr, id_len, "/prompt" as *const u8) then
+		return false
+	end
+	r.body = body.ptr as *const u8
+	r.body_len = body.len
+
+	local st: _SseState
+	if not _sse_state_init(&st, sse_cb_fn, sse_ctx) then
+		return false
+	end
+	defer _sse_state_free(&st)
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+
+	local st_ptr: *_SseState = &st
+	local st_u = st_ptr as u64
+	local rc = _req_exec_stream(&r, &resp, _client_sse_chunk as u64, st_u)
+	if st.aborted ~= 0 then
+		return false
+	end
+	if rc ~= 0 or not _resp_ok(&resp) then
+		return false
+	end
+	// Flush a final unterminated line, then any pending data block if the
+	// server omitted the terminating blank line.
+	if st.rx.len > 0 then
+		if not buf.buf_push_byte(&st.rx, 10) then
+			return false
+		end
+		if _sse_process(&st) ~= 0 then
+			return false
+		end
+	end
+	if st.seen_data ~= 0 then
+		if _sse_dispatch(&st) ~= 0 then
+			return false
+		end
+	end
+	return true
+end
+
+end
