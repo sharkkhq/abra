@@ -1,5 +1,5 @@
 // src/providers_store.hydro — Persist & Load User-Configured LLM Providers
-// Stores ~/.abra/providers.json with strict 0600 atomic writes.
+// Stores ~/.abra/providers.toml with strict 0600 atomic writes.
 // Zero artificial limits: growable buf.Buf arrays for providers.
 
 module_version 1, 0, 0
@@ -7,8 +7,8 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "http.hydro" as http
-import "json.hydro" as json
 import "provider.hydro" as prov
+import "std/toml.asm" as toml
 
 export struct SavedProvider
 	name: buf.Buf
@@ -370,7 +370,7 @@ export function provider_store_default_path(envp: *const u64, out: *buf.Buf): bo
 		return false
 	end
 	buf.buf_clear(out)
-	return _home_join(envp, ".abra/providers.json" as *const u8, out)
+	return _home_join(envp, ".abra/providers.toml" as *const u8, out)
 end
 
 export function provider_store_ensure_dir(envp: *const u64): bool
@@ -396,59 +396,84 @@ end
 // Load
 // ============================================================================
 
-function _json_load_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, dst: *buf.Buf): bool
-	local vidx = json.json_obj_get(doc, obj_idx, key, key_len)
-	if vidx < 0 then
-		return true
-	end
-	local tok = json.json_tok_get(doc, vidx)
-	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+function _ev_key_is(ev: *const toml.TomlEvent, key: *const u8, key_len: usize): bool
+	if (ev.key_ptr as u64) == 0 or ev.key_len ~= (key_len as u64) then
 		return false
 	end
-	return json.json_unescape(doc, vidx, dst)
+	return buf.bytes_eq(ev.key_ptr as *const u8, ev.key_len as usize, key, key_len)
 end
 
-function _load_one_provider(s: *ProviderStore, doc: *const json.JsonDoc, obj_idx: i32)
-	local tmp: SavedProvider
-	saved_provider_init(&tmp)
-	local ok = _json_load_field(doc, obj_idx, "name" as *const u8, 4, &tmp.name)
-	ok = ok and tmp.name.len > 0
-	if ok then
-		ok = _json_load_field(doc, obj_idx, "base_url" as *const u8, 8, &tmp.base_url)
+function _toml_unescape_ev(ev: *const toml.TomlEvent, esc: *buf.Buf): (usize, bool)
+	buf.buf_clear(esc)
+	local vlen = ev.val_len as usize
+	if vlen == 0 then
+		return 0, true
 	end
-	if ok then
-		ok = _json_load_field(doc, obj_idx, "api_key" as *const u8, 7, &tmp.api_key)
+	if not buf.buf_reserve(esc, vlen) then
+		return 0, false
 	end
-	if ok then
-		ok = _json_load_field(doc, obj_idx, "api_key_env" as *const u8, 11, &tmp.api_key_env)
+	local written, ok = toml.unescape(ev.val_ptr as *const u8, vlen, esc.ptr, esc.cap)
+	if not ok then
+		return 0, false
 	end
-	if ok then
-		ok = _json_load_field(doc, obj_idx, "default_model" as *const u8, 13, &tmp.default_model)
+	return written, true
+end
+
+function _parse_toml_str_field(ev: *const toml.TomlEvent, esc: *buf.Buf, dst: *buf.Buf): bool
+	local written, ok = _toml_unescape_ev(ev, esc)
+	if not ok then
+		return false
 	end
-	if ok then
-		local widx = json.json_obj_get(doc, obj_idx, "wire" as *const u8, 4)
-		if widx >= 0 then
-			local wtok = json.json_tok_get(doc, widx)
-			if (wtok as u64) ~= 0 then
-				if wtok.kind == json.JSON_STR then
-					local wb: buf.Buf
-					if buf.buf_init(&wb, 0) then
-						if json.json_unescape(doc, widx, &wb) then
-							tmp.wire = wire_cstr_to_kind(wb.ptr as *const u8, wb.len)
-						end
-						buf.buf_free(&wb)
-					end
-				elseif wtok.kind == json.JSON_NUM then
-					local v, vok = json.json_as_i64_loose(doc, widx)
-					if vok and v >= 0 and v <= 4 then
-						tmp.wire = v as u32
-					end
-				end
-			end
+	buf.buf_clear(dst)
+	if written == 0 then
+		return true
+	end
+	return buf.buf_push_bytes(dst, esc.ptr as *const u8, written)
+end
+
+function _parse_toml_wire_field(ev: *const toml.TomlEvent, esc: *buf.Buf, cur: *SavedProvider): bool
+	local written, ok = _toml_unescape_ev(ev, esc)
+	if not ok then
+		return false
+	end
+	if written == 0 then
+		cur.wire = wire_cstr_to_kind(0 as *const u8, 0)
+	else
+		cur.wire = wire_cstr_to_kind(esc.ptr as *const u8, written)
+	end
+	return true
+end
+
+function _apply_toml_provider_str(ev: *const toml.TomlEvent, esc: *buf.Buf, cur: *SavedProvider): bool
+	if _ev_key_is(ev, "name" as *const u8, 4) then
+		return _parse_toml_str_field(ev, esc, &cur.name)
+	elseif _ev_key_is(ev, "wire" as *const u8, 4) then
+		return _parse_toml_wire_field(ev, esc, cur)
+	elseif _ev_key_is(ev, "base_url" as *const u8, 8) then
+		return _parse_toml_str_field(ev, esc, &cur.base_url)
+	elseif _ev_key_is(ev, "api_key" as *const u8, 7) then
+		return _parse_toml_str_field(ev, esc, &cur.api_key)
+	elseif _ev_key_is(ev, "api_key_env" as *const u8, 11) then
+		return _parse_toml_str_field(ev, esc, &cur.api_key_env)
+	elseif _ev_key_is(ev, "default_model" as *const u8, 13) then
+		return _parse_toml_str_field(ev, esc, &cur.default_model)
+	end
+	return true
+end
+
+function _flush_toml_provider(store: *ProviderStore, cur: *SavedProvider, has_cur: *u32): bool
+	if has_cur[0] == 0 then
+		return true
+	end
+	has_cur[0] = 0
+	local ok = true
+	if cur.name.len > 0 then
+		if not provider_store_upsert(store, cur) then
+			ok = false
 		end
-		local _u = provider_store_upsert(s, &tmp)
 	end
-	saved_provider_free(&tmp)
+	saved_provider_free(cur)
+	return ok
 end
 
 export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bool
@@ -502,49 +527,179 @@ export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bo
 		_store_clear_entries(s)
 		return true
 	end
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, raw.ptr as *const u8, raw.len) then
+
+	// Parse into a scratch store so a malformed file never mutates `s`.
+	local tmp_store: ProviderStore
+	provider_store_init(&tmp_store)
+	defer provider_store_free(&tmp_store)
+	local esc: buf.Buf
+	if not buf.buf_init(&esc, 0) then
 		return false
 	end
-	local root = json.json_tok_get(&doc, 0)
-	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
-		return false
-	end
-	_store_clear_entries(s)
-	local aidx = json.json_obj_get(&doc, 0, "active" as *const u8, 6)
-	if aidx >= 0 then
-		local atok = json.json_tok_get(&doc, aidx)
-		if (atok as u64) ~= 0 and atok.kind == json.JSON_STR then
-			if not json.json_unescape(&doc, aidx, &s.active_name) then
-				buf.buf_clear(&s.active_name)
-			end
+	defer buf.buf_free(&esc)
+	defer _zero_buf(&esc)
+
+	local cur: SavedProvider
+	saved_provider_init(&cur)
+	local has_cur: u32 = 0
+	local in_prov: u32 = 0
+	local parser: toml.TomlParser
+	toml.init(&parser, raw.ptr as *const u8, raw.len)
+	local ev: toml.TomlEvent
+	local failed = false
+	while true do
+		local kind = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then
+			break
 		end
-	end
-	local pidx = json.json_obj_get(&doc, 0, "providers" as *const u8, 9)
-	if pidx >= 0 then
-		local ptok = json.json_tok_get(&doc, pidx)
-		if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR and ptok.size > 0 then
-			local cur: i32 = pidx + 1
-			while cur >= 0 and (cur as u32) < doc.count do
-				local et = json.json_tok_get(&doc, cur)
-				if (et as u64) == 0 then
+		if kind == toml.TOML_ERR then
+			failed = true
+			break
+		end
+		if kind == toml.TOML_ARRAY_TABLE then
+			if not _flush_toml_provider(&tmp_store, &cur, &has_cur) then
+				failed = true
+				break
+			end
+			if _ev_key_is(&ev, "provider" as *const u8, 8) or _ev_key_is(&ev, "providers" as *const u8, 9) then
+				saved_provider_init(&cur)
+				in_prov = 1
+				has_cur = 1
+			else
+				in_prov = 0
+			end
+			continue
+		end
+		if kind == toml.TOML_TABLE then
+			if not _flush_toml_provider(&tmp_store, &cur, &has_cur) then
+				failed = true
+				break
+			end
+			in_prov = 0
+			continue
+		end
+		if kind == toml.TOML_KV_STR then
+			if in_prov ~= 0 then
+				if not _apply_toml_provider_str(&ev, &esc, &cur) then
+					failed = true
 					break
 				end
-				if et.kind == json.JSON_OBJ then
-					_load_one_provider(s, &doc, cur)
+			elseif _ev_key_is(&ev, "active" as *const u8, 6) then
+				if not _parse_toml_str_field(&ev, &esc, &tmp_store.active_name) then
+					failed = true
+					break
 				end
-				cur = et.next_sib
+			end
+		elseif kind == toml.TOML_KV_INT then
+			if in_prov ~= 0 and _ev_key_is(&ev, "wire" as *const u8, 4) then
+				if ev.int_val >= 0 and ev.int_val <= 4 then
+					cur.wire = ev.int_val as u32
+				end
 			end
 		end
 	end
+	if failed then
+		if has_cur ~= 0 then
+			saved_provider_free(&cur)
+			has_cur = 0
+		end
+		return false
+	end
+	if not _flush_toml_provider(&tmp_store, &cur, &has_cur) then
+		return false
+	end
+	if tmp_store.active_name.len == 0 and tmp_store.count > 0 then
+		local first = provider_store_at(&tmp_store, 0)
+		if (first as u64) ~= 0 and first.name.len > 0 then
+			if not buf.buf_push_bytes(&tmp_store.active_name, first.name.ptr as *const u8, first.name.len) then
+				return false
+			end
+		end
+	end
+	provider_store_free(s)
+	host.mem_copy(s as *u8, &tmp_store as *const u8, sizeof(ProviderStore))
+	provider_store_init(&tmp_store)
 	return true
 end
 
 // ============================================================================
 // Save (atomic, strict 0600)
 // ============================================================================
+
+function _toml_hex_digit(v: u32): u8
+	if v < 10 then
+		return (48 + v) as u8
+	end
+	return (87 + v) as u8
+end
+
+function _push_toml_str(out: *buf.Buf, ptr: *const u8, len: usize): bool
+	if len > 0 and (ptr as u64) == 0 then
+		return false
+	end
+	if not buf.buf_push_byte(out, 34) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c == 34 then
+			if not buf.buf_push_cstr(out, "\\\"" as *const u8) then
+				return false
+			end
+		elseif c == 92 then
+			if not buf.buf_push_cstr(out, "\\\\" as *const u8) then
+				return false
+			end
+		elseif c == 10 then
+			if not buf.buf_push_cstr(out, "\\n" as *const u8) then
+				return false
+			end
+		elseif c == 13 then
+			if not buf.buf_push_cstr(out, "\\r" as *const u8) then
+				return false
+			end
+		elseif c == 9 then
+			if not buf.buf_push_cstr(out, "\\t" as *const u8) then
+				return false
+			end
+		elseif c == 8 then
+			if not buf.buf_push_cstr(out, "\\b" as *const u8) then
+				return false
+			end
+		elseif c == 12 then
+			if not buf.buf_push_cstr(out, "\\f" as *const u8) then
+				return false
+			end
+		elseif c < 32 or c == 127 then
+			if not buf.buf_push_cstr(out, "\\u00" as *const u8) then
+				return false
+			end
+			if not buf.buf_push_byte(out, _toml_hex_digit(((c >> 4) & 15) as u32)) then
+				return false
+			end
+			if not buf.buf_push_byte(out, _toml_hex_digit((c & 15) as u32)) then
+				return false
+			end
+		else
+			if not buf.buf_push_byte(out, c) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return buf.buf_push_byte(out, 34)
+end
+
+function _push_toml_kv(out: *buf.Buf, key: *const u8, ptr: *const u8, len: usize): bool
+	if not buf.buf_push_cstr(out, key) then
+		return false
+	end
+	if not _push_toml_str(out, ptr, len) then
+		return false
+	end
+	return buf.buf_push_byte(out, 10)
+end
 
 export function provider_store_save(s: *const ProviderStore, path_cstr: *const u8): bool
 	if (s as u64) == 0 or (path_cstr as u64) == 0 then
@@ -556,16 +711,15 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 	end
 	defer buf.buf_free(&out)
 	defer _zero_buf(&out)
-	if not buf.buf_push_cstr(&out, "{\"version\":1,\"active\":" as *const u8) then
+	if not buf.buf_push_cstr(&out, "version = 1\nactive = " as *const u8) then
 		return false
 	end
-	if not buf.buf_push_json_str(&out, s.active_name.ptr as *const u8, s.active_name.len) then
+	if not _push_toml_str(&out, s.active_name.ptr as *const u8, s.active_name.len) then
 		return false
 	end
-	if not buf.buf_push_cstr(&out, ",\"providers\":[" as *const u8) then
+	if not buf.buf_push_byte(&out, 10) then
 		return false
 	end
-	local emitted_n: usize = 0
 	local i: usize = 0
 	while i < s.count do
 		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
@@ -573,56 +727,29 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 			i = i + 1
 			continue
 		end
-		if emitted_n > 0 then
-			if not buf.buf_push_byte(&out, 44) then
-				return false
-			end
-		end
-		emitted_n = emitted_n + 1
-		if not buf.buf_push_cstr(&out, "{\"name\":" as *const u8) then
+		if not buf.buf_push_cstr(&out, "\n[[provider]]\n" as *const u8) then
 			return false
 		end
-		if not buf.buf_push_json_str(&out, p.name.ptr as *const u8, p.name.len) then
-			return false
-		end
-		if not buf.buf_push_cstr(&out, ",\"wire\":" as *const u8) then
+		if not _push_toml_kv(&out, "name = " as *const u8, p.name.ptr as *const u8, p.name.len) then
 			return false
 		end
 		local wire_s = wire_kind_to_cstr(p.wire)
-		if not buf.buf_push_json_str(&out, wire_s, buf.cstr_len(wire_s)) then
+		if not _push_toml_kv(&out, "wire = " as *const u8, wire_s, buf.cstr_len(wire_s)) then
 			return false
 		end
-		if not buf.buf_push_cstr(&out, ",\"base_url\":" as *const u8) then
+		if not _push_toml_kv(&out, "base_url = " as *const u8, p.base_url.ptr as *const u8, p.base_url.len) then
 			return false
 		end
-		if not buf.buf_push_json_str(&out, p.base_url.ptr as *const u8, p.base_url.len) then
+		if not _push_toml_kv(&out, "api_key = " as *const u8, p.api_key.ptr as *const u8, p.api_key.len) then
 			return false
 		end
-		if not buf.buf_push_cstr(&out, ",\"api_key\":" as *const u8) then
+		if not _push_toml_kv(&out, "api_key_env = " as *const u8, p.api_key_env.ptr as *const u8, p.api_key_env.len) then
 			return false
 		end
-		if not buf.buf_push_json_str(&out, p.api_key.ptr as *const u8, p.api_key.len) then
-			return false
-		end
-		if not buf.buf_push_cstr(&out, ",\"api_key_env\":" as *const u8) then
-			return false
-		end
-		if not buf.buf_push_json_str(&out, p.api_key_env.ptr as *const u8, p.api_key_env.len) then
-			return false
-		end
-		if not buf.buf_push_cstr(&out, ",\"default_model\":" as *const u8) then
-			return false
-		end
-		if not buf.buf_push_json_str(&out, p.default_model.ptr as *const u8, p.default_model.len) then
-			return false
-		end
-		if not buf.buf_push_byte(&out, 125) then
+		if not _push_toml_kv(&out, "default_model = " as *const u8, p.default_model.ptr as *const u8, p.default_model.len) then
 			return false
 		end
 		i = i + 1
-	end
-	if not buf.buf_push_cstr(&out, "]}\n" as *const u8) then
-		return false
 	end
 
 	local tb: buf.Buf
@@ -666,7 +793,10 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 		local _c2 = host.fs_unlink(tmp_path)
 		return false
 	end
-	local fr = host.fs_fsync(fd)
+	local fr: i64 = -4
+	while fr == -4 do
+		fr = host.fs_fsync(fd)
+	end
 	if fr < 0 and fr ~= -22 then
 		local _c_fs = host.fs_close(fd)
 		local _u_fs = host.fs_unlink(tmp_path)

@@ -1110,9 +1110,23 @@ function test_providers_store(envp: *const u64): i64
 	end
 
 	// Save then reload into fresh store
-	local path = "/tmp/opencode/abra_test_providers.json"
+	local path = "/tmp/opencode/abra_test_providers.toml"
 	if not pstore.provider_store_save(&s, path) then
 		return fail(name, "provider_store_save failed")
+	end
+	local saved_txt: buf.Buf
+	if not buf.buf_init(&saved_txt, 0) then
+		return fail(name, "saved providers buf init failed")
+	end
+	defer buf.buf_free(&saved_txt)
+	if not buf.read_file_all(path as *const u8, &saved_txt) then
+		return fail(name, "failed reading saved providers TOML")
+	end
+	if not has_sub(&saved_txt, "version = 1") or not has_sub(&saved_txt, "[[provider]]") or not has_sub(&saved_txt, "active = \"custom-anthropic\"") or not has_sub(&saved_txt, "name = \"deepseek\"") then
+		return fail(name, "saved providers file missing TOML syntax")
+	end
+	if has_sub(&saved_txt, "{") then
+		return fail(name, "saved providers file unexpectedly contains JSON")
 	end
 
 	local s2: pstore.ProviderStore
@@ -2507,6 +2521,23 @@ function test_subagents_settings(envp: *const u64): i64
 	defer buf.buf_free(&spath)
 	if not cfgmod.settings_default_path(sroot, sroot_len, &spath) then
 		return fail(name, "settings_default_path failed")
+	end
+	if not has_sub(&spath, "settings.toml") then
+		return fail(name, "settings_default_path is not settings.toml")
+	end
+	local settings_txt: buf.Buf
+	if not buf.buf_init(&settings_txt, 0) then
+		return fail(name, "settings txt buf init failed")
+	end
+	defer buf.buf_free(&settings_txt)
+	if not buf.read_file_all(spath.ptr as *const u8, &settings_txt) then
+		return fail(name, "failed reading saved settings TOML")
+	end
+	if not has_sub(&settings_txt, "[subagents]") or not has_sub(&settings_txt, "enabled = false") then
+		return fail(name, "saved settings file missing TOML syntax")
+	end
+	if has_sub(&settings_txt, "{") then
+		return fail(name, "saved settings file unexpectedly contains JSON")
 	end
 	if not cfgmod.settings_load(&s2, spath.ptr as *const u8) then
 		return fail(name, "settings_load failed")

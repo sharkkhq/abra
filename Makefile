@@ -59,7 +59,7 @@ abra/session.asm: src/session.hydro src/buf.hydro asm/host.asm | abra
 abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/config.asm: src/config.hydro src/buf.hydro src/prompts.hydro src/json.hydro asm/host.asm | abra
+abra/config.asm: src/config.hydro src/buf.hydro src/prompts.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/prompts.asm: src/prompts.hydro src/buf.hydro asm/host.asm | abra
@@ -77,7 +77,7 @@ abra/compact.asm: src/compact.hydro src/buf.hydro src/session.hydro asm/host.asm
 abra/provider.asm: src/provider.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/json.hydro src/provider.hydro asm/host.asm | abra
+abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/provider.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra

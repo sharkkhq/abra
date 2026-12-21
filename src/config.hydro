@@ -6,7 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
-import "json.hydro" as json
+import "std/toml.asm" as toml
 import "prompts.hydro" as prompts
 
 export struct AbraSettings
@@ -343,8 +343,13 @@ export function build_system_prompt(
 end
 
 // ============================================================================
-// AbraSettings (~/.abra/settings.json) — Init, Free, Path, Load, Atomic Save
+// AbraSettings (~/.abra/settings.toml) — Init, Free, Path, Load, Atomic Save
 // ============================================================================
+
+const SEC_ROOT:      u32 = 0
+const SEC_SUBAGENTS: u32 = 1
+const SEC_CODE_MODE: u32 = 2
+const SEC_OTHER:     u32 = 3
 
 export function settings_init(s: *AbraSettings)
 	if (s as u64) == 0 then
@@ -377,41 +382,41 @@ export function settings_default_path(home_ptr: *const u8, home_len: usize, out:
 	if (home_ptr as u64) == 0 or home_len == 0 or (out as u64) == 0 then
 		return false
 	end
-	return join_path(home_ptr, home_len, ".abra/settings.json" as *const u8, out)
+	return join_path(home_ptr, home_len, ".abra/settings.toml" as *const u8, out)
 end
 
-function _settings_read_bool(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, cur: u32): u32
-	local idx = json.json_obj_get(doc, obj_idx, key, buf.cstr_len(key))
-	if idx < 0 then
-		return cur
-	end
-	local bv, bok = json.json_as_bool_loose(doc, idx)
-	if bok then
-		if bv then
-			return 1
-		end
-		return 0
-	end
-	local nv, nok = json.json_as_i64_loose(doc, idx)
-	if nok then
-		if nv ~= 0 then
-			return 1
-		end
-		return 0
-	end
-	return cur
+function _settings_key_eq(ptr: *const u8, len: usize, lit: *const u8): bool
+	return buf.bytes_eq(ptr, len, lit, buf.cstr_len(lit))
 end
 
-function _settings_read_u32(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, cur: u32): u32
-	local idx = json.json_obj_get(doc, obj_idx, key, buf.cstr_len(key))
-	if idx < 0 then
-		return cur
+function _settings_bool_u32(v: i64): u32
+	if v ~= 0 then
+		return 1
 	end
-	local nv, nok = json.json_as_i64_loose(doc, idx)
-	if nok and nv >= 0 and nv <= 4294967295 then
-		return nv as u32
+	return 0
+end
+
+function _settings_set_str(dst: *buf.Buf, raw_ptr: *const u8, raw_len: usize): bool
+	local mb: buf.Buf
+	if not buf.buf_init(&mb, raw_len + 1) then
+		return false
 	end
-	return cur
+	local ulen, uok = toml.unescape(raw_ptr, raw_len, mb.ptr, mb.cap)
+	if not uok then
+		buf.buf_free(&mb)
+		return false
+	end
+	if not buf.buf_reserve(dst, ulen + 1) then
+		buf.buf_free(&mb)
+		return false
+	end
+	buf.buf_clear(dst)
+	if not buf.buf_push_bytes(dst, mb.ptr as *const u8, ulen) or not buf.buf_ensure_nul(dst) then
+		buf.buf_free(&mb)
+		return false
+	end
+	buf.buf_free(&mb)
+	return true
 end
 
 export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
@@ -462,53 +467,179 @@ export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
 		return true
 	end
 
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, raw.ptr as *const u8, raw.len) then
-		return false
-	end
-	local root = json.json_tok_get(&doc, 0)
-	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
-		return false
-	end
+	local parser: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&parser, raw.ptr as *const u8, raw.len)
 
-	s.subagents_enabled = _settings_read_bool(&doc, 0, "subagents_enabled" as *const u8, s.subagents_enabled)
-	s.subagents_max_parallel = _settings_read_u32(&doc, 0, "subagents_max_parallel" as *const u8, s.subagents_max_parallel)
-	s.subagents_timeout_sec = _settings_read_u32(&doc, 0, "subagents_timeout_sec" as *const u8, s.subagents_timeout_sec)
-	s.subagents_readonly_default = _settings_read_bool(&doc, 0, "subagents_readonly_default" as *const u8, s.subagents_readonly_default)
-	s.default_code_mode_chai = _settings_read_bool(&doc, 0, "default_code_mode_chai" as *const u8, s.default_code_mode_chai)
-
-	local midx = json.json_obj_get(&doc, 0, "subagents_default_model" as *const u8, 23)
-	if midx >= 0 then
-		local mtok = json.json_tok_get(&doc, midx)
-		if (mtok as u64) ~= 0 and mtok.kind == json.JSON_STR then
-			local mb: buf.Buf
-			if not buf.buf_init(&mb, 0) then
-				return false
+	local sec: u32 = SEC_ROOT
+	local depth: u32 = 0
+	while true do
+		local kind = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then
+			return true
+		end
+		if kind == toml.TOML_ERR then
+			return false
+		end
+		if kind == toml.TOML_ARRAY_BEGIN or kind == toml.TOML_INLINE_TABLE_BEGIN then
+			depth = depth + 1
+			continue
+		end
+		if kind == toml.TOML_ARRAY_END or kind == toml.TOML_INLINE_TABLE_END then
+			if depth > 0 then
+				depth = depth - 1
 			end
-			if json.json_unescape(&doc, midx, &mb) then
-				if not buf.buf_reserve(&s.subagents_default_model, mb.len + 1) then
-					buf.buf_free(&mb)
-					return false
+			continue
+		end
+		if kind == toml.TOML_TABLE then
+			local tptr = ev.key_ptr as *const u8
+			local tlen = ev.key_len as usize
+			if _settings_key_eq(tptr, tlen, "subagents" as *const u8) then
+				sec = SEC_SUBAGENTS
+			elseif _settings_key_eq(tptr, tlen, "code_mode" as *const u8) then
+				sec = SEC_CODE_MODE
+			else
+				sec = SEC_OTHER
+			end
+		elseif kind == toml.TOML_ARRAY_TABLE then
+			sec = SEC_OTHER
+		elseif depth == 0 then
+			local kptr = ev.key_ptr as *const u8
+			local klen = ev.key_len as usize
+			if sec == SEC_SUBAGENTS then
+				if kind == toml.TOML_KV_BOOL then
+					if _settings_key_eq(kptr, klen, "enabled" as *const u8) then
+						s.subagents_enabled = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "readonly_default" as *const u8) then
+						s.subagents_readonly_default = _settings_bool_u32(ev.int_val)
+					end
+				elseif kind == toml.TOML_KV_INT then
+					if _settings_key_eq(kptr, klen, "max_parallel" as *const u8) then
+						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
+							s.subagents_max_parallel = ev.int_val as u32
+						end
+					elseif _settings_key_eq(kptr, klen, "timeout_sec" as *const u8) then
+						if ev.int_val >= 1 and ev.int_val <= 86400 then
+							s.subagents_timeout_sec = ev.int_val as u32
+						end
+					end
+				elseif kind == toml.TOML_KV_STR then
+					if _settings_key_eq(kptr, klen, "default_model" as *const u8) then
+						if not _settings_set_str(&s.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+							return false
+						end
+					end
 				end
-				buf.buf_clear(&s.subagents_default_model)
-				if not buf.buf_push_bytes(&s.subagents_default_model, mb.ptr as *const u8, mb.len) or not buf.buf_ensure_nul(&s.subagents_default_model) then
-					buf.buf_free(&mb)
-					return false
+			elseif sec == SEC_CODE_MODE then
+				if kind == toml.TOML_KV_BOOL and _settings_key_eq(kptr, klen, "chai" as *const u8) then
+					s.default_code_mode_chai = _settings_bool_u32(ev.int_val)
+				end
+			elseif sec == SEC_ROOT then
+				if kind == toml.TOML_KV_BOOL then
+					if _settings_key_eq(kptr, klen, "subagents_enabled" as *const u8) then
+						s.subagents_enabled = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "subagents_readonly_default" as *const u8) then
+						s.subagents_readonly_default = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "default_code_mode_chai" as *const u8) then
+						s.default_code_mode_chai = _settings_bool_u32(ev.int_val)
+					end
+				elseif kind == toml.TOML_KV_INT then
+					if _settings_key_eq(kptr, klen, "subagents_max_parallel" as *const u8) then
+						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
+							s.subagents_max_parallel = ev.int_val as u32
+						end
+					elseif _settings_key_eq(kptr, klen, "subagents_timeout_sec" as *const u8) then
+						if ev.int_val >= 1 and ev.int_val <= 86400 then
+							s.subagents_timeout_sec = ev.int_val as u32
+						end
+					end
+				elseif kind == toml.TOML_KV_STR then
+					if _settings_key_eq(kptr, klen, "subagents_default_model" as *const u8) then
+						if not _settings_set_str(&s.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+							return false
+						end
+					end
 				end
 			end
-			buf.buf_free(&mb)
 		end
 	end
 	return true
 end
 
-function _push_json_bool(out: *buf.Buf, v: u32): bool
+function _push_toml_bool(out: *buf.Buf, v: u32): bool
 	if v ~= 0 then
 		return buf.buf_push_cstr(out, "true" as *const u8)
 	end
 	return buf.buf_push_cstr(out, "false" as *const u8)
+end
+
+function _push_toml_str(b: *buf.Buf, src: *const u8, len: usize): bool
+	if len > 0 and (src as u64) == 0 then
+		return false
+	end
+	if not buf.buf_push_byte(b, 34) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = src[i]
+		if c == 34 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 34) then
+				return false
+			end
+		elseif c == 92 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 92) then
+				return false
+			end
+		elseif c == 10 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 110) then
+				return false
+			end
+		elseif c == 13 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 114) then
+				return false
+			end
+		elseif c == 9 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 116) then
+				return false
+			end
+		elseif c == 8 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 98) then
+				return false
+			end
+		elseif c == 12 then
+			if not buf.buf_push_byte(b, 92) or not buf.buf_push_byte(b, 102) then
+				return false
+			end
+		elseif c < 32 or c == 127 then
+			local hi = (c >> 4) & 15
+			local lo = c & 15
+			local ch_hi: u8 = 48 + hi
+			if hi >= 10 then
+				ch_hi = 87 + hi
+			end
+			local ch_lo: u8 = 48 + lo
+			if lo >= 10 then
+				ch_lo = 87 + lo
+			end
+			if not buf.buf_reserve(b, 6) then
+				return false
+			end
+			b.ptr[b.len] = 92
+			b.ptr[b.len + 1] = 117
+			b.ptr[b.len + 2] = 48
+			b.ptr[b.len + 3] = 48
+			b.ptr[b.len + 4] = ch_hi
+			b.ptr[b.len + 5] = ch_lo
+			b.len = b.len + 6
+		else
+			if not buf.buf_push_byte(b, c) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return buf.buf_push_byte(b, 34)
 end
 
 export function settings_save(s: *const AbraSettings, home_ptr: *const u8, home_len: usize): bool
@@ -544,19 +675,19 @@ export function settings_save(s: *const AbraSettings, home_ptr: *const u8, home_
 	end
 	defer buf.buf_free(&out)
 
-	local ok = buf.buf_push_cstr(&out, "{\"version\":1,\"subagents_enabled\":" as *const u8)
-	ok = ok and _push_json_bool(&out, s.subagents_enabled)
-	ok = ok and buf.buf_push_cstr(&out, ",\"subagents_max_parallel\":" as *const u8)
+	local ok = buf.buf_push_cstr(&out, "[code_mode]\nchai = " as *const u8)
+	ok = ok and _push_toml_bool(&out, s.default_code_mode_chai)
+	ok = ok and buf.buf_push_cstr(&out, "\n\n[subagents]\nenabled = " as *const u8)
+	ok = ok and _push_toml_bool(&out, s.subagents_enabled)
+	ok = ok and buf.buf_push_cstr(&out, "\nmax_parallel = " as *const u8)
 	ok = ok and buf.buf_push_u64(&out, s.subagents_max_parallel as u64)
-	ok = ok and buf.buf_push_cstr(&out, ",\"subagents_timeout_sec\":" as *const u8)
+	ok = ok and buf.buf_push_cstr(&out, "\ntimeout_sec = " as *const u8)
 	ok = ok and buf.buf_push_u64(&out, s.subagents_timeout_sec as u64)
-	ok = ok and buf.buf_push_cstr(&out, ",\"subagents_readonly_default\":" as *const u8)
-	ok = ok and _push_json_bool(&out, s.subagents_readonly_default)
-	ok = ok and buf.buf_push_cstr(&out, ",\"default_code_mode_chai\":" as *const u8)
-	ok = ok and _push_json_bool(&out, s.default_code_mode_chai)
-	ok = ok and buf.buf_push_cstr(&out, ",\"subagents_default_model\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(&out, s.subagents_default_model.ptr as *const u8, s.subagents_default_model.len)
-	ok = ok and buf.buf_push_cstr(&out, "}\n" as *const u8)
+	ok = ok and buf.buf_push_cstr(&out, "\nreadonly_default = " as *const u8)
+	ok = ok and _push_toml_bool(&out, s.subagents_readonly_default)
+	ok = ok and buf.buf_push_cstr(&out, "\ndefault_model = " as *const u8)
+	ok = ok and _push_toml_str(&out, s.subagents_default_model.ptr as *const u8, s.subagents_default_model.len)
+	ok = ok and buf.buf_push_byte(&out, 10)
 	if not ok then
 		return false
 	end
@@ -573,11 +704,10 @@ export function settings_save(s: *const AbraSettings, home_ptr: *const u8, home_
 		buf.buf_clear(&tb)
 		local ts = host.time_mono_ns() + (attempts as u64)
 		local okp = buf.buf_push_bytes(&tb, path_buf.ptr as *const u8, path_buf.len)
-		okp = okp and buf.buf_push_byte(&tb, 46)
+		okp = okp and buf.buf_push_cstr(&tb, ".tmp." as *const u8)
 		okp = okp and buf.buf_push_i64(&tb, pid)
 		okp = okp and buf.buf_push_byte(&tb, 46)
 		okp = okp and buf.buf_push_u64(&tb, ts)
-		okp = okp and buf.buf_push_cstr(&tb, ".tmp" as *const u8)
 		okp = okp and buf.buf_ensure_nul(&tb)
 		if not okp then
 			return false
