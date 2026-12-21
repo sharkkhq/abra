@@ -26,7 +26,26 @@ import "std/compress/corphish/aquajet.asm" as caq
 import "std/net/url.asm" as url
 import "std/net/http_chunked.asm" as hchunk
 import "std/unicode.asm" as unicode
-import "chai/tls_host.asm" as tlshost
+import "std/parse/asn1.asm" as asn1
+import "std/parse/pem.asm" as pem
+import "std/crypto/fe25519.asm" as fe25519
+import "std/crypto/aes_gcm.asm" as aes_gcm
+import "std/crypto/chacha20_poly1305.asm" as cc_poly
+import "std/crypto/x25519.asm" as x25519
+import "std/crypto/p256.asm" as p256
+import "std/crypto/p384.asm" as p384
+import "std/crypto/ed25519.asm" as ed25519
+import "std/crypto/rsa_verify.asm" as rsa_verify
+import "std/crypto/x509.asm" as x509
+import "std/crypto/csprng.asm" as csprng
+import "std/net/tls13_record.asm" as tls13_rec
+import "std/net/tls13.asm" as tls13
+import "std/net/tls12.asm" as tls12
+import "std/net/ca_bundle.asm" as ca_bundle
+import "std/net/tls.asm" as tls
+import "std/hash/crc32.asm" as crc32
+import "std/compress/deflate.asm" as deflate
+import "std/compress/gzip.asm" as gzip
 
 if_abi linux
 	import "std/abi/linux.asm" as sys
@@ -76,7 +95,6 @@ end
 // hydro: const POLL_WRITE: u32 = 2
 // hydro: const POLL_ERR: u32 = 4
 // hydro: const POLL_HUP: u32 = 8
-// hydro: const TLS_VERIFY_NONE: u32 = 2
 // hydro: const AQUAJET_SCRATCH_SZ: usize = 16384
 
 STDIN_FD           = 0
@@ -89,7 +107,6 @@ POLL_READ          = 1
 POLL_WRITE         = 2
 POLL_ERR           = 4
 POLL_HUP           = 8
-TLS_VERIFY_NONE    = 2
 AQUAJET_SCRATCH_SZ = 16384
 
 // ============================================================================
@@ -191,14 +208,6 @@ alias net_send_all = osnet.send_all
 alias net_recv_some = osnet.recv_some
 // hydro: function net_close(fd: i32): i32
 alias net_close = osnet.close
-// hydro: function tls_connect(args: *const u64): i64
-alias tls_connect = tlshost.tls_connect
-// hydro: function tls_send(handle: u64, data: *const u8, len: usize): i64
-alias tls_send = tlshost.tls_send
-// hydro: function tls_recv(handle: u64, out: *u8, out_cap: usize): i64
-alias tls_recv = tlshost.tls_recv
-// hydro: function tls_close(handle: u64): i64
-alias tls_close = tlshost.tls_close
 
 // ---- Crypto & Compression ----
 // hydro: function blake3_hash(data: *const u8, len: usize, out: *u8, out_len: usize)
@@ -443,7 +452,18 @@ region rodata, align=16
 	emit_once codec.rodata
 	emit_once crc32c.rodata
 	emit_once unicode.rodata
-	emit_once tlshost.rodata
+	emit_once aes_gcm.rodata
+	emit_once p256.rodata
+	emit_once p384.rodata
+	emit_once ed25519.rodata
+	emit_once rsa_verify.rodata
+	emit_once x509.rodata
+	emit_once tls13_rec.rodata
+	emit_once tls13.rodata
+	emit_once tls12.rodata
+	emit_once ca_bundle.rodata
+	emit_once crc32.rodata
+	emit_once deflate.rodata
 _host_dev_null:
 	byte "/dev/null", 0
 // Complete async-signal-safe reset sequence (ends sync output first, disables paste/mouse/focus,
@@ -507,7 +527,26 @@ region text, align=16
 	emit_once url.text
 	emit_once hchunk.text
 	emit_once unicode.text
-	emit_once tlshost.text
+	emit_once asn1.text
+	emit_once pem.text
+	emit_once fe25519.text
+	emit_once aes_gcm.text
+	emit_once cc_poly.text
+	emit_once x25519.text
+	emit_once p256.text
+	emit_once p384.text
+	emit_once ed25519.text
+	emit_once rsa_verify.text
+	emit_once x509.text
+	emit_once csprng.text
+	emit_once tls13_rec.text
+	emit_once tls13.text
+	emit_once tls12.text
+	emit_once ca_bundle.text
+	emit_once tls.text
+	emit_once crc32.text
+	emit_once deflate.text
+	emit_once gzip.text
 
 align 16
 mem_copy:

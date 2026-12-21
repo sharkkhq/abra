@@ -36,6 +36,15 @@ export struct GrepReq
 	_pad: u32
 end
 
+export struct BashTask
+	cmd_ptr:     *const u8
+	cmd_len:     usize
+	cwd_cstr:    *const u8
+	timeout_sec: u32
+	_pad:        u32
+end
+const assert(sizeof(BashTask) == 32)
+
 export struct SubagentTask
 	desc_ptr:   *const u8
 	desc_len:   usize
@@ -75,6 +84,22 @@ struct SubSlot
 	out_buf: buf.Buf
 end
 const assert(sizeof(SubSlot) == 80)
+
+struct _BashSlot
+	pid:         i64
+	rfd:         i64
+	start_ns:    u64
+	deadline_ns: u64
+	end_ns:      u64
+	tmo_sec:     u64
+	exit_code:   i32
+	is_error:    u32
+	done:        u32
+	timed_out:   u32
+	err_kind:    u32
+	_pad:        u32
+	cap:         buf.Buf
+end
 
 struct EditSpan
 	start: usize
@@ -1234,6 +1259,14 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		timeout_ns = tmo_s * 1000000000
 	end
 
+	if cmd_len > 0 and (cmd_ptr as u64) == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: command pointer is null\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
 	// Reject embedded NUL bytes in shell command so `/bin/sh -c` cannot silently truncate.
 	local ci: usize = 0
 	while ci < cmd_len do
@@ -1396,6 +1429,469 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)
 	return true
+end
+
+function _bash_timeout_ns(tmo_s: u64): u64
+	if tmo_s > 18446744073 then
+		return 18446744073709551615
+	end
+	return tmo_s * 1000000000
+end
+
+function _bash_kill_slot(slot: *_BashSlot)
+	if slot.pid > 0 then
+		local _bk1 = host.proc_kill(0 - slot.pid, 9)
+		if slot.done == 0 then
+			local _bk2 = host.proc_kill(slot.pid, 9)
+			local ec_k = host.proc_wait(slot.pid, 0)
+			slot.exit_code = ec_k as i32
+		end
+	end
+	if slot.rfd >= 0 then
+		local _bk3 = host.fs_close(slot.rfd)
+		slot.rfd = -1
+	end
+	slot.done = 1
+	slot.end_ns = host.time_mono_ns()
+end
+
+function _bash_drain_slot(slot: *_BashSlot, chunk: *u8)
+	local dr: usize = 0
+	while dr < 16 do
+		dr += 1
+		if slot.rfd < 0 then
+			break
+		end
+		local n = host.fd_read(slot.rfd, chunk, 8192)
+		if n > 0 then
+			if not buf.buf_push_bytes(&slot.cap, chunk as *const u8, n as usize) then
+				slot.err_kind = 5
+				slot.is_error = 1
+				slot.exit_code = 1
+				_bash_kill_slot(slot)
+				break
+			end
+		elseif n == 0 then
+			local _dc1 = host.fs_close(slot.rfd)
+			slot.rfd = -1
+			if slot.done ~= 0 then
+				slot.end_ns = host.time_mono_ns()
+			end
+			break
+		elseif n == -4 or n == -11 then
+			break
+		else
+			local _dc2 = host.fs_close(slot.rfd)
+			slot.rfd = -1
+			if slot.done ~= 0 then
+				slot.end_ns = host.time_mono_ns()
+			end
+			break
+		end
+	end
+end
+
+function _bash_spawn_task(task: *const BashTask, envp: *const u64, slot: *_BashSlot): bool
+	local now = host.time_mono_ns()
+	slot.start_ns = now
+	slot.end_ns = 0
+	local tmo_s = task.timeout_sec as u64
+	if tmo_s == 0 then
+		tmo_s = 120
+	end
+	slot.tmo_sec = tmo_s
+	local tmo_ns = _bash_timeout_ns(tmo_s)
+	local max_u: u64 = 18446744073709551615
+	if tmo_ns > (max_u - now) then
+		slot.deadline_ns = max_u
+	else
+		slot.deadline_ns = now + tmo_ns
+	end
+
+	if task.cmd_len > 0 and (task.cmd_ptr as u64) == 0 then
+		slot.err_kind = 7
+		slot.exit_code = 1
+		slot.is_error = 1
+		slot.done = 1
+		slot.end_ns = now
+		return false
+	end
+	local ci: usize = 0
+	while ci < task.cmd_len do
+		if task.cmd_ptr[ci] == 0 then
+			slot.err_kind = 1
+			slot.exit_code = 1
+			slot.is_error = 1
+			slot.done = 1
+			slot.end_ns = now
+			return false
+		end
+		ci += 1
+	end
+
+	local cb: buf.Buf
+	if not buf.buf_init(&cb, 0) then
+		slot.err_kind = 2
+		slot.exit_code = 1
+		slot.is_error = 1
+		slot.done = 1
+		slot.end_ns = now
+		return false
+	end
+	defer buf.buf_free(&cb)
+	if not buf.buf_push_bytes(&cb, task.cmd_ptr, task.cmd_len) or not buf.buf_ensure_nul(&cb) then
+		slot.err_kind = 2
+		slot.exit_code = 1
+		slot.is_error = 1
+		slot.done = 1
+		slot.end_ns = now
+		return false
+	end
+
+	local argv: [4]u64
+	argv[0] = ("/bin/sh" as *const u8) as u64
+	argv[1] = ("-c" as *const u8) as u64
+	argv[2] = cb.ptr as u64
+	argv[3] = 0
+
+	local fds_out: [3]i64
+	fds_out[0] = -1
+	fds_out[1] = -1
+	fds_out[2] = -1
+
+	local args: [6]u64
+	args[0] = ("/bin/sh" as *const u8) as u64
+	args[1] = (&argv[0]) as u64
+	args[2] = 0
+	if (task.cwd_cstr as u64) ~= 0 then
+		args[3] = task.cwd_cstr as u64
+	else
+		args[3] = 0
+	end
+	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	args[5] = (&fds_out[0]) as u64
+
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	if pid <= 0 then
+		slot.err_kind = 3
+		slot.exit_code = 127
+		slot.is_error = 1
+		slot.done = 1
+		slot.end_ns = now
+		return false
+	end
+	local out_r = fds_out[1]
+	if out_r < 0 then
+		local _sk1 = host.proc_kill(0 - pid, 9)
+		local _sk2 = host.proc_kill(pid, 9)
+		local _sw1 = host.proc_wait(pid, 0)
+		slot.err_kind = 4
+		slot.exit_code = 1
+		slot.is_error = 1
+		slot.done = 1
+		slot.end_ns = host.time_mono_ns()
+		return false
+	end
+	local _snb = host.net_set_nonblock(out_r, 1)
+	slot.pid = pid
+	slot.rfd = out_r
+	slot.done = 0
+	return true
+end
+
+export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count: usize, outs: *ToolOut): bool
+	if count == 0 then
+		return false
+	end
+	if (tasks as u64) == 0 or (outs as u64) == 0 then
+		return false
+	end
+	if count == 1 then
+		local t0 = &tasks[0]
+		return tool_bash(t0.cmd_ptr, t0.cmd_len, t0.cwd_cstr, t0.timeout_sec as u64, envp, &outs[0])
+	end
+
+	local rj: usize = 0
+	while rj < count do
+		_out_reset(&outs[rj])
+		rj += 1
+	end
+
+	local slots_buf: buf.Buf
+	if not buf.buf_init(&slots_buf, 0) then
+		return false
+	end
+	local slot_sz = sizeof(_BashSlot)
+	local max_slots = ((0 as usize) - 1) / slot_sz
+	if count > max_slots or not buf.buf_reserve(&slots_buf, count * slot_sz) then
+		buf.buf_free(&slots_buf)
+		local ej: usize = 0
+		while ej < count do
+			outs[ej].is_error = 1
+			outs[ej].exit_code = 1
+			local _oe = buf.buf_push_cstr(&outs[ej].text, "Error: out of memory\n" as *const u8)
+			ej += 1
+		end
+		return false
+	end
+	local slots = slots_buf.ptr as *_BashSlot
+
+	local ij: usize = 0
+	while ij < count do
+		local islot = &slots[ij]
+		islot.pid = -1
+		islot.rfd = -1
+		islot.start_ns = 0
+		islot.deadline_ns = 0
+		islot.end_ns = 0
+		islot.tmo_sec = 0
+		islot.exit_code = 0
+		islot.is_error = 0
+		islot.done = 1
+		islot.timed_out = 0
+		islot.err_kind = 0
+		islot._pad = 0
+		local _si1 = buf.buf_init(&islot.cap, 0)
+		ij += 1
+	end
+
+	local sj: usize = 0
+	while sj < count do
+		local _sp = _bash_spawn_task(&tasks[sj], envp, &slots[sj])
+		sj += 1
+	end
+
+	local chunk: [8192]u8
+	local pfds: [16]i64
+	local pready: [16]u32
+	local pslot: [16]usize
+
+	while true do
+		local now_ns = host.time_mono_ns()
+		local kd: usize = 0
+		while kd < count do
+			local sd = &slots[kd]
+			if sd.timed_out == 0 and sd.pid > 0 and (sd.done == 0 or sd.rfd >= 0) and now_ns >= sd.deadline_ns then
+				local _kt1 = host.proc_kill(0 - sd.pid, 9)
+				if sd.done == 0 then
+					local _kt2 = host.proc_kill(sd.pid, 9)
+					local ec_t = host.proc_wait(sd.pid, 0)
+					sd.exit_code = ec_t as i32
+				end
+				if sd.rfd >= 0 then
+					local _kt3 = host.fs_close(sd.rfd)
+					sd.rfd = -1
+				end
+				sd.timed_out = 1
+				sd.is_error = 1
+				sd.done = 1
+				sd.end_ns = now_ns
+			elseif sd.done == 0 and sd.pid > 0 then
+				local ec_r = host.proc_wait(sd.pid, 1)
+				if ec_r ~= -2 then
+					sd.exit_code = ec_r as i32
+					if ec_r ~= 0 then
+						sd.is_error = 1
+					else
+						sd.is_error = 0
+					end
+					sd.done = 1
+					if sd.rfd < 0 then
+						sd.end_ns = now_ns
+					end
+				end
+			end
+			kd += 1
+		end
+
+		local active_procs: usize = 0
+		local active_fds: usize = 0
+		local scan_j: usize = 0
+		while scan_j < count do
+			if slots[scan_j].done == 0 then
+				active_procs += 1
+			end
+			if slots[scan_j].rfd >= 0 then
+				active_fds += 1
+			end
+			scan_j += 1
+		end
+		if active_procs == 0 and active_fds == 0 then
+			break
+		end
+
+		local now2 = host.time_mono_ns()
+		local poll_ms: u64 = 50
+		local kt: usize = 0
+		while kt < count do
+			local st = &slots[kt]
+			if st.timed_out == 0 and st.pid > 0 and (st.done == 0 or st.rfd >= 0) then
+				if now2 >= st.deadline_ns then
+					poll_ms = 0
+				else
+					local rem_ns = st.deadline_ns - now2
+					local rem_ms = rem_ns / 1000000
+					if (rem_ns % 1000000) ~= 0 then
+						rem_ms += 1
+					end
+					if rem_ms < poll_ms then
+						poll_ms = rem_ms
+					end
+				end
+			end
+			kt += 1
+		end
+
+		if active_fds > 0 then
+			if active_fds <= 16 then
+				local pb_n: usize = 0
+				local ks: usize = 0
+				while ks < count do
+					if slots[ks].rfd >= 0 then
+						pfds[pb_n] = slots[ks].rfd
+						pready[pb_n] = 0
+						pslot[pb_n] = ks
+						pb_n += 1
+					end
+					ks += 1
+				end
+				if pb_n > 0 then
+					local pr: i64 = 0
+					while true do
+						pr = host.poll_fds(&pfds[0], pb_n as u64, poll_ms as i64, &pready[0])
+						if pr == -4 then
+							continue
+						end
+						if pr < 0 then
+							local _pslp = host.sleep_ns(5000000)
+						end
+						break
+					end
+					if pr > 0 then
+						local dk: usize = 0
+						while dk < pb_n do
+							if pready[dk] ~= 0 then
+								_bash_drain_slot(&slots[pslot[dk]], &chunk[0])
+							end
+							dk += 1
+						end
+					end
+				end
+			else
+				local any_ready = false
+				local scan_start: usize = 0
+				while scan_start < count do
+					local bn: usize = 0
+					local ks2 = scan_start
+					while ks2 < count and bn < 16 do
+						if slots[ks2].rfd >= 0 then
+							pfds[bn] = slots[ks2].rfd
+							pready[bn] = 0
+							pslot[bn] = ks2
+							bn += 1
+						end
+						ks2 += 1
+					end
+					scan_start = ks2
+					if bn > 0 then
+						local pr2: i64 = 0
+						while true do
+							pr2 = host.poll_fds(&pfds[0], bn as u64, 0, &pready[0])
+							if pr2 == -4 then
+								continue
+							end
+							if pr2 < 0 then
+								local _pslp2 = host.sleep_ns(5000000)
+							end
+							break
+						end
+						if pr2 > 0 then
+							any_ready = true
+							local dk2: usize = 0
+							while dk2 < bn do
+								if pready[dk2] ~= 0 then
+									_bash_drain_slot(&slots[pslot[dk2]], &chunk[0])
+								end
+								dk2 += 1
+							end
+						end
+					end
+				end
+				if not any_ready and poll_ms > 0 then
+					local _slp = host.sleep_ns(poll_ms * 1000000)
+				end
+			end
+		elseif active_procs > 0 then
+			local _slp2 = host.sleep_ns(5000000)
+		end
+	end
+
+	local now_end = host.time_mono_ns()
+	local any_fail = false
+	local jf: usize = 0
+	while jf < count do
+		local sf = &slots[jf]
+		local out = &outs[jf]
+		local end_at = sf.end_ns
+		if end_at == 0 then
+			end_at = now_end
+		end
+		if end_at >= sf.start_ns then
+			out.wall_ms = (end_at - sf.start_ns) / 1000000
+		else
+			out.wall_ms = 0
+		end
+		if sf.err_kind == 1 then
+			out.is_error = 1
+			out.exit_code = 1
+			local _e1 = buf.buf_push_cstr(&out.text, "Error: command contains embedded NUL byte\n" as *const u8)
+			any_fail = true
+		elseif sf.err_kind == 2 then
+			out.is_error = 1
+			out.exit_code = 1
+			local _e2 = buf.buf_push_cstr(&out.text, "Error: out of memory\n" as *const u8)
+			any_fail = true
+		elseif sf.err_kind == 3 then
+			out.is_error = 1
+			out.exit_code = 127
+			local _e3 = buf.buf_push_cstr(&out.text, "Error: failed to spawn shell\n" as *const u8)
+			any_fail = true
+		elseif sf.err_kind == 4 then
+			out.is_error = 1
+			out.exit_code = 1
+			local _e4 = buf.buf_push_cstr(&out.text, "Error: missing stdout pipe\n" as *const u8)
+			any_fail = true
+		elseif sf.err_kind == 5 then
+			out.is_error = 1
+			out.exit_code = 1
+			local _e5 = buf.buf_push_cstr(&out.text, "Error: out of memory capturing output\n" as *const u8)
+			any_fail = true
+		elseif sf.err_kind == 7 then
+			out.is_error = 1
+			out.exit_code = 1
+			local _e7 = buf.buf_push_cstr(&out.text, "Error: command pointer is null\n" as *const u8)
+			any_fail = true
+		elseif sf.timed_out ~= 0 then
+			out.is_error = 1
+			out.exit_code = 124
+			if sf.cap.len > 0 and sf.cap.ptr[sf.cap.len - 1] ~= 10 then
+				local _t1 = buf.buf_push_byte(&sf.cap, 10)
+			end
+			local _t2 = buf.buf_push_cstr(&sf.cap, "[timed out after " as *const u8)
+			local _t3 = buf.buf_push_u64(&sf.cap, sf.tmo_sec)
+			local _t4 = buf.buf_push_cstr(&sf.cap, "s]\n" as *const u8)
+			_emit_captured(out, &sf.cap)
+			any_fail = true
+		else
+			out.is_error = sf.is_error
+			out.exit_code = sf.exit_code
+			_emit_captured(out, &sf.cap)
+		end
+		buf.buf_free(&sf.cap)
+		jf += 1
+	end
+	buf.buf_free(&slots_buf)
+	return not any_fail
 end
 
 // ============================================================================
@@ -2401,6 +2897,220 @@ function _walk_repo_files_sorted(cwd_cstr: *const u8, root_len: usize, max_files
 	return total, hit_budget
 end
 
+// Breadth-first (level-order) walk: all files at depth 0 sorted lexicographically,
+// then all files at depth 1 sorted lexicographically, etc.
+function _walk_repo_files_bfs(cwd_cstr: *const u8, root_len: usize, max_files: usize, files_pool: *buf.Buf, files_meta: *buf.Buf): (usize, bool)
+	local q_pool: buf.Buf
+	local _bq1 = buf.buf_init(&q_pool, 0)
+	defer buf.buf_free(&q_pool)
+	local q_offs: buf.Buf
+	local _bq2 = buf.buf_init(&q_offs, 0)
+	defer buf.buf_free(&q_offs)
+	local cur_dir: buf.Buf
+	local _bq3 = buf.buf_init(&cur_dir, 0)
+	defer buf.buf_free(&cur_dir)
+	local child_path: buf.Buf
+	local _bq4 = buf.buf_init(&child_path, 0)
+	defer buf.buf_free(&child_path)
+	local lvl_files_pool: buf.Buf
+	local _bq5 = buf.buf_init(&lvl_files_pool, 0)
+	defer buf.buf_free(&lvl_files_pool)
+	local lvl_files_meta: buf.Buf
+	local _bq6 = buf.buf_init(&lvl_files_meta, 0)
+	defer buf.buf_free(&lvl_files_meta)
+	local lvl_dirs_pool: buf.Buf
+	local _bq7 = buf.buf_init(&lvl_dirs_pool, 0)
+	defer buf.buf_free(&lvl_dirs_pool)
+	local lvl_dirs_meta: buf.Buf
+	local _bq8 = buf.buf_init(&lvl_dirs_meta, 0)
+	defer buf.buf_free(&lvl_dirs_meta)
+
+	if not _stack_push_dir(&q_pool, &q_offs, cwd_cstr, root_len) then
+		return 0, false
+	end
+
+	local dbuf: [8192]u8
+	local oom = false
+	local scan_budget: usize = 0
+	local dir_budget: usize = 0
+	if max_files > 0 then
+		if max_files > (((0 as usize) - 1) / 32) then
+			scan_budget = (0 as usize) - 1
+		else
+			scan_budget = max_files * 32
+		end
+		if scan_budget < 512 then
+			scan_budget = 512
+		end
+		if scan_budget > (((0 as usize) - 1) / 4) then
+			dir_budget = (0 as usize) - 1
+		else
+			dir_budget = scan_budget * 4
+		end
+	end
+	local hit_budget = false
+	local q_head: usize = 0
+
+	while q_head < q_offs.len and not oom and not hit_budget do
+		local level_end = q_offs.len
+		buf.buf_clear(&lvl_files_pool)
+		buf.buf_clear(&lvl_files_meta)
+		buf.buf_clear(&lvl_dirs_pool)
+		buf.buf_clear(&lvl_dirs_meta)
+
+		while q_head < level_end and not oom and not hit_budget do
+			local qent = ((q_offs.ptr as u64) + (q_head as u64)) as *const usize
+			local start_off = qent[0]
+			q_head += 8
+
+			local dir_ptr = ((q_pool.ptr as u64) + (start_off as u64)) as *const u8
+			local dir_len = buf.cstr_len(dir_ptr)
+			buf.buf_clear(&cur_dir)
+			local copy_ok = buf.buf_push_bytes(&cur_dir, dir_ptr, dir_len) and buf.buf_ensure_nul(&cur_dir)
+			if not copy_ok then
+				oom = true
+				break
+			end
+
+			local fd = host.fs_open_ro(cur_dir.ptr as *const u8)
+			if fd < 0 then
+				continue
+			end
+
+			while not oom and not hit_budget do
+				local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+				if n == -4 then
+					continue
+				end
+				if n <= 0 then
+					break
+				end
+				local n_usize = n as usize
+				local pos: usize = 0
+				while pos + 19 <= n_usize and not oom and not hit_budget do
+					local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+					local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+					if reclen < 19 or pos + reclen > n_usize then
+						break
+					end
+					local dtype = ent[18]
+					local name = ((ent as u64) + 19) as *const u8
+					local nlen = buf.cstr_len(name)
+					if not _grep_skip_name(name, nlen) then
+						buf.buf_clear(&child_path)
+						local cok = buf.buf_push_bytes(&child_path, cur_dir.ptr as *const u8, cur_dir.len)
+						if cok and cur_dir.len > 0 and cur_dir.ptr[cur_dir.len - 1] ~= 47 then
+							cok = buf.buf_push_byte(&child_path, 47)
+						end
+						if cok then
+							cok = buf.buf_push_bytes(&child_path, name, nlen)
+						end
+						if cok then
+							cok = buf.buf_ensure_nul(&child_path)
+						end
+						if not cok then
+							oom = true
+							break
+						end
+						local is_dir = false
+						local is_reg = false
+						if dtype == 4 then
+							is_dir = true
+						elseif dtype == 8 then
+							is_reg = true
+						elseif dtype == 0 and child_path.len < 4096 then
+							local dt = host.fs_is_dir(child_path.ptr as *const u8)
+							if dt == 1 then
+								is_dir = true
+							elseif dt == 0 and host.fs_exists(child_path.ptr as *const u8) ~= 0 then
+								is_reg = true
+							end
+						end
+						if is_dir then
+							if scan_budget == 0 or (lvl_dirs_meta.len / 16) < dir_budget then
+								if not _list_push_file(&lvl_dirs_pool, &lvl_dirs_meta, child_path.ptr as *const u8, child_path.len) then
+									oom = true
+									break
+								end
+							end
+						elseif is_reg then
+							local rel_ptr = child_path.ptr as *const u8
+							local rel_len = child_path.len
+							if child_path.len > root_len then
+								local off_r = root_len
+								if child_path.ptr[off_r] == 47 then
+									off_r += 1
+								end
+								rel_ptr = ((child_path.ptr as u64) + (off_r as u64)) as *const u8
+								rel_len = child_path.len - off_r
+							end
+							if rel_len > 0 then
+								if not _list_push_file(&lvl_files_pool, &lvl_files_meta, rel_ptr, rel_len) then
+									oom = true
+									break
+								end
+								if scan_budget > 0 and ((files_meta.len / 16) + (lvl_files_meta.len / 16)) >= scan_budget then
+									hit_budget = true
+									break
+								end
+							end
+						end
+					end
+					pos += reclen
+				end
+			end
+			local _bq_c1 = host.fs_close(fd)
+		end
+		if oom then
+			break
+		end
+
+		local lf_count = lvl_files_meta.len / 16
+		if lf_count > 1 then
+			_list_sort_entries(lvl_files_pool.ptr as *const u8, lvl_files_meta.ptr as *usize, lf_count)
+		end
+		local lf_meta = lvl_files_meta.ptr as *const usize
+		local lfi: usize = 0
+		while lfi < lf_count and not oom do
+			local lf_off = lf_meta[lfi * 2]
+			local lf_len = lf_meta[lfi * 2 + 1]
+			local lf_ptr = ((lvl_files_pool.ptr as u64) + (lf_off as u64)) as *const u8
+			if not _list_push_file(files_pool, files_meta, lf_ptr, lf_len) then
+				oom = true
+				break
+			end
+			lfi += 1
+			if scan_budget > 0 and (files_meta.len / 16) >= scan_budget then
+				hit_budget = true
+				break
+			end
+		end
+		if oom or hit_budget then
+			break
+		end
+
+		local ld_count = lvl_dirs_meta.len / 16
+		if ld_count > 1 then
+			_list_sort_entries(lvl_dirs_pool.ptr as *const u8, lvl_dirs_meta.ptr as *usize, ld_count)
+		end
+		local ld_meta = lvl_dirs_meta.ptr as *const usize
+		local ldi: usize = 0
+		while ldi < ld_count and not oom do
+			local ld_off = ld_meta[ldi * 2]
+			local ld_len = ld_meta[ldi * 2 + 1]
+			local ld_ptr = ((lvl_dirs_pool.ptr as u64) + (ld_off as u64)) as *const u8
+			if not _stack_push_dir(&q_pool, &q_offs, ld_ptr, ld_len) then
+				oom = true
+				break
+			end
+			ldi += 1
+		end
+	end
+
+	local total: usize = files_meta.len / 16
+	return total, hit_budget
+end
+
 function _list_emit_footer(out: *buf.Buf, total: usize, hit_budget: bool)
 	if hit_budget then
 		_p_str(out, "... (more than " as *const u8)
@@ -2513,7 +3223,7 @@ export function tool_list_repo_map(cwd_cstr: *const u8, max_files: usize, max_by
 	local files_meta: buf.Buf
 	local _rm2 = buf.buf_init(&files_meta, 0)
 
-	local total, hit_budget = _walk_repo_files_sorted(cwd_cstr, root_len, max_files, &files_pool, &files_meta)
+	local total, hit_budget = _walk_repo_files_bfs(cwd_cstr, root_len, max_files, &files_pool, &files_meta)
 
 	local emit_count = total
 	local truncated = false
@@ -2567,8 +3277,12 @@ export function tool_list_repo_map(cwd_cstr: *const u8, max_files: usize, max_by
 					end
 					if pok then
 						local fsz = host.fs_file_size(full_path.ptr)
-						if fsz > 0 and fsz <= 65536 then
-							if _read_file_capped(full_path.ptr, fsz as usize, &fbuf) and fbuf.len > 0 then
+						if fsz > 0 then
+							local map_cap: usize = 16384
+							if (fsz as usize) < map_cap then
+								map_cap = fsz as usize
+							end
+							if _read_file_capped(full_path.ptr, map_cap, &fbuf) and fbuf.len > 0 then
 								local total_syms = code_scan.scan_symbols(fbuf.ptr as *const u8, fbuf.len, lang, &syms[0], 64)
 								local cap_n = total_syms
 								if cap_n > 64 then

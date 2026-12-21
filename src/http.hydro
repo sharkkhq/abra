@@ -1,11 +1,15 @@
-// src/http.hydro — Zero-libc HTTP/1.1 + TLS 1.3 + Chunked Transfer + SSE streaming client
+// src/http.hydro — Zero-libc HTTP/1.1 + TLS 1.3/1.2 + Chunked Transfer + GZIP/DEFLATE + SSE client
 // Zero artificial response-size limits: all request/response/SSE buffers are growable buf.Buf.
-// All network/TLS resources are released on every return path.
+// All network/TLS resources are released on every return path; zero mutable globals.
 
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "std/net/tls.asm" as tls
+import "std/net/ca_bundle.asm" as ca
+import "std/compress/gzip.asm" as gzip
+import "std/compress/deflate.asm" as deflate
 
 const _ERR_ARG: i32 = -1
 const _ERR_DNS: i32 = -2
@@ -17,12 +21,36 @@ const _ERR_PARSE: i32 = -7
 const _ERR_OOM: i32 = -8
 const _ERR_CA: i32 = -9
 export const HTTP_ERR_ABORTED: i32 = -10
+const _ERR_TLS_RETRY12: i32 = -11
+
+const _TLS_CONN_ALLOC_SZ: usize = ((sizeof(tls.TlsConn) + 4095) / 4096) * 4096
+const assert(_TLS_CONN_ALLOC_SZ >= sizeof(tls.TlsConn))
+const _CA_INIT_DER_CAP: usize = 524288
+const _CA_INIT_ARR_CAP: usize = 4096
+const _CA_INIT_SCRATCH_CAP: usize = 524288
+const _DEFLATE_WIN_SZ: usize = 32768
+const _DECOMP_MAX_RATIO: u32 = 200
+const _DEFLATE_MIN_LIMIT: usize = 1048576
+
+struct _CaCache
+	der_buf:      *u8
+	ca_der_cap:   usize
+	ders:         *u64
+	lens:         *u64
+	ca_arr_cap:   usize
+	max_certs:    usize
+	slab_sz:      usize
+	bundle:       ca.CaBundle
+end
+const assert(sizeof(_CaCache) <= 4096)
 
 export struct HttpResp
 	status_code:    u32
 	is_chunked:     u32
 	has_clen:       u32
-	_pad:           u32
+	content_enc:    u8
+	_pad0:          u8
+	_pad1:          u16
 	content_length: u64
 	headers:        buf.Buf
 	body:           buf.Buf
@@ -45,23 +73,32 @@ end
 const assert(sizeof(HttpReqOpts) == 88)
 
 export struct HttpConn
-	fd: i64
-	tls_handle: u64
-	port: u16
-	is_https: u8
+	fd:           i64
+	tls_conn:     *tls.TlsConn
+	port:         u16
+	is_https:     u8
 	insecure_tls: u8
-	valid: u8
-	_pad0: u8
-	_pad1: u16
-	cached_ipv4: u32
-	_pad2: u32
-	dns_ts_ns: u64
+	valid:        u8
+	ca_ready:     u8
+	_pad1:        u16
+	cached_ipv4:  u32
+	ca_len:       u32
+	dns_ts_ns:    u64
 	last_used_ns: u64
-	ca_hash: u64
-	ca_len: usize
-	host: buf.Buf
+	ca_hash:      u64
+	ca_cache:     *u8
+	host:         buf.Buf
 end
 const assert(sizeof(HttpConn) == 88)
+
+struct _TempCa
+	der_buf:   *u8
+	der_cap:   usize
+	ders:      *u64
+	lens:      *u64
+	arr_bytes: usize
+	bundle:    ca.CaBundle
+end
 
 region text
 
@@ -318,12 +355,55 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 					end
 					out.has_clen = 1
 					out.content_length = clen_u
+				elseif name_len == 16 and buf.bytes_ieq(name_ptr, 16, "Content-Encoding" as *const u8, 16) then
+					local ce_i = v
+					while ce_i < v_end do
+						local tok_s = ce_i
+						while ce_i < v_end and raw[ce_i] ~= 44 do
+							ce_i = ce_i + 1
+						end
+						local tok_e = ce_i
+						if ce_i < v_end and raw[ce_i] == 44 then
+							ce_i = ce_i + 1
+						end
+						while tok_s < tok_e and (raw[tok_s] == 32 or raw[tok_s] == 9) do
+							tok_s = tok_s + 1
+						end
+						while tok_e > tok_s and (raw[tok_e - 1] == 32 or raw[tok_e - 1] == 9) do
+							tok_e = tok_e - 1
+						end
+						local tlen = tok_e - tok_s
+						if tlen > 0 then
+							local tptr = ((raw as u64) + (tok_s as u64)) as *const u8
+							if (tlen == 4 and buf.bytes_ieq(tptr, 4, "gzip" as *const u8, 4))
+								or (tlen == 6 and buf.bytes_ieq(tptr, 6, "x-gzip" as *const u8, 6)) then
+								if out.content_enc == 0 then
+									out.content_enc = 1
+								else
+									out.content_enc = 255
+								end
+							elseif tlen == 7 and buf.bytes_ieq(tptr, 7, "deflate" as *const u8, 7) then
+								if out.content_enc == 0 then
+									out.content_enc = 2
+								else
+									out.content_enc = 255
+								end
+							elseif tlen == 8 and buf.bytes_ieq(tptr, 8, "identity" as *const u8, 8) then
+								// Ignore identity coding
+							else
+								out.content_enc = 255
+							end
+						end
+					end
 				end
 			end
 		end
 	end
 	// Reject ambiguous responses containing both Transfer-Encoding and Content-Length (RFC 9112 §6.3)
 	if saw_te > 0 and out.has_clen ~= 0 then
+		return false
+	end
+	if out.content_enc == 255 then
 		return false
 	end
 	return true
@@ -345,6 +425,406 @@ function _sse_is_done(ptr: *const u8, len: usize): bool
 	return buf.bytes_eq(((ptr as u64) + (s as u64)) as *const u8, 6, "[DONE]" as *const u8, 6)
 end
 
+function _close_tls(tconn: *tls.TlsConn)
+	if (tconn as u64) == 0 then
+		return
+	end
+	tls.close(tconn)
+	local _ft = host.vm_free(tconn as *u8, _TLS_CONN_ALLOC_SZ)
+end
+
+function _temp_ca_free(t: *_TempCa)
+	if (t as u64) == 0 then
+		return
+	end
+	if (t.der_buf as u64) ~= 0 then
+		local _f1 = host.vm_free(t.der_buf, t.der_cap)
+		t.der_buf = 0 as *u8
+	end
+	if (t.ders as u64) ~= 0 then
+		local _f2 = host.vm_free(t.ders as *u8, t.arr_bytes)
+		t.ders = 0 as *u64
+	end
+	if (t.lens as u64) ~= 0 then
+		local _f3 = host.vm_free(t.lens as *u8, t.arr_bytes)
+		t.lens = 0 as *u64
+	end
+	t.der_cap = 0
+	t.arr_bytes = 0
+	host.mem_zero((&t.bundle) as *u8, sizeof(ca.CaBundle))
+end
+
+// Resolve the CA bundle for a TLS handshake:
+// - insecure_tls != 0: skips CA loading completely (returns null, 0)
+// - custom ca_pem_ptr/len: loads into temporary caller-owned _TempCa
+// - system roots with conn != 0: caches parsed DER bundle inside HttpConn (0 ns reuse!)
+// - system roots with conn == 0: loads into temporary _TempCa
+function _ensure_ca_bundle(conn: *HttpConn, opts: *const HttpReqOpts, tmp: *_TempCa): (*const ca.CaBundle, i32)
+	host.mem_zero(tmp as *u8, sizeof(_TempCa))
+	if opts.insecure_tls ~= 0 then
+		return 0 as *const ca.CaBundle, 0
+	end
+
+	// Custom caller-supplied PEM bundle (temporary, freed right after handshake)
+	if (opts.ca_pem_ptr as u64) ~= 0 and opts.ca_pem_len > 0 then
+		local der_cap = ((opts.ca_pem_len + 4095) / 4096) * 4096
+		if der_cap < 4096 then
+			der_cap = 4096
+		end
+		local arr_bytes: usize = _CA_INIT_ARR_CAP
+		if opts.ca_pem_len > 262144 then
+			local est_certs = (opts.ca_pem_len / 512) + 64
+			arr_bytes = (((est_certs * 8) + 4095) / 4096) * 4096
+		end
+		while true do
+			local max_certs = arr_bytes / 8
+			tmp.der_buf = host.vm_alloc(der_cap)
+			tmp.der_cap = der_cap
+			tmp.ders = host.vm_alloc(arr_bytes) as *u64
+			tmp.lens = host.vm_alloc(arr_bytes) as *u64
+			tmp.arr_bytes = arr_bytes
+			if (tmp.der_buf as u64) == 0 or (tmp.ders as u64) == 0 or (tmp.lens as u64) == 0 then
+				_temp_ca_free(tmp)
+				return 0 as *const ca.CaBundle, _ERR_OOM
+			end
+			if not ca.init(&tmp.bundle, tmp.der_buf, der_cap, tmp.ders, tmp.lens, max_certs) then
+				_temp_ca_free(tmp)
+				return 0 as *const ca.CaBundle, _ERR_CA
+			end
+			local loaded = ca.load_pem(&tmp.bundle, opts.ca_pem_ptr, opts.ca_pem_len)
+			if loaded == ca.ERR_BUFFER or (loaded > 0 and (loaded as usize) >= max_certs) then
+				_temp_ca_free(tmp)
+				if der_cap > (0x1000000000000000 as usize) or arr_bytes > (0x1000000000000000 as usize) then
+					return 0 as *const ca.CaBundle, _ERR_OOM
+				end
+				der_cap = der_cap * 2
+				arr_bytes = arr_bytes * 2
+				continue
+			end
+			if loaded <= 0 then
+				_temp_ca_free(tmp)
+				return 0 as *const ca.CaBundle, _ERR_CA
+			end
+			return (&tmp.bundle) as *const ca.CaBundle, 0
+		end
+	end
+
+	// Cached system CA bundle inside HttpConn (0 ns fast path)
+	if (conn as u64) ~= 0 and conn.ca_ready ~= 0 and (conn.ca_cache as u64) ~= 0 then
+		local cached_cc = conn.ca_cache as *_CaCache
+		return (&cached_cc.bundle) as *const ca.CaBundle, 0
+	end
+
+	// Load system CA bundle once into HttpConn's single-slab _CaCache (or temporary _TempCa when unpooled),
+	// dynamically doubling scratch/DER/cert-array capacities on ERR_BUFFER or full cert table (zero 512 KiB cap).
+	local der_cap: usize = _CA_INIT_DER_CAP
+	local arr_cap: usize = _CA_INIT_ARR_CAP
+	local scratch_cap: usize = _CA_INIT_SCRATCH_CAP
+
+	if (conn as u64) ~= 0 then
+		while true do
+			local max_certs = arr_cap / 8
+			local slab_sz = 4096 + arr_cap + arr_cap + der_cap
+			local slab = host.vm_alloc(slab_sz)
+			local scratch = host.vm_alloc(scratch_cap)
+			if (slab as u64) == 0 or (scratch as u64) == 0 then
+				if (slab as u64) ~= 0 then
+					local _fsl = host.vm_free(slab, slab_sz)
+				end
+				if (scratch as u64) ~= 0 then
+					local _fsc = host.vm_free(scratch, scratch_cap)
+				end
+				return 0 as *const ca.CaBundle, _ERR_OOM
+			end
+			local cc = slab as *_CaCache
+			local base = slab as u64
+			cc.ders = (base + 4096) as *u64
+			cc.lens = (base + 4096 + (arr_cap as u64)) as *u64
+			cc.der_buf = (base + 4096 + (arr_cap as u64) + (arr_cap as u64)) as *u8
+			cc.ca_der_cap = der_cap
+			cc.ca_arr_cap = arr_cap
+			cc.max_certs = max_certs
+			cc.slab_sz = slab_sz
+			if not ca.init(&cc.bundle, cc.der_buf, der_cap, cc.ders, cc.lens, max_certs) then
+				local _fs2 = host.vm_free(scratch, scratch_cap)
+				local _fsl2 = host.vm_free(slab, slab_sz)
+				return 0 as *const ca.CaBundle, _ERR_CA
+			end
+			local loaded_sys = ca.load_system(&cc.bundle, scratch, scratch_cap)
+			local _fs3 = host.vm_free(scratch, scratch_cap)
+			if loaded_sys == ca.ERR_BUFFER or (loaded_sys > 0 and (loaded_sys as usize) >= max_certs) then
+				local _fsl_grow = host.vm_free(slab, slab_sz)
+				if scratch_cap > (0x1000000000000000 as usize) or der_cap > (0x1000000000000000 as usize) or arr_cap > (0x1000000000000000 as usize) then
+					return 0 as *const ca.CaBundle, _ERR_OOM
+				end
+				scratch_cap = scratch_cap * 2
+				der_cap = der_cap * 2
+				arr_cap = arr_cap * 2
+				continue
+			end
+			if loaded_sys <= 0 then
+				local _fsl3 = host.vm_free(slab, slab_sz)
+				return 0 as *const ca.CaBundle, _ERR_CA
+			end
+			conn.ca_cache = slab
+			conn.ca_ready = 1
+			return (&cc.bundle) as *const ca.CaBundle, 0
+		end
+	end
+
+	while true do
+		local max_certs = arr_cap / 8
+		local der_buf = host.vm_alloc(der_cap)
+		local ders = host.vm_alloc(arr_cap) as *u64
+		local lens = host.vm_alloc(arr_cap) as *u64
+		local scratch_u = host.vm_alloc(scratch_cap)
+		if (der_buf as u64) == 0 or (ders as u64) == 0 or (lens as u64) == 0 or (scratch_u as u64) == 0 then
+			if (der_buf as u64) ~= 0 then
+				local _fd = host.vm_free(der_buf, der_cap)
+			end
+			if (ders as u64) ~= 0 then
+				local _fa = host.vm_free(ders as *u8, arr_cap)
+			end
+			if (lens as u64) ~= 0 then
+				local _fl = host.vm_free(lens as *u8, arr_cap)
+			end
+			if (scratch_u as u64) ~= 0 then
+				local _fs = host.vm_free(scratch_u, scratch_cap)
+			end
+			return 0 as *const ca.CaBundle, _ERR_OOM
+		end
+
+		tmp.der_buf = der_buf
+		tmp.der_cap = der_cap
+		tmp.ders = ders
+		tmp.lens = lens
+		tmp.arr_bytes = arr_cap
+		if not ca.init(&tmp.bundle, der_buf, der_cap, ders, lens, max_certs) then
+			local _fs4 = host.vm_free(scratch_u, scratch_cap)
+			_temp_ca_free(tmp)
+			return 0 as *const ca.CaBundle, _ERR_CA
+		end
+		local loaded_tmp = ca.load_system(&tmp.bundle, scratch_u, scratch_cap)
+		local _fs5 = host.vm_free(scratch_u, scratch_cap)
+		if loaded_tmp == ca.ERR_BUFFER or (loaded_tmp > 0 and (loaded_tmp as usize) >= max_certs) then
+			_temp_ca_free(tmp)
+			if scratch_cap > (0x1000000000000000 as usize) or der_cap > (0x1000000000000000 as usize) or arr_cap > (0x1000000000000000 as usize) then
+				return 0 as *const ca.CaBundle, _ERR_OOM
+			end
+			scratch_cap = scratch_cap * 2
+			der_cap = der_cap * 2
+			arr_cap = arr_cap * 2
+			continue
+		end
+		if loaded_tmp <= 0 then
+			_temp_ca_free(tmp)
+			return 0 as *const ca.CaBundle, _ERR_CA
+		end
+		return (&tmp.bundle) as *const ca.CaBundle, 0
+	end
+end
+
+// Perform native Sapphire TLS 1.3 (or TLS 1.2 fallback when force_tls12 is true) handshake on `fd`.
+function _open_tls(
+	conn: *HttpConn,
+	fd: i64,
+	host_ptr: *const u8,
+	host_len: usize,
+	opts: *const HttpReqOpts,
+	force_tls12: bool
+): (*tls.TlsConn, i32)
+	local tmp_ca: _TempCa
+	local bundle, ca_rc = _ensure_ca_bundle(conn, opts, &tmp_ca)
+	defer _temp_ca_free(&tmp_ca)
+	if ca_rc ~= 0 then
+		return 0 as *tls.TlsConn, ca_rc
+	end
+
+	local tconn = host.vm_alloc(_TLS_CONN_ALLOC_SZ) as *tls.TlsConn
+	if (tconn as u64) == 0 then
+		return 0 as *tls.TlsConn, _ERR_OOM
+	end
+
+	local tcfg: tls.TlsConfig
+	tls.config_default(&tcfg)
+	tcfg.sni = host_ptr
+	tcfg.sni_len = host_len
+	tcfg.now_unix = (host.time_real_ns() / (1000000000 as u64)) as i64
+	if force_tls12 then
+		tcfg.min_version = tls.VERSION_TLS12 as u16
+		tcfg.max_version = tls.VERSION_TLS12 as u16
+	end
+	if opts.insecure_tls ~= 0 then
+		tcfg.verify_flags = tls.VERIFY_INSECURE_NO_VERIFY as u32
+	else
+		tcfg.verify_flags = tls.VERIFY_NONE as u32
+		tls.config_set_ca_bundle(&tcfg, bundle)
+	end
+
+	local hrc = tls.client_handshake_fd(tconn, fd as i32, &tcfg)
+	if hrc ~= tls.OK then
+		local _ft = host.vm_free(tconn as *u8, _TLS_CONN_ALLOC_SZ)
+		if not force_tls12 and hrc == tls.ERR_HANDSHAKE then
+			return 0 as *tls.TlsConn, _ERR_TLS_RETRY12
+		end
+		if hrc == tls.ERR_CA then
+			return 0 as *tls.TlsConn, _ERR_CA
+		end
+		return 0 as *tls.TlsConn, _ERR_TLS
+	end
+	return tconn, 0
+end
+
+// Streaming RFC 1950 (zlib) or RFC 1951 (raw deflate) decompression into growable `out_buf`.
+// Guards against zip-bombs via ratio bound max(slen * 200, 1048576) with no artificial byte cap.
+function _deflate_stream_body(
+	src: *const u8,
+	slen: usize,
+	win: *u8,
+	zlib_mode: bool,
+	out_buf: *buf.Buf
+): i32
+	local st: deflate.DeflateStream
+	local init_ok = false
+	if zlib_mode then
+		init_ok = deflate.zlib_stream_init(&st, win)
+	else
+		init_ok = deflate.stream_init(&st, win)
+	end
+	if not init_ok then
+		return _ERR_PARSE
+	end
+	local max_out: usize = _DEFLATE_MIN_LIMIT
+	local ratio_u = _DECOMP_MAX_RATIO as usize
+	if slen > (0xFFFFFFFFFFFFFFFF as usize) / ratio_u then
+		max_out = 0xFFFFFFFFFFFFFFFF as usize
+	else
+		local ratio_lim = slen * ratio_u
+		if ratio_lim > max_out then
+			max_out = ratio_lim
+		end
+	end
+	local in_off: usize = 0
+	while true do
+		if out_buf.len >= out_buf.cap then
+			local grow = out_buf.cap
+			if grow < 4096 then
+				grow = 4096
+			end
+			if not buf.buf_reserve(out_buf, grow) then
+				return _ERR_OOM
+			end
+		end
+		local dst_ptr = ((out_buf.ptr as u64) + (out_buf.len as u64)) as *u8
+		local dst_cap = out_buf.cap - out_buf.len
+		local src_ptr = ((src as u64) + (in_off as u64)) as *const u8
+		local src_rem = slen - in_off
+		local consumed: usize = 0
+		local produced, status = deflate.stream_step(&st, src_ptr, src_rem, dst_ptr, dst_cap, &consumed)
+		in_off = in_off + consumed
+		out_buf.len = out_buf.len + produced
+		if out_buf.len > max_out then
+			return _ERR_PARSE
+		end
+		if status == deflate.DEFLATE_STREAM_DONE then
+			return 0
+		elseif status == deflate.DEFLATE_STREAM_NEED_OUT then
+			if out_buf.len >= max_out then
+				return _ERR_PARSE
+			end
+			if out_buf.len >= out_buf.cap then
+				local grow2 = out_buf.cap
+				if grow2 < 4096 then
+					grow2 = 4096
+				end
+				if not buf.buf_reserve(out_buf, grow2) then
+					return _ERR_OOM
+				end
+			end
+		else
+			return _ERR_PARSE
+		end
+	end
+	return _ERR_PARSE
+end
+
+// Decompress `out.body` in-place when Content-Encoding is gzip (1) or deflate (2).
+// Starts at max(body.len * 4, 4096) and doubles on buffer-too-small (zero artificial byte cap),
+// guarded against zip-bombs by max_ratio = 200.
+function _decompress_body(out: *HttpResp): i32
+	if out.body.len == 0 or (out.body.ptr as u64) == 0 then
+		return 0
+	end
+	local init_cap = out.body.len
+	if init_cap <= (0x3FFFFFFFFFFFFFFF as usize) then
+		init_cap = init_cap * 4
+	end
+	if init_cap < 4096 then
+		init_cap = 4096
+	end
+
+	local decomp: buf.Buf
+	if not buf.buf_init(&decomp, init_cap) then
+		return _ERR_OOM
+	end
+	defer buf.buf_free(&decomp)
+
+	if out.content_enc == 1 then
+		// RFC 1952 GZIP with ratio-based zip-bomb guard (max_ratio = 200)
+		local cap = decomp.cap
+		while true do
+			local n = gzip.decompress_bounded(out.body.ptr as *const u8, out.body.len, decomp.ptr, decomp.cap, _DECOMP_MAX_RATIO)
+			if n >= 0 then
+				decomp.len = n as usize
+				buf.buf_free(&out.body)
+				out.body.ptr = decomp.ptr
+				out.body.len = decomp.len
+				out.body.cap = decomp.cap
+				decomp.ptr = 0 as *u8
+				decomp.len = 0
+				decomp.cap = 0
+				return 0
+			elseif n == gzip.ERR_OVERFLOW then
+				if cap > (0x4000000000000000 as usize) then
+					return _ERR_OOM
+				end
+				cap = cap * 2
+				if not buf.buf_reserve(&decomp, cap) then
+					return _ERR_OOM
+				end
+			else
+				return _ERR_PARSE
+			end
+		end
+	elseif out.content_enc == 2 then
+		// HTTP deflate: try RFC 1950 zlib-wrapped first, then RFC 1951 raw deflate fallback
+		local win = host.vm_alloc(_DEFLATE_WIN_SZ)
+		if (win as u64) == 0 then
+			return _ERR_OOM
+		end
+		defer do
+			local _fw = host.vm_free(win, _DEFLATE_WIN_SZ)
+		end
+		local rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, true, &decomp)
+		if rc == _ERR_PARSE then
+			buf.buf_clear(&decomp)
+			rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, false, &decomp)
+		end
+		if rc ~= 0 then
+			return rc
+		end
+		buf.buf_free(&out.body)
+		out.body.ptr = decomp.ptr
+		out.body.len = decomp.len
+		out.body.cap = decomp.cap
+		decomp.ptr = 0 as *u8
+		decomp.len = 0
+		decomp.cap = 0
+		return 0
+	end
+	return 0
+end
+
 export function http_resp_init(r: *HttpResp)
 	if (r as u64) == 0 then
 		return
@@ -352,7 +832,9 @@ export function http_resp_init(r: *HttpResp)
 	r.status_code = 0
 	r.is_chunked = 0
 	r.has_clen = 0
-	r._pad = 0
+	r.content_enc = 0
+	r._pad0 = 0
+	r._pad1 = 0 as u16
 	r.content_length = 0 as u64
 	local _h = buf.buf_init(&r.headers, 0)
 	local _b = buf.buf_init(&r.body, 0)
@@ -367,7 +849,9 @@ export function http_resp_free(r: *HttpResp)
 	r.status_code = 0
 	r.is_chunked = 0
 	r.has_clen = 0
-	r._pad = 0
+	r.content_enc = 0
+	r._pad0 = 0
+	r._pad1 = 0 as u16
 	r.content_length = 0 as u64
 end
 
@@ -376,19 +860,19 @@ export function http_conn_init(c: *HttpConn)
 		return
 	end
 	c.fd = -1
-	c.tls_handle = 0 as u64
+	c.tls_conn = 0 as *tls.TlsConn
 	c.port = 0 as u16
 	c.is_https = 0
 	c.insecure_tls = 0
 	c.valid = 0
-	c._pad0 = 0
+	c.ca_ready = 0
 	c._pad1 = 0 as u16
 	c.cached_ipv4 = 0
-	c._pad2 = 0
+	c.ca_len = 0
 	c.dns_ts_ns = 0 as u64
 	c.last_used_ns = 0 as u64
 	c.ca_hash = 0 as u64
-	c.ca_len = 0
+	c.ca_cache = 0 as *u8
 	local _conn_h = buf.buf_init(&c.host, 0)
 end
 
@@ -396,9 +880,9 @@ export function http_conn_close(c: *HttpConn)
 	if (c as u64) == 0 then
 		return
 	end
-	if c.tls_handle ~= 0 then
-		local _tclose = host.tls_close(c.tls_handle)
-		c.tls_handle = 0 as u64
+	if (c.tls_conn as u64) ~= 0 then
+		_close_tls(c.tls_conn)
+		c.tls_conn = 0 as *tls.TlsConn
 	end
 	if c.fd >= 0 then
 		local _nclose = host.net_close(c.fd as i32)
@@ -413,17 +897,22 @@ export function http_conn_free(c: *HttpConn)
 	end
 	http_conn_close(c)
 	buf.buf_free(&c.host)
+	if (c.ca_cache as u64) ~= 0 then
+		local cc = c.ca_cache as *_CaCache
+		local slab_sz = cc.slab_sz
+		local _fca = host.vm_free(c.ca_cache, slab_sz)
+		c.ca_cache = 0 as *u8
+	end
+	c.ca_ready = 0
 	c.port = 0 as u16
 	c.is_https = 0
 	c.insecure_tls = 0
-	c._pad0 = 0
 	c._pad1 = 0 as u16
 	c.cached_ipv4 = 0
-	c._pad2 = 0
+	c.ca_len = 0
 	c.dns_ts_ns = 0 as u64
 	c.last_used_ns = 0 as u64
 	c.ca_hash = 0 as u64
-	c.ca_len = 0
 end
 
 // Try to load a system CA bundle into `out` (caller must have initialized `out`).
@@ -563,17 +1052,19 @@ function _http_request_impl(
 	out.status_code = 0
 	out.is_chunked = 0
 	out.has_clen = 0
-	out._pad = 0
+	out.content_enc = 0
+	out._pad0 = 0
+	out._pad1 = 0 as u16
 	out.content_length = 0 as u64
 	buf.buf_clear(&out.headers)
 	buf.buf_clear(&out.body)
 
 	local fd: i64 = -1
-	local tls_handle: u64 = 0
+	local tls_conn: *tls.TlsConn = 0 as *tls.TlsConn
 	defer do
-		if tls_handle ~= 0 then
-			local _tc = host.tls_close(tls_handle)
-			tls_handle = 0
+		if (tls_conn as u64) ~= 0 then
+			_close_tls(tls_conn)
+			tls_conn = 0 as *tls.TlsConn
 		end
 		if fd >= 0 then
 			local _nc = host.net_close(fd as i32)
@@ -586,12 +1077,6 @@ function _http_request_impl(
 		return _ERR_OOM
 	end
 	defer buf.buf_free(&host_buf)
-
-	local ca_buf: buf.Buf
-	if not buf.buf_init(&ca_buf, 0) then
-		return _ERR_OOM
-	end
-	defer buf.buf_free(&ca_buf)
 
 	local req: buf.Buf
 	if not buf.buf_init(&req, 1024) then
@@ -698,6 +1183,13 @@ function _http_request_impl(
 	else
 		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
 	end
+	if opts.extra_headers_len == 0 or not _contains_ci(opts.extra_headers, opts.extra_headers_len, "accept-encoding:" as *const u8, 16) then
+		if chunk_cb_fn == 0 then
+			ok = ok and buf.buf_push_cstr(&req, "Accept-Encoding: gzip, deflate\r\n" as *const u8)
+		else
+			ok = ok and buf.buf_push_cstr(&req, "Accept-Encoding: identity\r\n" as *const u8)
+		end
+	end
 	if opts.body_len > 0 or is_post then
 		ok = ok and buf.buf_push_cstr(&req, "Content-Length: " as *const u8)
 		ok = ok and buf.buf_push_u64(&req, opts.body_len as u64)
@@ -739,7 +1231,9 @@ function _http_request_impl(
 		out.status_code = 0
 		out.is_chunked = 0
 		out.has_clen = 0
-		out._pad = 0
+		out.content_enc = 0
+		out._pad0 = 0
+		out._pad1 = 0 as u16
 		out.content_length = 0 as u64
 		buf.buf_clear(&out.headers)
 		buf.buf_clear(&out.body)
@@ -759,7 +1253,7 @@ function _http_request_impl(
 			local can_reuse = false
 			if conn.valid ~= 0 and conn.fd >= 0 then
 				if conn.port == port_u16 and conn.is_https == want_https and conn.insecure_tls == want_insecure then
-					if want_https == 0 or (conn.tls_handle ~= 0 and conn.ca_len == want_ca_len and conn.ca_hash == want_ca_hash) then
+					if want_https == 0 or ((conn.tls_conn as u64) ~= 0 and (conn.ca_len as usize) == want_ca_len and conn.ca_hash == want_ca_hash) then
 						if _conn_host_matches(conn, host_ptr, host_len) then
 							if now_ns >= conn.last_used_ns and (now_ns - conn.last_used_ns) < 55000000000 then
 								if want_https == 0 then
@@ -785,9 +1279,9 @@ function _http_request_impl(
 			end
 			if can_reuse then
 				fd = conn.fd
-				tls_handle = conn.tls_handle
+				tls_conn = conn.tls_conn
 				conn.fd = -1
-				conn.tls_handle = 0 as u64
+				conn.tls_conn = 0 as *tls.TlsConn
 				conn.valid = 0
 				reused = true
 				have_conn = true
@@ -840,37 +1334,26 @@ function _http_request_impl(
 				local _hcache = _conn_cache_host(conn, host_ptr, host_len, ipv4, now_ns)
 			end
 
-			// TLS 1.3 handshake for https:// URLs
+			// Native Sapphire TLS 1.3 (+ automatic TLS 1.2 fallback) handshake for https:// URLs
 			if is_https then
-				local ca_ptr: *const u8 = opts.ca_pem_ptr
-				local ca_len: usize = opts.ca_pem_len
-				local verify_u32: u32 = 0
-				if opts.insecure_tls ~= 0 then
-					// Host exposes TLS_VERIFY_NONE; also set bit 2 (TLS13 insecure no-verify)
-					// so certificate verification is actually skipped.
-					local vf: u32 = host.TLS_VERIFY_NONE
-					verify_u32 = vf | 2
-				else
-					if (ca_ptr as u64) == 0 or ca_len == 0 then
-						if not http_load_system_ca(&ca_buf) then
-							return _ERR_CA
-						end
-						ca_ptr = ca_buf.ptr as *const u8
-						ca_len = ca_buf.len
+				local tc, trc = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, false)
+				if trc == _ERR_TLS_RETRY12 then
+					local _nc12 = host.net_close(fd as i32)
+					fd = -1
+					local fd12 = host.net_tcp_connect(ipv4, port_u16)
+					if fd12 < 0 then
+						return _ERR_TCP
 					end
+					fd = fd12
+					local tc12, trc12 = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, true)
+					if trc12 ~= 0 then
+						return trc12
+					end
+					tc = tc12
+				elseif trc ~= 0 then
+					return trc
 				end
-				local tls_args: [6]u64
-				tls_args[0] = fd as u64
-				tls_args[1] = host_buf.ptr as u64
-				tls_args[2] = host_len as u64
-				tls_args[3] = ca_ptr as u64
-				tls_args[4] = ca_len as u64
-				tls_args[5] = verify_u32 as u64
-				local h = host.tls_connect(&tls_args[0] as *const u64)
-				if h <= 0 then
-					return _ERR_TLS
-				end
-				tls_handle = h as u64
+				tls_conn = tc
 			end
 		end
 
@@ -880,7 +1363,7 @@ function _http_request_impl(
 			local sent: usize = 0
 			while sent < req.len do
 				local sp = ((req.ptr as u64) + (sent as u64)) as *const u8
-				local sr = host.tls_send(tls_handle, sp, req.len - sent)
+				local sr = tls.send(tls_conn, sp, req.len - sent)
 				if sr <= 0 then
 					send_failed = true
 					break
@@ -895,9 +1378,9 @@ function _http_request_impl(
 		end
 		if send_failed then
 			if reused and attempt == 0 then
-				if tls_handle ~= 0 then
-					local _retry_stc = host.tls_close(tls_handle)
-					tls_handle = 0 as u64
+				if (tls_conn as u64) ~= 0 then
+					_close_tls(tls_conn)
+					tls_conn = 0 as *tls.TlsConn
 				end
 				if fd >= 0 then
 					local _retry_snc = host.net_close(fd as i32)
@@ -916,7 +1399,8 @@ function _http_request_impl(
 		while true do
 			local n: i64 = 0
 			if is_https then
-				n = host.tls_recv(tls_handle, &tmp[0], 8192)
+				local tr = tls.recv(tls_conn, &tmp[0], 8192)
+				n = tr as i64
 			else
 				local nr = host.net_recv_some(fd, &tmp[0], 8192)
 				n = nr as i64
@@ -951,6 +1435,10 @@ function _http_request_impl(
 						host.chunk_init(&dec[0])
 					end
 					if chunk_cb_fn ~= 0 and out.status_code >= 200 and out.status_code < 300 then
+						if out.content_enc ~= 0 then
+							proto_err = true
+							break
+						end
 						live = true
 					end
 					body_fed = hoff + 4
@@ -1063,9 +1551,9 @@ function _http_request_impl(
 
 		// Transparent single retry on stale keep-alive connection ONLY when 0 response bytes arrived.
 		if reused and attempt == 0 and not header_done and recv_buf.len == 0 then
-			if tls_handle ~= 0 then
-				local _retry_rtc = host.tls_close(tls_handle)
-				tls_handle = 0 as u64
+			if (tls_conn as u64) ~= 0 then
+				_close_tls(tls_conn)
+				tls_conn = 0 as *tls.TlsConn
 			end
 			if fd >= 0 then
 				local _retry_rnc = host.net_close(fd as i32)
@@ -1090,6 +1578,14 @@ function _http_request_impl(
 			end
 		end
 
+		// Automatically decompress gzip / deflate non-streaming response bodies
+		if not live and (out.content_enc == 1 or out.content_enc == 2) and out.body.len > 0 then
+			local dec_rc = _decompress_body(out)
+			if dec_rc ~= 0 then
+				return dec_rc
+			end
+		end
+
 		// Return healthy, cleanly-framed connection to the pool.
 		local framing_ok = false
 		if out.is_chunked ~= 0 then
@@ -1111,16 +1607,16 @@ function _http_request_impl(
 		if (conn as u64) ~= 0 then
 			if not saw_eof and not server_close and framing_ok and tail_clean then
 				conn.fd = fd
-				conn.tls_handle = tls_handle
+				conn.tls_conn = tls_conn
 				conn.port = port_u16
 				conn.is_https = want_https
 				conn.insecure_tls = want_insecure
 				conn.ca_hash = want_ca_hash
-				conn.ca_len = want_ca_len
+				conn.ca_len = want_ca_len as u32
 				conn.valid = 1
 				conn.last_used_ns = host.time_mono_ns()
 				fd = -1
-				tls_handle = 0 as u64
+				tls_conn = 0 as *tls.TlsConn
 			else
 				conn.valid = 0
 			end

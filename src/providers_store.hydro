@@ -879,9 +879,92 @@ function _env_present(envp: *const u64, key: *const u8): bool
 	return (vp as u64) ~= 0 and vl > 0
 end
 
-function _add_env_provider(s: *ProviderStore, name: *const u8, wire: u32, base_url: *const u8, default_model: *const u8, api_key_env: *const u8)
+function _set_defaults_buf(dst: *buf.Buf, src: *const u8): bool
+	buf.buf_clear(dst)
+	if not buf.buf_push_cstr(dst, src) then
+		return false
+	end
+	return buf.buf_ensure_nul(dst)
+end
+
+export function provider_builtin_defaults(name_ptr: *const u8, name_len: usize, out_wire: *u32, out_url: *buf.Buf, out_model: *buf.Buf, out_env: *buf.Buf): bool
+	if (name_ptr as u64) == 0 or name_len == 0 then
+		return false
+	end
+	if (out_wire as u64) == 0 or (out_url as u64) == 0 or (out_model as u64) == 0 or (out_env as u64) == 0 then
+		return false
+	end
+	local wire: u32 = prov.PROV_OPENAI_COMPAT
+	local url_s: *const u8 = 0 as *const u8
+	local model_s: *const u8 = 0 as *const u8
+	local env_s: *const u8 = 0 as *const u8
+	if buf.bytes_ieq(name_ptr, name_len, "deepseek" as *const u8, 8) then
+		wire = prov.PROV_OPENAI_COMPAT
+		url_s = "https://api.deepseek.com/v1" as *const u8
+		model_s = "deepseek-chat" as *const u8
+		env_s = "DEEPSEEK_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "anthropic" as *const u8, 9) then
+		wire = prov.PROV_ANTHROPIC
+		url_s = "https://api.anthropic.com" as *const u8
+		model_s = "claude-sonnet-4-5" as *const u8
+		env_s = "ANTHROPIC_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "openai" as *const u8, 6) then
+		wire = prov.PROV_OPENAI_COMPAT
+		url_s = "https://api.openai.com/v1" as *const u8
+		model_s = "gpt-5" as *const u8
+		env_s = "OPENAI_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "openai-responses" as *const u8, 16) then
+		wire = prov.PROV_OPENAI_RESPONSES
+		url_s = "https://api.openai.com/v1" as *const u8
+		model_s = "gpt-5" as *const u8
+		env_s = "OPENAI_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "gemini" as *const u8, 6) or buf.bytes_ieq(name_ptr, name_len, "google" as *const u8, 6) then
+		wire = prov.PROV_GEMINI
+		url_s = "https://generativelanguage.googleapis.com" as *const u8
+		model_s = "gemini-2.5-pro" as *const u8
+		env_s = "GEMINI_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "openrouter" as *const u8, 10) then
+		wire = prov.PROV_OPENAI_COMPAT
+		url_s = "https://openrouter.ai/api/v1" as *const u8
+		model_s = "anthropic/claude-sonnet-4-5" as *const u8
+		env_s = "OPENROUTER_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "github-copilot" as *const u8, 14) or buf.bytes_ieq(name_ptr, name_len, "copilot" as *const u8, 7) then
+		wire = prov.PROV_GITHUB_COPILOT
+		url_s = "https://api.githubcopilot.com" as *const u8
+		model_s = "gpt-4o" as *const u8
+		env_s = "COPILOT_GITHUB_TOKEN" as *const u8
+	else
+		return false
+	end
+	out_wire[0] = wire
+	if not _set_defaults_buf(out_url, url_s) then
+		return false
+	end
+	if not _set_defaults_buf(out_model, model_s) then
+		return false
+	end
+	return _set_defaults_buf(out_env, env_s)
+end
+
+function _add_env_provider(s: *ProviderStore, envp: *const u64, name: *const u8, env_key: *const u8)
+	if not _env_present(envp, env_key) then
+		return
+	end
 	local nlen = buf.cstr_len(name)
 	if provider_store_find(s, name, nlen) >= 0 then
+		return
+	end
+	local wire: u32 = 0
+	local url: buf.Buf
+	local model: buf.Buf
+	local env: buf.Buf
+	local _ei1 = buf.buf_init(&url, 0)
+	local _ei2 = buf.buf_init(&model, 0)
+	local _ei3 = buf.buf_init(&env, 0)
+	defer buf.buf_free(&url)
+	defer buf.buf_free(&model)
+	defer buf.buf_free(&env)
+	if not provider_builtin_defaults(name, nlen, &wire, &url, &model, &env) then
 		return
 	end
 	local tmp: SavedProvider
@@ -889,9 +972,9 @@ function _add_env_provider(s: *ProviderStore, name: *const u8, wire: u32, base_u
 	tmp.wire = wire
 	tmp.from_env = 1
 	local ok = buf.buf_push_bytes(&tmp.name, name, nlen)
-	ok = ok and buf.buf_push_cstr(&tmp.base_url, base_url)
-	ok = ok and buf.buf_push_cstr(&tmp.default_model, default_model)
-	ok = ok and buf.buf_push_cstr(&tmp.api_key_env, api_key_env)
+	ok = ok and buf.buf_push_bytes(&tmp.base_url, url.ptr as *const u8, url.len)
+	ok = ok and buf.buf_push_bytes(&tmp.default_model, model.ptr as *const u8, model.len)
+	ok = ok and buf.buf_push_bytes(&tmp.api_key_env, env.ptr as *const u8, env.len)
 	if ok then
 		local _up = provider_store_upsert(s, &tmp)
 	end
@@ -905,24 +988,12 @@ export function provider_store_populate_env(s: *ProviderStore, envp: *const u64)
 	if (envp as u64) == 0 then
 		return s.count
 	end
-	if _env_present(envp, "DEEPSEEK_API_KEY" as *const u8) then
-		_add_env_provider(s, "deepseek" as *const u8, prov.PROV_OPENAI_COMPAT, "https://api.deepseek.com/v1" as *const u8, "deepseek-chat" as *const u8, "DEEPSEEK_API_KEY" as *const u8)
-	end
-	if _env_present(envp, "ANTHROPIC_API_KEY" as *const u8) then
-		_add_env_provider(s, "anthropic" as *const u8, prov.PROV_ANTHROPIC, "https://api.anthropic.com" as *const u8, "claude-sonnet-4-5" as *const u8, "ANTHROPIC_API_KEY" as *const u8)
-	end
-	if _env_present(envp, "OPENAI_API_KEY" as *const u8) then
-		_add_env_provider(s, "openai" as *const u8, prov.PROV_OPENAI_COMPAT, "https://api.openai.com/v1" as *const u8, "gpt-5" as *const u8, "OPENAI_API_KEY" as *const u8)
-	end
-	if _env_present(envp, "GEMINI_API_KEY" as *const u8) then
-		_add_env_provider(s, "gemini" as *const u8, prov.PROV_GEMINI, "https://generativelanguage.googleapis.com" as *const u8, "gemini-2.5-pro" as *const u8, "GEMINI_API_KEY" as *const u8)
-	end
-	if _env_present(envp, "OPENROUTER_API_KEY" as *const u8) then
-		_add_env_provider(s, "openrouter" as *const u8, prov.PROV_OPENAI_COMPAT, "https://openrouter.ai/api/v1" as *const u8, "anthropic/claude-sonnet-4-5" as *const u8, "OPENROUTER_API_KEY" as *const u8)
-	end
-	if _env_present(envp, "COPILOT_GITHUB_TOKEN" as *const u8) then
-		_add_env_provider(s, "github-copilot" as *const u8, prov.PROV_GITHUB_COPILOT, "https://api.githubcopilot.com" as *const u8, "gpt-4o" as *const u8, "COPILOT_GITHUB_TOKEN" as *const u8)
-	end
+	_add_env_provider(s, envp, "deepseek" as *const u8, "DEEPSEEK_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "anthropic" as *const u8, "ANTHROPIC_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "openai" as *const u8, "OPENAI_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "gemini" as *const u8, "GEMINI_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "openrouter" as *const u8, "OPENROUTER_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "github-copilot" as *const u8, "COPILOT_GITHUB_TOKEN" as *const u8)
 	return s.count
 end
 
@@ -1280,6 +1351,35 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 		end
 		i = i + 1
 	end
+	return buf.buf_push_byte(out, 93)
+end
+
+export function provider_store_builtin_models_json(out: *buf.Buf): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	if not buf.buf_push_byte(out, 91) then
+		return false
+	end
+	local acc: _ModelsAcc
+	_models_acc_init(&acc)
+	defer _models_acc_free(&acc)
+	if not _models_acc_emit_cstr(&acc, out, "deepseek" as *const u8, 8, "deepseek-chat" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "deepseek" as *const u8, 8, "deepseek-reasoner" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "anthropic" as *const u8, 9, "claude-sonnet-4-5" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "anthropic" as *const u8, 9, "claude-opus-4-6" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "anthropic" as *const u8, 9, "claude-haiku-4-5" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "openai" as *const u8, 6, "gpt-5" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "openai" as *const u8, 6, "gpt-5-mini" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "openai" as *const u8, 6, "o3" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "gemini" as *const u8, 6, "gemini-2.5-pro" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "gemini" as *const u8, 6, "gemini-2.5-flash" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gpt-4o" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "claude-sonnet-4-5" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-neon" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-hydrogen" as *const u8) then return false end
+	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-carbon" as *const u8) then return false end
 	return buf.buf_push_byte(out, 93)
 end
 
