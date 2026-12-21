@@ -55,8 +55,9 @@ export struct AgentState
 	plugins_rt:       plugins.PluginRuntime
 	active_agent_name: buf.Buf
 	active_agent_body: buf.Buf
-	no_plugins:       u32
-	_pad1:            u32
+	no_plugins:         u32
+	provider_configured: u32
+	_pad1:              u32
 end
 
 region text
@@ -1223,14 +1224,135 @@ function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	return 0
 end
 
+function provider_status_label(a: *AgentState, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if a.provider_configured == 0 then
+		return buf.buf_push_cstr(out, "no provider — run /provider")
+	end
+	local nm_ptr: *const u8 = 0 as *const u8
+	local nm_len: usize = 0
+	// Match current cfg endpoint first so mid-conversation multi-provider switches display accurately.
+	local i: usize = 0
+	while i < a.prov_store.count do
+		local p = pstore.provider_store_at(&a.prov_store, i)
+		if (p as u64) ~= 0 and p.wire == a.p_cfg.kind and buf.bytes_eq(p.base_url.ptr as *const u8, p.base_url.len, a.p_cfg.base_url.ptr as *const u8, a.p_cfg.base_url.len) then
+			nm_ptr = p.name.ptr as *const u8
+			nm_len = p.name.len
+			break
+		end
+		i = i + 1
+	end
+	if nm_len == 0 and a.prov_store.active_name.len > 0 then
+		nm_ptr = a.prov_store.active_name.ptr as *const u8
+		nm_len = a.prov_store.active_name.len
+	end
+	if nm_len == 0 then
+		local j: usize = 0
+		while j < a.prov_store.count do
+			local p2 = pstore.provider_store_at(&a.prov_store, j)
+			if (p2 as u64) ~= 0 and p2.wire == a.p_cfg.kind then
+				nm_ptr = p2.name.ptr as *const u8
+				nm_len = p2.name.len
+				break
+			end
+			j = j + 1
+		end
+	end
+	if nm_len == 0 then
+			local bu = a.p_cfg.base_url.ptr as *const u8
+			local bl = a.p_cfg.base_url.len
+			local _fd, is_ds = buf.bytes_find(bu, bl, "deepseek", 8, 0)
+			local _fa, is_an = buf.bytes_find(bu, bl, "anthropic", 9, 0)
+			local _fo, is_oa = buf.bytes_find(bu, bl, "openai", 6, 0)
+			local _fg, is_gm = buf.bytes_find(bu, bl, "googleapis", 10, 0)
+			local _fc, is_cp = buf.bytes_find(bu, bl, "githubcopilot", 13, 0)
+			if is_ds then
+				nm_ptr = "deepseek"
+			elseif is_an then
+				nm_ptr = "anthropic"
+			elseif is_gm then
+				nm_ptr = "gemini"
+			elseif is_cp then
+				nm_ptr = "github-copilot"
+			elseif is_oa then
+				nm_ptr = "openai"
+			else
+				nm_ptr = pstore.wire_kind_to_cstr(a.p_cfg.kind)
+			end
+			nm_len = buf.cstr_len(nm_ptr)
+		end
+	if nm_len > 0 then
+		if not buf.buf_push_bytes(out, nm_ptr, nm_len) then
+			return false
+		end
+		if not buf.buf_push_byte(out, 47) then
+			return false
+		end
+	end
+	if a.p_cfg.model.len > 0 then
+		return buf.buf_push_bytes(out, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	end
+	return buf.buf_push_cstr(out, "(no model)")
+end
+
 function sync_tui_status(a: *AgentState)
-	tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	local lbl: buf.Buf
+	if buf.buf_init(&lbl, 128) then
+		local _pl = provider_status_label(a, &lbl)
+		tui.tui_set_model(&a.tui_st, lbl.ptr as *const u8, lbl.len)
+		buf.buf_free(&lbl)
+	else
+		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	end
 	tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len)
 	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.turn_count, a.total_in_tok, a.total_cached_tok)
 end
 
+function append_tui_banner(a: *AgentState)
+	local lbl: buf.Buf
+	if buf.buf_init(&lbl, 128) then
+		local _pl = provider_status_label(a, &lbl)
+		tui.tui_append_banner(&a.tui_st, lbl.ptr as *const u8, lbl.len, a.p_cfg.enable_chai ~= 0)
+		buf.buf_free(&lbl)
+	else
+		tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+	end
+end
+
+function notify_model_switched(a: *AgentState)
+	local lbl: buf.Buf
+	if not buf.buf_init(&lbl, 128) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
+		return
+	end
+	defer buf.buf_free(&lbl)
+	local _pl = provider_status_label(a, &lbl)
+	local msg: buf.Buf
+	if not buf.buf_init(&msg, lbl.len + 32) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
+		return
+	end
+	defer buf.buf_free(&msg)
+	local _m1 = buf.buf_push_cstr(&msg, "Switched model -> ")
+	local _m2 = buf.buf_push_bytes(&msg, lbl.ptr as *const u8, lbl.len)
+	tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
+end
+
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	if a.provider_configured == 0 and a.p_cfg.api_key.len == 0 and a.p_cfg.base_url.len == 0 then
+		local np_msg = "No provider configured. Run /provider or set an API key env var (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY)."
+		if a.mode == MODE_TUI then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, np_msg)
+		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+			local _npe = rpc.rpc_emit_event_text("error", np_msg, buf.cstr_len(np_msg))
+		else
+			print_stderr("abra error: ")
+			print_stderr(np_msg)
+			print_stderr("\n")
+		end
+		return -1
+	end
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
 		return -1
 	end
@@ -1455,6 +1577,9 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 	local env_key_len: usize = 16
 	local def_url: *const u8 = "https://api.deepseek.com/v1"
 	local def_model: *const u8 = "deepseek-chat"
+	local has_env = false
+	local has_explicit = a.p_cfg.base_url.len > 0 or a.p_cfg.api_key.len > 0
+	local has_store = a.prov_store.count > 0
 
 	if prov_len == 0 then
 		// Auto-detect from available env vars
@@ -1462,30 +1587,61 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		local k2, l2 = buf.env_get(a.envp, "ANTHROPIC_API_KEY", 17)
 		local k3, l3 = buf.env_get(a.envp, "OPENAI_API_KEY", 14)
 		local k4, l4 = buf.env_get(a.envp, "COPILOT_GITHUB_TOKEN", 20)
+		local k5, l5 = buf.env_get(a.envp, "GEMINI_API_KEY", 14)
+		local k6, l6 = buf.env_get(a.envp, "OPENROUTER_API_KEY", 18)
 		if (k1 as u64) ~= 0 and l1 > 0 then
 			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
 			env_key = "DEEPSEEK_API_KEY"
 			env_key_len = 16
 			def_url = "https://api.deepseek.com/v1"
 			def_model = "deepseek-chat"
+			has_env = true
 		elseif (k2 as u64) ~= 0 and l2 > 0 then
 			a.p_cfg.kind = prov.PROV_ANTHROPIC
 			env_key = "ANTHROPIC_API_KEY"
 			env_key_len = 17
 			def_url = "https://api.anthropic.com"
 			def_model = "claude-sonnet-4-5"
+			has_env = true
 		elseif (k3 as u64) ~= 0 and l3 > 0 then
 			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
 			env_key = "OPENAI_API_KEY"
 			env_key_len = 14
 			def_url = "https://api.openai.com/v1"
 			def_model = "gpt-5"
+			has_env = true
 		elseif (k4 as u64) ~= 0 and l4 > 0 then
 			a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
 			env_key = "COPILOT_GITHUB_TOKEN"
 			env_key_len = 20
 			def_url = "https://api.githubcopilot.com"
 			def_model = "gpt-4o"
+			has_env = true
+		elseif (k5 as u64) ~= 0 and l5 > 0 then
+			a.p_cfg.kind = prov.PROV_GEMINI
+			env_key = "GEMINI_API_KEY"
+			env_key_len = 14
+			def_url = "https://generativelanguage.googleapis.com"
+			def_model = "gemini-2.5-flash"
+			has_env = true
+		elseif (k6 as u64) ~= 0 and l6 > 0 then
+			a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+			env_key = "OPENROUTER_API_KEY"
+			env_key_len = 18
+			def_url = "https://openrouter.ai/api/v1"
+			def_model = "anthropic/claude-sonnet-4-5"
+			has_env = true
+		end
+		if not has_env and not has_explicit and has_store then
+			if not pstore.provider_store_apply(&a.prov_store, 0, a.envp, &a.p_cfg) then
+				return false
+			end
+			a.provider_configured = 1
+			return true
+		end
+		if not has_env and not has_explicit and not has_store then
+			a.provider_configured = 0
+			return true
 		end
 	elseif buf.bytes_ieq(prov_name, prov_len, "deepseek", 8) then
 		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
@@ -1517,6 +1673,12 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		env_key_len = 14
 		def_url = "https://generativelanguage.googleapis.com"
 		def_model = "gemini-2.5-flash"
+	elseif buf.bytes_ieq(prov_name, prov_len, "openrouter", 10) then
+		a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+		env_key = "OPENROUTER_API_KEY"
+		env_key_len = 18
+		def_url = "https://openrouter.ai/api/v1"
+		def_model = "anthropic/claude-sonnet-4-5"
 	elseif buf.bytes_ieq(prov_name, prov_len, "github-copilot", 14) or buf.bytes_ieq(prov_name, prov_len, "copilot", 7) then
 		a.p_cfg.kind = prov.PROV_GITHUB_COPILOT
 		env_key = "COPILOT_GITHUB_TOKEN"
@@ -1548,6 +1710,7 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 			local _k = buf.buf_push_bytes(&a.p_cfg.api_key, kp, kl)
 		end
 	end
+	a.provider_configured = 1
 	return true
 end
 
@@ -1608,6 +1771,7 @@ function apply_saved_provider_preserve_cli(a: *AgentState, idx: usize): bool
 			local _k4 = buf.buf_ensure_nul(&a.p_cfg.api_key)
 		end
 	end
+	a.provider_configured = 1
 	return true
 end
 
@@ -1682,6 +1846,7 @@ function format_saved_desc(a: *const AgentState, p: *const pstore.SavedProvider,
 end
 
 function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize, model: *const u8, model_len: usize)
+	a.provider_configured = 1
 	local msg: buf.Buf
 	if not buf.buf_init(&msg, name_len + model_len + 48) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Provider switched.")
@@ -1720,6 +1885,7 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 	local sidx = pstore.provider_store_find(&a.prov_store, np, nl)
 	if sidx >= 0 then
 		if pstore.provider_store_apply(&a.prov_store, sidx as usize, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
 			local _sa = pstore.provider_store_set_active(&a.prov_store, np, nl)
 			local _sv = save_provider_store(a)
 			notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
@@ -1778,9 +1944,12 @@ function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
 	end
 	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
 	local saved_ok = save_provider_store(a)
+	local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 	local idx = pstore.provider_store_find(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
 	if idx >= 0 then
-		local _ap = pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg)
+		if pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
+		end
 	end
 	if not saved_ok then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
@@ -1863,9 +2032,12 @@ function run_custom_provider_wizard(a: *AgentState)
 	end
 	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
 	local saved_ok = save_provider_store(a)
+	local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 	local idx = pstore.provider_store_find(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
 	if idx >= 0 then
-		local _ap = pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg)
+		if pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
+		end
 	end
 	if not saved_ok then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.json.")
@@ -1913,6 +2085,7 @@ function run_remove_provider_wizard(a: *AgentState)
 
 	if pstore.provider_store_remove(&a.prov_store, nm.ptr as *const u8, nm.len) then
 		local _sv = save_provider_store(a)
+		local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 		local msg: buf.Buf
 		if buf.buf_init(&msg, nm.len + 48) then
 			local _m1 = buf.buf_push_cstr(&msg, "Removed provider ")
@@ -1994,6 +2167,7 @@ function handle_cmd_provider(a: *AgentState)
 		defer buf.buf_free(&nm)
 		local _cp = buf.buf_push_bytes(&nm, p.name.ptr as *const u8, p.name.len)
 		if pstore.provider_store_apply(&a.prov_store, cu, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
 			local _sa = pstore.provider_store_set_active(&a.prov_store, nm.ptr as *const u8, nm.len)
 			local _sv = save_provider_store(a)
 			notify_provider_active(a, nm.ptr as *const u8, nm.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
@@ -2029,7 +2203,56 @@ function model_opt_get(pool: *const buf.Buf, offs: *const buf.Buf, idx: usize): 
 	return ((pool.ptr as u64) + (off as u64)) as *const u8, ln
 end
 
+function models_json_parse_entry(doc: *const json.JsonDoc, idx: i32, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local tok = json.json_tok_get(doc, idx)
+	if (tok as u64) == 0 then
+		return false
+	end
+	if tok.kind == json.JSON_STR then
+		return json.json_unescape(doc, idx, out)
+	end
+	if tok.kind ~= json.JSON_OBJ then
+		return false
+	end
+	local pidx = json.json_obj_get(doc, idx, "provider", 8)
+	local midx = json.json_obj_get(doc, idx, "model", 5)
+	if pidx >= 0 and midx >= 0 then
+		local ptok = json.json_tok_get(doc, pidx)
+		local mtok = json.json_tok_get(doc, midx)
+		if (ptok as u64) == 0 or (mtok as u64) == 0 then
+			return false
+		end
+		if ptok.kind == json.JSON_STR and mtok.kind == json.JSON_STR then
+			if not json.json_unescape(doc, pidx, out) then
+				return false
+			end
+			if not buf.buf_push_byte(out, 47) then
+				return false
+			end
+			return json.json_unescape(doc, midx, out)
+		end
+	end
+	local sidx = json.json_obj_get(doc, idx, "spec", 4)
+	if sidx < 0 then
+		sidx = json.json_obj_get(doc, idx, "id", 2)
+	end
+	if sidx < 0 then
+		sidx = json.json_obj_get(doc, idx, "full", 4)
+	end
+	if sidx < 0 then
+		return false
+	end
+	return json.json_unescape(doc, sidx, out)
+end
+
 function handle_cmd_model(a: *AgentState)
+	if a.prov_store.count == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "No providers configured yet — run /provider to add one.")
+		handle_cmd_provider(a)
+		return
+	end
+
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
@@ -2041,44 +2264,62 @@ function handle_cmd_model(a: *AgentState)
 	defer buf.buf_free(&pool)
 	defer buf.buf_free(&offs)
 
-	local kind = a.p_cfg.kind
-	if kind == prov.PROV_ANTHROPIC then
-		model_opt_push(&menu, &pool, &offs, "claude-sonnet-4-5", "Anthropic balanced")
-		model_opt_push(&menu, &pool, &offs, "claude-opus-4-1", "Anthropic flagship")
-		model_opt_push(&menu, &pool, &offs, "claude-3-7-sonnet-latest", "Anthropic hybrid reasoning")
-		model_opt_push(&menu, &pool, &offs, "claude-3-5-haiku-latest", "Anthropic fast")
-	elseif kind == prov.PROV_OPENAI_RESPONSES then
-		model_opt_push(&menu, &pool, &offs, "gpt-5", "OpenAI Responses flagship")
-		model_opt_push(&menu, &pool, &offs, "gpt-4.1", "OpenAI coding & general")
-		model_opt_push(&menu, &pool, &offs, "o3", "OpenAI reasoning")
-		model_opt_push(&menu, &pool, &offs, "o4-mini", "OpenAI fast reasoning")
-	elseif kind == prov.PROV_GEMINI then
-		model_opt_push(&menu, &pool, &offs, "gemini-2.5-pro", "Google flagship reasoning")
-		model_opt_push(&menu, &pool, &offs, "gemini-2.5-flash", "Google fast multimodal")
-		model_opt_push(&menu, &pool, &offs, "gemini-2.0-flash", "Google lightweight")
-	elseif kind == prov.PROV_GITHUB_COPILOT then
-		model_opt_push(&menu, &pool, &offs, "gpt-4o", "Copilot default")
-		model_opt_push(&menu, &pool, &offs, "claude-sonnet-4", "Copilot Anthropic Sonnet")
-		model_opt_push(&menu, &pool, &offs, "gpt-4.1", "Copilot OpenAI 4.1")
-		model_opt_push(&menu, &pool, &offs, "gemini-2.5-pro", "Copilot Google Gemini 2.5 Pro")
-		model_opt_push(&menu, &pool, &offs, "o3-mini", "Copilot reasoning")
-	else
-		model_opt_push(&menu, &pool, &offs, "deepseek-chat", "DeepSeek V3 chat")
-		model_opt_push(&menu, &pool, &offs, "deepseek-reasoner", "DeepSeek R1 reasoning")
-		model_opt_push(&menu, &pool, &offs, "gpt-5", "OpenAI flagship")
-		model_opt_push(&menu, &pool, &offs, "gpt-4.1", "OpenAI coding & general")
-		model_opt_push(&menu, &pool, &offs, "gpt-4o", "OpenAI omni")
-		model_opt_push(&menu, &pool, &offs, "o3", "OpenAI reasoning")
-	end
+	local label_b: buf.Buf
+	local desc_b: buf.Buf
+	local _li = buf.buf_init(&label_b, 128)
+	local _di = buf.buf_init(&desc_b, 64)
+	defer buf.buf_free(&label_b)
+	defer buf.buf_free(&desc_b)
 
-	// Check if current model is already listed; if not, append it
+	local mjson: buf.Buf
+	local _mji = buf.buf_init(&mjson, 1024)
+	defer buf.buf_free(&mjson)
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	if pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0 then
+		if json.json_parse(&doc, mjson.ptr as *const u8, mjson.len) and doc.count > 0 then
+			local root = json.json_tok_get(&doc as *const json.JsonDoc, 0)
+			if (root as u64) ~= 0 and root.kind == json.JSON_ARR then
+				local n: u32 = 0
+				while n < root.size do
+					local eidx = json.json_arr_get(&doc as *const json.JsonDoc, 0, n)
+					if eidx >= 0 then
+						if models_json_parse_entry(&doc as *const json.JsonDoc, eidx, &label_b) and label_b.len > 0 then
+							buf.buf_clear(&desc_b)
+							local slash_i: usize = 0
+							while slash_i < label_b.len and label_b.ptr[slash_i] ~= 47 do
+								slash_i = slash_i + 1
+							end
+							if slash_i > 0 then
+								local _dp1 = buf.buf_push_bytes(&desc_b, label_b.ptr as *const u8, slash_i)
+							else
+								local _dp2 = buf.buf_push_cstr(&desc_b, "provider")
+							end
+							local _lbn = buf.buf_ensure_nul(&label_b)
+							local _dbn = buf.buf_ensure_nul(&desc_b)
+							model_opt_push(&menu, &pool, &offs, label_b.ptr as *const u8, desc_b.ptr as *const u8)
+						end
+					end
+					n = n + 1
+				end
+			end
+		end
+	end
+	json.json_doc_free(&doc)
+
+	local cur_lbl: buf.Buf
+	local _cli = buf.buf_init(&cur_lbl, 128)
+	defer buf.buf_free(&cur_lbl)
+	local _plc = provider_status_label(a, &cur_lbl)
+
 	local init_sel: i32 = 0
 	local listed = false
 	local nopts = offs.len / 16
 	local i: usize = 0
 	while i < nopts do
 		local mp, ml = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, i)
-		if a.p_cfg.model.len > 0 and buf.bytes_eq(mp, ml, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len) then
+		if cur_lbl.len > 0 and buf.bytes_eq(mp, ml, cur_lbl.ptr as *const u8, cur_lbl.len) then
 			init_sel = i as i32
 			listed = true
 			break
@@ -2086,14 +2327,27 @@ function handle_cmd_model(a: *AgentState)
 		i = i + 1
 	end
 	if not listed and a.p_cfg.model.len > 0 then
-		local _mn0 = buf.buf_ensure_nul(&a.p_cfg.model)
-		init_sel = nopts as i32
-		model_opt_push(&menu, &pool, &offs, a.p_cfg.model.ptr as *const u8, "current")
-		nopts = offs.len / 16
+		local j: usize = 0
+		while j < nopts do
+			local mp2, ml2 = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, j)
+			local sl: usize = 0
+			while sl < ml2 and mp2[sl] ~= 47 do
+				sl = sl + 1
+			end
+			if sl < ml2 and (ml2 - sl - 1) == a.p_cfg.model.len then
+				local suff = ((mp2 as u64) + ((sl + 1) as u64)) as *const u8
+				if buf.bytes_eq(suff, ml2 - sl - 1, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len) then
+					init_sel = j as i32
+					listed = true
+					break
+				end
+			end
+			j = j + 1
+		end
 	end
 
 	local custom_idx: i32 = menu.count as i32
-	local _mc = tui.tui_menu_add_cstr(&menu, "Custom model ID...", "enter any model identifier manually")
+	local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom <provider>/<model>...", "enter any provider/model spec manually")
 
 	local choice = tui.tui_select(&a.tui_st, "Select Model", &menu as *const tui.TuiMenu, init_sel, true)
 	if choice < 0 then
@@ -2102,35 +2356,30 @@ function handle_cmd_model(a: *AgentState)
 
 	if choice == custom_idx then
 		local custom_m: buf.Buf
-		if not buf.buf_init(&custom_m, 64) then
+		if not buf.buf_init(&custom_m, 128) then
 			return
 		end
 		defer buf.buf_free(&custom_m)
-		if not tui.tui_input(&a.tui_st, "Model ID", "e.g. deepseek-chat", false, &custom_m) then
+		if not tui.tui_input(&a.tui_st, "Provider/model", "e.g. anthropic/claude-opus-4-6", false, &custom_m) then
 			return
 		end
 		if custom_m.len == 0 then
 			return
 		end
-		buf.buf_clear(&a.p_cfg.model)
-		local _pm1 = buf.buf_push_bytes(&a.p_cfg.model, custom_m.ptr as *const u8, custom_m.len)
-		local _pn1 = buf.buf_ensure_nul(&a.p_cfg.model)
-	else
-		local mp2, ml2 = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, choice as usize)
-		buf.buf_clear(&a.p_cfg.model)
-		local _pm2 = buf.buf_push_bytes(&a.p_cfg.model, mp2, ml2)
-		local _pn2 = buf.buf_ensure_nul(&a.p_cfg.model)
-	end
-
-	local msg: buf.Buf
-	if buf.buf_init(&msg, a.p_cfg.model.len + 32) then
-		local _s1 = buf.buf_push_cstr(&msg, "Model switched to ")
-		local _s2 = buf.buf_push_bytes(&msg, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
-		local _s3 = buf.buf_push_byte(&msg, 46)
-		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
-		buf.buf_free(&msg)
-	else
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
+		if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, custom_m.ptr as *const u8, custom_m.len, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
+			notify_model_switched(a)
+		else
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider or model. Use <provider>/<model>.")
+		end
+	elseif choice >= 0 and (choice as usize) < nopts then
+		local mp_sel, ml_sel = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, choice as usize)
+		if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mp_sel, ml_sel, a.envp, &a.p_cfg) then
+			a.provider_configured = 1
+			notify_model_switched(a)
+		else
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch model.")
+		end
 	end
 end
 
@@ -2650,9 +2899,14 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local req_agent: *const u8 = 0 as *const u8
 	local req_agent_len: usize = 0
 	local explicit_model = false
+	local cli_base_url_forced = false
+	local cli_api_key_forced = false
 	local prompt_arg: buf.Buf
+	local cli_model: buf.Buf
 	local _pi = buf.buf_init(&prompt_arg, 256)
+	local _cmi = buf.buf_init(&cli_model, 64)
 	defer buf.buf_free(&prompt_arg)
+	defer buf.buf_free(&cli_model)
 
 	local i: i64 = 1
 	while i < argc do
@@ -2674,16 +2928,21 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(arg, alen, "--model", 7) and i + 1 < argc then
 			i = i + 1
 			explicit_model = true
+			buf.buf_clear(&cli_model)
+			local _cms = buf.buf_push_cstr(&cli_model, argv[i as usize] as *const u8)
+			local _cmsn = buf.buf_ensure_nul(&cli_model)
 			buf.buf_clear(&a.p_cfg.model)
 			local _pm = buf.buf_push_cstr(&a.p_cfg.model, argv[i as usize] as *const u8)
 			local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
 		elseif buf.bytes_eq(arg, alen, "--base-url", 10) and i + 1 < argc then
 			i = i + 1
+			cli_base_url_forced = true
 			buf.buf_clear(&a.p_cfg.base_url)
 			local _pu = buf.buf_push_cstr(&a.p_cfg.base_url, argv[i as usize] as *const u8)
 			local _pun = buf.buf_ensure_nul(&a.p_cfg.base_url)
 		elseif buf.bytes_eq(arg, alen, "--api-key", 9) and i + 1 < argc then
 			i = i + 1
+			cli_api_key_forced = true
 			local akp = argv[i as usize] as *u8
 			local akl = buf.cstr_len(akp as *const u8)
 			buf.buf_clear(&a.p_cfg.api_key)
@@ -2751,6 +3010,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if pstore.provider_store_default_path(a.envp, &a.prov_store_path) and a.prov_store_path.len > 0 then
 		local _pl = pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8)
 	end
+	local _env_n = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 
 	local applied_saved = false
 	if prov_len > 0 then
@@ -2766,6 +3026,26 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	if not applied_saved then
 		local _cp = configure_provider_defaults(&a, prov_name, prov_len)
+	end
+	if explicit_model and cli_model.len > 0 then
+		local cli_other = (prov_len > 0) or cli_base_url_forced or cli_api_key_forced
+		local slash_ok = false
+		local scan_i: usize = 0
+		while scan_i < cli_model.len do
+			if cli_model.ptr[scan_i] == 47 then
+				local pref = pstore.provider_store_find(&a.prov_store, cli_model.ptr as *const u8, scan_i)
+				if pref >= 0 then
+					slash_ok = true
+				end
+				break
+			end
+			scan_i = scan_i + 1
+		end
+		if (not cli_other) or (slash_ok and not cli_base_url_forced and not cli_api_key_forced) then
+			if pstore.provider_store_resolve_model(&a.prov_store, cli_model.ptr as *const u8, cli_model.len, a.envp, &a.p_cfg) then
+				a.provider_configured = 1
+			end
+		end
 	end
 	if req_agent_len > 0 then
 		if not apply_agent_by_name(&a, req_agent, req_agent_len, not explicit_model) then
@@ -2833,7 +3113,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	// Interactive native-scrollback reactive TUI loop
 	local _te = tui.tui_enter(&a.tui_st)
 	sync_tui_status(&a)
-	tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+	append_tui_banner(&a)
 	if prompt_arg.len > 0 then
 		local _r0 = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
 	end
@@ -2903,7 +3183,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			tui.tui_clear_transcript(&a.tui_st)
-			tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+			append_tui_banner(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
 			if a.no_plugins == 0 then
@@ -2995,10 +3275,16 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if me == ms then
 				handle_cmd_model(&a)
 			else
-				buf.buf_clear(&a.p_cfg.model)
-				local _nm = buf.buf_push_bytes(&a.p_cfg.model, ((line.ptr as u64) + (ms as u64)) as *const u8, me - ms)
-				local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
+				local mspec = ((line.ptr as u64) + (ms as u64)) as *const u8
+				local mlen = me - ms
+				if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mspec, mlen, a.envp, &a.p_cfg) then
+					a.provider_configured = 1
+					notify_model_switched(&a)
+				elseif a.provider_configured == 0 then
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No provider configured — run /provider first.")
+				else
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid model spec. Use <provider>/<model> or <model>.")
+				end
 			end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/skills", 7) then

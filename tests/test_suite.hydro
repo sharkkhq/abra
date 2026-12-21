@@ -1204,6 +1204,123 @@ function test_providers_store(envp: *const u64): i64
 		return fail(name, "load nonexistent file did not clear store")
 	end
 
+	// Populate all active env providers (secrets stay in env, never copied to api_key)
+	local env_an: buf.Buf
+	local env_oa: buf.Buf
+	local _ean_i = buf.buf_init(&env_an, 64)
+	local _eoa_i = buf.buf_init(&env_oa, 64)
+	defer buf.buf_free(&env_an)
+	defer buf.buf_free(&env_oa)
+	local _ean_p = buf.buf_push_cstr(&env_an, "ANTHROPIC_API_KEY=sk-ant-test")
+	local _ean_n = buf.buf_ensure_nul(&env_an)
+	local _eoa_p = buf.buf_push_cstr(&env_oa, "OPENAI_API_KEY=sk-oai-test")
+	local _eoa_n = buf.buf_ensure_nul(&env_oa)
+	local mock_envp: [3]u64
+	mock_envp[0] = env_an.ptr as u64
+	mock_envp[1] = env_oa.ptr as u64
+	mock_envp[2] = 0
+
+	local ps: pstore.ProviderStore
+	pstore.provider_store_init(&ps)
+	defer pstore.provider_store_free(&ps)
+	local pop_n = pstore.provider_store_populate_env(&ps, &mock_envp[0] as *const u64)
+	if pop_n < 2 then
+		return fail(name, "provider_store_populate_env did not populate both env providers")
+	end
+	local an_idx = pstore.provider_store_find(&ps, "anthropic", 9)
+	local oa_idx = pstore.provider_store_find(&ps, "openai", 6)
+	if an_idx < 0 or oa_idx < 0 then
+		return fail(name, "populate_env missing anthropic or openai")
+	end
+	local an_p = pstore.provider_store_at(&ps, an_idx as usize)
+	local oa_p = pstore.provider_store_at(&ps, oa_idx as usize)
+	if (an_p as u64) == 0 or (oa_p as u64) == 0 then
+		return fail(name, "populate_env entry null")
+	end
+	if an_p.api_key.len ~= 0 or oa_p.api_key.len ~= 0 then
+		return fail(name, "populate_env copied secret into raw api_key")
+	end
+	if an_p.api_key_env.len ~= 17 or not buf.bytes_eq(an_p.api_key_env.ptr as *const u8, an_p.api_key_env.len, "ANTHROPIC_API_KEY", 17) then
+		return fail(name, "anthropic api_key_env mismatch")
+	end
+
+	// resolve_model: explicit <provider>/<model> and bare auto-routing
+	local ecfg: prov.ProviderCfg
+	prov.provider_cfg_init(&ecfg)
+	defer prov.provider_cfg_free(&ecfg)
+	if not pstore.provider_store_resolve_model(&ps as *const pstore.ProviderStore, "anthropic/claude-sonnet-4-5", 27, &mock_envp[0] as *const u64, &ecfg) then
+		return fail(name, "resolve anthropic/claude-sonnet-4-5 failed")
+	end
+	if ecfg.kind ~= prov.PROV_ANTHROPIC then
+		return fail(name, "resolve anthropic kind mismatch")
+	end
+	if ecfg.model.len ~= 17 or not buf.bytes_eq(ecfg.model.ptr as *const u8, ecfg.model.len, "claude-sonnet-4-5", 17) then
+		return fail(name, "resolve anthropic model mismatch")
+	end
+	if ecfg.api_key.len ~= 11 or not buf.bytes_eq(ecfg.api_key.ptr as *const u8, ecfg.api_key.len, "sk-ant-test", 11) then
+		return fail(name, "resolve anthropic api_key mismatch")
+	end
+
+	if not pstore.provider_store_resolve_model(&ps as *const pstore.ProviderStore, "openai/gpt-5", 12, &mock_envp[0] as *const u64, &ecfg) then
+		return fail(name, "resolve openai/gpt-5 failed")
+	end
+	if ecfg.kind ~= prov.PROV_OPENAI_COMPAT then
+		return fail(name, "resolve openai kind mismatch")
+	end
+	if ecfg.model.len ~= 5 or not buf.bytes_eq(ecfg.model.ptr as *const u8, ecfg.model.len, "gpt-5", 5) then
+		return fail(name, "resolve openai model mismatch")
+	end
+	if ecfg.api_key.len ~= 11 or not buf.bytes_eq(ecfg.api_key.ptr as *const u8, ecfg.api_key.len, "sk-oai-test", 11) then
+		return fail(name, "resolve openai api_key mismatch")
+	end
+
+	if not pstore.provider_store_resolve_model(&ps as *const pstore.ProviderStore, "claude-opus-4-6", 15, &mock_envp[0] as *const u64, &ecfg) then
+		return fail(name, "resolve bare claude-opus-4-6 failed")
+	end
+	if ecfg.kind ~= prov.PROV_ANTHROPIC then
+		return fail(name, "resolve bare claude kind mismatch")
+	end
+	if ecfg.model.len ~= 15 or not buf.bytes_eq(ecfg.model.ptr as *const u8, ecfg.model.len, "claude-opus-4-6", 15) then
+		return fail(name, "resolve bare claude model mismatch")
+	end
+	if ecfg.api_key.len ~= 11 or not buf.bytes_eq(ecfg.api_key.ptr as *const u8, ecfg.api_key.len, "sk-ant-test", 11) then
+		return fail(name, "resolve bare claude api_key mismatch")
+	end
+
+	if not pstore.provider_store_resolve_model(&ps as *const pstore.ProviderStore, "gpt-5-mini", 10, &mock_envp[0] as *const u64, &ecfg) then
+		return fail(name, "resolve bare gpt-5-mini failed")
+	end
+	if ecfg.kind ~= prov.PROV_OPENAI_COMPAT then
+		return fail(name, "resolve bare gpt kind mismatch")
+	end
+	if ecfg.model.len ~= 10 or not buf.bytes_eq(ecfg.model.ptr as *const u8, ecfg.model.len, "gpt-5-mini", 10) then
+		return fail(name, "resolve bare gpt model mismatch")
+	end
+	if ecfg.api_key.len ~= 11 or not buf.bytes_eq(ecfg.api_key.ptr as *const u8, ecfg.api_key.len, "sk-oai-test", 11) then
+		return fail(name, "resolve bare gpt api_key mismatch")
+	end
+
+	// models_json parses cleanly and includes both providers
+	local mjson: buf.Buf
+	local _mj_i = buf.buf_init(&mjson, 512)
+	defer buf.buf_free(&mjson)
+	if not pstore.provider_store_models_json(&ps as *const pstore.ProviderStore, &mjson) then
+		return fail(name, "provider_store_models_json failed")
+	end
+	local mdoc: json.JsonDoc
+	json.json_doc_init(&mdoc)
+	if not json.json_parse(&mdoc, mjson.ptr as *const u8, mjson.len) or mdoc.count == 0 then
+		json.json_doc_free(&mdoc)
+		return fail(name, "models_json did not parse")
+	end
+	json.json_doc_free(&mdoc)
+	if not has_sub(&mjson, "anthropic/") then
+		return fail(name, "models_json missing anthropic/")
+	end
+	if not has_sub(&mjson, "openai/") then
+		return fail(name, "models_json missing openai/")
+	end
+
 	pass(name)
 	return 0
 end
