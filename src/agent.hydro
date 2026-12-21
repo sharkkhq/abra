@@ -12,6 +12,7 @@ import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
 import "codemode.hydro" as cm
+import "plugins.hydro" as plugins
 import "compact.hydro" as comp
 import "prompts.hydro" as prompts
 import "tui.hydro" as tui
@@ -51,6 +52,11 @@ export struct AgentState
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
 	tui_st:           tui.TuiState
+	plugins_rt:       plugins.PluginRuntime
+	active_agent_name: buf.Buf
+	active_agent_body: buf.Buf
+	no_plugins:       u32
+	_pad1:            u32
 end
 
 region text
@@ -126,6 +132,8 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.messages, 8192)
 	ok = ok and buf.buf_init(&a.sess_path, 256)
 	ok = ok and buf.buf_init(&a.prov_store_path, 0)
+	ok = ok and buf.buf_init(&a.active_agent_name, 0)
+	ok = ok and buf.buf_init(&a.active_agent_body, 0)
 	if not ok then
 		return false
 	end
@@ -152,10 +160,12 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 
 	cm.codemode_ctx_init(&a.cm_ctx, a.safe_envp.ptr as *const u64, a.cwd.ptr as *const u8)
 	tui.tui_init(&a.tui_st)
+	plugins.plugins_init(&a.plugins_rt, envp, &a.tui_st, 0)
 	return true
 end
 
 function agent_free(a: *AgentState)
+	plugins.plugins_free(&a.plugins_rt)
 	tui.tui_leave(&a.tui_st)
 	tui.tui_free(&a.tui_st)
 	if a.has_session ~= 0 then
@@ -173,6 +183,8 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.sys_override)
 	buf.buf_free(&a.messages)
 	buf.buf_free(&a.sess_path)
+	buf.buf_free(&a.active_agent_name)
+	buf.buf_free(&a.active_agent_body)
 end
 
 function agent_rebuild_system_prompt(a: *AgentState): bool
@@ -181,23 +193,45 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 		if not buf.buf_push_bytes(&a.sys_prompt, a.sys_override.ptr as *const u8, a.sys_override.len) then
 			return false
 		end
-		return buf.buf_ensure_nul(&a.sys_prompt)
+	else
+		local flags: u32 = 0
+		if a.p_cfg.enable_chai ~= 0 then
+			flags = flags | 1
+		end
+		if a.trust_project ~= 0 then
+			flags = flags | 2
+		end
+		if a.no_context_files ~= 0 then
+			flags = flags | 4
+		end
+		if not cfgmod.build_system_prompt(
+			a.home.ptr as *const u8, a.home.len,
+			a.cwd.ptr as *const u8, a.cwd.len,
+			flags, &a.sys_prompt
+		) then
+			return false
+		end
 	end
-	local flags: u32 = 0
-	if a.p_cfg.enable_chai ~= 0 then
-		flags = flags | 1
+	if a.active_agent_body.len > 0 then
+		if not buf.buf_push_cstr(&a.sys_prompt, "\n\n# Active Agent: ") then
+			return false
+		end
+		if a.active_agent_name.len > 0 then
+			if not buf.buf_push_bytes(&a.sys_prompt, a.active_agent_name.ptr as *const u8, a.active_agent_name.len) then
+				return false
+			end
+		end
+		if not buf.buf_push_byte(&a.sys_prompt, 10) then
+			return false
+		end
+		if not buf.buf_push_bytes(&a.sys_prompt, a.active_agent_body.ptr as *const u8, a.active_agent_body.len) then
+			return false
+		end
 	end
-	if a.trust_project ~= 0 then
-		flags = flags | 2
+	if a.no_plugins == 0 then
+		local _ps = plugins.plugins_run_system_prompt(&a.plugins_rt, &a.sys_prompt)
 	end
-	if a.no_context_files ~= 0 then
-		flags = flags | 4
-	end
-	return cfgmod.build_system_prompt(
-		a.home.ptr as *const u8, a.home.len,
-		a.cwd.ptr as *const u8, a.cwd.len,
-		flags, &a.sys_prompt
-	)
+	return buf.buf_ensure_nul(&a.sys_prompt)
 end
 
 function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
@@ -264,8 +298,21 @@ function agent_restore_session_messages(a: *AgentState): bool
 end
 
 function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
+	local p_exp: buf.Buf
+	local _pei = buf.buf_init(&p_exp, 0)
+	defer buf.buf_free(&p_exp)
+
+	local eff_ptr = text_ptr
+	local eff_len = text_len
+	if a.no_plugins == 0 and a.plugins_rt.plugin_count > 0 then
+		if plugins.plugins_run_user_prompt(&a.plugins_rt, text_ptr, text_len, &p_exp) then
+			eff_ptr = p_exp.ptr as *const u8
+			eff_len = p_exp.len
+		end
+	end
+
 	local obj: buf.Buf
-	if not buf.buf_init(&obj, text_len + 1024) then
+	if not buf.buf_init(&obj, eff_len + 1024) then
 		return false
 	end
 	defer buf.buf_free(&obj)
@@ -277,7 +324,7 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 	if a.msg_count == 0 and a.cwd.len > 0 then
 		// Compact Turn-1 workspace context; immutable for Turns 2..N (KV-cache friendly).
 		local enriched: buf.Buf
-		if buf.buf_init(&enriched, text_len + 1024) then
+		if buf.buf_init(&enriched, eff_len + 1024) then
 			defer buf.buf_free(&enriched)
 			local eok = buf.buf_push_cstr(&enriched, "Working directory: ")
 			eok = eok and buf.buf_push_bytes(&enriched, a.cwd.ptr as *const u8, a.cwd.len)
@@ -298,7 +345,7 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 				eok = buf.buf_push_byte(&enriched, 10)
 			end
 			if eok then
-				eok = buf.buf_push_bytes(&enriched, text_ptr, text_len)
+				eok = buf.buf_push_bytes(&enriched, eff_ptr, eff_len)
 			end
 			if eok then
 				content_ok = buf.buf_push_json_str(&obj, enriched.ptr as *const u8, enriched.len)
@@ -309,7 +356,7 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 		end
 	end
 	if not content_ok then
-		if not buf.buf_push_json_str(&obj, text_ptr, text_len) then
+		if not buf.buf_push_json_str(&obj, eff_ptr, eff_len) then
 			return false
 		end
 	end
@@ -1393,7 +1440,9 @@ function print_help()
 	print_stdout("  --session <path.abra>     Persist session in ABRA1 binary tree file\n")
 	print_stdout("  --no-session              Ephemeral run\n")
 	print_stdout("  --system-prompt <file>    Override system prompt from file\n")
+	print_stdout("  --agent <name>            Activate named agent (.abra/.agents/.claude/agents)\n")
 	print_stdout("  --no-context-files        Skip hierarchical AGENTS.md/NOTES.md\n")
+	print_stdout("  --no-plugins              Disable Chai plugins\n")
 	print_stdout("  --trust                   Trust project-local .abra/ overrides\n")
 	print_stdout("  --insecure                Skip TLS verification (local dev only)\n")
 	print_stdout("  --verbose                 Print tool cards & telemetry meter in -p mode\n")
@@ -2085,6 +2134,329 @@ function handle_cmd_model(a: *AgentState)
 	end
 end
 
+function apply_agent_entry(a: *AgentState, cat: *const prompts.ExtCatalog, idx: usize, allow_model_override: bool): bool
+	local e = prompts.ext_catalog_at(cat, idx)
+	if (e as u64) == 0 then
+		return false
+	end
+	local body_tmp: buf.Buf
+	if not buf.buf_init(&body_tmp, 1024) then
+		return false
+	end
+	defer buf.buf_free(&body_tmp)
+	if not prompts.load_agent_body(cat, idx, &body_tmp) then
+		return false
+	end
+	buf.buf_clear(&a.active_agent_name)
+	local nptr = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+	if not buf.buf_push_bytes(&a.active_agent_name, nptr, e.name_len) or not buf.buf_ensure_nul(&a.active_agent_name) then
+		return false
+	end
+	buf.buf_clear(&a.active_agent_body)
+	if body_tmp.len > 0 then
+		if not buf.buf_push_bytes(&a.active_agent_body, body_tmp.ptr as *const u8, body_tmp.len) then
+			return false
+		end
+	end
+	local _bn = buf.buf_ensure_nul(&a.active_agent_body)
+	if allow_model_override and e.model_len > 0 then
+		local mptr = ((cat.pool.ptr as u64) + (e.model_off as u64)) as *const u8
+		buf.buf_clear(&a.p_cfg.model)
+		local _mp = buf.buf_push_bytes(&a.p_cfg.model, mptr, e.model_len)
+		local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
+	end
+	return true
+end
+
+function apply_agent_by_name(a: *AgentState, name_ptr: *const u8, name_len: usize, allow_model_override: bool): bool
+	local cat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&cat) then
+		return false
+	end
+	defer prompts.ext_catalog_free(&cat)
+	local _na = prompts.discover_agents(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
+	local idx = prompts.ext_catalog_find(&cat as *const prompts.ExtCatalog, name_ptr, name_len)
+	if idx < 0 then
+		return false
+	end
+	return apply_agent_entry(a, &cat as *const prompts.ExtCatalog, idx as usize, allow_model_override)
+end
+
+function handle_cmd_skills(a: *AgentState, out_final: *buf.Buf)
+	local cat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&cat) then
+		return
+	end
+	defer prompts.ext_catalog_free(&cat)
+	local cnt = prompts.discover_skills(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
+	if cnt == 0 then
+		if a.tui_st.raw_active ~= 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No skills found (.abra/.agents/.claude/skills)")
+		else
+			print_stdout("No skills found (.abra/.agents/.claude/skills)\n")
+		end
+		return
+	end
+	if a.tui_st.raw_active ~= 0 then
+		local menu: tui.TuiMenu
+		tui.tui_menu_init(&menu)
+		defer tui.tui_menu_free(&menu)
+		local i: usize = 0
+		while i < cnt do
+			local e = prompts.ext_catalog_at(&cat as *const prompts.ExtCatalog, i)
+			local np = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+			local dp: *const u8 = ""
+			if e.desc_len > 0 then
+				dp = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+			end
+			local _ma = tui.tui_menu_add(&menu, np, e.name_len, dp, e.desc_len)
+			i = i + 1
+		end
+		local choice = tui.tui_select(&a.tui_st, "Skills", &menu as *const tui.TuiMenu, 0, true)
+		if choice < 0 or (choice as usize) >= cnt then
+			return
+		end
+		local exp: buf.Buf
+		if not buf.buf_init(&exp, 2048) then
+			return
+		end
+		defer buf.buf_free(&exp)
+		if prompts.load_skill_expanded(&cat as *const prompts.ExtCatalog, choice as usize, "" as *const u8, 0, &exp) and exp.len > 0 then
+			local _rp = agent_run_prompt(a, exp.ptr as *const u8, exp.len, out_final)
+		else
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to load selected skill.")
+		end
+	else
+		local i: usize = 0
+		while i < cnt do
+			local e = prompts.ext_catalog_at(&cat as *const prompts.ExtCatalog, i)
+			local np = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+			print_stdout("- ")
+			local _w1 = host.fd_write_all(host.STDOUT_FD, np, e.name_len)
+			if e.desc_len > 0 then
+				local dp = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+				print_stdout(": ")
+				local _w2 = host.fd_write_all(host.STDOUT_FD, dp, e.desc_len)
+			end
+			print_stdout("\n")
+			i = i + 1
+		end
+	end
+end
+
+function handle_cmd_skill(a: *AgentState, arg_ptr: *const u8, arg_len: usize, out_final: *buf.Buf)
+	local s: usize = 0
+	while s < arg_len and (arg_ptr[s] == 32 or arg_ptr[s] == 9) do
+		s = s + 1
+	end
+	local ne = s
+	while ne < arg_len and arg_ptr[ne] ~= 32 and arg_ptr[ne] ~= 9 do
+		ne = ne + 1
+	end
+	if ne == s then
+		handle_cmd_skills(a, out_final)
+		return
+	end
+	local name_ptr = ((arg_ptr as u64) + (s as u64)) as *const u8
+	local name_len = ne - s
+
+	local as_off = ne
+	while as_off < arg_len and (arg_ptr[as_off] == 32 or arg_ptr[as_off] == 9) do
+		as_off = as_off + 1
+	end
+	local rem_ptr = ((arg_ptr as u64) + (as_off as u64)) as *const u8
+	local rem_len = arg_len - as_off
+
+	local cat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&cat) then
+		return
+	end
+	defer prompts.ext_catalog_free(&cat)
+	local _ns = prompts.discover_skills(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
+	local idx = prompts.ext_catalog_find(&cat as *const prompts.ExtCatalog, name_ptr, name_len)
+	if idx < 0 then
+		if a.tui_st.raw_active ~= 0 then
+			local nf: buf.Buf
+			if buf.buf_init(&nf, name_len + 32) then
+				local _n1 = buf.buf_push_cstr(&nf, "Skill not found: ")
+				local _n2 = buf.buf_push_bytes(&nf, name_ptr, name_len)
+				tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_ERR, nf.ptr as *const u8, nf.len)
+				buf.buf_free(&nf)
+			else
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Skill not found.")
+			end
+		else
+			print_stdout("Skill not found: ")
+			local _w3 = host.fd_write_all(host.STDOUT_FD, name_ptr, name_len)
+			print_stdout("\n")
+		end
+		return
+	end
+
+	local exp: buf.Buf
+	if not buf.buf_init(&exp, 2048) then
+		return
+	end
+	defer buf.buf_free(&exp)
+	if prompts.load_skill_expanded(&cat as *const prompts.ExtCatalog, idx as usize, rem_ptr, rem_len, &exp) and exp.len > 0 then
+		local _rp = agent_run_prompt(a, exp.ptr as *const u8, exp.len, out_final)
+	else
+		if a.tui_st.raw_active ~= 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to load skill.")
+		else
+			print_stdout("Failed to load skill.\n")
+		end
+	end
+end
+
+function notify_agent_active(a: *AgentState)
+	local msg: buf.Buf
+	if buf.buf_init(&msg, a.active_agent_name.len + a.p_cfg.model.len + 48) then
+		local _a1 = buf.buf_push_cstr(&msg, "Active agent: ")
+		local _a2 = buf.buf_push_bytes(&msg, a.active_agent_name.ptr as *const u8, a.active_agent_name.len)
+		if a.tui_st.raw_active ~= 0 then
+			tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
+		else
+			local _a3 = buf.buf_push_byte(&msg, 10)
+			local _wa = host.fd_write_all(host.STDOUT_FD, msg.ptr as *const u8, msg.len)
+		end
+		buf.buf_free(&msg)
+	elseif a.tui_st.raw_active ~= 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Active agent switched.")
+	else
+		print_stdout("Active agent switched.\n")
+	end
+end
+
+function handle_cmd_agent(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
+	local s: usize = 0
+	local e_i: usize = arg_len
+	while s < e_i and (arg_ptr[s] == 32 or arg_ptr[s] == 9) do
+		s = s + 1
+	end
+	while e_i > s and (arg_ptr[e_i - 1] == 32 or arg_ptr[e_i - 1] == 9) do
+		e_i = e_i - 1
+	end
+	local np = ((arg_ptr as u64) + (s as u64)) as *const u8
+	local nl = e_i - s
+
+	if nl > 0 and (buf.bytes_ieq(np, nl, "off", 3) or buf.bytes_ieq(np, nl, "default", 7)) then
+		buf.buf_clear(&a.active_agent_name)
+		buf.buf_clear(&a.active_agent_body)
+		local _rb0 = agent_rebuild_system_prompt(a)
+		if a.tui_st.raw_active ~= 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Active agent cleared (default).")
+		else
+			print_stdout("Active agent cleared (default).\n")
+		end
+		return
+	end
+
+	local cat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&cat) then
+		return
+	end
+	defer prompts.ext_catalog_free(&cat)
+	local cnt = prompts.discover_agents(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
+
+	if nl > 0 then
+		local idx = prompts.ext_catalog_find(&cat as *const prompts.ExtCatalog, np, nl)
+		if idx < 0 then
+			if a.tui_st.raw_active ~= 0 then
+				local nf: buf.Buf
+				if buf.buf_init(&nf, nl + 32) then
+					local _f1 = buf.buf_push_cstr(&nf, "Agent not found: ")
+					local _f2 = buf.buf_push_bytes(&nf, np, nl)
+					tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_ERR, nf.ptr as *const u8, nf.len)
+					buf.buf_free(&nf)
+				else
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Agent not found.")
+				end
+			else
+				print_stdout("Agent not found: ")
+				local _wf = host.fd_write_all(host.STDOUT_FD, np, nl)
+				print_stdout("\n")
+			end
+			return
+		end
+		if apply_agent_entry(a, &cat as *const prompts.ExtCatalog, idx as usize, true) then
+			local _rb1 = agent_rebuild_system_prompt(a)
+			notify_agent_active(a)
+		end
+		return
+	end
+
+	if a.tui_st.raw_active ~= 0 then
+		local menu: tui.TuiMenu
+		tui.tui_menu_init(&menu)
+		defer tui.tui_menu_free(&menu)
+		local _m0 = tui.tui_menu_add_cstr(&menu, "(default)", "no active agent override")
+		local init_sel: i32 = 0
+		local i: usize = 0
+		while i < cnt do
+			local ent = prompts.ext_catalog_at(&cat as *const prompts.ExtCatalog, i)
+			local enp = ((cat.pool.ptr as u64) + (ent.name_off as u64)) as *const u8
+			local edp: *const u8 = ""
+			if ent.desc_len > 0 then
+				edp = ((cat.pool.ptr as u64) + (ent.desc_off as u64)) as *const u8
+			end
+			if a.active_agent_name.len > 0 and buf.bytes_ieq(enp, ent.name_len, a.active_agent_name.ptr as *const u8, a.active_agent_name.len) then
+				init_sel = (i + 1) as i32
+			end
+			local _ma = tui.tui_menu_add(&menu, enp, ent.name_len, edp, ent.desc_len)
+			i = i + 1
+		end
+		local choice = tui.tui_select(&a.tui_st, "Agents", &menu as *const tui.TuiMenu, init_sel, true)
+		if choice < 0 then
+			return
+		end
+		if choice == 0 then
+			buf.buf_clear(&a.active_agent_name)
+			buf.buf_clear(&a.active_agent_body)
+			local _rb2 = agent_rebuild_system_prompt(a)
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Active agent cleared (default).")
+		elseif ((choice - 1) as usize) < cnt then
+			if apply_agent_entry(a, &cat as *const prompts.ExtCatalog, (choice - 1) as usize, true) then
+				local _rb3 = agent_rebuild_system_prompt(a)
+				notify_agent_active(a)
+			end
+		end
+	else
+		if cnt == 0 then
+			print_stdout("No agents found (.abra/.agents/.claude/agents)\n")
+			return
+		end
+		local i: usize = 0
+		while i < cnt do
+			local ent = prompts.ext_catalog_at(&cat as *const prompts.ExtCatalog, i)
+			local enp = ((cat.pool.ptr as u64) + (ent.name_off as u64)) as *const u8
+			print_stdout("- ")
+			local _w1 = host.fd_write_all(host.STDOUT_FD, enp, ent.name_len)
+			if ent.desc_len > 0 then
+				local edp = ((cat.pool.ptr as u64) + (ent.desc_off as u64)) as *const u8
+				print_stdout(": ")
+				local _w2 = host.fd_write_all(host.STDOUT_FD, edp, ent.desc_len)
+			end
+			print_stdout("\n")
+			i = i + 1
+		end
+	end
+end
+
+function handle_cmd_plugins(a: *AgentState)
+	local pb: buf.Buf
+	if not buf.buf_init(&pb, 256) then
+		return
+	end
+	defer buf.buf_free(&pb)
+	local _ok = plugins.plugins_format_list(&a.plugins_rt as *const plugins.PluginRuntime, &pb)
+	if a.tui_st.raw_active ~= 0 then
+		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, pb.ptr as *const u8, pb.len)
+	elseif pb.len > 0 then
+		local _wp = host.fd_write_all(host.STDOUT_FD, pb.ptr as *const u8, pb.len)
+	end
+end
+
 function run_subcmd_chai(argc: i64, argv: *const u64): i64
 	if argc >= 4 then
 		local flag = argv[2] as *const u8
@@ -2214,6 +2586,9 @@ function run_rpc_loop(a: *AgentState): i64
 			local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
 			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "get_state", 9, true, a.p_cfg.model.ptr as *const u8)
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "reload", 6) then
+			if a.no_plugins == 0 then
+				local _rp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+			end
 			local _rb = agent_rebuild_system_prompt(a)
 			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, _rb, "reloaded")
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "set_model", 9) then
@@ -2272,6 +2647,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	local prov_name: *const u8 = 0 as *const u8
 	local prov_len: usize = 0
+	local req_agent: *const u8 = 0 as *const u8
+	local req_agent_len: usize = 0
+	local explicit_model = false
 	local prompt_arg: buf.Buf
 	local _pi = buf.buf_init(&prompt_arg, 256)
 	defer buf.buf_free(&prompt_arg)
@@ -2295,6 +2673,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			prov_len = buf.cstr_len(prov_name)
 		elseif buf.bytes_eq(arg, alen, "--model", 7) and i + 1 < argc then
 			i = i + 1
+			explicit_model = true
 			buf.buf_clear(&a.p_cfg.model)
 			local _pm = buf.buf_push_cstr(&a.p_cfg.model, argv[i as usize] as *const u8)
 			local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
@@ -2344,6 +2723,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			i = i + 1
 			buf.buf_clear(&a.sys_override)
 			local _sr = buf.read_file_all(argv[i as usize] as *const u8, &a.sys_override)
+		elseif buf.bytes_eq(arg, alen, "--agent", 7) and i + 1 < argc then
+			i = i + 1
+			req_agent = argv[i as usize] as *const u8
+			req_agent_len = buf.cstr_len(req_agent)
+		elseif buf.bytes_eq(arg, alen, "--no-plugins", 12) then
+			a.no_plugins = 1
 		elseif buf.bytes_eq(arg, alen, "--no-session", 12) then
 			a.no_session = 1
 		elseif buf.bytes_eq(arg, alen, "--no-context-files", 18) or buf.bytes_eq(arg, alen, "-nc", 3) then
@@ -2381,6 +2766,22 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	if not applied_saved then
 		local _cp = configure_provider_defaults(&a, prov_name, prov_len)
+	end
+	if req_agent_len > 0 then
+		if not apply_agent_by_name(&a, req_agent, req_agent_len, not explicit_model) then
+			print_stderr("Warning: agent not found: ")
+			local _wae = host.fd_write_all(host.STDERR_FD, req_agent, req_agent_len)
+			print_stderr("\n")
+		end
+	end
+	local use_tui = (a.mode == MODE_TUI and host.fd_isatty(host.STDIN_FD) ~= 0 and host.fd_isatty(host.STDOUT_FD) ~= 0)
+	if use_tui then
+		a.plugins_rt.is_tty = 1
+	else
+		a.plugins_rt.is_tty = 0
+	end
+	if a.no_plugins == 0 then
+		local _np = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
 	end
 	if not agent_rebuild_system_prompt(&a) then
 		print_stderr("Error: failed building system prompt\n")
@@ -2497,7 +2898,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /provider [name] /model [id] /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\nShortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nScroll: PgUp/PgDn or Shift+Up/Down scroll\n"
+			local help_txt: *const u8 = "Commands: /help /provider [name] /model [id] /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\nShortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nScroll: PgUp/PgDn or Shift+Up/Down scroll\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
@@ -2505,6 +2906,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			if a.no_plugins == 0 then
+				local _np_r = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+			end
 			local _rb = agent_rebuild_system_prompt(&a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt & project context.")
 			continue
@@ -2560,6 +2964,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					local _c1 = buf.buf_push_cstr(&a.cwd, &tmp_c[0] as *const u8)
 					local _c2 = buf.buf_ensure_nul(&a.cwd)
 					a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
+					if a.no_plugins == 0 then
+						local _cp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+					end
 					local _rb = agent_rebuild_system_prompt(&a)
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Switched project directory.")
 				end
@@ -2570,13 +2977,13 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
 			handle_cmd_provider(&a)
 			continue
-		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) and line.len > 10 then
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) then
 			handle_cmd_provider_direct(&a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/model", 6) then
 			handle_cmd_model(&a)
 			continue
-		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) and line.len > 7 then
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) then
 			local ms: usize = 7
 			local me: usize = line.len
 			while ms < me and (line.ptr[ms] == 32 or line.ptr[ms] == 9) do
@@ -2592,6 +2999,31 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				local _nm = buf.buf_push_bytes(&a.p_cfg.model, ((line.ptr as u64) + (ms as u64)) as *const u8, me - ms)
 				local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
+			end
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/skills", 7) then
+			handle_cmd_skills(&a, &final)
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/skill", 6) then
+			handle_cmd_skills(&a, &final)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/skill ", 7) then
+			handle_cmd_skill(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7, &final)
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/agent", 6) then
+			handle_cmd_agent(&a, "" as *const u8, 0)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/agent ", 7) then
+			handle_cmd_agent(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7)
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/plugins", 8) then
+			handle_cmd_plugins(&a)
+			continue
+		end
+		if line.ptr[0] == 47 and a.no_plugins == 0 and plugins.plugins_try_command(&a.plugins_rt, line.ptr as *const u8, line.len) then
+			if a.plugins_rt.needs_prompt_rebuild ~= 0 then
+				a.plugins_rt.needs_prompt_rebuild = 0
+				local _rb_p = agent_rebuild_system_prompt(&a)
 			end
 			continue
 		end

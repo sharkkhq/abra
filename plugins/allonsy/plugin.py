@@ -492,7 +492,6 @@ def expand_text(text, triggers):
     for key in keys:
         key_lows.append(key.lower())
 
-    lower_text = text.lower()
     n = len(text)
     out = []
     pos = 0
@@ -502,7 +501,7 @@ def expand_text(text, triggers):
         while mi < len(key_lows):
             kl = key_lows[mi]
             klen = len(kl)
-            if pos + klen <= n and lower_text[pos:pos + klen] == kl:
+            if pos + klen <= n and text[pos:pos + klen].lower() == kl:
                 matched = mi
                 break
             mi = mi + 1

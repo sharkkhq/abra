@@ -1408,7 +1408,8 @@ export function plugins_load(rt: *PluginRuntime, home_ptr: *const u8, home_len: 
 		return 0
 	end
 
-	local pmeta = rt.plugins_meta.ptr as *const u64
+	local pmeta = rt.plugins_meta.ptr as *u64
+	local loaded_ok: usize = 0
 	local pi: usize = 0
 	while pi < (rt.plugin_count as usize) do
 		local base = pi * 4
@@ -1418,13 +1419,17 @@ export function plugins_load(rt: *PluginRuntime, home_ptr: *const u8, home_len: 
 		local path_len_p = pmeta[base + 3] as usize
 		local id_ptr_p = ((rt.plugins_pool.ptr as u64) + (id_off_p as u64)) as *const u8
 		local path_ptr_p = ((rt.plugins_pool.ptr as u64) + (path_off_p as u64)) as *const u8
-		local _loaded = _load_one_plugin(rt, pi, path_ptr_p, path_len_p, id_ptr_p, id_len_p)
+		if _load_one_plugin(rt, pi, path_ptr_p, path_len_p, id_ptr_p, id_len_p) then
+			loaded_ok = loaded_ok + 1
+		else
+			pmeta[base + 1] = 0
+		end
 		pi = pi + 1
 	end
 	buf.buf_clear(&rt.stdout_buf)
 	buf.buf_clear(&rt.stderr_buf)
 	cb.cb_set_fuel(rt.vm, PLUG_FUEL)
-	return rt.plugin_count as usize
+	return loaded_ok
 end
 
 export function plugins_run_system_prompt(rt: *PluginRuntime, out: *buf.Buf): bool
@@ -1453,6 +1458,17 @@ export function plugins_run_system_prompt(rt: *PluginRuntime, out: *buf.Buf): bo
 		return false
 	end
 	if rt.result_buf.len > 0 and (rt.result_buf.ptr as u64) ~= 0 then
+		if out.len > 0 and rt.result_buf.ptr[0] ~= 10 then
+			if out.ptr[out.len - 1] ~= 10 then
+				if not buf.buf_push_cstr(out, "\n\n" as *const u8) then
+					return false
+				end
+			elseif out.len < 2 or out.ptr[out.len - 2] ~= 10 then
+				if not buf.buf_push_byte(out, 10) then
+					return false
+				end
+			end
+		end
 		if not buf.buf_push_bytes(out, rt.result_buf.ptr as *const u8, rt.result_buf.len) then
 			return false
 		end
@@ -1613,16 +1629,32 @@ export function plugins_format_list(rt: *const PluginRuntime, out: *buf.Buf): bo
 		local _a = buf.buf_push_cstr(out, "No plugins loaded.\n" as *const u8)
 		return false
 	end
-	local _h0 = buf.buf_push_cstr(out, "Loaded plugins (" as *const u8)
-	local _h1 = buf.buf_push_u64(out, rt.plugin_count as u64)
-	local _h2 = buf.buf_push_cstr(out, "):\n" as *const u8)
 	local pmeta = rt.plugins_meta.ptr as *const u64
 	local cmeta = rt.cmd_meta.ptr as *const u64
+	local active_cnt: usize = 0
+	local aci: usize = 0
+	while aci < (rt.plugin_count as usize) do
+		if (pmeta[aci * 4 + 1] as usize) > 0 then
+			active_cnt = active_cnt + 1
+		end
+		aci = aci + 1
+	end
+	if active_cnt == 0 then
+		local _an = buf.buf_push_cstr(out, "No plugins loaded.\n" as *const u8)
+		return false
+	end
+	local _h0 = buf.buf_push_cstr(out, "Loaded plugins (" as *const u8)
+	local _h1 = buf.buf_push_u64(out, active_cnt as u64)
+	local _h2 = buf.buf_push_cstr(out, "):\n" as *const u8)
 	local i: usize = 0
 	while i < (rt.plugin_count as usize) do
 		local base = i * 4
 		local id_off = pmeta[base] as usize
 		local id_len = pmeta[base + 1] as usize
+		if id_len == 0 then
+			i = i + 1
+			continue
+		end
 		local path_off = pmeta[base + 2] as usize
 		local path_len = pmeta[base + 3] as usize
 		local idp = ((rt.plugins_pool.ptr as u64) + (id_off as u64)) as *const u8

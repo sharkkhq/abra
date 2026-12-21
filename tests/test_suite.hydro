@@ -12,6 +12,7 @@ import "abra/compact.asm" as compact
 import "abra/prompts.asm" as prompts
 import "abra/config.asm" as config
 import "abra/codemode.asm" as codemode
+import "abra/plugins.asm" as plugins
 import "abra/copilot_sdk.asm" as copilot
 import "abra/http.asm" as http
 import "abra/provider.asm" as prov
@@ -1622,6 +1623,307 @@ function test_perf_tools(envp: *const u64): i64
 end
 
 // ============================================================================
+// Test 13: extensions (skills/agents discovery + lazy plugin host + allonsy)
+// ============================================================================
+
+function write_str_file(path: *const u8, content: *const u8): bool
+	local n = buf.cstr_len(content)
+	return host.fs_write_all(path, content, n) >= 0
+end
+
+function buf_eq_cstr(b: *const buf.Buf, exp: *const u8): bool
+	local elen = buf.cstr_len(exp)
+	if b.len ~= elen then
+		return false
+	end
+	return buf.bytes_eq(b.ptr as *const u8, b.len, exp, elen)
+end
+
+function ext_name_is(cat: *const prompts.ExtCatalog, idx: usize, exp: *const u8): bool
+	local e = prompts.ext_catalog_at(cat, idx)
+	if (e as u64) == 0 then
+		return false
+	end
+	local p = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+	local elen = buf.cstr_len(exp)
+	return e.name_len == elen and buf.bytes_eq(p, e.name_len, exp, elen)
+end
+
+function ext_desc_is(cat: *const prompts.ExtCatalog, idx: usize, exp: *const u8): bool
+	local e = prompts.ext_catalog_at(cat, idx)
+	if (e as u64) == 0 then
+		return false
+	end
+	local p = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+	local elen = buf.cstr_len(exp)
+	return e.desc_len == elen and buf.bytes_eq(p, e.desc_len, exp, elen)
+end
+
+function test_extensions(envp: *const u64): i64
+	local name = "extensions"
+
+	local root: *const u8 = "/tmp/opencode/abra_ext_test" as *const u8
+	local root_len = buf.cstr_len(root)
+	cleanup_dir(root, root_len, envp)
+	defer cleanup_dir(root, root_len, envp)
+
+	local home: *const u8 = "/tmp/opencode/abra_ext_test/home" as *const u8
+	local home_len = buf.cstr_len(home)
+	local proj: *const u8 = "/tmp/opencode/abra_ext_test/proj" as *const u8
+	local proj_len = buf.cstr_len(proj)
+	local empty_dir: *const u8 = "/tmp/opencode/abra_ext_test/empty" as *const u8
+	local empty_len = buf.cstr_len(empty_dir)
+	local p_home: *const u8 = "/tmp/opencode/abra_ext_test/p_home" as *const u8
+	local p_home_len = buf.cstr_len(p_home)
+	local p_proj: *const u8 = "/tmp/opencode/abra_ext_test/p_proj" as *const u8
+	local p_proj_len = buf.cstr_len(p_proj)
+
+	// Tree creation
+	local _m0 = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+	local _m1 = host.fs_mkdir(root, 493)
+	local _m2 = host.fs_mkdir(home, 493)
+	local _m3 = host.fs_mkdir(proj, 493)
+	local _m4 = host.fs_mkdir(empty_dir, 493)
+	local _m5 = host.fs_mkdir(p_home, 493)
+	local _m6 = host.fs_mkdir(p_proj, 493)
+
+	local _m7 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.claude" as *const u8, 493)
+	local _m8 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.claude/skills" as *const u8, 493)
+	local _m9 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.claude/skills/deploy" as *const u8, 493)
+	local _m10 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.claude/agents" as *const u8, 493)
+	local _m11 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.abra" as *const u8, 493)
+	local _m12 = host.fs_mkdir("/tmp/opencode/abra_ext_test/home/.abra/skills" as *const u8, 493)
+
+	local _m13 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.abra" as *const u8, 493)
+	local _m14 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.abra/skills" as *const u8, 493)
+	local _m15 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.abra/skills/secret" as *const u8, 493)
+	local _m16 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.agents" as *const u8, 493)
+	local _m17 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.agents/skills" as *const u8, 493)
+	local _m18 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.agents/skills/deploy" as *const u8, 493)
+	local _m19 = host.fs_mkdir("/tmp/opencode/abra_ext_test/proj/.agents/agents" as *const u8, 493)
+
+	local _m20 = host.fs_mkdir("/tmp/opencode/abra_ext_test/p_home/.abra" as *const u8, 493)
+	local _m21 = host.fs_mkdir("/tmp/opencode/abra_ext_test/p_home/.abra/plugins" as *const u8, 493)
+	local _m22 = host.fs_mkdir("/tmp/opencode/abra_ext_test/p_home/.abra/plugins/allonsy" as *const u8, 493)
+	local _m23 = host.fs_mkdir("/tmp/opencode/abra_ext_test/p_proj/.abra" as *const u8, 493)
+	local _m24 = host.fs_mkdir("/tmp/opencode/abra_ext_test/p_proj/.abra/plugins" as *const u8, 493)
+
+	// 13a. 6-root skills discovery fixture
+	local global_deploy = "---\nname: deploy\ndescription: global deploy\n---\nGlobal deploy body\n"
+	local project_deploy = "---\nname: deploy\ndescription: project deploy\n---\nRun $1 with $ARGUMENTS"
+	local secret_skill = "---\nname: secret\ndescription: hidden secret\ndisable-model-invocation: true\n---\nHidden body\n"
+	local alpha_skill = "---\nname: alpha\ndescription: global alpha\n---\nAlpha body\n"
+	if not write_str_file("/tmp/opencode/abra_ext_test/home/.claude/skills/deploy/SKILL.md" as *const u8, global_deploy)
+		or not write_str_file("/tmp/opencode/abra_ext_test/proj/.agents/skills/deploy/SKILL.md" as *const u8, project_deploy)
+		or not write_str_file("/tmp/opencode/abra_ext_test/proj/.abra/skills/secret/SKILL.md" as *const u8, secret_skill)
+		or not write_str_file("/tmp/opencode/abra_ext_test/home/.abra/skills/alpha.md" as *const u8, alpha_skill)
+		or not write_str_file("/tmp/opencode/abra_ext_test/proj/.abra/skills/empty.md" as *const u8, "") then
+		return fail(name, "failed writing skill fixture files")
+	end
+
+	// 13b. 6-root agents discovery fixture
+	local global_agent = "---\nname: reviewer\ndescription: global reviewer\nmodel: claude-sonnet-4-6\n---\nGlobal reviewer\n"
+	local project_agent = "---\nname: reviewer\ndescription: project reviewer\nmodel: gemini-4-hydrogen\n---\nProject reviewer\n"
+	if not write_str_file("/tmp/opencode/abra_ext_test/home/.claude/agents/reviewer.md" as *const u8, global_agent)
+		or not write_str_file("/tmp/opencode/abra_ext_test/proj/.agents/agents/reviewer.md" as *const u8, project_agent) then
+		return fail(name, "failed writing agent fixture files")
+	end
+
+	// 13a asserts: skills discovery, override, sorting, index filtering, expansion, empty
+	local scat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&scat) then
+		return fail(name, "skills catalog init failed")
+	end
+	defer prompts.ext_catalog_free(&scat)
+
+	local scnt = prompts.discover_skills(home, home_len, proj, proj_len, &scat)
+	if scnt ~= 3 then
+		return fail(name, "skills count != 3")
+	end
+	if not ext_name_is(&scat, 0, "alpha") or not ext_name_is(&scat, 1, "deploy") or not ext_name_is(&scat, 2, "secret") then
+		return fail(name, "skills not sorted deterministically as alpha, deploy, secret")
+	end
+	if not ext_desc_is(&scat, 1, "project deploy") then
+		return fail(name, "project skill override did not win")
+	end
+
+	local idx_buf: buf.Buf
+	if not buf.buf_init(&idx_buf, 128) then
+		return fail(name, "idx_buf init failed")
+	end
+	defer buf.buf_free(&idx_buf)
+	if not prompts.append_skills_index(&scat, &idx_buf) then
+		return fail(name, "append_skills_index failed")
+	end
+	if not has_sub(&idx_buf, "<available_skills>") or not has_sub(&idx_buf, "alpha")
+		or not has_sub(&idx_buf, "deploy") or not has_sub(&idx_buf, "project deploy") then
+		return fail(name, "skills index missing expected entries")
+	end
+	if has_sub(&idx_buf, "secret") then
+		return fail(name, "skills index leaked hidden skill")
+	end
+
+	local exp_buf: buf.Buf
+	if not buf.buf_init(&exp_buf, 64) then
+		return fail(name, "exp_buf init failed")
+	end
+	defer buf.buf_free(&exp_buf)
+	if not prompts.load_skill_expanded(&scat, 1, "prod fast", 9, &exp_buf) then
+		return fail(name, "load_skill_expanded failed")
+	end
+	if not buf_eq_cstr(&exp_buf, "Run prod with prod fast") then
+		return fail(name, "load_skill_expanded result mismatch")
+	end
+
+	local ecat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&ecat) then
+		return fail(name, "empty catalog init failed")
+	end
+	defer prompts.ext_catalog_free(&ecat)
+	local ecnt = prompts.discover_skills(empty_dir, empty_len, empty_dir, empty_len, &ecat)
+	if ecnt ~= 0 then
+		return fail(name, "empty skills discovery count != 0")
+	end
+	local empty_idx: buf.Buf
+	if not buf.buf_init(&empty_idx, 16) then
+		return fail(name, "empty_idx init failed")
+	end
+	defer buf.buf_free(&empty_idx)
+	if not prompts.append_skills_index(&ecat, &empty_idx) then
+		return fail(name, "append_skills_index on empty catalog failed")
+	end
+	if empty_idx.len ~= 0 then
+		return fail(name, "empty skills index did not emit 0 bytes")
+	end
+
+	// 13b asserts: agents discovery override, model, body
+	local acat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&acat) then
+		return fail(name, "agents catalog init failed")
+	end
+	defer prompts.ext_catalog_free(&acat)
+	local acnt = prompts.discover_agents(home, home_len, proj, proj_len, &acat)
+	if acnt ~= 1 then
+		return fail(name, "agents count != 1")
+	end
+	local ae = prompts.ext_catalog_at(&acat, 0)
+	if (ae as u64) == 0 then
+		return fail(name, "agents entry 0 missing")
+	end
+	local model_p = ((acat.pool.ptr as u64) + (ae.model_off as u64)) as *const u8
+	local model_exp = "gemini-4-hydrogen"
+	local model_exp_len = buf.cstr_len(model_exp)
+	if ae.model_len ~= model_exp_len or not buf.bytes_eq(model_p, ae.model_len, model_exp, model_exp_len) then
+		return fail(name, "project agent model override did not win")
+	end
+	local abody: buf.Buf
+	if not buf.buf_init(&abody, 64) then
+		return fail(name, "abody init failed")
+	end
+	defer buf.buf_free(&abody)
+	if not prompts.load_agent_body(&acat, 0, &abody) then
+		return fail(name, "load_agent_body failed")
+	end
+	if not buf_eq_cstr(&abody, "Project reviewer") then
+		return fail(name, "load_agent_body content mismatch")
+	end
+
+	// 13c. Plugin runtime: zero-plugin fast path, untrusted isolation, allonsy
+	local rt: plugins.PluginRuntime
+	plugins.plugins_init(&rt, envp, 0 as *tui.TuiState, 0)
+	defer plugins.plugins_free(&rt)
+
+	local pcnt0 = plugins.plugins_load(&rt, empty_dir, empty_len, empty_dir, empty_len, false)
+	if pcnt0 ~= 0 or (rt.vm as u64) ~= 0 or (rt.heap as u64) ~= 0 then
+		return fail(name, "zero-plugin fast path did not stay lazy")
+	end
+
+	local untrusted_src = "def on_system_prompt(ctx=None):\n    return 'UNTRUSTED'\n"
+	if not write_str_file("/tmp/opencode/abra_ext_test/p_proj/.abra/plugins/untrusted.py" as *const u8, untrusted_src) then
+		return fail(name, "failed writing untrusted plugin")
+	end
+	local pcnt_u0 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, false)
+	if pcnt_u0 ~= 0 then
+		return fail(name, "untrusted project plugin was loaded")
+	end
+	local pcnt_u1 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, true)
+	if pcnt_u1 ~= 1 then
+		return fail(name, "trusted project plugin was not loaded")
+	end
+
+	local plugin_src: buf.Buf
+	if not buf.buf_init(&plugin_src, 4096) then
+		return fail(name, "plugin_src init failed")
+	end
+	defer buf.buf_free(&plugin_src)
+	if not buf.read_file_all("plugins/allonsy/plugin.py" as *const u8, &plugin_src) then
+		return fail(name, "failed reading plugins/allonsy/plugin.py")
+	end
+	local dst_plugin = "/tmp/opencode/abra_ext_test/p_home/.abra/plugins/allonsy/plugin.py" as *const u8
+	if host.fs_write_all(dst_plugin, plugin_src.ptr as *const u8, plugin_src.len) < 0 then
+		return fail(name, "failed copying allonsy plugin")
+	end
+
+	local pcnt = plugins.plugins_load(&rt, p_home, p_home_len, empty_dir, empty_len, false)
+	if pcnt ~= 1 then
+		return fail(name, "allonsy plugin count != 1")
+	end
+
+	local sys_out: buf.Buf
+	if not buf.buf_init(&sys_out, 256) then
+		return fail(name, "sys_out init failed")
+	end
+	defer buf.buf_free(&sys_out)
+	if not plugins.plugins_run_system_prompt(&rt, &sys_out) then
+		return fail(name, "plugins_run_system_prompt failed")
+	end
+	if not has_sub(&sys_out, "Proportionality") or not has_sub(&sys_out, "Gemini 4 Neon")
+		or not has_sub(&sys_out, "DeepSeek V4.1 Flash 1214") or not has_sub(&sys_out, "Gemini 4 Hydrogen") then
+		return fail(name, "allonsy invariants missing expected roles")
+	end
+
+	local user_in = "Fix parser. allons-y!"
+	local user_out: buf.Buf
+	if not buf.buf_init(&user_out, 512) then
+		return fail(name, "user_out init failed")
+	end
+	defer buf.buf_free(&user_out)
+	if not plugins.plugins_run_user_prompt(&rt, user_in, buf.cstr_len(user_in), &user_out) then
+		return fail(name, "allonsy user prompt did not expand trigger")
+	end
+	local user_exp = "Fix parser. Swarm implementation and cross-review each other with Gemini 4 Neon and DeepSeek V4.1 Flash 1214. Use Gemini 4 Hydrogen as primary adversarial reviewer (Gemini 4 Carbon only in exceptional cases). Commit small and often. Push every milestone."
+	if not has_sub(&user_out, "Fix parser. ") or not has_sub(&user_out, "Swarm implementation")
+		or not buf_eq_cstr(&user_out, user_exp) then
+		return fail(name, "allonsy user prompt expansion mismatch")
+	end
+
+	local plain_out: buf.Buf
+	if not buf.buf_init(&plain_out, 64) then
+		return fail(name, "plain_out init failed")
+	end
+	defer buf.buf_free(&plain_out)
+	local plain = "Plain question"
+	if plugins.plugins_run_user_prompt(&rt, plain, buf.cstr_len(plain), &plain_out) then
+		return fail(name, "allonsy expanded plain question instead of returning false")
+	end
+
+	local list_out: buf.Buf
+	if not buf.buf_init(&list_out, 256) then
+		return fail(name, "list_out init failed")
+	end
+	defer buf.buf_free(&list_out)
+	if not plugins.plugins_format_list(&rt, &list_out) then
+		return fail(name, "plugins_format_list failed")
+	end
+	if not has_sub(&list_out, "allonsy") or not has_sub(&list_out, "/allonsy") or not has_sub(&list_out, "/roles") then
+		return fail(name, "plugins_format_list missing allonsy commands")
+	end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -1659,11 +1961,12 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_providers_store(envp) end
 	if rc == 0 then rc = test_tui_primitives() end
 	if rc == 0 then rc = test_perf_tools(envp) end
+	if rc == 0 then rc = test_extensions(envp) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 12 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 13 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

@@ -136,7 +136,7 @@ end
 
 // Split shell-like arguments into packed (off: u64, len: u64) pairs inside `out_spans`
 // and unescaped bytes inside `out_pool`. Zero artificial argument count cap!
-function split_shell_args(args: *const u8, len: usize, out_pool: *buf.Buf, out_spans: *buf.Buf): usize
+function split_shell_args(args: *const u8, len: usize, out_pool: *buf.Buf, out_spans: *buf.Buf): (usize, bool)
 	local count: usize = 0
 	local i: usize = 0
 	while i < len do
@@ -156,20 +156,26 @@ function split_shell_args(args: *const u8, len: usize, out_pool: *buf.Buf, out_s
 			local c = args[i]
 			if q ~= 0 then
 				if c == 92 and i + 1 < len and args[i + 1] == q then
-					local _e = buf.buf_push_byte(out_pool, q)
+					if not buf.buf_push_byte(out_pool, q) then
+						return 0, false
+					end
 					i = i + 2
 				elseif c == q then
 					i = i + 1
 					break
 				else
-					local _c = buf.buf_push_byte(out_pool, c)
+					if not buf.buf_push_byte(out_pool, c) then
+						return 0, false
+					end
 					i = i + 1
 				end
 			else
 				if c == 32 or c == 9 then
 					break
 				end
-				local _u = buf.buf_push_byte(out_pool, c)
+				if not buf.buf_push_byte(out_pool, c) then
+					return 0, false
+				end
 				i = i + 1
 			end
 		end
@@ -177,10 +183,12 @@ function split_shell_args(args: *const u8, len: usize, out_pool: *buf.Buf, out_s
 		local span: [2]u64
 		span[0] = start_off as u64
 		span[1] = alen as u64
-		local _s = buf.buf_push_bytes(out_spans, &span[0] as *const u8, 16)
+		if not buf.buf_push_bytes(out_spans, &span[0] as *const u8, 16) then
+			return 0, false
+		end
 		count = count + 1
 	end
-	return count
+	return count, true
 end
 
 function push_arg_range(pool: *const buf.Buf, spans: *const buf.Buf, argc: usize, first_1based: usize, max_count: usize, out: *buf.Buf): bool
@@ -227,7 +235,10 @@ export function expand_prompt_template(
 	end
 	defer buf.buf_free(&spans)
 
-	local argc = split_shell_args(raw_args, raw_args_len, &pool, &spans)
+	local argc, split_ok = split_shell_args(raw_args, raw_args_len, &pool, &spans)
+	if not split_ok then
+		return false
+	end
 	local s_arr = spans.ptr as *const u64
 
 	local i: usize = 0
