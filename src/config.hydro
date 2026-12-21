@@ -10,7 +10,7 @@ import "buf.hydro" as buf
 region text
 
 export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): bool
-	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Read files (`path` or `paths[]` for multiple files in one call) or list directories.\n- edit: Surgical replacements; supports `edits[]` batching.\n- write: Create or overwrite files.\n- bash: Run shell commands.\n- grep: Fast ripgrep code search (regex, glob, path).\n") then
+	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Read files (`path` or `paths[]`) or list dirs.\n- edit: Replace in one file (`path` + `old_text`/`new_text` or `edits[]`) or many (`files[]`).\n- write: Create/overwrite a file.\n- bash: Run shell commands.\n- grep: Ripgrep search (regex, glob, path).\n") then
 		return false
 	end
 	if enable_chai then
@@ -18,7 +18,7 @@ export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): 
 			return false
 		end
 	end
-	if not buf.buf_push_cstr(out, "\nGuidelines:\n- Use `read` (with `paths[]` or parallel calls) instead of `bash` cat/nl/head/sed; read complete target files before editing.\n- Minimize turns: batch independent `read`/`grep`/`bash` calls in one turn, and batch all edits across files in one turn (using `edits[]` for multiple changes per file).\n- Use `grep` to locate symbols/files; use `bash` for builds, tests, and git. Run tests once after applying all planned edits.\n") then
+	if not buf.buf_push_cstr(out, "\nGuidelines:\n- Workspace file list is already in the first user message; never waste turns on `bash` find/ls/cat/nl/head/sed.\n- Read all relevant docs, source, and test files in 1-2 batched `read(paths=[...])` calls (up to ~15 files per call) instead of reading piecemeal.\n- Apply all planned edits/writes across multiple files in 1 turn using `edit(files=[...])` (each item supports `edits[]`, `old_text`/`new_text`, or full `content`).\n- Verify ONCE after all edits in a single `bash` command (test suite + any quick CLI/git check with `&&`). Once tests pass and requirements are met, respond concisely immediately with no redundant checks.\n") then
 		return false
 	end
 	if enable_chai then
@@ -26,7 +26,7 @@ export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): 
 			return false
 		end
 	end
-	return buf.buf_push_cstr(out, "- Match project conventions; be concise and cite exact file paths.\n")
+	return buf.buf_push_cstr(out, "- Match project conventions; cite exact file paths.\n")
 end
 
 function join_path(base: *const u8, base_len: usize, name: *const u8, out: *buf.Buf): bool

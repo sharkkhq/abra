@@ -496,6 +496,214 @@ function truncate_target_line(out: *buf.Buf)
 	local _tn = buf.buf_ensure_nul(out)
 end
 
+// Apply one edit object: full write ("content"), batch ("edits"), or single replacement.
+function apply_edit_obj(doc: *const json.JsonDoc, obj_idx: i32, out: *tools.ToolOut)
+	buf.buf_clear(&out.text)
+	buf.buf_clear(&out.spill_path)
+	out.exit_code = 0
+	out.is_error = 0
+	out.wall_ms = 0
+	out.truncated = 0
+
+	local s1: buf.Buf
+	local s2: buf.Buf
+	local s3: buf.Buf
+	local _i1 = buf.buf_init(&s1, 256)
+	local _i2 = buf.buf_init(&s2, 256)
+	local _i3 = buf.buf_init(&s3, 256)
+	defer buf.buf_free(&s1)
+	defer buf.buf_free(&s2)
+	defer buf.buf_free(&s3)
+
+	if not extract_path_arg(doc, obj_idx, "path", 4, &s1) then
+		out.is_error = 1
+		local _ep = buf.buf_push_cstr(&out.text, "Error: edit requires valid 'path'")
+		return
+	end
+
+	// Reject conflicting edit modes (content / edits / old_text) and non-string content before mutating disk.
+	local content_idx = json.json_obj_get(doc, obj_idx, "content", 7)
+	local has_content = false
+	if content_idx >= 0 then
+		local ctok = json.json_tok_get(doc, content_idx)
+		if (ctok as u64) ~= 0 and ctok.kind ~= json.JSON_NULL then
+			if ctok.kind ~= json.JSON_STR then
+				out.is_error = 1
+				local _ec0 = buf.buf_push_cstr(&out.text, "Error: edit 'content' must be a string")
+				return
+			end
+			has_content = true
+		end
+	end
+	local edits_idx = json.json_obj_get(doc, obj_idx, "edits", 5)
+	local has_edits = false
+	if edits_idx >= 0 then
+		local etok0 = json.json_tok_get(doc, edits_idx)
+		if (etok0 as u64) ~= 0 and etok0.kind ~= json.JSON_NULL then
+			has_edits = true
+		end
+	end
+	local has_single = false
+	local oi0 = json.json_obj_get(doc, obj_idx, "old_text", 8)
+	if oi0 < 0 then oi0 = json.json_obj_get(doc, obj_idx, "oldText", 7) end
+	if oi0 < 0 then oi0 = json.json_obj_get(doc, obj_idx, "old_string", 10) end
+	if oi0 >= 0 then
+		local ot0 = json.json_tok_get(doc, oi0)
+		if (ot0 as u64) ~= 0 and ot0.kind ~= json.JSON_NULL then
+			has_single = true
+		end
+	end
+	if (has_content and (has_edits or has_single)) or (has_edits and has_single) then
+		out.is_error = 1
+		local _conf = buf.buf_push_cstr(&out.text, "Error: edit object cannot combine 'content', 'edits', and 'old_text'")
+		return
+	end
+
+	// a. Full file write: "content" present and is a JSON string
+	if has_content then
+		if not extract_str_arg(doc, obj_idx, "content", 7, &s2) then
+			out.is_error = 1
+			local _ec = buf.buf_push_cstr(&out.text, "Error: edit requires valid 'content'")
+			return
+		end
+		local _w = tools.tool_write(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, out)
+		return
+	end
+
+	// b. Multi-edit batch: "edits"
+	if has_edits then
+		local etok = json.json_tok_get(doc, edits_idx)
+		if (etok as u64) ~= 0 and etok.kind ~= json.JSON_NULL then
+			if etok.kind ~= json.JSON_ARR then
+				out.is_error = 1
+				local _be0 = buf.buf_push_cstr(&out.text, "Error: edit 'edits' must be an array")
+				return
+			end
+			if etok.size == 0 then
+				out.is_error = 1
+				local _be_empty = buf.buf_push_cstr(&out.text, "Error: edits array is empty")
+				return
+			end
+			local str_pool: buf.Buf
+			local meta_buf: buf.Buf
+			local patch_buf: buf.Buf
+			local _bi0 = buf.buf_init(&str_pool, 0)
+			local _bi1 = buf.buf_init(&meta_buf, 0)
+			local _bi2 = buf.buf_init(&patch_buf, 0)
+			defer buf.buf_free(&str_pool)
+			defer buf.buf_free(&meta_buf)
+			defer buf.buf_free(&patch_buf)
+
+			local patch_cnt: usize = 0
+			local elem_i: u32 = 0
+			local cur: i32 = edits_idx + 1
+			local bad_entry = false
+			while elem_i < etok.size and cur >= 0 and (cur as u32) < doc.count do
+				local cur_tok = json.json_tok_get(doc, cur)
+				if (cur_tok as u64) == 0 or cur_tok.kind ~= json.JSON_OBJ then
+					bad_entry = true
+					break
+				end
+				if not extract_edit_old(doc, cur, &s2) then
+					bad_entry = true
+					break
+				end
+				local old_off = str_pool.len
+				if not buf.buf_push_bytes(&str_pool, s2.ptr as *const u8, s2.len) then
+					bad_entry = true
+					break
+				end
+				local old_len = str_pool.len - old_off
+				if not extract_edit_new(doc, cur, &s3) then
+					bad_entry = true
+					break
+				end
+				local new_off = str_pool.len
+				if not buf.buf_push_bytes(&str_pool, s3.ptr as *const u8, s3.len) then
+					bad_entry = true
+					break
+				end
+				local new_len = str_pool.len - new_off
+				if not buf.buf_push_bytes(&meta_buf, &old_off as *const u8, sizeof(usize)) then
+					bad_entry = true
+					break
+				end
+				if not buf.buf_push_bytes(&meta_buf, &old_len as *const u8, sizeof(usize)) then
+					bad_entry = true
+					break
+				end
+				if not buf.buf_push_bytes(&meta_buf, &new_off as *const u8, sizeof(usize)) then
+					bad_entry = true
+					break
+				end
+				if not buf.buf_push_bytes(&meta_buf, &new_len as *const u8, sizeof(usize)) then
+					bad_entry = true
+					break
+				end
+				patch_cnt += 1
+				elem_i += 1
+				cur = cur_tok.next_sib
+			end
+			if bad_entry then
+				out.is_error = 1
+				local _be2 = buf.buf_push_cstr(&out.text, "Error: edit batch entries require valid 'old_text' and 'new_text'")
+				return
+			end
+			if patch_cnt > 0 then
+				if patch_cnt > (((0 as usize) - 1) / sizeof(tools.EditPatch)) or not buf.buf_reserve(&patch_buf, patch_cnt * sizeof(tools.EditPatch)) then
+					out.is_error = 1
+					local _be3 = buf.buf_push_cstr(&out.text, "Error: out of memory building edit batch")
+					return
+				end
+			end
+			local patches_ptr = 0 as *const tools.EditPatch
+			if patch_cnt > 0 then
+				local patches = patch_buf.ptr as *tools.EditPatch
+				local mbase = meta_buf.ptr as *const u8
+				local sp = str_pool.ptr as u64
+				local mi: usize = 0
+				while mi < patch_cnt do
+					local rec = ((mbase as u64) + ((mi * (4 * sizeof(usize))) as u64)) as *const usize
+					local m_old_off = rec[0]
+					local m_old_len = rec[1]
+					local m_new_off = rec[2]
+					local m_new_len = rec[3]
+					patches[mi].old_ptr = (sp + (m_old_off as u64)) as *const u8
+					patches[mi].old_len = m_old_len
+					patches[mi].new_ptr = (sp + (m_new_off as u64)) as *const u8
+					patches[mi].new_len = m_new_len
+					mi += 1
+				end
+				patches_ptr = patches as *const tools.EditPatch
+			end
+			local _eb = tools.tool_edit_batch(s1.ptr as *const u8, patches_ptr, patch_cnt, out)
+			return
+		end
+	end
+
+	// c. Single replacement: old_text/new_text (with aliases) + optional replace_all
+	local has_old = extract_edit_old(doc, obj_idx, &s2)
+	local has_new = extract_edit_new(doc, obj_idx, &s3)
+	if not has_old or not has_new then
+		out.is_error = 1
+		local _e = buf.buf_push_cstr(&out.text, "Error: edit requires 'old_text' and 'new_text'")
+		return
+	end
+	local rep_all = false
+	local ri = json.json_obj_get(doc, obj_idx, "replace_all", 11)
+	if ri >= 0 then
+		local rv, rok = json.json_as_bool_loose(doc, ri)
+		if rok then
+			rep_all = rv
+		end
+	end
+	if rep_all then
+		local _e1 = tools.tool_edit_all(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
+	else
+		local _e2 = tools.tool_edit(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
+	end
+end
+
 // Extract a concise display target (path/command/query/first code line) from tool args.
 function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *const u8, args_len: usize, out: *buf.Buf)
 	buf.buf_clear(out)
@@ -531,8 +739,37 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 		truncate_target_line(out)
 		return
 	end
-	if buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) or buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
+	if buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) then
+		local files_idx = json.json_obj_get(&doc, 0, "files", 5)
+		if files_idx >= 0 then
+			local ftok = json.json_tok_get(&doc, files_idx)
+			if (ftok as u64) ~= 0 and ftok.kind == json.JSON_ARR then
+				if ftok.size > 0 then
+					local fcur: i32 = files_idx + 1
+					if fcur >= 0 and (fcur as u32) < doc.count then
+						local fcur_tok = json.json_tok_get(&doc, fcur)
+						if (fcur_tok as u64) ~= 0 and fcur_tok.kind == json.JSON_OBJ then
+							if extract_path_arg(&doc, fcur, "path", 4, out) then
+								truncate_target_line(out)
+								if out.len > 0 and ftok.size > 1 then
+									local _fa = buf.buf_push_cstr(out, " (+")
+									local _fb = buf.buf_push_u64(out, (ftok.size - 1) as u64)
+									local _fc = buf.buf_push_byte(out, 41)
+									local _fd = buf.buf_ensure_nul(out)
+								end
+							end
+						end
+					end
+				end
+				return
+			end
+		end
 		local _p = extract_str_arg(&doc, 0, "path", 4, out)
+		truncate_target_line(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
+		local _wp = extract_str_arg(&doc, 0, "path", 4, out)
 		return
 	end
 	if buf.bytes_ieq(tool_ptr, tool_len, "bash", 4) or buf.bytes_ieq(tool_ptr, tool_len, "shell", 5) then
@@ -754,141 +991,72 @@ function dispatch_tool(
 		local _w = tools.tool_write(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "edit", 4) then
-		if not extract_path_arg(&doc, 0, "path", 4, &s1) then
-			out.is_error = 1
-			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires valid 'path'")
-			return
-		end
-		local edits_idx = json.json_obj_get(&doc, 0, "edits", 5)
-		if edits_idx >= 0 then
-			local etok = json.json_tok_get(&doc, edits_idx)
-			if (etok as u64) ~= 0 and etok.kind ~= json.JSON_NULL then
-				if etok.kind ~= json.JSON_ARR then
+		local files_idx = json.json_obj_get(&doc, 0, "files", 5)
+		if files_idx >= 0 then
+			local ftok = json.json_tok_get(&doc, files_idx)
+			if (ftok as u64) ~= 0 and ftok.kind ~= json.JSON_NULL then
+				if ftok.kind ~= json.JSON_ARR or ftok.size == 0 then
 					out.is_error = 1
-					local _be0 = buf.buf_push_cstr(&out.text, "Error: edit 'edits' must be an array")
+					local _fe = buf.buf_push_cstr(&out.text, "Error: edit 'files' must be a non-empty array")
 					return
 				end
-				if etok.size == 0 then
-					out.is_error = 1
-					local _be_empty = buf.buf_push_cstr(&out.text, "Error: edits array is empty")
-					return
-				end
-				local str_pool: buf.Buf
-				local meta_buf: buf.Buf
-				local patch_buf: buf.Buf
-				local _bi0 = buf.buf_init(&str_pool, 0)
-				local _bi1 = buf.buf_init(&meta_buf, 0)
-				local _bi2 = buf.buf_init(&patch_buf, 0)
-				defer buf.buf_free(&str_pool)
-				defer buf.buf_free(&meta_buf)
-				defer buf.buf_free(&patch_buf)
-
-				local patch_cnt: usize = 0
+				local sub_out: tools.ToolOut
+				tools.tool_out_init(&sub_out)
+				defer tools.tool_out_free(&sub_out)
+				local any_err = false
+				local max_total_bytes: usize = 196608
+				local trunc_noted = false
 				local elem_i: u32 = 0
-				local cur: i32 = edits_idx + 1
-				local bad_entry = false
-				while elem_i < etok.size and cur >= 0 and (cur as u32) < doc.count do
+				local cur: i32 = files_idx + 1
+				while elem_i < ftok.size and cur >= 0 and (cur as u32) < doc.count do
 					local cur_tok = json.json_tok_get(&doc, cur)
-					if (cur_tok as u64) == 0 or cur_tok.kind ~= json.JSON_OBJ then
-						bad_entry = true
+					if (cur_tok as u64) == 0 then
 						break
 					end
-					if not extract_edit_old(&doc, cur, &s2) then
-						bad_entry = true
-						break
+					if cur_tok.kind ~= json.JSON_OBJ then
+						any_err = true
+						if out.text.len < max_total_bytes then
+							local _fne = buf.buf_push_cstr(&out.text, "Error: edit 'files' entries must be objects\n")
+						elseif not trunc_noted then
+							out.truncated = 1
+							trunc_noted = true
+							local _ft0 = buf.buf_push_cstr(&out.text, "[truncated: remaining edit results omitted due to output budget]\n")
+						end
+					else
+						apply_edit_obj(&doc, cur, &sub_out)
+						out.wall_ms += sub_out.wall_ms
+						if sub_out.is_error ~= 0 then
+							any_err = true
+						end
+						if out.text.len < max_total_bytes then
+							if sub_out.text.len > 0 then
+								local rem_e = max_total_bytes - out.text.len
+								local take_e = sub_out.text.len
+								if take_e > rem_e then
+									take_e = rem_e
+									out.truncated = 1
+								end
+								local _fb = buf.buf_push_bytes(&out.text, sub_out.text.ptr as *const u8, take_e)
+							end
+							if out.text.len == 0 or out.text.ptr[out.text.len - 1] ~= 10 then
+								local _fnl = buf.buf_push_byte(&out.text, 10)
+							end
+						elseif not trunc_noted then
+							out.truncated = 1
+							trunc_noted = true
+							local _ft1 = buf.buf_push_cstr(&out.text, "[truncated: remaining edit results omitted due to output budget]\n")
+						end
 					end
-					local old_off = str_pool.len
-					if not buf.buf_push_bytes(&str_pool, s2.ptr as *const u8, s2.len) then
-						bad_entry = true
-						break
-					end
-					local old_len = str_pool.len - old_off
-					if not extract_edit_new(&doc, cur, &s3) then
-						bad_entry = true
-						break
-					end
-					local new_off = str_pool.len
-					if not buf.buf_push_bytes(&str_pool, s3.ptr as *const u8, s3.len) then
-						bad_entry = true
-						break
-					end
-					local new_len = str_pool.len - new_off
-					if not buf.buf_push_bytes(&meta_buf, &old_off as *const u8, sizeof(usize)) then
-						bad_entry = true
-						break
-					end
-					if not buf.buf_push_bytes(&meta_buf, &old_len as *const u8, sizeof(usize)) then
-						bad_entry = true
-						break
-					end
-					if not buf.buf_push_bytes(&meta_buf, &new_off as *const u8, sizeof(usize)) then
-						bad_entry = true
-						break
-					end
-					if not buf.buf_push_bytes(&meta_buf, &new_len as *const u8, sizeof(usize)) then
-						bad_entry = true
-						break
-					end
-					patch_cnt += 1
 					elem_i += 1
 					cur = cur_tok.next_sib
 				end
-				if bad_entry then
+				if any_err then
 					out.is_error = 1
-					local _be2 = buf.buf_push_cstr(&out.text, "Error: edit batch entries require valid 'old_text' and 'new_text'")
-					return
 				end
-				if patch_cnt > 0 then
-					if patch_cnt > (((0 as usize) - 1) / sizeof(tools.EditPatch)) or not buf.buf_reserve(&patch_buf, patch_cnt * sizeof(tools.EditPatch)) then
-						out.is_error = 1
-						local _be3 = buf.buf_push_cstr(&out.text, "Error: out of memory building edit batch")
-						return
-					end
-				end
-				local patches_ptr = 0 as *const tools.EditPatch
-				if patch_cnt > 0 then
-					local patches = patch_buf.ptr as *tools.EditPatch
-					local mbase = meta_buf.ptr as *const u8
-					local sp = str_pool.ptr as u64
-					local mi: usize = 0
-					while mi < patch_cnt do
-						local rec = ((mbase as u64) + ((mi * (4 * sizeof(usize))) as u64)) as *const usize
-						local m_old_off = rec[0]
-						local m_old_len = rec[1]
-						local m_new_off = rec[2]
-						local m_new_len = rec[3]
-						patches[mi].old_ptr = (sp + (m_old_off as u64)) as *const u8
-						patches[mi].old_len = m_old_len
-						patches[mi].new_ptr = (sp + (m_new_off as u64)) as *const u8
-						patches[mi].new_len = m_new_len
-						mi += 1
-					end
-					patches_ptr = patches as *const tools.EditPatch
-				end
-				local _eb = tools.tool_edit_batch(s1.ptr as *const u8, patches_ptr, patch_cnt, out)
 				return
 			end
 		end
-		local has_old = extract_edit_old(&doc, 0, &s2)
-		local has_new = extract_edit_new(&doc, 0, &s3)
-		if not has_old or not has_new then
-			out.is_error = 1
-			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires 'old_text' and 'new_text'")
-			return
-		end
-		local rep_all = false
-		local ri = json.json_obj_get(&doc, 0, "replace_all", 11)
-		if ri >= 0 then
-			local rv, rok = json.json_as_bool_loose(&doc, ri)
-			if rok then
-				rep_all = rv
-			end
-		end
-		if rep_all then
-			local _e1 = tools.tool_edit_all(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
-		else
-			local _e2 = tools.tool_edit(s1.ptr as *const u8, s2.ptr as *const u8, s2.len, s3.ptr as *const u8, s3.len, out)
-		end
+		apply_edit_obj(&doc, 0, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "bash", 4) or buf.bytes_ieq(name_ptr, name_len, "shell", 5) then
 		if not extract_str_arg(&doc, 0, "command", 7, &s1) then
