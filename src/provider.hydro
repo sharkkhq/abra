@@ -61,8 +61,9 @@ export struct ProviderCfg
 	stream_cb_ctx: u64
 	aborted: u32
 	_pad_stream: u32
+	conn: http.HttpConn
 end
-const assert(sizeof(ProviderCfg) == 192)
+const assert(sizeof(ProviderCfg) == 280)
 
 // Private helpers' structs
 struct TcParts
@@ -141,12 +142,14 @@ export function provider_cfg_init(cfg: *ProviderCfg)
 	local _b4 = buf.buf_init(&cfg.copilot_token, 0)
 	local _b5 = buf.buf_init(&cfg.copilot_api_url, 0)
 	local _b6 = buf.buf_init(&cfg.ca_pem, 0)
+	http.http_conn_init(&cfg.conn)
 end
 
 export function provider_cfg_free(cfg: *ProviderCfg)
 	if (cfg as u64) == 0 then
 		return
 	end
+	http.http_conn_free(&cfg.conn)
 	buf.buf_free(&cfg.base_url)
 	buf.buf_free(&cfg.api_key)
 	buf.buf_free(&cfg.model)
@@ -441,9 +444,9 @@ end
 
 function _tool_count(enable_chai: bool): u32
 	if enable_chai then
-		return 5
+		return 6
 	end
-	return 4
+	return 5
 end
 
 function _emit_tool_meta(out: *buf.Buf, which: u32): bool
@@ -456,7 +459,9 @@ function _emit_tool_meta(out: *buf.Buf, which: u32): bool
 	elseif which == 3 then
 		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run shell commands (supports model-set timeout).\"" as *const u8)
 	elseif which == 4 then
-		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Execute Python 3.12 in an embedded sandbox with access to session tools via `tools.<name>(...)`. Use for multi-step loops, filtering large outputs, math/data processing, or calling deferred tools (`api(...)`). Print or assign `_result` for output.\"" as *const u8)
+		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Fast ripgrep code search.\"" as *const u8)
+	elseif which == 5 then
+		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Execute Python 3.12 in an embedded sandbox with tools.<name>(...). Use ONLY for multi-step loops, heavy math/data processing, or filtering >100-line output; never for simple file reads/edits/tests.\"" as *const u8)
 	end
 	return false
 end
@@ -465,12 +470,14 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path.\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default 2000).\"}},\"required\":[\"path\"]}" as *const u8)
 	elseif which == 1 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences (default false).\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences (default false).\"},\"edits\":{\"type\":\"array\",\"description\":\"Batch multiple disjoint replacements in one call.\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}}},\"required\":[\"path\"]}" as *const u8)
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"string\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
+	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
 	end
 	return false
@@ -480,12 +487,14 @@ function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File or directory path.\"},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-indexed starting line (default 1).\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Maximum lines to return (default 2000).\"}},\"required\":[\"path\"]}" as *const u8)
 	elseif which == 1 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"STRING\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"STRING\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"BOOLEAN\",\"description\":\"Replace all occurrences (default false).\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"old_text\":{\"type\":\"STRING\",\"description\":\"Exact text to replace.\"},\"new_text\":{\"type\":\"STRING\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"BOOLEAN\",\"description\":\"Replace all occurrences (default false).\"},\"edits\":{\"type\":\"ARRAY\",\"description\":\"Batch multiple disjoint replacements in one call.\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"old_text\":{\"type\":\"STRING\"},\"new_text\":{\"type\":\"STRING\"}},\"required\":[\"old_text\",\"new_text\"]}}},\"required\":[\"path\"]}" as *const u8)
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\",\"description\":\"File path.\"},\"content\":{\"type\":\"STRING\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\",\"description\":\"Shell command to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Timeout in seconds.\"},\"cwd\":{\"type\":\"STRING\",\"description\":\"Working directory override.\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"STRING\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"STRING\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
+	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
 	end
 	return false
@@ -546,6 +555,11 @@ function _emit_tools_anthropic(out: *buf.Buf, enable_chai: bool): bool
 		end
 		if not _emit_tool_params(out, i) then
 			return false
+		end
+		if i + 1 == count then
+			if not buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}" as *const u8) then
+				return false
+			end
 		end
 		if not buf.buf_push_byte(out, 125) then
 			return false
@@ -1173,9 +1187,13 @@ function _build_body_anthropic(
 	buf.buf_clear(out)
 	local ok = buf.buf_push_cstr(out, "{\"model\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr as *const u8, cfg.model.len)
-	ok = ok and buf.buf_push_cstr(out, ",\"max_tokens\":8192,\"system\":[{\"type\":\"text\",\"text\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
-	ok = ok and buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[" as *const u8)
+	ok = ok and buf.buf_push_cstr(out, ",\"max_tokens\":8192" as *const u8)
+	if sys_len > 0 then
+		ok = ok and buf.buf_push_cstr(out, ",\"system\":[{\"type\":\"text\",\"text\":" as *const u8)
+		ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
+		ok = ok and buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}}]" as *const u8)
+	end
+	ok = ok and buf.buf_push_cstr(out, ",\"messages\":[" as *const u8)
 	if not ok then
 		return false
 	end
@@ -2608,7 +2626,7 @@ function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpt
 	local retry: u32 = 0
 	local last_rc: i32 = 0
 	while true do
-		last_rc = http.http_request_stream(opts, &resp, cb_fn_u, state_u)
+		last_rc = http.http_request_pooled(&cfg.conn, opts, &resp, cb_fn_u, state_u)
 		if resp.status_code ~= 0 then
 			out.http_status = resp.status_code
 		end
@@ -2841,7 +2859,7 @@ export function provider_complete(
 
 	local retry: u32 = 0
 	while true do
-		local rc = http.http_request(&opts, &resp)
+		local rc = http.http_request_pooled(&cfg.conn, &opts, &resp, 0 as u64, 0 as u64)
 		if rc < 0 then
 			buf.buf_clear(&out.error_msg)
 			local _p1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)

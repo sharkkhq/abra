@@ -423,6 +423,20 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 		end
 		return
 	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "grep", 4) then
+		if extract_str_arg(&doc, 0, "pattern", 7, out) then
+			local gp: buf.Buf
+			if buf.buf_init(&gp, 128) then
+				defer buf.buf_free(&gp)
+				if extract_str_arg(&doc, 0, "path", 4, &gp) and gp.len > 0 then
+					local _ga1 = buf.buf_push_cstr(out, " in ")
+					local _ga2 = buf.buf_push_bytes(out, gp.ptr as *const u8, gp.len)
+					local _ga3 = buf.buf_ensure_nul(out)
+				end
+			end
+		end
+		return
+	end
 	if buf.bytes_ieq(tool_ptr, tool_len, "chai", 4) or buf.bytes_ieq(tool_ptr, tool_len, "python", 6) or buf.bytes_ieq(tool_ptr, tool_len, "code", 4) then
 		if not extract_str_arg(&doc, 0, "code", 4, out) or out.len == 0 then
 			buf.buf_clear(out)
@@ -567,6 +581,114 @@ function dispatch_tool(
 			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires valid 'path'")
 			return
 		end
+		local edits_idx = json.json_obj_get(&doc, 0, "edits", 5)
+		if edits_idx >= 0 then
+			local etok = json.json_tok_get(&doc, edits_idx)
+			if (etok as u64) ~= 0 and etok.kind ~= json.JSON_NULL then
+				if etok.kind ~= json.JSON_ARR then
+					out.is_error = 1
+					local _be0 = buf.buf_push_cstr(&out.text, "Error: edit 'edits' must be an array")
+					return
+				end
+				if etok.size == 0 then
+					out.is_error = 1
+					local _be_empty = buf.buf_push_cstr(&out.text, "Error: edits array is empty")
+					return
+				end
+				local str_pool: buf.Buf
+				local meta_buf: buf.Buf
+				local patch_buf: buf.Buf
+				local _bi0 = buf.buf_init(&str_pool, 0)
+				local _bi1 = buf.buf_init(&meta_buf, 0)
+				local _bi2 = buf.buf_init(&patch_buf, 0)
+				defer buf.buf_free(&str_pool)
+				defer buf.buf_free(&meta_buf)
+				defer buf.buf_free(&patch_buf)
+
+				local patch_cnt: usize = 0
+				local elem_i: u32 = 0
+				local cur: i32 = edits_idx + 1
+				local bad_entry = false
+				while elem_i < etok.size and cur >= 0 and (cur as u32) < doc.count do
+					local cur_tok = json.json_tok_get(&doc, cur)
+					if (cur_tok as u64) == 0 or cur_tok.kind ~= json.JSON_OBJ then
+						bad_entry = true
+						break
+					end
+					local oi = json.json_obj_get(&doc, cur, "old_text", 8)
+					local ni = json.json_obj_get(&doc, cur, "new_text", 8)
+					if oi < 0 or ni < 0 then
+						bad_entry = true
+						break
+					end
+					local old_off = str_pool.len
+					if not json.json_unescape(&doc, oi, &str_pool) then
+						bad_entry = true
+						break
+					end
+					local old_len = str_pool.len - old_off
+					local new_off = str_pool.len
+					if not json.json_unescape(&doc, ni, &str_pool) then
+						bad_entry = true
+						break
+					end
+					local new_len = str_pool.len - new_off
+					if not buf.buf_push_bytes(&meta_buf, &old_off as *const u8, sizeof(usize)) then
+						bad_entry = true
+						break
+					end
+					if not buf.buf_push_bytes(&meta_buf, &old_len as *const u8, sizeof(usize)) then
+						bad_entry = true
+						break
+					end
+					if not buf.buf_push_bytes(&meta_buf, &new_off as *const u8, sizeof(usize)) then
+						bad_entry = true
+						break
+					end
+					if not buf.buf_push_bytes(&meta_buf, &new_len as *const u8, sizeof(usize)) then
+						bad_entry = true
+						break
+					end
+					patch_cnt += 1
+					elem_i += 1
+					cur = cur_tok.next_sib
+				end
+				if bad_entry then
+					out.is_error = 1
+					local _be2 = buf.buf_push_cstr(&out.text, "Error: edit batch entries require valid 'old_text' and 'new_text'")
+					return
+				end
+				if patch_cnt > 0 then
+					if patch_cnt > (((0 as usize) - 1) / sizeof(tools.EditPatch)) or not buf.buf_reserve(&patch_buf, patch_cnt * sizeof(tools.EditPatch)) then
+						out.is_error = 1
+						local _be3 = buf.buf_push_cstr(&out.text, "Error: out of memory building edit batch")
+						return
+					end
+				end
+				local patches_ptr = 0 as *const tools.EditPatch
+				if patch_cnt > 0 then
+					local patches = patch_buf.ptr as *tools.EditPatch
+					local mbase = meta_buf.ptr as *const u8
+					local sp = str_pool.ptr as u64
+					local mi: usize = 0
+					while mi < patch_cnt do
+						local rec = ((mbase as u64) + ((mi * (4 * sizeof(usize))) as u64)) as *const usize
+						local m_old_off = rec[0]
+						local m_old_len = rec[1]
+						local m_new_off = rec[2]
+						local m_new_len = rec[3]
+						patches[mi].old_ptr = (sp + (m_old_off as u64)) as *const u8
+						patches[mi].old_len = m_old_len
+						patches[mi].new_ptr = (sp + (m_new_off as u64)) as *const u8
+						patches[mi].new_len = m_new_len
+						mi += 1
+					end
+					patches_ptr = patches as *const tools.EditPatch
+				end
+				local _eb = tools.tool_edit_batch(s1.ptr as *const u8, patches_ptr, patch_cnt, out)
+				return
+			end
+		end
 		local has_old = extract_str_arg(&doc, 0, "old_text", 8, &s2)
 		if not has_old then
 			has_old = extract_str_arg(&doc, 0, "oldText", 7, &s2)
@@ -619,6 +741,35 @@ function dispatch_tool(
 		local _f3 = buf.buf_push_cstr(&out.text, " | ")
 		tui.tui_push_duration_s(&out.text, out.wall_ms)
 		local _f5 = buf.buf_push_byte(&out.text, 93)
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "grep", 4) then
+		if not extract_str_arg(&doc, 0, "pattern", 7, &s1) or s1.len == 0 then
+			out.is_error = 1
+			local _ge = buf.buf_push_cstr(&out.text, "Error: grep requires valid non-empty 'pattern'")
+			return
+		end
+		local _gp1 = extract_str_arg(&doc, 0, "path", 4, &s2)
+		local _gp2 = extract_str_arg(&doc, 0, "glob", 4, &s3)
+		local ci_flag: u32 = 0
+		local ci_idx = json.json_obj_get(&doc, 0, "case_insensitive", 16)
+		if ci_idx >= 0 then
+			local cv, cok = json.json_as_bool_loose(&doc, ci_idx)
+			if cok and cv then
+				ci_flag = 1
+			end
+		end
+		local greq: tools.GrepReq
+		greq.pattern_ptr = s1.ptr as *const u8
+		greq.pattern_len = s1.len
+		greq.path_ptr = s2.ptr as *const u8
+		greq.path_len = s2.len
+		greq.glob_ptr = s3.ptr as *const u8
+		greq.glob_len = s3.len
+		greq.cwd_cstr = a.cwd.ptr as *const u8
+		greq.envp = a.safe_envp.ptr as *const u64
+		greq.case_insensitive = ci_flag
+		greq._pad = 0
+		local _gr = tools.tool_grep(&greq as *const tools.GrepReq, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "chai", 4) or buf.bytes_ieq(name_ptr, name_len, "python", 6) or buf.bytes_ieq(name_ptr, name_len, "code", 4) then
 		if a.p_cfg.enable_chai == 0 then
@@ -806,19 +957,6 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 				tui.tui_set_progress(&a.tui_st, false)
 				tui.tui_spinner_clear(&a.tui_st)
 				tui.tui_save_tool_out(&a.tui_st, tout.text.ptr as *const u8, tout.text.len)
-			end
-
-			// Append compact Freehand telemetry meter on last tool result of turn
-			if i + 1 == tc_cnt then
-				local _m1 = buf.buf_push_cstr(&tout.text, "\n[turn ")
-				local _m2 = buf.buf_push_u64(&tout.text, a.turn_count)
-				local _m3 = buf.buf_push_cstr(&tout.text, " | in ")
-				local _m4 = buf.buf_push_u64(&tout.text, reply.prompt_tokens)
-				local _m5 = buf.buf_push_cstr(&tout.text, " | cached ")
-				local _m6 = buf.buf_push_u64(&tout.text, reply.cached_tokens)
-				local _m7 = buf.buf_push_cstr(&tout.text, " | ")
-				tui.tui_push_duration_s(&tout.text, wall_ms)
-				local _m9 = buf.buf_push_byte(&tout.text, 93)
 			end
 
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then

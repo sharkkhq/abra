@@ -1281,6 +1281,164 @@ function test_tui_primitives(): i64
 end
 
 // ============================================================================
+// Test 12: perf tools (tool_edit_batch atomicity, tool_grep, http.HttpConn)
+// ============================================================================
+
+function file_equals(path_cstr: *const u8, exp_ptr: *const u8, exp_len: usize): bool
+	local fb: buf.Buf
+	if not buf.buf_init(&fb, 0) then
+		return false
+	end
+	defer buf.buf_free(&fb)
+	if not buf.read_file_all(path_cstr, &fb) then
+		return false
+	end
+	if fb.len ~= exp_len then
+		return false
+	end
+	return buf.bytes_eq(fb.ptr as *const u8, fb.len, exp_ptr, exp_len)
+end
+
+function run_grep(pat: *const u8, path_cstr: *const u8, envp: *const u64, out: *tools.ToolOut): bool
+	local greq: tools.GrepReq
+	greq.pattern_ptr = pat
+	greq.pattern_len = buf.cstr_len(pat)
+	greq.path_ptr = path_cstr
+	greq.path_len = buf.cstr_len(path_cstr)
+	greq.glob_ptr = 0 as *const u8
+	greq.glob_len = 0
+	greq.cwd_cstr = "/tmp/opencode" as *const u8
+	greq.envp = envp
+	greq.case_insensitive = 0
+	greq._pad = 0
+	return tools.tool_grep(&greq, out)
+end
+
+function test_perf_tools(envp: *const u64): i64
+	local name = "perf_tools"
+
+	local temp_path: *const u8 = "/tmp/opencode/abra_test_batch.txt" as *const u8
+	defer host.fs_unlink(temp_path)
+
+	local out: tools.ToolOut
+	tools.tool_out_init(&out)
+	defer tools.tool_out_free(&out)
+
+	local pbuf: buf.Buf
+	if not buf.buf_init(&pbuf, 0) then
+		return fail(name, "pbuf init failed")
+	end
+	defer buf.buf_free(&pbuf)
+
+	// 12a. tool_edit_batch: 3 out-of-order patches incl. 1 deletion (atomic)
+	local init_content = "alpha one\nbeta two\ngamma three\ndelta four\n"
+	if host.fs_write_all(temp_path, init_content, buf.cstr_len(init_content)) < 0 then
+		return fail(name, "failed writing temp batch file")
+	end
+	if not buf.buf_reserve(&pbuf, 3 * sizeof(tools.EditPatch)) then
+		return fail(name, "pbuf reserve failed")
+	end
+	local patches = pbuf.ptr as *tools.EditPatch
+	// Out of file order: line 4, then delete line 2, then line 1
+	patches[0].old_ptr = "delta four" as *const u8
+	patches[0].old_len = 10
+	patches[0].new_ptr = "DELTA FOUR" as *const u8
+	patches[0].new_len = 10
+	patches[1].old_ptr = "beta two\n" as *const u8
+	patches[1].old_len = 9
+	patches[1].new_ptr = 0 as *const u8
+	patches[1].new_len = 0
+	patches[2].old_ptr = "alpha one" as *const u8
+	patches[2].old_len = 9
+	patches[2].new_ptr = "alpha ONE" as *const u8
+	patches[2].new_len = 9
+	local expected = "alpha ONE\ngamma three\nDELTA FOUR\n"
+	if not tools.tool_edit_batch(temp_path, patches, 3, &out) or out.is_error ~= 0 then
+		return fail(name, "tool_edit_batch out-of-order patches failed")
+	end
+	if not file_equals(temp_path, expected, buf.cstr_len(expected)) then
+		return fail(name, "tool_edit_batch patched content mismatch")
+	end
+
+	// 12b. Overlapping batch rejected, file unchanged
+	patches[0].old_ptr = "alpha ONE" as *const u8
+	patches[0].old_len = 9
+	patches[0].new_ptr = "X" as *const u8
+	patches[0].new_len = 1
+	patches[1].old_ptr = "alpha" as *const u8
+	patches[1].old_len = 5
+	patches[1].new_ptr = "Y" as *const u8
+	patches[1].new_len = 1
+	if tools.tool_edit_batch(temp_path, patches, 2, &out) or out.is_error ~= 1 then
+		return fail(name, "tool_edit_batch overlap was not rejected")
+	end
+	if not file_equals(temp_path, expected, buf.cstr_len(expected)) then
+		return fail(name, "overlapping batch modified file")
+	end
+
+	// 12c. Missing patch #2 rejected, file unchanged
+	patches[0].old_ptr = "gamma three" as *const u8
+	patches[0].old_len = 11
+	patches[0].new_ptr = "GAMMA" as *const u8
+	patches[0].new_len = 5
+	patches[1].old_ptr = "missing needle" as *const u8
+	patches[1].old_len = 14
+	patches[1].new_ptr = "Z" as *const u8
+	patches[1].new_len = 1
+	if tools.tool_edit_batch(temp_path, patches, 2, &out) or out.is_error ~= 1 then
+		return fail(name, "tool_edit_batch missing patch was not rejected")
+	end
+	if not file_equals(temp_path, expected, buf.cstr_len(expected)) then
+		return fail(name, "missing-patch batch modified file")
+	end
+
+	// 12d. Null new_ptr with new_len > 0 rejected without crash
+	patches[0].old_ptr = "gamma three" as *const u8
+	patches[0].old_len = 11
+	patches[0].new_ptr = 0 as *const u8
+	patches[0].new_len = 5
+	if tools.tool_edit_batch(temp_path, patches, 1, &out) or out.is_error == 0 then
+		return fail(name, "tool_edit_batch accepted null new_ptr")
+	end
+
+	// 12e. tool_grep matching pattern
+	if not run_grep("gamma", temp_path, envp, &out) or out.is_error ~= 0 or out.exit_code ~= 0 then
+		return fail(name, "tool_grep matching search failed")
+	end
+	if not has_sub(&out.text, "gamma three") then
+		return fail(name, "tool_grep match output missing content")
+	end
+
+	// 12f. tool_grep leading-dash pattern must not be parsed as a flag
+	if not run_grep("-flag-test", temp_path, envp, &out) or out.is_error ~= 0 then
+		return fail(name, "tool_grep leading-dash pattern caused flag injection error")
+	end
+
+	// 12g. tool_grep no match -> exit_code 1, no error, friendly message
+	if not run_grep("definitely_missing_pattern_xyz", temp_path, envp, &out) then
+		return fail(name, "tool_grep no-match returned false")
+	end
+	if out.is_error ~= 0 or out.exit_code ~= 1 or not has_sub(&out.text, "No matches found.") then
+		return fail(name, "tool_grep no-match result mismatch")
+	end
+
+	// 12h. http.HttpConn init/close/free lifecycle
+	local conn: http.HttpConn
+	http.http_conn_init(&conn)
+	if conn.valid ~= 0 or conn.fd ~= -1 then
+		return fail(name, "http_conn_init state invalid")
+	end
+	http.http_conn_close(&conn)
+	if conn.valid ~= 0 or conn.fd ~= -1 then
+		return fail(name, "http_conn_close state invalid")
+	end
+	http.http_conn_free(&conn)
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -1317,11 +1475,12 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_host_unicode() end
 	if rc == 0 then rc = test_providers_store(envp) end
 	if rc == 0 then rc = test_tui_primitives() end
+	if rc == 0 then rc = test_perf_tools(envp) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 11 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 12 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

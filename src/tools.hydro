@@ -1820,7 +1820,20 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	local _g27 = buf.buf_init(&child_path, 0)
 
 	local root_prefix_len = root_buf.len
-	local _g28 = _stack_push_dir(&stack_buf, &offs_buf, root_buf.ptr, root_buf.len)
+	if not _stack_push_dir(&stack_buf, &offs_buf, root_buf.ptr, root_buf.len) then
+		buf.buf_free(&child_path)
+		buf.buf_free(&cur_dir)
+		buf.buf_free(&offs_buf)
+		buf.buf_free(&stack_buf)
+		buf.buf_free(&fb)
+		buf.buf_free(&cap)
+		buf.buf_free(&root_buf)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory starting grep\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
 	buf.buf_free(&root_buf)
 
 	local dbuf: [8192]u8

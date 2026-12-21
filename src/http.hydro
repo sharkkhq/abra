@@ -249,6 +249,7 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 		p = p + 1
 	end
 
+	local saw_te: u32 = 0
 	while p < hlen do
 		local line_start = p
 		while p < hlen and raw[p] ~= 10 and raw[p] ~= 13 do
@@ -284,6 +285,10 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 				local val_ptr = ((raw as u64) + (v as u64)) as *const u8
 				local vlen = v_end - v
 				if name_len == 17 and buf.bytes_ieq(name_ptr, 17, "Transfer-Encoding" as *const u8, 17) then
+					saw_te += 1
+					if saw_te > 1 then
+						return false
+					end
 					// Require `chunked` as the final comma-separated transfer coding (RFC 9112 §6.3)
 					local last_tok_start = v
 					local ti = v
@@ -316,6 +321,10 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 				end
 			end
 		end
+	end
+	// Reject ambiguous responses containing both Transfer-Encoding and Content-Length (RFC 9112 §6.3)
+	if saw_te > 0 and out.has_clen ~= 0 then
+		return false
 	end
 	return true
 end
@@ -378,6 +387,8 @@ export function http_conn_init(c: *HttpConn)
 	c._pad2 = 0
 	c.dns_ts_ns = 0 as u64
 	c.last_used_ns = 0 as u64
+	c.ca_hash = 0 as u64
+	c.ca_len = 0
 	local _conn_h = buf.buf_init(&c.host, 0)
 end
 
@@ -411,6 +422,8 @@ export function http_conn_free(c: *HttpConn)
 	c._pad2 = 0
 	c.dns_ts_ns = 0 as u64
 	c.last_used_ns = 0 as u64
+	c.ca_hash = 0 as u64
+	c.ca_len = 0
 end
 
 // Try to load a system CA bundle into `out` (caller must have initialized `out`).
@@ -522,14 +535,27 @@ function _http_request_impl(
 	local vu_i: usize = 0
 	while vu_i < opts.url_len do
 		local uc = opts.url[vu_i]
-		if uc == 13 or uc == 10 or uc == 0 or uc == 32 then
+		if uc <= 32 or uc >= 127 then
 			return _ERR_ARG
 		end
 		vu_i += 1
 	end
 	if opts.extra_headers_len > 0 then
-		local _, has_term = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\r\n\r\n" as *const u8, 4, 0)
-		if has_term then
+		if opts.extra_headers[0] == 13 or opts.extra_headers[0] == 10 then
+			return _ERR_ARG
+		end
+		local vh_i: usize = 0
+		while vh_i < opts.extra_headers_len do
+			if opts.extra_headers[vh_i] == 0 then
+				return _ERR_ARG
+			end
+			vh_i += 1
+		end
+		local _t1, has_term1 = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\r\n\r\n" as *const u8, 4, 0)
+		local _t2, has_term2 = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\n\n" as *const u8, 2, 0)
+		local _t3, has_term3 = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\r\n\n" as *const u8, 3, 0)
+		local _t4, has_term4 = buf.bytes_find(opts.extra_headers, opts.extra_headers_len, "\n\r\n" as *const u8, 3, 0)
+		if has_term1 or has_term2 or has_term3 or has_term4 then
 			return _ERR_ARG
 		end
 	end
