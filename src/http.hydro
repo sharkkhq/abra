@@ -44,6 +44,25 @@ export struct HttpReqOpts
 end
 const assert(sizeof(HttpReqOpts) == 88)
 
+export struct HttpConn
+	fd: i64
+	tls_handle: u64
+	port: u16
+	is_https: u8
+	insecure_tls: u8
+	valid: u8
+	_pad0: u8
+	_pad1: u16
+	cached_ipv4: u32
+	_pad2: u32
+	dns_ts_ns: u64
+	last_used_ns: u64
+	ca_hash: u64
+	ca_len: usize
+	host: buf.Buf
+end
+const assert(sizeof(HttpConn) == 88)
+
 region text
 
 // Return true when `hay` contains `needle`, ASCII case-insensitive.
@@ -64,6 +83,127 @@ function _contains_ci(hay: *const u8, hlen: usize, needle: *const u8, nlen: usiz
 		i = i + 1
 	end
 	return false
+end
+
+// 64-bit FNV-1a hash for matching caller-supplied CA bundles on HTTPS pool reuse.
+function _fnv1a64(ptr: *const u8, len: usize): u64
+	if (ptr as u64) == 0 or len == 0 then
+		return 0 as u64
+	end
+	local h: u64 = 14695981039346656037
+	local i: usize = 0
+	while i < len do
+		h = h ^ (ptr[i] as u64)
+		h = h * 1099511628211
+		i = i + 1
+	end
+	return h
+end
+
+// Return true when raw response headers indicate connection should close
+// (explicit `Connection: close`, or `HTTP/1.0` without explicit `Connection: keep-alive`).
+function _headers_conn_close(raw: *const u8, hlen: usize): bool
+	if hlen < 12 then
+		return true
+	end
+	local is_http10 = (raw[7] == 48)
+	local saw_keepalive = false
+	local p: usize = 0
+	while p < hlen and raw[p] ~= 10 do
+		p = p + 1
+	end
+	if p < hlen then
+		p = p + 1
+	end
+	while p < hlen do
+		local line_start = p
+		while p < hlen and raw[p] ~= 10 and raw[p] ~= 13 do
+			p = p + 1
+		end
+		local line_end = p
+		if p < hlen and raw[p] == 13 then
+			p = p + 1
+		end
+		if p < hlen and raw[p] == 10 then
+			p = p + 1
+		end
+		if line_end > line_start then
+			local colon = line_start
+			while colon < line_end and raw[colon] ~= 58 do
+				colon = colon + 1
+			end
+			if colon < line_end then
+				local nlen = colon - line_start
+				while nlen > 0 and (raw[line_start + nlen - 1] == 32 or raw[line_start + nlen - 1] == 9) do
+					nlen = nlen - 1
+				end
+				if nlen == 10 then
+					local nptr = ((raw as u64) + (line_start as u64)) as *const u8
+					if buf.bytes_ieq(nptr, 10, "Connection" as *const u8, 10) then
+						local v = colon + 1
+						while v < line_end and (raw[v] == 32 or raw[v] == 9) do
+							v = v + 1
+						end
+						local v_end = line_end
+						while v_end > v and (raw[v_end - 1] == 32 or raw[v_end - 1] == 9) do
+							v_end = v_end - 1
+						end
+						local vptr = ((raw as u64) + (v as u64)) as *const u8
+						if _contains_ci(vptr, v_end - v, "close" as *const u8, 5) then
+							return true
+						end
+						if _contains_ci(vptr, v_end - v, "keep-alive" as *const u8, 10) then
+							saw_keepalive = true
+						end
+					end
+				end
+			end
+		end
+	end
+	if is_http10 and not saw_keepalive then
+		return true
+	end
+	return false
+end
+
+function _conn_host_matches(c: *const HttpConn, hp: *const u8, hl: usize): bool
+	if (c as u64) == 0 then
+		return false
+	end
+	if hl == 0 then
+		return false
+	end
+	if c.host.len ~= hl then
+		return false
+	end
+	if (c.host.ptr as u64) == 0 then
+		return false
+	end
+	return buf.bytes_ieq(c.host.ptr as *const u8, c.host.len, hp, hl)
+end
+
+// Update the connection's cached host + IPv4 DNS entry.
+function _conn_cache_host(c: *HttpConn, hp: *const u8, hl: usize, ipv4: u32, ts: u64): bool
+	if (c as u64) == 0 then
+		return false
+	end
+	local same = false
+	if c.host.len == hl and (c.host.ptr as u64) ~= 0 then
+		if buf.bytes_ieq(c.host.ptr as *const u8, hl, hp, hl) then
+			same = true
+		end
+	end
+	if not same then
+		buf.buf_clear(&c.host)
+		if not buf.buf_push_bytes(&c.host, hp, hl) then
+			c.cached_ipv4 = 0
+			c.dns_ts_ns = 0
+			return false
+		end
+	end
+	c.cached_ipv4 = ipv4
+	c.dns_ts_ns = ts
+	return true
 end
 
 // Parse status line + headers from raw header block (excluding \r\n\r\n).
@@ -144,15 +284,35 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 				local val_ptr = ((raw as u64) + (v as u64)) as *const u8
 				local vlen = v_end - v
 				if name_len == 17 and buf.bytes_ieq(name_ptr, 17, "Transfer-Encoding" as *const u8, 17) then
-					if _contains_ci(val_ptr, vlen, "chunked" as *const u8, 7) then
+					// Require `chunked` as the final comma-separated transfer coding (RFC 9112 §6.3)
+					local last_tok_start = v
+					local ti = v
+					while ti < v_end do
+						if raw[ti] == 44 then
+							last_tok_start = ti + 1
+						end
+						ti = ti + 1
+					end
+					while last_tok_start < v_end and (raw[last_tok_start] == 32 or raw[last_tok_start] == 9) do
+						last_tok_start = last_tok_start + 1
+					end
+					local lt_len = v_end - last_tok_start
+					local lt_ptr = ((raw as u64) + (last_tok_start as u64)) as *const u8
+					if lt_len == 7 and buf.bytes_ieq(lt_ptr, 7, "chunked" as *const u8, 7) then
 						out.is_chunked = 1
+					else
+						out.is_chunked = 0
 					end
 				elseif name_len == 14 and buf.bytes_ieq(name_ptr, 14, "Content-Length" as *const u8, 14) then
 					local clen_u, clen_ok = buf.parse_u64(val_ptr, vlen)
-					if clen_ok then
-						out.has_clen = 1
-						out.content_length = clen_u
+					if not clen_ok then
+						return false
 					end
+					if out.has_clen ~= 0 and out.content_length ~= clen_u then
+						return false
+					end
+					out.has_clen = 1
+					out.content_length = clen_u
 				end
 			end
 		end
@@ -200,6 +360,57 @@ export function http_resp_free(r: *HttpResp)
 	r.has_clen = 0
 	r._pad = 0
 	r.content_length = 0 as u64
+end
+
+export function http_conn_init(c: *HttpConn)
+	if (c as u64) == 0 then
+		return
+	end
+	c.fd = -1
+	c.tls_handle = 0 as u64
+	c.port = 0 as u16
+	c.is_https = 0
+	c.insecure_tls = 0
+	c.valid = 0
+	c._pad0 = 0
+	c._pad1 = 0 as u16
+	c.cached_ipv4 = 0
+	c._pad2 = 0
+	c.dns_ts_ns = 0 as u64
+	c.last_used_ns = 0 as u64
+	local _conn_h = buf.buf_init(&c.host, 0)
+end
+
+export function http_conn_close(c: *HttpConn)
+	if (c as u64) == 0 then
+		return
+	end
+	if c.tls_handle ~= 0 then
+		local _tclose = host.tls_close(c.tls_handle)
+		c.tls_handle = 0 as u64
+	end
+	if c.fd >= 0 then
+		local _nclose = host.net_close(c.fd as i32)
+		c.fd = -1
+	end
+	c.valid = 0
+end
+
+export function http_conn_free(c: *HttpConn)
+	if (c as u64) == 0 then
+		return
+	end
+	http_conn_close(c)
+	buf.buf_free(&c.host)
+	c.port = 0 as u16
+	c.is_https = 0
+	c.insecure_tls = 0
+	c._pad0 = 0
+	c._pad1 = 0 as u16
+	c.cached_ipv4 = 0
+	c._pad2 = 0
+	c.dns_ts_ns = 0 as u64
+	c.last_used_ns = 0 as u64
 end
 
 // Try to load a system CA bundle into `out` (caller must have initialized `out`).
@@ -252,7 +463,7 @@ end
 // Perform an HTTP/1.1 (optionally HTTPS/TLS 1.3) request into `out` (caller must have initialized `out`).
 // Returns 0 when an HTTP response was received (inspect out.status_code); negative on failure.
 export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(opts, out, 0 as u64, 0 as u64)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64)
 end
 
 // Perform an HTTP request while streaming decoded 2xx response body bytes to `chunk_cb_fn`.
@@ -263,10 +474,22 @@ export function http_request_stream(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(opts, out, chunk_cb_fn, chunk_cb_ctx)
+	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx)
+end
+
+// Perform an HTTP request with persistent connection + IPv4 DNS reuse via `conn`.
+export function http_request_pooled(
+	conn: *HttpConn,
+	opts: *const HttpReqOpts,
+	out: *HttpResp,
+	chunk_cb_fn: u64,
+	chunk_cb_ctx: u64
+): i32
+	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx)
 end
 
 function _http_request_impl(
+	conn: *HttpConn,
 	opts: *const HttpReqOpts,
 	out: *HttpResp,
 	chunk_cb_fn: u64,
@@ -406,49 +629,13 @@ function _http_request_impl(
 		return _ERR_OOM
 	end
 
-	// Resolve IPv4 (host_buf is NUL-terminated) and connect TCP
-	local ipv4_i64 = host.net_resolve_ipv4(host_buf.ptr as *const u8)
-	if ipv4_i64 < 0 then
-		return _ERR_DNS
-	end
-	local ipv4 = ipv4_i64 as u32
-	local fd_result = host.net_tcp_connect(ipv4, port_u16)
-	if fd_result < 0 then
-		return _ERR_TCP
-	end
-	fd = fd_result
-
-	// TLS 1.3 handshake for https:// URLs
+	local want_https: u8 = 0
 	if is_https then
-		local ca_ptr: *const u8 = opts.ca_pem_ptr
-		local ca_len: usize = opts.ca_pem_len
-		local verify_u32: u32 = 0
-		if opts.insecure_tls ~= 0 then
-			// Host exposes TLS_VERIFY_NONE; also set bit 2 (TLS13 insecure no-verify)
-			// so certificate verification is actually skipped.
-			local vf: u32 = host.TLS_VERIFY_NONE
-			verify_u32 = vf | 2
-		else
-			if (ca_ptr as u64) == 0 or ca_len == 0 then
-				if not http_load_system_ca(&ca_buf) then
-					return _ERR_CA
-				end
-				ca_ptr = ca_buf.ptr as *const u8
-				ca_len = ca_buf.len
-			end
-		end
-		local tls_args: [6]u64
-		tls_args[0] = fd as u64
-		tls_args[1] = host_buf.ptr as u64
-		tls_args[2] = host_len as u64
-		tls_args[3] = ca_ptr as u64
-		tls_args[4] = ca_len as u64
-		tls_args[5] = verify_u32 as u64
-		local h = host.tls_connect(&tls_args[0] as *const u64)
-		if h <= 0 then
-			return _ERR_TLS
-		end
-		tls_handle = h as u64
+		want_https = 1
+	end
+	local want_insecure: u8 = 0
+	if opts.insecure_tls ~= 0 then
+		want_insecure = 1
 	end
 
 	// Build HTTP/1.1 request
@@ -480,7 +667,11 @@ function _http_request_impl(
 		ok = ok and buf.buf_push_byte(&req, 58)
 		ok = ok and buf.buf_push_u64(&req, port_u16 as u64)
 	end
-	ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
+	if (conn as u64) ~= 0 then
+		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: keep-alive\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
+	else
+		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
+	end
 	if opts.body_len > 0 or is_post then
 		ok = ok and buf.buf_push_cstr(&req, "Content-Length: " as *const u8)
 		ok = ok and buf.buf_push_u64(&req, opts.body_len as u64)
@@ -505,187 +696,411 @@ function _http_request_impl(
 		return _ERR_OOM
 	end
 
-	// Send entire request
-	if is_https then
-		local sent: usize = 0
-		while sent < req.len do
-			local sp = ((req.ptr as u64) + (sent as u64)) as *const u8
-			local sr = host.tls_send(tls_handle, sp, req.len - sent)
-			if sr <= 0 then
-				return _ERR_SEND
-			end
-			sent = sent + (sr as usize)
+	local tmp: [8192]u8
+	local dec: [3]u64
+	local attempt: i32 = 0
+	while true do
+		local reused = false
+		local server_close = false
+		local chunk_done = false
+		local header_done = false
+		local body_fed: usize = 0
+		local body_recv: u64 = 0
+		local live = false
+		local proto_err = false
+		local io_err = false
+
+		out.status_code = 0
+		out.is_chunked = 0
+		out.has_clen = 0
+		out._pad = 0
+		out.content_length = 0 as u64
+		buf.buf_clear(&out.headers)
+		buf.buf_clear(&out.body)
+		buf.buf_clear(&recv_buf)
+		buf.buf_clear(&dec_buf)
+
+		// ---- Acquire connection (reuse pooled socket or open fresh) ----
+		local want_ca_len: usize = 0
+		local want_ca_hash: u64 = 0
+		if want_https ~= 0 and want_insecure == 0 and (opts.ca_pem_ptr as u64) ~= 0 and opts.ca_pem_len > 0 then
+			want_ca_len = opts.ca_pem_len
+			want_ca_hash = _fnv1a64(opts.ca_pem_ptr, opts.ca_pem_len)
 		end
-	else
-		local sr2 = host.net_send_all(fd, req.ptr as *const u8, req.len)
-		if sr2 < 0 or (sr2 as usize) ~= req.len then
+		local have_conn = false
+		local now_ns = host.time_mono_ns()
+		if (conn as u64) ~= 0 and attempt == 0 then
+			local can_reuse = false
+			if conn.valid ~= 0 and conn.fd >= 0 then
+				if conn.port == port_u16 and conn.is_https == want_https and conn.insecure_tls == want_insecure then
+					if want_https == 0 or (conn.tls_handle ~= 0 and conn.ca_len == want_ca_len and conn.ca_hash == want_ca_hash) then
+						if _conn_host_matches(conn, host_ptr, host_len) then
+							if now_ns >= conn.last_used_ns and (now_ns - conn.last_used_ns) < 55000000000 then
+								if want_https == 0 then
+									// Plain HTTP: idle socket must have no unread bytes or hangup
+									local pfds: [1]i64
+									local rdy: [1]u32
+									pfds[0] = conn.fd
+									rdy[0] = 0
+									local poll_rc = host.poll_fds(&pfds[0], 1 as u64, 0 as i64, &rdy[0])
+									if poll_rc >= 0 and rdy[0] == 0 then
+										can_reuse = true
+									end
+								else
+									// TLS 1.3 servers routinely send post-handshake NewSessionTicket records
+									// while idle, which mark POLLIN readable without indicating EOF/close.
+									// Reuse the TLS session directly and let the 1-retry path handle close_notify/EOF.
+									can_reuse = true
+								end
+							end
+						end
+					end
+				end
+			end
+			if can_reuse then
+				fd = conn.fd
+				tls_handle = conn.tls_handle
+				conn.fd = -1
+				conn.tls_handle = 0 as u64
+				conn.valid = 0
+				reused = true
+				have_conn = true
+			else
+				http_conn_close(conn)
+			end
+		end
+
+		if not have_conn then
+			// DNS with 60s IPv4 cache
+			local ipv4: u32 = 0
+			local used_cache = false
+			local cache_update = false
+			if (conn as u64) ~= 0 then
+				if _conn_host_matches(conn, host_ptr, host_len) and conn.cached_ipv4 ~= 0 then
+					if now_ns >= conn.dns_ts_ns and (now_ns - conn.dns_ts_ns) < 60000000000 then
+						ipv4 = conn.cached_ipv4
+						used_cache = true
+					end
+				end
+			end
+			if not used_cache then
+				local ipv4_i64 = host.net_resolve_ipv4(host_buf.ptr as *const u8)
+				if ipv4_i64 < 0 then
+					return _ERR_DNS
+				end
+				ipv4 = ipv4_i64 as u32
+				cache_update = true
+			end
+			local fd_result = host.net_tcp_connect(ipv4, port_u16)
+			if fd_result < 0 and used_cache then
+				if (conn as u64) ~= 0 then
+					conn.cached_ipv4 = 0
+					conn.dns_ts_ns = 0 as u64
+				end
+				local re_ipv4_i64 = host.net_resolve_ipv4(host_buf.ptr as *const u8)
+				if re_ipv4_i64 < 0 then
+					return _ERR_DNS
+				end
+				ipv4 = re_ipv4_i64 as u32
+				used_cache = false
+				cache_update = true
+				fd_result = host.net_tcp_connect(ipv4, port_u16)
+			end
+			if fd_result < 0 then
+				return _ERR_TCP
+			end
+			fd = fd_result
+			if (conn as u64) ~= 0 and cache_update then
+				local _hcache = _conn_cache_host(conn, host_ptr, host_len, ipv4, now_ns)
+			end
+
+			// TLS 1.3 handshake for https:// URLs
+			if is_https then
+				local ca_ptr: *const u8 = opts.ca_pem_ptr
+				local ca_len: usize = opts.ca_pem_len
+				local verify_u32: u32 = 0
+				if opts.insecure_tls ~= 0 then
+					// Host exposes TLS_VERIFY_NONE; also set bit 2 (TLS13 insecure no-verify)
+					// so certificate verification is actually skipped.
+					local vf: u32 = host.TLS_VERIFY_NONE
+					verify_u32 = vf | 2
+				else
+					if (ca_ptr as u64) == 0 or ca_len == 0 then
+						if not http_load_system_ca(&ca_buf) then
+							return _ERR_CA
+						end
+						ca_ptr = ca_buf.ptr as *const u8
+						ca_len = ca_buf.len
+					end
+				end
+				local tls_args: [6]u64
+				tls_args[0] = fd as u64
+				tls_args[1] = host_buf.ptr as u64
+				tls_args[2] = host_len as u64
+				tls_args[3] = ca_ptr as u64
+				tls_args[4] = ca_len as u64
+				tls_args[5] = verify_u32 as u64
+				local h = host.tls_connect(&tls_args[0] as *const u64)
+				if h <= 0 then
+					return _ERR_TLS
+				end
+				tls_handle = h as u64
+			end
+		end
+
+		// Send entire request
+		local send_failed = false
+		if is_https then
+			local sent: usize = 0
+			while sent < req.len do
+				local sp = ((req.ptr as u64) + (sent as u64)) as *const u8
+				local sr = host.tls_send(tls_handle, sp, req.len - sent)
+				if sr <= 0 then
+					send_failed = true
+					break
+				end
+				sent = sent + (sr as usize)
+			end
+		else
+			local sr2 = host.net_send_all(fd, req.ptr as *const u8, req.len)
+			if sr2 < 0 or (sr2 as usize) ~= req.len then
+				send_failed = true
+			end
+		end
+		if send_failed then
+			if reused and attempt == 0 then
+				if tls_handle ~= 0 then
+					local _retry_stc = host.tls_close(tls_handle)
+					tls_handle = 0 as u64
+				end
+				if fd >= 0 then
+					local _retry_snc = host.net_close(fd as i32)
+					fd = -1
+				end
+				attempt = 1
+				continue
+			end
 			return _ERR_SEND
 		end
-	end
 
-	// Receive response, parse headers, decode body (chunked or raw)
-	local dec: [3]u64
-	local chunk_done = false
-	local header_done = false
-	local body_fed: usize = 0
-	local body_recv: u64 = 0
-	local live = false
-	local proto_err = false
-	local io_err = false
-	local tmp: [8192]u8
-
-	while true do
-		local n: i64 = 0
-		if is_https then
-			n = host.tls_recv(tls_handle, &tmp[0], 8192)
-		else
-			local nr = host.net_recv_some(fd, &tmp[0], 8192)
-			n = nr as i64
-		end
-		if n < 0 then
-			io_err = true
-			break
-		end
-		if n == 0 then
-			break
-		end
-		if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
-			return _ERR_OOM
-		end
-
-		if not header_done then
-			local hoff, found = buf.bytes_find(recv_buf.ptr as *const u8, recv_buf.len, "\r\n\r\n" as *const u8, 4, 0)
-			if found then
-				header_done = true
-				if not _parse_headers(recv_buf.ptr as *const u8, hoff, out) then
-					proto_err = true
-					break
-				end
-				if out.is_chunked ~= 0 then
-					host.chunk_init(&dec[0])
-				end
-				if chunk_cb_fn ~= 0 and out.status_code >= 200 and out.status_code < 300 then
-					live = true
-				end
-				body_fed = hoff + 4
-				if out.is_chunked == 0 and out.has_clen ~= 0 and out.content_length == 0 then
-					break
-				end
+		// Receive response, parse headers, decode body (chunked or raw)
+		local is_head = buf.bytes_ieq(opts.method, opts.method_len, "HEAD" as *const u8, 4)
+		local saw_eof = false
+		local no_body_status = false
+		while true do
+			local n: i64 = 0
+			if is_https then
+				n = host.tls_recv(tls_handle, &tmp[0], 8192)
+			else
+				local nr = host.net_recv_some(fd, &tmp[0], 8192)
+				n = nr as i64
 			end
-		end
+			if n < 0 then
+				io_err = true
+				break
+			end
+			if n == 0 then
+				saw_eof = true
+				break
+			end
+			if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
+				return _ERR_OOM
+			end
 
-		if header_done and not proto_err then
-			if out.is_chunked ~= 0 then
-				while body_fed < recv_buf.len and not chunk_done do
-					local in_len = recv_buf.len - body_fed
-					buf.buf_clear(&dec_buf)
-					if not buf.buf_reserve(&dec_buf, in_len) then
-						return _ERR_OOM
-					end
-					local out_cap = dec_buf.cap - dec_buf.len
-					local out_ptr = ((dec_buf.ptr as u64) + (dec_buf.len as u64)) as *u8
-					local in_ptr = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
-					local consumed: usize = 0
-					local written, status = host.chunk_feed(&dec[0], in_ptr, in_len, out_ptr, out_cap, &consumed)
-					dec_buf.len = dec_buf.len + written
-					body_fed = body_fed + consumed
-					if written > 0 then
-						local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
-						if drc ~= 0 then
-							return drc
-						end
-						body_recv = body_recv + (written as u64)
-					end
-					if status == -1 then
+			if not header_done then
+				local hoff, found = buf.bytes_find(recv_buf.ptr as *const u8, recv_buf.len, "\r\n\r\n" as *const u8, 4, 0)
+				if found then
+					header_done = true
+					if not _parse_headers(recv_buf.ptr as *const u8, hoff, out) then
 						proto_err = true
 						break
-					elseif status == 1 then
-						chunk_done = true
-						break
-					elseif consumed == 0 then
-						if status == 0 then
-							if not buf.buf_reserve(&dec_buf, 1) then
-								return _ERR_OOM
-							end
+					end
+					server_close = _headers_conn_close(recv_buf.ptr as *const u8, hoff)
+					// Disable keep-alive if both Transfer-Encoding and Content-Length appear (RFC 9112 §6.3)
+					if out.is_chunked ~= 0 and out.has_clen ~= 0 then
+						server_close = true
+					end
+					no_body_status = (out.status_code >= 100 and out.status_code < 200) or out.status_code == 204 or out.status_code == 304
+					if out.is_chunked ~= 0 and not is_head and not no_body_status then
+						host.chunk_init(&dec[0])
+					end
+					if chunk_cb_fn ~= 0 and out.status_code >= 200 and out.status_code < 300 then
+						live = true
+					end
+					body_fed = hoff + 4
+					if is_head or no_body_status then
+						if out.status_code >= 100 and out.status_code < 200 then
+							server_close = true
 						end
 						break
 					end
-				end
-				if chunk_done or proto_err then
-					break
-				end
-				if body_fed > 0 then
-					if body_fed == recv_buf.len then
-						buf.buf_clear(&recv_buf)
-					else
-						local rem_c = recv_buf.len - body_fed
-						host.mem_copy(recv_buf.ptr, ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8, rem_c)
-						recv_buf.len = rem_c
+					if out.is_chunked == 0 and out.has_clen ~= 0 and out.content_length == 0 then
+						break
 					end
-					body_fed = 0
 				end
-			else
-				if out.has_clen ~= 0 then
-					local got_u = body_recv
-					if got_u < out.content_length then
-						local need_u = out.content_length - got_u
-						local avail_u = (recv_buf.len - body_fed) as u64
-						local take_u = avail_u
-						if take_u > need_u then
-							take_u = need_u
+			end
+
+			if header_done and not proto_err then
+				if out.is_chunked ~= 0 then
+					while body_fed < recv_buf.len and not chunk_done do
+						local in_len = recv_buf.len - body_fed
+						buf.buf_clear(&dec_buf)
+						if not buf.buf_reserve(&dec_buf, in_len) then
+							return _ERR_OOM
 						end
-						if take_u > 0 then
-							local bp = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
-							local drc2 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp, take_u as usize)
-							if drc2 ~= 0 then
-								return drc2
+						local out_cap = dec_buf.cap - dec_buf.len
+						local out_ptr = ((dec_buf.ptr as u64) + (dec_buf.len as u64)) as *u8
+						local in_ptr = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
+						local consumed: usize = 0
+						local written, status = host.chunk_feed(&dec[0], in_ptr, in_len, out_ptr, out_cap, &consumed)
+						dec_buf.len = dec_buf.len + written
+						body_fed = body_fed + consumed
+						if written > 0 then
+							local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
+							if drc ~= 0 then
+								return drc
 							end
-							body_recv = body_recv + take_u
-							body_fed = body_fed + (take_u as usize)
+							body_recv = body_recv + (written as u64)
 						end
-						if body_recv >= out.content_length then
+						if status == -1 then
+							proto_err = true
+							break
+						elseif status == 1 then
+							chunk_done = true
+							break
+						elseif consumed == 0 then
+							if status == 0 then
+								if not buf.buf_reserve(&dec_buf, 1) then
+									return _ERR_OOM
+								end
+							end
+							break
+						end
+					end
+					if chunk_done or proto_err then
+						break
+					end
+					if body_fed > 0 then
+						if body_fed == recv_buf.len then
+							buf.buf_clear(&recv_buf)
+						else
+							local rem_c = recv_buf.len - body_fed
+							host.mem_copy(recv_buf.ptr, ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8, rem_c)
+							recv_buf.len = rem_c
+						end
+						body_fed = 0
+					end
+				else
+					if out.has_clen ~= 0 then
+						local got_u = body_recv
+						if got_u < out.content_length then
+							local need_u = out.content_length - got_u
+							local avail_u = (recv_buf.len - body_fed) as u64
+							local take_u = avail_u
+							if take_u > need_u then
+								take_u = need_u
+							end
+							if take_u > 0 then
+								local bp = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
+								local drc2 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp, take_u as usize)
+								if drc2 ~= 0 then
+									return drc2
+								end
+								body_recv = body_recv + take_u
+								body_fed = body_fed + (take_u as usize)
+							end
+							if body_recv >= out.content_length then
+								break
+							end
+						else
 							break
 						end
 					else
-						break
-					end
-				else
-					if body_fed < recv_buf.len then
-						local bp2 = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
-						local take_raw = recv_buf.len - body_fed
-						local drc3 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp2, take_raw)
-						if drc3 ~= 0 then
-							return drc3
+						if body_fed < recv_buf.len then
+							local bp2 = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
+							local take_raw = recv_buf.len - body_fed
+							local drc3 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp2, take_raw)
+							if drc3 ~= 0 then
+								return drc3
+							end
+							body_recv = body_recv + (take_raw as u64)
+							body_fed = recv_buf.len
 						end
-						body_recv = body_recv + (take_raw as u64)
-						body_fed = recv_buf.len
 					end
-				end
-				if body_fed == recv_buf.len then
-					buf.buf_clear(&recv_buf)
-					body_fed = 0
+					if body_fed == recv_buf.len then
+						buf.buf_clear(&recv_buf)
+						body_fed = 0
+					end
 				end
 			end
 		end
-	end
 
-	if io_err then
-		return _ERR_RECV
-	end
-	if not header_done or proto_err then
-		return _ERR_PARSE
-	end
-	if out.is_chunked ~= 0 and not chunk_done then
-		return _ERR_PARSE
-	end
-	local is_head = buf.bytes_ieq(opts.method, opts.method_len, "HEAD" as *const u8, 4)
-	local no_body_status = (out.status_code >= 100 and out.status_code < 200) or out.status_code == 204 or out.status_code == 304
-	if out.is_chunked == 0 and out.has_clen ~= 0 and not is_head and not no_body_status then
-		if body_recv < out.content_length then
+		// Transparent single retry on stale keep-alive connection ONLY when 0 response bytes arrived.
+		if reused and attempt == 0 and not header_done and recv_buf.len == 0 then
+			if tls_handle ~= 0 then
+				local _retry_rtc = host.tls_close(tls_handle)
+				tls_handle = 0 as u64
+			end
+			if fd >= 0 then
+				local _retry_rnc = host.net_close(fd as i32)
+				fd = -1
+			end
+			attempt = 1
+			continue
+		end
+
+		if io_err then
 			return _ERR_RECV
 		end
+		if not header_done or proto_err then
+			return _ERR_PARSE
+		end
+		if out.is_chunked ~= 0 and not is_head and not no_body_status and not chunk_done then
+			return _ERR_PARSE
+		end
+		if out.is_chunked == 0 and out.has_clen ~= 0 and not is_head and not no_body_status then
+			if body_recv < out.content_length then
+				return _ERR_RECV
+			end
+		end
+
+		// Return healthy, cleanly-framed connection to the pool.
+		local framing_ok = false
+		if out.is_chunked ~= 0 then
+			if chunk_done then
+				framing_ok = true
+			end
+		elseif out.has_clen ~= 0 then
+			if body_recv == out.content_length then
+				framing_ok = true
+			end
+		end
+		if is_head or no_body_status then
+			framing_ok = true
+		end
+		local tail_clean = false
+		if body_fed == recv_buf.len then
+			tail_clean = true
+		end
+		if (conn as u64) ~= 0 then
+			if not saw_eof and not server_close and framing_ok and tail_clean then
+				conn.fd = fd
+				conn.tls_handle = tls_handle
+				conn.port = port_u16
+				conn.is_https = want_https
+				conn.insecure_tls = want_insecure
+				conn.ca_hash = want_ca_hash
+				conn.ca_len = want_ca_len
+				conn.valid = 1
+				conn.last_used_ns = host.time_mono_ns()
+				fd = -1
+				tls_handle = 0 as u64
+			else
+				conn.valid = 0
+			end
+		end
+		return 0
 	end
-	return 0
 end
 
 // Extract the next `data:` event payload from an SSE body.

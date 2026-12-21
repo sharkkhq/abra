@@ -1,4 +1,4 @@
-// src/tools.hydro — Abra's 4 Core Tools: read, edit, write, bash
+// src/tools.hydro — Abra's Core Tools: read, write, edit, edit_batch, bash, grep
 // Zero-libc, growable buffers, atomic writes, head+tail truncation with spill-to-disk.
 
 module_version 1, 0, 0
@@ -13,6 +13,32 @@ export struct ToolOut
 	is_error: u32
 	wall_ms: u64
 	truncated: u32
+end
+
+export struct EditPatch
+	old_ptr: *const u8
+	old_len: usize
+	new_ptr: *const u8
+	new_len: usize
+end
+
+export struct GrepReq
+	pattern_ptr: *const u8
+	pattern_len: usize
+	path_ptr: *const u8
+	path_len: usize
+	glob_ptr: *const u8
+	glob_len: usize
+	cwd_cstr: *const u8
+	envp: *const u64
+	case_insensitive: u32
+	_pad: u32
+end
+
+struct EditSpan
+	start: usize
+	end_pos: usize
+	patch_idx: usize
 end
 
 struct EditReq
@@ -687,6 +713,265 @@ export function tool_edit_all(path_cstr: *const u8, old_ptr: *const u8, old_len:
 	return _tool_edit_impl(&req)
 end
 
+// Atomic multi-edit replacement: all patches validate against the original file before writing.
+export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch, count: usize, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+
+	if count == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: edits array is empty" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if (patches as u64) == 0 then
+		out.is_error = 1
+		_p_str(&out.text, "Error: edits array is null" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local fb: buf.Buf
+	local _b1 = buf.buf_init(&fb, 0)
+	if not buf.read_file_all(path_cstr, &fb) then
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: cannot read " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	// Growable span array: 24 bytes (3 * usize) per EditSpan, zero fixed cap on count.
+	local spans_buf: buf.Buf
+	local _b2 = buf.buf_init(&spans_buf, 0)
+	local max_spans: usize = ((0 as usize) - 1) / 24
+	if count > max_spans or not buf.buf_reserve(&spans_buf, count * 24) then
+		buf.buf_free(&spans_buf)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: out of memory allocating edit spans" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	local spans = spans_buf.ptr as *EditSpan
+
+	// Validate each patch against the original file buffer and record its unique match span.
+	local k: usize = 0
+	while k < count do
+		local p_old_ptr = patches[k].old_ptr
+		local p_old_len = patches[k].old_len
+		local p_new_ptr = patches[k].new_ptr
+		local p_new_len = patches[k].new_len
+
+		if p_old_len == 0 or (p_old_ptr as u64) == 0 then
+			out.is_error = 1
+			_p_str(&out.text, "Error: edit #" as *const u8)
+			_p_u64(&out.text, (k + 1) as u64)
+			_p_str(&out.text, " has empty old_text" as *const u8)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		if p_new_len > 0 and (p_new_ptr as u64) == 0 then
+			out.is_error = 1
+			_p_str(&out.text, "Error: edit #" as *const u8)
+			_p_u64(&out.text, (k + 1) as u64)
+			_p_str(&out.text, " has null new_text" as *const u8)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		if p_new_len == p_old_len and buf.bytes_eq(p_old_ptr, p_old_len, p_new_ptr, p_new_len) then
+			out.is_error = 1
+			_p_str(&out.text, "Error: edit #" as *const u8)
+			_p_u64(&out.text, (k + 1) as u64)
+			_p_str(&out.text, " has identical old_text and new_text" as *const u8)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+
+		local mcount: usize = 0
+		local first_idx: usize = 0
+		local line_nums: [10]u64
+		local lcount: usize = 0
+		local pos: usize = 0
+		local scan: usize = 0
+		local cur_line: u64 = 1
+		while true do
+			local idx, found = buf.bytes_find(fb.ptr, fb.len, p_old_ptr, p_old_len, pos)
+			if not found then
+				break
+			end
+			while scan < idx do
+				if fb.ptr[scan] == 10 then
+					cur_line += 1
+				end
+				scan += 1
+			end
+			if mcount == 0 then
+				first_idx = idx
+			end
+			mcount += 1
+			if lcount < 10 then
+				line_nums[lcount] = cur_line
+				lcount += 1
+			end
+			pos = idx + p_old_len
+		end
+
+		if mcount == 0 then
+			out.is_error = 1
+			_p_str(&out.text, "Error: edit #" as *const u8)
+			_p_u64(&out.text, (k + 1) as u64)
+			_p_str(&out.text, " old_text not found in " as *const u8)
+			_p_str(&out.text, path_cstr)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		if mcount > 1 then
+			out.is_error = 1
+			_p_str(&out.text, "Error: edit #" as *const u8)
+			_p_u64(&out.text, (k + 1) as u64)
+			_p_str(&out.text, " old_text found " as *const u8)
+			_p_u64(&out.text, mcount as u64)
+			_p_str(&out.text, " times in " as *const u8)
+			_p_str(&out.text, path_cstr)
+			_p_str(&out.text, " at lines " as *const u8)
+			local li: usize = 0
+			while li < lcount do
+				if li > 0 then
+					_p_str(&out.text, ", " as *const u8)
+				end
+				_p_u64(&out.text, line_nums[li])
+				li += 1
+			end
+			if mcount > 10 then
+				_p_str(&out.text, ", ..." as *const u8)
+			end
+			_p_str(&out.text, "; provide more context" as *const u8)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+
+		spans[k].start = first_idx
+		spans[k].end_pos = first_idx + p_old_len
+		spans[k].patch_idx = k
+		k += 1
+	end
+
+	// Insertion sort spans by start offset ascending.
+	local si: usize = 1
+	while si < count do
+		local key_start = spans[si].start
+		local key_end = spans[si].end_pos
+		local key_idx = spans[si].patch_idx
+		local sj = si
+		while sj > 0 and spans[sj - 1].start > key_start do
+			spans[sj].start = spans[sj - 1].start
+			spans[sj].end_pos = spans[sj - 1].end_pos
+			spans[sj].patch_idx = spans[sj - 1].patch_idx
+			sj -= 1
+		end
+		spans[sj].start = key_start
+		spans[sj].end_pos = key_end
+		spans[sj].patch_idx = key_idx
+		si += 1
+	end
+
+	// Reject any overlapping spans before touching the file.
+	local oi: usize = 1
+	while oi < count do
+		if spans[oi].start < spans[oi - 1].end_pos then
+			out.is_error = 1
+			_p_str(&out.text, "Error: overlapping edits in batch; merge nearby changes into one edit" as *const u8)
+			buf.buf_free(&spans_buf)
+			buf.buf_free(&fb)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		oi += 1
+	end
+
+	// Single forward pass constructing the patched output buffer.
+	local nb: buf.Buf
+	local _b3 = buf.buf_init(&nb, 0)
+	local copy_pos: usize = 0
+	local bi: usize = 0
+	local build_ok = true
+	while bi < count do
+		local sp_start = spans[bi].start
+		local sp_end = spans[bi].end_pos
+		local pidx = spans[bi].patch_idx
+		if sp_start > copy_pos then
+			local seg = ((fb.ptr as u64) + (copy_pos as u64)) as *const u8
+			if not buf.buf_push_bytes(&nb, seg, sp_start - copy_pos) then
+				build_ok = false
+				break
+			end
+		end
+		local nlen = patches[pidx].new_len
+		if nlen > 0 then
+			if not buf.buf_push_bytes(&nb, patches[pidx].new_ptr, nlen) then
+				build_ok = false
+				break
+			end
+		end
+		copy_pos = sp_end
+		bi += 1
+	end
+	if build_ok and copy_pos < fb.len then
+		local seg = ((fb.ptr as u64) + (copy_pos as u64)) as *const u8
+		if not buf.buf_push_bytes(&nb, seg, fb.len - copy_pos) then
+			build_ok = false
+		end
+	end
+	if not build_ok then
+		buf.buf_free(&nb)
+		buf.buf_free(&spans_buf)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: out of memory building edit result" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if not _write_atomic(path_cstr, nb.ptr, nb.len) then
+		buf.buf_free(&nb)
+		buf.buf_free(&spans_buf)
+		buf.buf_free(&fb)
+		out.is_error = 1
+		_p_str(&out.text, "Error: failed to write " as *const u8)
+		_p_str(&out.text, path_cstr)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	_p_str(&out.text, "Edited " as *const u8)
+	_p_str(&out.text, path_cstr)
+	_p_str(&out.text, " (" as *const u8)
+	_p_u64(&out.text, count as u64)
+	if count == 1 then
+		_p_str(&out.text, " replacement)" as *const u8)
+	else
+		_p_str(&out.text, " replacements)" as *const u8)
+	end
+
+	buf.buf_free(&nb)
+	buf.buf_free(&spans_buf)
+	buf.buf_free(&fb)
+	_finish_wall(out, start_ns)
+	return true
+end
+
 // ============================================================================
 // Tool 4 — bash
 // ============================================================================
@@ -937,6 +1222,748 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)
 	return true
+end
+
+// ============================================================================
+// Tool 5 — grep (Ripgrep-first + Native Pure-Hydro Fallback)
+// ============================================================================
+
+function _has_nul(ptr: *const u8, len: usize): bool
+	if len == 0 then
+		return false
+	end
+	if (ptr as u64) == 0 then
+		return true
+	end
+	local i: usize = 0
+	while i < len do
+		if ptr[i] == 0 then
+			return true
+		end
+		i += 1
+	end
+	return false
+end
+
+function _check_rg_path(p: *const u8): bool
+	if (p as u64) == 0 then
+		return false
+	end
+	return host.fs_exists(p) ~= 0 and host.fs_is_dir(p) == 0
+end
+
+function _try_rg_candidate(cand: *const u8, out_path: *buf.Buf): bool
+	if not _check_rg_path(cand) then
+		return false
+	end
+	buf.buf_clear(out_path)
+	if not buf.buf_push_cstr(out_path, cand) or not buf.buf_ensure_nul(out_path) then
+		buf.buf_clear(out_path)
+		return false
+	end
+	return true
+end
+
+function _find_rg(envp: *const u64, out_path: *buf.Buf): bool
+	local path_val, path_len = buf.env_get(envp, "PATH" as *const u8, 4)
+	if (path_val as u64) ~= 0 and path_len > 0 then
+		local pos: usize = 0
+		while pos <= path_len do
+			local seg_end = pos
+			while seg_end < path_len and path_val[seg_end] ~= 58 do
+				seg_end += 1
+			end
+			local seg_len = seg_end - pos
+			if seg_len > 0 and path_val[pos] == 47 then
+				// Only consider absolute PATH directories so child chdir never resolves a different binary
+				buf.buf_clear(out_path)
+				local seg_ptr = ((path_val as u64) + (pos as u64)) as *const u8
+				local ok = buf.buf_push_bytes(out_path, seg_ptr, seg_len)
+				if ok and path_val[seg_end - 1] ~= 47 then
+					ok = buf.buf_push_byte(out_path, 47)
+				end
+				if ok then
+					ok = buf.buf_push_bytes(out_path, "rg" as *const u8, 2)
+				end
+				if ok and buf.buf_ensure_nul(out_path) then
+					if _check_rg_path(out_path.ptr) then
+						return true
+					end
+				end
+			end
+			if seg_end >= path_len then
+				break
+			end
+			pos = seg_end + 1
+		end
+	end
+	if _try_rg_candidate("/usr/bin/rg" as *const u8, out_path) then
+		return true
+	end
+	if _try_rg_candidate("/usr/local/bin/rg" as *const u8, out_path) then
+		return true
+	end
+	if _try_rg_candidate("/opt/homebrew/bin/rg" as *const u8, out_path) then
+		return true
+	end
+	buf.buf_clear(out_path)
+	return false
+end
+
+function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
+	local timeout_ns: u64 = 30000000000 // 30 seconds
+
+	local pat_buf: buf.Buf
+	local _g1 = buf.buf_init(&pat_buf, 0)
+	local path_buf: buf.Buf
+	local _g2 = buf.buf_init(&path_buf, 0)
+	local glob_buf: buf.Buf
+	local _g3 = buf.buf_init(&glob_buf, 0)
+
+	local prep_ok = buf.buf_push_bytes(&pat_buf, req.pattern_ptr, req.pattern_len) and buf.buf_ensure_nul(&pat_buf)
+	if prep_ok and req.path_len > 0 then
+		prep_ok = buf.buf_push_bytes(&path_buf, req.path_ptr, req.path_len) and buf.buf_ensure_nul(&path_buf)
+	end
+	if prep_ok and req.glob_len > 0 then
+		prep_ok = buf.buf_push_bytes(&glob_buf, req.glob_ptr, req.glob_len) and buf.buf_ensure_nul(&glob_buf)
+	end
+	if not prep_ok then
+		buf.buf_free(&pat_buf)
+		buf.buf_free(&path_buf)
+		buf.buf_free(&glob_buf)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory preparing grep arguments\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local argv: [14]u64
+	local argc: usize = 0
+	argv[argc] = rg_path as u64
+	argc += 1
+	argv[argc] = ("--no-heading" as *const u8) as u64
+	argc += 1
+	argv[argc] = ("--line-number" as *const u8) as u64
+	argc += 1
+	argv[argc] = ("--color=never" as *const u8) as u64
+	argc += 1
+	argv[argc] = ("--max-columns=240" as *const u8) as u64
+	argc += 1
+	argv[argc] = ("--max-count=50" as *const u8) as u64
+	argc += 1
+	if req.case_insensitive ~= 0 then
+		argv[argc] = ("-i" as *const u8) as u64
+	else
+		argv[argc] = ("--smart-case" as *const u8) as u64
+	end
+	argc += 1
+	if req.glob_len > 0 then
+		argv[argc] = ("-g" as *const u8) as u64
+		argc += 1
+		argv[argc] = glob_buf.ptr as u64
+		argc += 1
+	end
+	argv[argc] = ("--" as *const u8) as u64
+	argc += 1
+	argv[argc] = pat_buf.ptr as u64
+	argc += 1
+	if req.path_len > 0 then
+		argv[argc] = path_buf.ptr as u64
+	else
+		argv[argc] = ("." as *const u8) as u64
+	end
+	argc += 1
+	argv[argc] = 0
+
+	local fds_out: [3]i64
+	fds_out[0] = -1
+	fds_out[1] = -1
+	fds_out[2] = -1
+
+	local args: [6]u64
+	args[0] = rg_path as u64
+	args[1] = (&argv[0]) as u64
+	args[2] = 0
+	if (req.cwd_cstr as u64) ~= 0 and req.cwd_cstr[0] ~= 0 then
+		args[3] = req.cwd_cstr as u64
+	else
+		args[3] = 0
+	end
+	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	args[5] = (&fds_out[0]) as u64
+
+	local pid = host.proc_spawn_pg(&args[0], req.envp)
+	buf.buf_free(&pat_buf)
+	buf.buf_free(&path_buf)
+	buf.buf_free(&glob_buf)
+
+	if pid <= 0 then
+		out.is_error = 1
+		out.exit_code = 127
+		_p_str(&out.text, "Error: failed to spawn rg\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local out_r = fds_out[1]
+	if out_r < 0 then
+		local _g4 = host.proc_kill(0 - pid, 9)
+		local _g5 = host.proc_kill(pid, 9)
+		local _g6 = host.proc_wait(pid, 0)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: missing stdout pipe\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local cap: buf.Buf
+	local _g7 = buf.buf_init(&cap, 0)
+	local pfds: [1]i64
+	pfds[0] = out_r
+	local ready: [1]u32
+	local chunk: [8192]u8
+	local timed_out = false
+	local mem_err = false
+	local io_err = false
+
+	while true do
+		local now = host.time_mono_ns()
+		local elapsed = now - start_ns
+		if elapsed >= timeout_ns then
+			timed_out = true
+			break
+		end
+		local remaining = timeout_ns - elapsed
+		local poll_ms = (remaining + 999999) / 1000000
+		if poll_ms > 50 then
+			poll_ms = 50
+		end
+		local pr = host.poll_fds(&pfds[0], 1, poll_ms as i64, &ready[0])
+		if pr < 0 then
+			if pr == -4 then
+				continue
+			end
+			io_err = true
+			break
+		end
+		if ready[0] ~= 0 then
+			local n = host.fd_read(out_r, &chunk[0], 8192)
+			if n > 0 then
+				if not buf.buf_push_bytes(&cap, &chunk[0] as *const u8, n as usize) then
+					mem_err = true
+					break
+				end
+			elseif n == 0 then
+				break
+			elseif n == -4 or n == -11 then
+				continue
+			else
+				io_err = true
+				break
+			end
+		end
+	end
+
+	if io_err then
+		local _ge1 = host.proc_kill(0 - pid, 9)
+		local _ge2 = host.proc_kill(pid, 9)
+		local _ge3 = host.fs_close(out_r)
+		local _ge4 = host.proc_wait(pid, 0)
+		buf.buf_free(&cap)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: I/O error reading rg output\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if mem_err then
+		local _g8 = host.proc_kill(0 - pid, 9)
+		local _g9 = host.proc_kill(pid, 9)
+		local _g10 = host.fs_close(out_r)
+		local _g11 = host.proc_wait(pid, 0)
+		buf.buf_free(&cap)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory capturing grep output\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if timed_out then
+		local _g12 = host.proc_kill(0 - pid, 15)
+		local _g13 = host.proc_kill(pid, 15)
+		local _g14 = host.sleep_ns(100000000)
+		local _g15 = host.proc_kill(0 - pid, 9)
+		local _g16 = host.proc_kill(pid, 9)
+		local _g17 = host.fs_close(out_r)
+		local _g18 = host.proc_wait(pid, 0)
+		if cap.len > 0 and cap.ptr[cap.len - 1] ~= 10 then
+			_p_ch(&cap, 10)
+		end
+		_p_str(&cap, "[timed out after 30s]\n" as *const u8)
+		out.exit_code = 124
+		out.is_error = 1
+		_emit_captured(out, &cap)
+		buf.buf_free(&cap)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local _g19 = host.fs_close(out_r)
+	local ec = host.proc_wait(pid, 0)
+	out.exit_code = ec as i32
+	if ec == 0 then
+		out.is_error = 0
+		_emit_captured(out, &cap)
+		buf.buf_free(&cap)
+		_finish_wall(out, start_ns)
+		return true
+	end
+	if ec == 1 then
+		out.is_error = 0
+		_p_str(&out.text, "No matches found.\n" as *const u8)
+		buf.buf_free(&cap)
+		_finish_wall(out, start_ns)
+		return true
+	end
+	out.is_error = 1
+	if cap.len > 0 then
+		_emit_captured(out, &cap)
+	else
+		_p_str(&out.text, "Error: rg failed\n" as *const u8)
+	end
+	buf.buf_free(&cap)
+	_finish_wall(out, start_ns)
+	return false
+end
+
+function _grep_skip_name(name: *const u8, nlen: usize): bool
+	if nlen == 0 or name[0] == 46 then
+		return true // skips ".", "..", ".git", ".abra", and all hidden entries
+	end
+	if nlen == 12 and buf.bytes_eq(name, nlen, "node_modules" as *const u8, 12) then
+		return true
+	end
+	if nlen == 6 and buf.bytes_eq(name, nlen, "target" as *const u8, 6) then
+		return true
+	end
+	if nlen == 5 and buf.bytes_eq(name, nlen, "build" as *const u8, 5) then
+		return true
+	end
+	if nlen == 11 and buf.bytes_eq(name, nlen, "__pycache__" as *const u8, 11) then
+		return true
+	end
+	return false
+end
+
+function _wildcard_match(s: *const u8, slen: usize, p: *const u8, plen: usize): bool
+	local si: usize = 0
+	local pi: usize = 0
+	local star_p: usize = plen
+	local star_s: usize = 0
+	local has_star = false
+	while si < slen do
+		if pi < plen and (p[pi] == 63 or p[pi] == s[si]) then
+			si += 1
+			pi += 1
+		elseif pi < plen and p[pi] == 42 then
+			has_star = true
+			star_p = pi
+			star_s = si
+			pi += 1
+		elseif has_star then
+			pi = star_p + 1
+			star_s += 1
+			si = star_s
+		else
+			return false
+		end
+	end
+	while pi < plen and p[pi] == 42 do
+		pi += 1
+	end
+	return pi == plen
+end
+
+function _grep_glob_match(full_path: *const u8, full_len: usize, name: *const u8, nlen: usize, glob: *const u8, glen: usize): bool
+	if glen == 0 then
+		return true
+	end
+	// If glob starts with "**/", match the remainder against basename or full path.
+	local gptr = glob
+	local gl = glen
+	if gl >= 3 and gptr[0] == 42 and gptr[1] == 42 and gptr[2] == 47 then
+		gptr = ((gptr as u64) + 3) as *const u8
+		gl -= 3
+	end
+	local has_slash = false
+	local gi: usize = 0
+	while gi < gl do
+		if gptr[gi] == 47 then
+			has_slash = true
+			break
+		end
+		gi += 1
+	end
+	if has_slash then
+		return _wildcard_match(full_path, full_len, gptr, gl)
+	end
+	return _wildcard_match(name, nlen, gptr, gl)
+end
+
+function _ascii_lower(c: u8): u8
+	if c >= 65 and c <= 90 then
+		return c + 32
+	end
+	return c
+end
+
+function _bytes_find_ci(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize): bool
+	if nlen == 0 then
+		return true
+	end
+	if nlen > hlen then
+		return false
+	end
+	local limit = hlen - nlen
+	local first = _ascii_lower(nd[0])
+	local i: usize = 0
+	while i <= limit do
+		if _ascii_lower(hay[i]) == first then
+			local j: usize = 1
+			while j < nlen and _ascii_lower(hay[i + j]) == _ascii_lower(nd[j]) do
+				j += 1
+			end
+			if j == nlen then
+				return true
+			end
+		end
+		i += 1
+	end
+	return false
+end
+
+function _grep_search_file(path_cstr: *const u8, req: *const GrepReq, cap: *buf.Buf, fb: *buf.Buf): u64
+	buf.buf_clear(fb)
+	if not buf.read_file_all(path_cstr, fb) then
+		return 0
+	end
+	// Binary detection: skip files with NUL in first 8 KiB.
+	local scan = fb.len
+	if scan > 8192 then
+		scan = 8192
+	end
+	local bi: usize = 0
+	while bi < scan do
+		if fb.ptr[bi] == 0 then
+			return 0
+		end
+		bi += 1
+	end
+
+	local matches: u64 = 0
+	local line_no: u64 = 1
+	local pos: usize = 0
+	local pat_ptr = req.pattern_ptr
+	local pat_len = req.pattern_len
+	local ci = req.case_insensitive
+	if ci == 0 then
+		// Match rg --smart-case: all-lowercase pattern searches case-insensitively
+		local has_upper = false
+		local pi: usize = 0
+		while pi < pat_len do
+			if pat_ptr[pi] >= 65 and pat_ptr[pi] <= 90 then
+				has_upper = true
+				break
+			end
+			pi += 1
+		end
+		if not has_upper then
+			ci = 1
+		end
+	end
+
+	while pos < fb.len and matches < 50 do
+		local line_end = pos
+		while line_end < fb.len and fb.ptr[line_end] ~= 10 do
+			line_end += 1
+		end
+		local eff_len = line_end - pos
+		if eff_len > 0 and fb.ptr[pos + eff_len - 1] == 13 then
+			eff_len -= 1
+		end
+		local line_ptr = ((fb.ptr as u64) + (pos as u64)) as *const u8
+		local hit = false
+		if ci ~= 0 then
+			hit = _bytes_find_ci(line_ptr, eff_len, pat_ptr, pat_len)
+		else
+			local _mi, found = buf.bytes_find(line_ptr, eff_len, pat_ptr, pat_len, 0)
+			hit = found
+		end
+		if hit then
+			_p_str(cap, path_cstr)
+			_p_ch(cap, 58)
+			_p_u64(cap, line_no)
+			_p_ch(cap, 58)
+			local _g20 = buf.buf_push_bytes(cap, line_ptr, eff_len)
+			_p_ch(cap, 10)
+			matches += 1
+		end
+		if line_end < fb.len then
+			pos = line_end + 1
+		else
+			pos = fb.len
+		end
+		line_no += 1
+	end
+	return matches
+end
+
+function _stack_push_dir(stack_buf: *buf.Buf, offs_buf: *buf.Buf, path: *const u8, plen: usize): bool
+	local off: usize = stack_buf.len
+	if not buf.buf_reserve(offs_buf, 8) then
+		return false
+	end
+	if not buf.buf_push_bytes(stack_buf, path, plen) or not buf.buf_push_byte(stack_buf, 0) then
+		stack_buf.len = off
+		return false
+	end
+	local slot = ((offs_buf.ptr as u64) + (offs_buf.len as u64)) as *usize
+	slot[0] = off
+	offs_buf.len += 8
+	return true
+end
+
+function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
+	// Build root path from req.cwd_cstr and req.path_ptr/path_len.
+	local root_buf: buf.Buf
+	local _g21 = buf.buf_init(&root_buf, 0)
+	local root_ok = true
+	if req.path_len > 0 then
+		if req.path_ptr[0] == 47 then
+			root_ok = buf.buf_push_bytes(&root_buf, req.path_ptr, req.path_len)
+		elseif (req.cwd_cstr as u64) ~= 0 and req.cwd_cstr[0] ~= 0 then
+			local clen = buf.cstr_len(req.cwd_cstr)
+			root_ok = buf.buf_push_bytes(&root_buf, req.cwd_cstr, clen)
+			if root_ok and clen > 0 and req.cwd_cstr[clen - 1] ~= 47 then
+				root_ok = buf.buf_push_byte(&root_buf, 47)
+			end
+			if root_ok then
+				root_ok = buf.buf_push_bytes(&root_buf, req.path_ptr, req.path_len)
+			end
+		else
+			root_ok = buf.buf_push_bytes(&root_buf, req.path_ptr, req.path_len)
+		end
+	elseif (req.cwd_cstr as u64) ~= 0 and req.cwd_cstr[0] ~= 0 then
+		root_ok = buf.buf_push_cstr(&root_buf, req.cwd_cstr)
+	else
+		root_ok = buf.buf_push_byte(&root_buf, 46)
+	end
+	if root_ok then
+		root_ok = buf.buf_ensure_nul(&root_buf)
+	end
+	if not root_ok then
+		buf.buf_free(&root_buf)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory resolving grep path\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if host.fs_exists(root_buf.ptr) == 0 then
+		out.is_error = 1
+		out.exit_code = 2
+		_p_str(&out.text, "Error: path not found: " as *const u8)
+		_p_str(&out.text, root_buf.ptr)
+		_p_ch(&out.text, 10)
+		buf.buf_free(&root_buf)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local cap: buf.Buf
+	local _g22 = buf.buf_init(&cap, 0)
+	local fb: buf.Buf
+	local _g23 = buf.buf_init(&fb, 0)
+	local total_matches: u64 = 0
+
+	if host.fs_is_dir(root_buf.ptr) == 0 then
+		total_matches = _grep_search_file(root_buf.ptr, req, &cap, &fb)
+		buf.buf_free(&fb)
+		buf.buf_free(&root_buf)
+		if total_matches == 0 then
+			out.is_error = 0
+			out.exit_code = 1
+			_p_str(&out.text, "No matches found.\n" as *const u8)
+		else
+			out.is_error = 0
+			out.exit_code = 0
+			_emit_captured(out, &cap)
+		end
+		buf.buf_free(&cap)
+		_finish_wall(out, start_ns)
+		return true
+	end
+
+	// Explicit heap work-stack for iterative directory traversal (zero recursion stack overflow).
+	local stack_buf: buf.Buf
+	local _g24 = buf.buf_init(&stack_buf, 0)
+	local offs_buf: buf.Buf
+	local _g25 = buf.buf_init(&offs_buf, 0)
+	local cur_dir: buf.Buf
+	local _g26 = buf.buf_init(&cur_dir, 0)
+	local child_path: buf.Buf
+	local _g27 = buf.buf_init(&child_path, 0)
+
+	local root_prefix_len = root_buf.len
+	local _g28 = _stack_push_dir(&stack_buf, &offs_buf, root_buf.ptr, root_buf.len)
+	buf.buf_free(&root_buf)
+
+	local dbuf: [8192]u8
+	while offs_buf.len >= 8 do
+		local top_off = offs_buf.len - 8
+		local slot = ((offs_buf.ptr as u64) + (top_off as u64)) as *const usize
+		local start_off = slot[0]
+		offs_buf.len = top_off
+
+		local dir_ptr = ((stack_buf.ptr as u64) + (start_off as u64)) as *const u8
+		local dir_len = buf.cstr_len(dir_ptr)
+		buf.buf_clear(&cur_dir)
+		local copy_ok = buf.buf_push_bytes(&cur_dir, dir_ptr, dir_len) and buf.buf_ensure_nul(&cur_dir)
+		stack_buf.len = start_off
+		if not copy_ok then
+			break
+		end
+
+		local fd = host.fs_open_ro(cur_dir.ptr)
+		if fd < 0 then
+			continue
+		end
+
+		while true do
+			local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+			if n <= 0 then
+				break
+			end
+			local n_usize = n as usize
+			local pos: usize = 0
+			while pos + 19 <= n_usize do
+				local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+				local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+				if reclen < 19 or pos + reclen > n_usize then
+					break
+				end
+				local dtype = ent[18]
+				local name = ((ent as u64) + 19) as *const u8
+				local nlen = buf.cstr_len(name)
+				if not _grep_skip_name(name, nlen) then
+					buf.buf_clear(&child_path)
+					local cok = buf.buf_push_bytes(&child_path, cur_dir.ptr, cur_dir.len)
+					if cok and cur_dir.len > 0 and cur_dir.ptr[cur_dir.len - 1] ~= 47 then
+						cok = buf.buf_push_byte(&child_path, 47)
+					end
+					if cok then
+						cok = buf.buf_push_bytes(&child_path, name, nlen)
+					end
+					if cok and buf.buf_ensure_nul(&child_path) then
+						local is_dir = false
+						local is_reg = false
+						if dtype == 4 then
+							is_dir = true
+						elseif dtype == 8 then
+							is_reg = true
+						elseif dtype == 0 then
+							local dt = host.fs_is_dir(child_path.ptr)
+							if dt == 1 then
+								is_dir = true
+							elseif dt == 0 then
+								is_reg = true
+							end
+						end
+						if is_dir then
+							local _g29 = _stack_push_dir(&stack_buf, &offs_buf, child_path.ptr, child_path.len)
+						elseif is_reg then
+							local rel_ptr = child_path.ptr as *const u8
+							local rel_len = child_path.len
+							if child_path.len > root_prefix_len then
+								local off_r = root_prefix_len
+								if child_path.ptr[off_r] == 47 then
+									off_r += 1
+								end
+								rel_ptr = ((child_path.ptr as u64) + (off_r as u64)) as *const u8
+								rel_len = child_path.len - off_r
+							end
+							if _grep_glob_match(rel_ptr, rel_len, name, nlen, req.glob_ptr, req.glob_len) then
+								total_matches += _grep_search_file(child_path.ptr, req, &cap, &fb)
+							end
+						end
+					end
+				end
+				pos += reclen
+			end
+		end
+		local _g30 = host.fs_close(fd)
+	end
+
+	buf.buf_free(&child_path)
+	buf.buf_free(&cur_dir)
+	buf.buf_free(&offs_buf)
+	buf.buf_free(&stack_buf)
+	buf.buf_free(&fb)
+
+	if total_matches == 0 then
+		out.is_error = 0
+		out.exit_code = 1
+		_p_str(&out.text, "No matches found.\n" as *const u8)
+	else
+		out.is_error = 0
+		out.exit_code = 0
+		_emit_captured(out, &cap)
+	end
+	buf.buf_free(&cap)
+	_finish_wall(out, start_ns)
+	return true
+end
+
+export function tool_grep(req: *const GrepReq, out: *ToolOut): bool
+	local start_ns = host.time_mono_ns()
+	_out_reset(out)
+
+	if (req as u64) == 0 or req.pattern_len == 0 or (req.pattern_ptr as u64) == 0 then
+		out.is_error = 1
+		out.exit_code = 2
+		_p_str(&out.text, "Error: grep pattern cannot be empty" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	if _has_nul(req.pattern_ptr, req.pattern_len) or _has_nul(req.path_ptr, req.path_len) or _has_nul(req.glob_ptr, req.glob_len) then
+		out.is_error = 1
+		out.exit_code = 2
+		_p_str(&out.text, "Error: invalid NUL byte in grep argument" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local rg_path: buf.Buf
+	local _g31 = buf.buf_init(&rg_path, 0)
+	if _find_rg(req.envp, &rg_path) then
+		local ok = _grep_with_rg(rg_path.ptr, req, start_ns, out)
+		buf.buf_free(&rg_path)
+		// If execve failed (non-executable candidate -> exit 127), cleanly fall back to native search
+		if not ok and out.exit_code == 127 then
+			_out_reset(out)
+			return _grep_native(req, start_ns, out)
+		end
+		return ok
+	end
+	buf.buf_free(&rg_path)
+
+	return _grep_native(req, start_ns, out)
 end
 
 end
