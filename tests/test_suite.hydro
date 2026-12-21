@@ -10,7 +10,7 @@ import "abra/tools.asm" as tools
 import "abra/session.asm" as sess
 import "abra/compact.asm" as compact
 import "abra/prompts.asm" as prompts
-import "abra/config.asm" as config
+import "abra/config.asm" as cfgmod
 import "abra/codemode.asm" as codemode
 import "abra/plugins.asm" as plugins
 import "abra/copilot_sdk.asm" as copilot
@@ -741,7 +741,7 @@ function test_prompts_config(test_dir: *const u8, test_dir_len: usize): i64
 
 	local notes = "- [alive.txt] Keep this note\n- [deleted.txt] Drop this stale note\nGeneral note without anchor\n"
 	buf.buf_clear(&out)
-	if not config.append_notes_filtered(test_dir, test_dir_len, notes, buf.cstr_len(notes), &out) then
+	if not cfgmod.append_notes_filtered(test_dir, test_dir_len, notes, buf.cstr_len(notes), &out) then
 		return fail(name, "append_notes_filtered failed")
 	end
 	if not has_sub(&out, "Keep this note") or not has_sub(&out, "General note without anchor") or has_sub(&out, "Drop this stale note") then
@@ -2429,6 +2429,177 @@ function test_tabs_server_client(envp: *const u64): i64
 	return 0
 end
 
+function test_subagents_settings(envp: *const u64): i64
+	local name = "subagents_settings"
+
+	// --- 15a. Readonly & Subagent tool schemas ---
+	local sbuf: buf.Buf
+	if not buf.buf_init(&sbuf, 0) then
+		return fail(name, "schema buf init failed")
+	end
+	defer buf.buf_free(&sbuf)
+
+	if not prov.provider_build_tools_openai_ex(&sbuf, true, prov.TOOL_FLAG_READONLY) then
+		return fail(name, "readonly provider_build_tools_openai_ex failed")
+	end
+	local sdoc: json.JsonDoc
+	json.json_doc_init(&sdoc)
+	if not json.json_parse(&sdoc, sbuf.ptr as *const u8, sbuf.len) then
+		json.json_doc_free(&sdoc)
+		return fail(name, "readonly tool schema emitted invalid JSON")
+	end
+	json.json_doc_free(&sdoc)
+	if not has_sub(&sbuf, "\"name\":\"read\"") or not has_sub(&sbuf, "\"name\":\"grep\"") then
+		return fail(name, "readonly tool schema missing read/grep")
+	end
+	if has_sub(&sbuf, "\"name\":\"edit\"") or has_sub(&sbuf, "\"name\":\"write\"") or has_sub(&sbuf, "\"name\":\"bash\"") or has_sub(&sbuf, "\"name\":\"chai\"") or has_sub(&sbuf, "\"name\":\"subagent\"") then
+		return fail(name, "readonly tool schema included forbidden tools")
+	end
+
+	if not prov.provider_build_tools_openai_ex(&sbuf, false, prov.TOOL_FLAG_SUBAGENT) then
+		return fail(name, "subagent provider_build_tools_openai_ex failed")
+	end
+	json.json_doc_init(&sdoc)
+	if not json.json_parse(&sdoc, sbuf.ptr as *const u8, sbuf.len) then
+		json.json_doc_free(&sdoc)
+		return fail(name, "subagent tool schema emitted invalid JSON")
+	end
+	json.json_doc_free(&sdoc)
+	if not has_sub(&sbuf, "\"name\":\"subagent\"") or not has_sub(&sbuf, "\"tasks\":{\"type\":\"array\"") then
+		return fail(name, "subagent tool schema missing subagent/tasks array")
+	end
+
+	// --- 15b. Atomic 0600 settings store roundtrip ---
+	local sroot: *const u8 = "/tmp/opencode/abra_settings_test" as *const u8
+	local sroot_len = buf.cstr_len(sroot)
+	cleanup_dir(sroot, sroot_len, envp)
+	defer cleanup_dir(sroot, sroot_len, envp)
+	local _m0 = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+	local _m1 = host.fs_mkdir(sroot, 493)
+	if host.fs_is_dir(sroot) == 0 then
+		return fail(name, "failed creating settings test home")
+	end
+
+	local s: cfgmod.AbraSettings
+	cfgmod.settings_init(&s)
+	defer cfgmod.settings_free(&s)
+	local model_str: *const u8 = "anthropic/claude-sonnet-4-5" as *const u8
+	buf.buf_clear(&s.subagents_default_model)
+	if not buf.buf_push_cstr(&s.subagents_default_model, model_str) or not buf.buf_ensure_nul(&s.subagents_default_model) then
+		return fail(name, "settings default model assignment failed")
+	end
+	s.subagents_enabled = 0
+	s.subagents_max_parallel = 4
+	s.subagents_timeout_sec = 90
+	s.subagents_readonly_default = 1
+	s.default_code_mode_chai = 1
+	if not cfgmod.settings_save(&s, sroot, sroot_len) then
+		return fail(name, "settings_save failed")
+	end
+
+	local s2: cfgmod.AbraSettings
+	cfgmod.settings_init(&s2)
+	defer cfgmod.settings_free(&s2)
+	local spath: buf.Buf
+	if not buf.buf_init(&spath, 0) then
+		return fail(name, "settings path buf init failed")
+	end
+	defer buf.buf_free(&spath)
+	if not cfgmod.settings_default_path(sroot, sroot_len, &spath) then
+		return fail(name, "settings_default_path failed")
+	end
+	if not cfgmod.settings_load(&s2, spath.ptr as *const u8) then
+		return fail(name, "settings_load failed")
+	end
+	if s2.subagents_enabled ~= 0 or s2.subagents_max_parallel ~= 4 or s2.subagents_timeout_sec ~= 90 or s2.subagents_readonly_default ~= 1 or s2.default_code_mode_chai ~= 1 then
+		return fail(name, "settings roundtrip scalar fields mismatch")
+	end
+	local model_len = buf.cstr_len(model_str)
+	if s2.subagents_default_model.len ~= model_len or not buf.bytes_eq(s2.subagents_default_model.ptr as *const u8, s2.subagents_default_model.len, model_str, model_len) then
+		return fail(name, "settings roundtrip default model mismatch")
+	end
+
+	// --- 15c. Parallel OS-isolated tool_subagent_batch ---
+	local script_path: *const u8 = "/tmp/opencode/abra_sub_mock.sh" as *const u8
+	defer host.fs_unlink(script_path)
+	local script = "#!/bin/sh\necho \"SUB=$ABRA_SUBAGENT ARGS=$*\"\n"
+	if host.fs_write_all(script_path, script, buf.cstr_len(script)) < 0 then
+		return fail(name, "failed writing mock subagent script")
+	end
+	local chmod_cmd = "chmod 0755 /tmp/opencode/abra_sub_mock.sh"
+	local cout: tools.ToolOut
+	tools.tool_out_init(&cout)
+	defer tools.tool_out_free(&cout)
+	if not tools.tool_bash(chmod_cmd, buf.cstr_len(chmod_cmd), "/tmp/opencode" as *const u8, 10, envp, &cout) or cout.exit_code ~= 0 then
+		return fail(name, "chmod 0755 mock subagent script failed")
+	end
+
+	local tasks_buf: buf.Buf
+	if not buf.buf_init(&tasks_buf, 0) then
+		return fail(name, "tasks buf init failed")
+	end
+	defer buf.buf_free(&tasks_buf)
+	if not buf.buf_reserve(&tasks_buf, 2 * sizeof(tools.SubagentTask)) then
+		return fail(name, "tasks buf reserve failed")
+	end
+	local tasks = tasks_buf.ptr as *tools.SubagentTask
+	local t0_desc: *const u8 = "audit" as *const u8
+	local t0_prompt: *const u8 = "p1" as *const u8
+	local t0_model: *const u8 = "deepseek/deepseek-chat" as *const u8
+	local t0_agent: *const u8 = "auditor" as *const u8
+	tasks[0].desc_ptr = t0_desc
+	tasks[0].desc_len = buf.cstr_len(t0_desc)
+	tasks[0].prompt_ptr = t0_prompt
+	tasks[0].prompt_len = buf.cstr_len(t0_prompt)
+	tasks[0].model_ptr = t0_model
+	tasks[0].model_len = buf.cstr_len(t0_model)
+	tasks[0].agent_ptr = t0_agent
+	tasks[0].agent_len = buf.cstr_len(t0_agent)
+	tasks[0].readonly = 1
+	tasks[0]._pad = 0
+	local t1_desc: *const u8 = "impl" as *const u8
+	local t1_prompt: *const u8 = "p2" as *const u8
+	tasks[1].desc_ptr = t1_desc
+	tasks[1].desc_len = buf.cstr_len(t1_desc)
+	tasks[1].prompt_ptr = t1_prompt
+	tasks[1].prompt_len = buf.cstr_len(t1_prompt)
+	tasks[1].model_ptr = 0 as *const u8
+	tasks[1].model_len = 0
+	tasks[1].agent_ptr = 0 as *const u8
+	tasks[1].agent_len = 0
+	tasks[1].readonly = 0
+	tasks[1]._pad = 0
+
+	local sub_cfg: tools.SubagentCfg
+	sub_cfg.exe_cstr = script_path
+	sub_cfg.cwd_cstr = "/tmp/opencode" as *const u8
+	sub_cfg.envp = envp
+	sub_cfg.default_model = 0 as *const u8
+	sub_cfg.timeout_sec = 30
+	sub_cfg.max_parallel = 0
+	sub_cfg.trust_project = 0
+	sub_cfg.default_ro = 0
+
+	local sub_out: tools.ToolOut
+	tools.tool_out_init(&sub_out)
+	defer tools.tool_out_free(&sub_out)
+	if not tools.tool_subagent_batch(&sub_cfg, tasks, 2, &sub_out) then
+		return fail(name, "tool_subagent_batch failed")
+	end
+	if sub_out.is_error ~= 0 then
+		return fail(name, "tool_subagent_batch reported is_error")
+	end
+	if not has_sub(&sub_out.text, "=== [1] audit (ok |") or not has_sub(&sub_out.text, "=== [2] impl (ok |") then
+		return fail(name, "tool_subagent_batch output headers mismatch")
+	end
+	if not has_sub(&sub_out.text, "SUB=1") or not has_sub(&sub_out.text, "--no-subagents") or not has_sub(&sub_out.text, "--readonly") or not has_sub(&sub_out.text, "--agent auditor") or not has_sub(&sub_out.text, "--model deepseek/deepseek-chat") then
+		return fail(name, "tool_subagent_batch argv/env mismatch")
+	end
+
+	pass(name)
+	return 0
+end
+
 // ============================================================================
 // Entry Point
 // ============================================================================
@@ -2469,11 +2640,12 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_perf_tools(envp) end
 	if rc == 0 then rc = test_extensions(envp) end
 	if rc == 0 then rc = test_tabs_server_client(envp) end
+	if rc == 0 then rc = test_subagents_settings(envp) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 14 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 15 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

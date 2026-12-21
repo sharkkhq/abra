@@ -59,7 +59,7 @@ abra/session.asm: src/session.hydro src/buf.hydro asm/host.asm | abra
 abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/config.asm: src/config.hydro src/buf.hydro src/prompts.hydro asm/host.asm | abra
+abra/config.asm: src/config.hydro src/buf.hydro src/prompts.hydro src/json.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/prompts.asm: src/prompts.hydro src/buf.hydro asm/host.asm | abra
