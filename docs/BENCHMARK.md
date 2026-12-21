@@ -14,7 +14,7 @@ export DEEPSEEK_API_KEY="sk-..."
 BENCH_SUITE=calc ./bench/run.sh
 
 # Or run a subset:
-BENCH_SUITE=battle BENCH_ONLY="abra-core,abra-hybrid,pi,rebellion" ./bench/run.sh
+BENCH_SUITE=battle BENCH_ONLY="abra-core,abra-hybrid,pi,claude-code,rebellion" ./bench/run.sh
 ```
 
 No API keys are ever baked into the Podman image (`bench/Containerfile`); credentials are passed only at container runtime.
@@ -27,55 +27,60 @@ Unbiased multi-file engineering battleground (`bench/battle_repo/`):
 - **Cross-cutting refactor**: hardcoded USD `/ 100` precision scattered across 5 modules (`money.py`, `accounts.py`, `posting.py`, `reports.py`, `export.py`) with an archived decoy in `legacy/v1_compat.py` (must NOT be modified).
 - **Stateful atomicity bug**: mid-batch `InsufficientFundsError` / `CurrencyError` in `ledger/engine.py` leaking partial balance mutations and poisoning idempotency keys.
 - **Spec-driven feature**: `load_bank_csv`, `reconcile_statement`, and `reconcile` CLI subcommand specified in `docs/RECONCILIATION.md`.
-- **Noisy test logs**: `tests/test_engine_atomicity.py` emits 220 lines of verbose audit traces before the real assertion failure at the tail.
+- **Noisy test logs**: `tests/test_engine_atomicity.py` emits 220 lines of verbose audit traces alongside `unittest` failures.
 - **Zero hand-fed file paths** to any harness; verified against all 5 unmodified `tests/` files + `legacy/v1_compat.py` + `bench/battle_hidden_tests.py`.
 
-### Table 1: Leaderboard & Correctness (`battle` suite, `deepseek-chat`, 8/8 PASS)
+### Table 1: Leaderboard & Correctness (`battle` suite, `deepseek-chat`)
 
 | Harness | Runtime | Pass | Visible | Hidden | Wall (s) | LLM Net (s) | Harness Overhead (s) | Turns | Tool Calls | Est. Cost ($) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `claude-code` (`2.1.353`) | Node.js 22 (Anthropic API) | **PASS** | 12/12 | 4/4 | **20.09** | **19.82** | 0.27 | 7 | 10 | $0.01341 |
-| `codex` (`0.179.0`) | Rust native / Node wrapper | **PASS** | 12/12 | 4/4 | 24.32 | 23.70 | 0.62 | 8 | 15 | $0.01281 |
-| `pi` (`1.10.0`) | Node.js 22 / TypeScript | **PASS** | 12/12 | 4/4 | 25.02 | 24.50 | 0.51 | 9 | 18 | **$0.01067** |
-| **`abra-hybrid` (`0.1.0`)** | Native ASM (Sapphire/Hydro+Chai) | **PASS** | 12/12 | 4/4 | 32.31 | 32.09 | **0.23** | 16 | 29 | $0.01462 |
-| `aider` (`0.86.2`) | Python 3.11 venv (repo-map) | **PASS** | 12/12 | 4/4 | 36.70 | 33.98 | 2.72 | **6** | 0 | $0.01668 |
-| **`abra-core` (`0.1.0`)** | Native ASM (Sapphire/Hydro, 5 tools) | **PASS** | 12/12 | 4/4 | 39.07 | 38.80 | 0.27 | 15 | 25 | $0.01341 |
-| `opencode` (`1.19.6`) | Bun / Go / TS | **PASS** | 12/12 | 4/4 | 62.35 | 20.66 | 41.69 | 9 | 19 | $0.01094 |
-| `rebellion` (`2.1.8.5`) | Go + SQLite + Cerebra | **PASS** | 12/12 | 4/4 | 70.40 | 61.40 | 9.00 | 22 | 48 | $0.02959 |
+| `aider` (`0.86.2`) | Python 3.11 venv (repo-map, no tools) | **PASS** | 12/12 | 4/4 | **22.24** | **19.55** | 2.69 | **4** | 0 | **$0.00798** |
+| **`abra-core` (`0.1.0`)** | Native ASM (Sapphire/Hydro, 5 tools) | **PASS** | 12/12 | 4/4 | **25.57** | **25.39** | **0.18** | 9 | 12 | **$0.00918** |
+| `claude-code` (`2.1.353`) | Node.js 22 (Anthropic API) | **PASS** | 12/12 | 4/4 | 26.48 | 26.12 | 0.35 | 7 | 9 | $0.01272 |
+| **`abra-hybrid` (`0.1.0`)** | Native ASM (Sapphire/Hydro+Chai) | **PASS** | 12/12 | 4/4 | 26.67 | 26.30 | 0.37 | 13 | 16 | $0.01316 |
+| `pi` (`1.10.0`) | Node.js 22 / TypeScript | **PASS** | 12/12 | 4/4 | 32.34 | 31.76 | 0.58 | 11 | 16 | $0.01271 |
+| `codex` (`0.179.0`) | Rust native / Node wrapper | **PASS** | 12/12 | 4/4 | 49.67 | 48.77 | 0.89 | 17 | 31 | $0.03075 |
+| `rebellion` (`2.1.8.5`) | Go + SQLite + Cerebra | **PASS** | 12/12 | 4/4 | 79.90 | 71.23 | 8.67 | 35 | 40 | $0.04557 |
+| `opencode` (`1.19.6`) | Bun / Go / TS | FAIL | 12/12 | 3/4 | 61.66 | 20.54 | 41.11 | 10 | 14 | $0.01152 |
 
 ### Table 2: Footprint, Cold Startup & System Resources (`battle` suite)
 
 | Harness | Disk (MiB) | Cold `--version` (ms) | Cold RSS (MiB) | Peak Tree RSS (MiB) | CPU User+Sys (s) | Max Threads | Procs Spawned | Disk I/O R/W (KB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`abra-core`** | **2.3** | 0.21 | **0.5** | **19.4** | **0.05** | **5** | 24 | 16 / 588 |
-| **`abra-hybrid`** | **2.3** | **0.20** | 0.6 | 20.9 | 0.06 | **5** | 16 | 0 / 308 |
-| `rebellion` (`2.1.8.5`) | 313.8 | 4.46 | 19.1 | 118.7 | 1.06 | 29 | 47 | 5,760 / 22,372 |
-| `pi` | 118.8 | 171.90 | 105.0 | 136.8 | 0.73 | 15 | 19 | 172 / 592 |
-| `claude-code` | 618.9 | 6.39 | 35.1 | 173.0 | 0.29 | 18 | **13** | 524 / 504 |
-| `codex` | 412.9 | 22.71 | 46.1 | 187.8 | 1.10 | 79 | 23 | 7,064 / 268,464 |
-| `aider` | 632.8 | 379.94 | 71.3 | 314.4 | 6.16 | 67 | **13** | 20 / 7,516 |
-| `opencode` | 617.5 | 229.52 | 127.5 | 2,498.7 | 50.79 | 78 | 28 | 140 / 217,416 |
+| **`abra-core`** | **2.3** | **0.19** | **0.6** | **19.0** | **0.02** | **5** | 15 | 0 / 324 |
+| **`abra-hybrid`** | **2.3** | 0.26 | 0.8 | 21.1 | 0.07 | **5** | 34 | 0 / 552 |
+| `rebellion` (`2.1.8.5`) | 313.8 | 4.71 | 19.3 | 97.4 | 1.08 | 31 | 27 | 0 / 23,588 |
+| `pi` | 118.8 | 179.04 | 104.5 | 134.5 | 0.76 | 15 | 24 | 0 / 1,244 |
+| `claude-code` | 618.9 | 5.65 | 35.5 | 170.7 | 0.30 | 17 | 22 | 0 / 740 |
+| `codex` | 412.9 | 22.77 | 46.0 | 215.7 | 1.27 | 82 | 58 | 0 / 271,172 |
+| `aider` | 632.8 | 350.69 | 71.5 | 313.0 | 6.15 | 67 | **12** | 0 / 7,760 |
+| `opencode` | 617.5 | 243.77 | 127.2 | 2,563.1 | 51.03 | 81 | 37 | 136 / 217,716 |
 
 ### Table 3: Prompt Overhead & Wire-Level Token Efficiency (`battle` suite)
 
 | Harness | Sys Prompt (B) | Tools (#) | Tool Schemas (B) | Input Tok | Cache Hit % | Output Tok | Req/Resp (KB) | Time→1st API (ms) | 1st TTFT (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`abra-core`** | **686** | 5 | **2,388** | 221,576 | 92.1% | 6,632 | 803.3 / 31.1 | **1** | 1,922 |
-| **`abra-hybrid`** | 914 | 6 | 2,997 | 246,975 | 92.0% | 6,553 | 882.0 / 31.2 | **1** | 1,417 |
-| `pi` | 2,387 | 4 | 2,956 | 129,642 | 86.6% | 6,333 | 469.6 / 1,866.6 | 225 | 1,306 |
-| `aider` | 1,191 | 0 | 0 | **51,114** | 12.0% | 9,319 | **184.6** / 39.9 | 2,176 | 6,913 |
-| `codex` | 18,355 | 8 | 17,262 | 144,834 | 82.5% | 5,602 | 659.8 / 100.8 | 94 | 2,696 |
-| `opencode` | 9,643 | 10 | 21,144 | 149,512 | 87.1% | **4,475** | 576.3 / 1,242.3 | 915 | 1,029 |
-| `claude-code` | 16,839 | 12 | 31,989 | 165,534 | 84.3% | 5,297 | 635.4 / 641.3 | 81 | 1,176 |
-| `rebellion` (`2.1.8.5`) | 17,064 | 29 | 27,241 | 585,532 | **94.3%** | 11,254 | 2,250.8 / 3,232.6 | 5,290 | **818** |
+| **`abra-core`** | **995** | 5 | **3,064** | **113,316** *(tool-calling #1)* | 86.5% | 5,142 | **381.5 / 23.6** | **1** | 997 |
+| **`abra-hybrid`** | 1,206 | 6 | 3,673 | 207,906 | 91.5% | 6,926 | 700.9 / 31.5 | **1** | **860** |
+| `claude-code` | 16,839 | 12 | 31,989 | 155,966 | 84.8% | 5,646 | 614.2 / 690.2 | 79 | 1,116 |
+| `opencode` | 9,643 | 10 | 21,144 | 162,763 | 87.5% | **4,396** | 621.5 / 1,294.1 | 958 | 990 |
+| `pi` | 2,387 | 4 | 2,956 | 183,255 | 88.8% | 5,701 | 641.7 / 1,699.3 | 230 | 2,725 |
+| `codex` | 18,355 | 8 | 17,262 | 550,272 | 92.0% | 10,192 | 2,165.4 / 178.1 | 94 | 1,959 |
+| `rebellion` (`2.1.8.5`) | 17,064 | 29 | 27,241 | 1,128,114 | **96.5%** | 9,452 | 4,368.9 / 2,575.4 | 5,289 | 1,121 |
+| `aider` | 1,191 | 0 | 0 | 24,397 *(no tools)* | 33.1% | 7,572 | 95.3 / 31.3 | 2,232 | 2,885 |
 
 ---
 
 ## Key Highlights
 
-- **8/8 Clean Sweep**: Every single harness solved all 12 visible tests + 4 hidden tests with `tests/` and `legacy/` untouched.
-- **Caching & Tail-Budget Impact on Abra**:
-  - `abra-hybrid` cut input tokens by **45%** (`449,511` → `246,975`), wall time by **37%** (`51.58 s` → `32.31 s`), and cost by **37%** (`$0.02316` → `$0.01462`), landing within 8% of `abra-core` (`$0.01341`).
-  - Both `abra-core` (**92.1%**) and `abra-hybrid` (**92.0%**) beat `pi` (`86.6%`), `opencode` (`87.1%`), `claude-code` (`84.3%`), `codex` (`82.5%`), and `aider` (`12.0%`) on prefix cache efficiency.
-  - Systems leadership remains untouched: **2.3 MiB disk**, **0.20 ms cold start**, **1 ms to 1st API request**, **0.5 MiB cold RSS**, **19.4 MiB peak tree RSS**, **0.05 s total CPU**, and **0.23 s local overhead**.
-- **Rebellion `2.1.8.5` vs `2.1.8.4`**: Peak RSS dropped **55%** (`262.5 MiB` → `118.7 MiB`, lighter than Pi's `136.8 MiB`), max threads dropped **55%** (`65` → `29`), tool schemas dropped **43%** (`55 tools / 47.9 KB` → `29 tools / 27.2 KB`), and raw cache hit hit **94.3%** (#1 overall).
+- **`abra-core` takes #1 among all tool-calling coding agents** (`claude-code`, `pi`, `codex`, `opencode`, `rebellion`) across **every primary axis simultaneously**:
+  - **Fastest wall time**: **25.57 s** (beats `claude-code` 26.48 s, `pi` 32.34 s, `codex` 49.67 s, `opencode` 61.66 s, `rebellion` 79.90 s).
+  - **Lowest cost**: **$0.00918** — under 1¢ (**28% cheaper** than `pi` and `claude-code`, **70% cheaper** than `codex`, **80% cheaper** than `rebellion`).
+  - **Fewest input tokens**: **113,316** (**27% fewer** than `claude-code`, **38% fewer** than `pi`, **79% fewer** than `codex`, **90% fewer** than `rebellion`).
+  - **Extreme systems efficiency**: **2.3 MiB** disk, **0.19 ms** cold start, **1 ms** to first API request, **0.6 MiB** cold RSS, **19.0 MiB** peak tree RSS, **0.02 s** total CPU, and **0.18 s** local overhead.
+- **Turn-Reduction Engineering Impact on Abra** (from `39.07 s / 15 turns / 221.6k tok` → `25.57 s / 9 turns / 113.3k tok`):
+  - Batched multi-file `read(paths=[...])` + multi-file atomic `edit(files=[...])` (still 5 tools total, ~3 KB schema).
+  - UTF-8-safe nearest-line context hints on `old_text` misses + zero-schema-cost key aliases.
+  - Balanced 50/50 `16 KiB / 250 lines` head+tail `bash` capture preserving both stderr-first (`unittest`) and tail-failing test tracebacks in 1 run.
+  - 100% cross-session static system prompt + immutable Turn-1 sorted repo tree + rolling Anthropic `cache_control: ephemeral` + OpenAI `prompt_cache_key`.
+- **`abra-hybrid`** (`26.67 s`, **91.5% cache hit**, **21.1 MiB peak RSS**, **860 ms** 1st TTFT — #1 overall) trails `claude-code` by just 0.19 s while beating `pi`, `codex`, `opencode`, and `rebellion` by wide margins.

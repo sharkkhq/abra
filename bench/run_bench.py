@@ -643,7 +643,7 @@ def harness_definitions() -> list[dict]:
         },
         {
             "id": "abra-core",
-            "runtime": "Native ASM (Sapphire/Hydro, 4 tools)",
+            "runtime": "Native ASM (Sapphire/Hydro, 5 tools)",
             "footprint_paths": ["/usr/local/bin/abra"],
             "binary_path": "/usr/local/bin/abra",
             "version_cmd": ["abra", "--version"],
