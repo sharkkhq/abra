@@ -685,7 +685,7 @@ def harness_definitions() -> list[dict]:
         },
         {
             "id": "rebellion",
-            "runtime": "Go + SQLite + Cerebra (2.1.8.4)",
+            "runtime": "Go + SQLite + Cerebra (2.1.8.5)",
             "footprint_paths": ["/opt/rebellion"],
             "binary_path": "/opt/rebellion/rebellion",
             "version_cmd": ["rebellion", "cli", "-version"],
