@@ -349,20 +349,21 @@ function sync_tool_flags(a: *AgentState)
 	end
 end
 
+function agent_reset_acp_session(a: *AgentState)
+	if a.acp_cli.connected ~= 0 or a.acp_cli.session_active ~= 0 then
+		acp.acp_client_free(&a.acp_cli)
+		acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
+	end
+end
+
 function sync_acp_client(a: *AgentState): bool
 	if a.p_cfg.kind == prov.PROV_ACP then
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
 		return acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
 	end
 	a.p_cfg.acp_cli = 0 as *u8
+	agent_reset_acp_session(a)
 	return true
-end
-
-function agent_reset_acp_session(a: *AgentState)
-	if a.acp_cli.connected ~= 0 or a.acp_cli.session_active ~= 0 then
-		acp.acp_client_free(&a.acp_cli)
-		acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
-	end
 end
 
 function agent_rebuild_system_prompt(a: *AgentState): bool
@@ -2471,6 +2472,8 @@ function is_builtin_provider(name: *const u8, len: usize): bool
 		or buf.bytes_ieq(name, len, "google", 6)
 		or buf.bytes_ieq(name, len, "github-copilot", 14)
 		or buf.bytes_ieq(name, len, "copilot", 7)
+		or buf.bytes_ieq(name, len, "acp", 3)
+		or buf.bytes_ieq(name, len, "acp-gemini", 10)
 end
 
 function preset_fill(preset_id: u32, p: *pstore.SavedProvider)
@@ -2563,6 +2566,7 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 			a.provider_configured = 1
 			local _sa = pstore.provider_store_set_active(&a.prov_store, np, nl)
 			local _sv = save_provider_store(a)
+			local _sy = sync_acp_client(a)
 			notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		else
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
@@ -2579,6 +2583,7 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		buf.buf_clear(&a.p_cfg.copilot_api_url)
 		a.p_cfg.copilot_expires_at = 0
 		local _cd = configure_provider_defaults(a, np, nl)
+		local _sy2 = sync_acp_client(a)
 		notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		return
 	end
@@ -2845,6 +2850,7 @@ function handle_cmd_provider(a: *AgentState)
 			a.provider_configured = 1
 			local _sa = pstore.provider_store_set_active(&a.prov_store, nm.ptr as *const u8, nm.len)
 			local _sv = save_provider_store(a)
+			local _sy3 = sync_acp_client(a)
 			notify_provider_active(a, nm.ptr as *const u8, nm.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 		else
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
@@ -4638,9 +4644,26 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	if not applied_saved then
 		local _cp = configure_provider_defaults(&a, prov_name, prov_len)
 	end
-	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
-		if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, cli_model.ptr as *const u8, cli_model.len, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
+	if explicit_model and cli_model.len > 0 then
+		local cli_other = (prov_len > 0) or cli_base_url_forced or cli_api_key_forced
+		local slash_ok = false
+		local scan_i: usize = 0
+		while scan_i < cli_model.len do
+			if cli_model.ptr[scan_i] == 47 then
+				local pref = pstore.provider_store_find(&a.prov_store, cli_model.ptr as *const u8, scan_i)
+				if pref >= 0 then
+					slash_ok = true
+				elseif buf.bytes_ieq(cli_model.ptr as *const u8, scan_i, "acp" as *const u8, 3) or buf.bytes_ieq(cli_model.ptr as *const u8, scan_i, "acp-gemini" as *const u8, 10) then
+					slash_ok = true
+				end
+				break
+			end
+			scan_i = scan_i + 1
+		end
+		if (not cli_other) or (slash_ok and not cli_base_url_forced and not cli_api_key_forced) then
+			if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, cli_model.ptr as *const u8, cli_model.len, a.envp, &a.p_cfg) then
+				a.provider_configured = 1
+			end
 		end
 	end
 	load_user_settings(&a)

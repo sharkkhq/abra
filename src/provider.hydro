@@ -3414,14 +3414,18 @@ export function provider_complete(
 		out.prompt_tokens = areq.prompt_tokens
 		out.completion_tokens = areq.completion_tokens
 		out.cached_tokens = areq.cached_tokens
-		if not acp_ok or cfg.aborted ~= 0 or out.is_error ~= 0 then
+		if cfg.aborted ~= 0 then
+			buf.buf_clear(&out.error_msg)
+			_mark_reply_aborted(out)
+			out.http_status = 0
+			return true
+		end
+		if not acp_ok or out.is_error ~= 0 then
 			out.is_error = 1
 			if out.error_msg.len == 0 then
 				local ep, el = acp.acp_client_last_error(acp_client)
 				if el > 0 and (ep as u64) ~= 0 then
 					local _acp_pe = buf.buf_push_bytes(&out.error_msg, ep, el)
-				elseif cfg.aborted ~= 0 then
-					local _acp_ab = buf.buf_push_cstr(&out.error_msg, "aborted" as *const u8)
 				else
 					local _acp_pf = buf.buf_push_cstr(&out.error_msg, "ACP prompt failed" as *const u8)
 				end
