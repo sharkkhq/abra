@@ -18,6 +18,11 @@ export const PROV_OPENAI_RESPONSES: u32 = 2
 export const PROV_GEMINI: u32 = 3
 export const PROV_GITHUB_COPILOT: u32 = 4
 
+// ---- Tool Emission Flags ----
+
+export const TOOL_FLAG_SUBAGENT: u32 = 1
+export const TOOL_FLAG_READONLY: u32 = 2
+
 // ---- Canonical Wire Structures ----
 
 export struct ToolCallItem
@@ -61,7 +66,7 @@ export struct ProviderCfg
 	stream_cb_fn: u64
 	stream_cb_ctx: u64
 	aborted: u32
-	_pad_stream: u32
+	tool_flags: u32
 	conn: http.HttpConn
 end
 const assert(sizeof(ProviderCfg) == 304)
@@ -136,7 +141,7 @@ export function provider_cfg_init(cfg: *ProviderCfg)
 	cfg.stream_cb_fn = 0
 	cfg.stream_cb_ctx = 0
 	cfg.aborted = 0
-	cfg._pad_stream = 0
+	cfg.tool_flags = 0
 	local _b1 = buf.buf_init(&cfg.base_url, 0)
 	local _b2 = buf.buf_init(&cfg.api_key, 0)
 	local _b3 = buf.buf_init(&cfg.model, 0)
@@ -171,7 +176,7 @@ export function provider_cfg_free(cfg: *ProviderCfg)
 	cfg.stream_cb_fn = 0
 	cfg.stream_cb_ctx = 0
 	cfg.aborted = 0
-	cfg._pad_stream = 0
+	cfg.tool_flags = 0
 end
 
 export function llm_reply_init(r: *LlmReply)
@@ -449,11 +454,30 @@ end
 // Tool Schema Emission (OpenAI / Anthropic / Responses / Gemini)
 // ============================================================================
 
-function _tool_count(enable_chai: bool): u32
-	if enable_chai then
-		return 6
+function _should_emit_tool(which: u32, enable_chai: bool, tool_flags: u32): bool
+	if (tool_flags & TOOL_FLAG_READONLY) ~= 0 then
+		return which == 0 or which == 4
 	end
-	return 5
+	if which <= 4 then
+		return true
+	elseif which == 5 then
+		return enable_chai
+	elseif which == 6 then
+		return (tool_flags & TOOL_FLAG_SUBAGENT) ~= 0
+	end
+	return false
+end
+
+function _last_emitted_tool(enable_chai: bool, tool_flags: u32): u32
+	local last: u32 = 0
+	local i: u32 = 0
+	while i < 7 do
+		if _should_emit_tool(i, enable_chai, tool_flags) then
+			last = i
+		end
+		i += 1
+	end
+	return last
 end
 
 function _emit_tool_meta(out: *buf.Buf, which: u32): bool
@@ -469,6 +493,8 @@ function _emit_tool_meta(out: *buf.Buf, which: u32): bool
 		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Fast ripgrep code search.\"" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Execute Python 3.12 in an embedded sandbox with tools.<name>(...). Use ONLY for multi-step loops, heavy math/data processing, or filtering >100-line output; never for simple file reads/edits/tests.\"" as *const u8)
+	elseif which == 6 then
+		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents (supports model '<provider>/<model>', agent persona, and readonly mode).\"" as *const u8)
 	end
 	return false
 end
@@ -486,6 +512,8 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"string\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+	elseif which == 6 then
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word label.\"},\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt for a single subagent.\"},\"model\":{\"type\":\"string\",\"description\":\"Optional '<provider>/<model>' override.\"},\"agent\":{\"type\":\"string\",\"description\":\"Optional agent persona name.\"},\"readonly\":{\"type\":\"boolean\",\"description\":\"Restrict subagent to read+grep only.\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run multiple subagents in parallel in one call.\",\"items\":{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"readonly\":{\"type\":\"boolean\"}},\"required\":[\"prompt\"]}}}}" as *const u8)
 	end
 	return false
 end
@@ -503,137 +531,152 @@ function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\",\"description\":\"Regex pattern to search for.\"},\"path\":{\"type\":\"STRING\",\"description\":\"Optional file or directory to search.\"},\"glob\":{\"type\":\"STRING\",\"description\":\"Optional file filter glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\",\"description\":\"Case-insensitive search (default false).\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+	elseif which == 6 then
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\",\"description\":\"Short 3-5 word label.\"},\"prompt\":{\"type\":\"STRING\",\"description\":\"Task prompt for a single subagent.\"},\"model\":{\"type\":\"STRING\",\"description\":\"Optional '<provider>/<model>' override.\"},\"agent\":{\"type\":\"STRING\",\"description\":\"Optional agent persona name.\"},\"readonly\":{\"type\":\"BOOLEAN\",\"description\":\"Restrict subagent to read+grep only.\"},\"tasks\":{\"type\":\"ARRAY\",\"description\":\"Run multiple subagents in parallel in one call.\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\"},\"prompt\":{\"type\":\"STRING\"},\"model\":{\"type\":\"STRING\"},\"agent\":{\"type\":\"STRING\"},\"readonly\":{\"type\":\"BOOLEAN\"}},\"required\":[\"prompt\"]}}}}" as *const u8)
 	end
 	return false
 end
 
-function _emit_tools_openai(out: *buf.Buf, enable_chai: bool): bool
+function _emit_tools_openai(out: *buf.Buf, enable_chai: bool, tool_flags: u32): bool
 	if not buf.buf_push_byte(out, 91) then
 		return false
 	end
-	local count = _tool_count(enable_chai)
+	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < count do
-		if i > 0 then
-			if not buf.buf_push_byte(out, 44) then
+	while i < 7 do
+		if _should_emit_tool(i, enable_chai, tool_flags) then
+			if emitted > 0 then
+				if not buf.buf_push_byte(out, 44) then
+					return false
+				end
+			end
+			if not buf.buf_push_cstr(out, "{\"type\":\"function\",\"function\":{" as *const u8) then
 				return false
 			end
-		end
-		if not buf.buf_push_cstr(out, "{\"type\":\"function\",\"function\":{" as *const u8) then
-			return false
-		end
-		if not _emit_tool_meta(out, i) then
-			return false
-		end
-		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
-			return false
-		end
-		if not _emit_tool_params(out, i) then
-			return false
-		end
-		if not buf.buf_push_cstr(out, "}}" as *const u8) then
-			return false
+			if not _emit_tool_meta(out, i) then
+				return false
+			end
+			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+				return false
+			end
+			if not _emit_tool_params(out, i) then
+				return false
+			end
+			if not buf.buf_push_cstr(out, "}}" as *const u8) then
+				return false
+			end
+			emitted += 1
 		end
 		i += 1
 	end
 	return buf.buf_push_byte(out, 93)
 end
 
-function _emit_tools_anthropic(out: *buf.Buf, enable_chai: bool): bool
+function _emit_tools_anthropic(out: *buf.Buf, enable_chai: bool, tool_flags: u32): bool
 	if not buf.buf_push_byte(out, 91) then
 		return false
 	end
-	local count = _tool_count(enable_chai)
+	local last = _last_emitted_tool(enable_chai, tool_flags)
+	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < count do
-		if i > 0 then
-			if not buf.buf_push_byte(out, 44) then
+	while i < 7 do
+		if _should_emit_tool(i, enable_chai, tool_flags) then
+			if emitted > 0 then
+				if not buf.buf_push_byte(out, 44) then
+					return false
+				end
+			end
+			if not buf.buf_push_byte(out, 123) then
 				return false
 			end
-		end
-		if not buf.buf_push_byte(out, 123) then
-			return false
-		end
-		if not _emit_tool_meta(out, i) then
-			return false
-		end
-		if not buf.buf_push_cstr(out, ",\"input_schema\":" as *const u8) then
-			return false
-		end
-		if not _emit_tool_params(out, i) then
-			return false
-		end
-		if i + 1 == count then
-			if not buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}" as *const u8) then
+			if not _emit_tool_meta(out, i) then
 				return false
 			end
-		end
-		if not buf.buf_push_byte(out, 125) then
-			return false
+			if not buf.buf_push_cstr(out, ",\"input_schema\":" as *const u8) then
+				return false
+			end
+			if not _emit_tool_params(out, i) then
+				return false
+			end
+			if i == last then
+				if not buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}" as *const u8) then
+					return false
+				end
+			end
+			if not buf.buf_push_byte(out, 125) then
+				return false
+			end
+			emitted += 1
 		end
 		i += 1
 	end
 	return buf.buf_push_byte(out, 93)
 end
 
-function _emit_tools_responses(out: *buf.Buf, enable_chai: bool): bool
+function _emit_tools_responses(out: *buf.Buf, enable_chai: bool, tool_flags: u32): bool
 	if not buf.buf_push_byte(out, 91) then
 		return false
 	end
-	local count = _tool_count(enable_chai)
+	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < count do
-		if i > 0 then
-			if not buf.buf_push_byte(out, 44) then
+	while i < 7 do
+		if _should_emit_tool(i, enable_chai, tool_flags) then
+			if emitted > 0 then
+				if not buf.buf_push_byte(out, 44) then
+					return false
+				end
+			end
+			if not buf.buf_push_cstr(out, "{\"type\":\"function\"," as *const u8) then
 				return false
 			end
-		end
-		if not buf.buf_push_cstr(out, "{\"type\":\"function\"," as *const u8) then
-			return false
-		end
-		if not _emit_tool_meta(out, i) then
-			return false
-		end
-		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
-			return false
-		end
-		if not _emit_tool_params(out, i) then
-			return false
-		end
-		if not buf.buf_push_byte(out, 125) then
-			return false
+			if not _emit_tool_meta(out, i) then
+				return false
+			end
+			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+				return false
+			end
+			if not _emit_tool_params(out, i) then
+				return false
+			end
+			if not buf.buf_push_byte(out, 125) then
+				return false
+			end
+			emitted += 1
 		end
 		i += 1
 	end
 	return buf.buf_push_byte(out, 93)
 end
 
-function _emit_tools_gemini(out: *buf.Buf, enable_chai: bool): bool
+function _emit_tools_gemini(out: *buf.Buf, enable_chai: bool, tool_flags: u32): bool
 	if not buf.buf_push_cstr(out, "[{\"functionDeclarations\":[" as *const u8) then
 		return false
 	end
-	local count = _tool_count(enable_chai)
+	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < count do
-		if i > 0 then
-			if not buf.buf_push_byte(out, 44) then
+	while i < 7 do
+		if _should_emit_tool(i, enable_chai, tool_flags) then
+			if emitted > 0 then
+				if not buf.buf_push_byte(out, 44) then
+					return false
+				end
+			end
+			if not buf.buf_push_byte(out, 123) then
 				return false
 			end
-		end
-		if not buf.buf_push_byte(out, 123) then
-			return false
-		end
-		if not _emit_tool_meta(out, i) then
-			return false
-		end
-		if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
-			return false
-		end
-		if not _emit_tool_params_gemini(out, i) then
-			return false
-		end
-		if not buf.buf_push_byte(out, 125) then
-			return false
+			if not _emit_tool_meta(out, i) then
+				return false
+			end
+			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
+				return false
+			end
+			if not _emit_tool_params_gemini(out, i) then
+				return false
+			end
+			if not buf.buf_push_byte(out, 125) then
+				return false
+			end
+			emitted += 1
 		end
 		i += 1
 	end
@@ -645,7 +688,15 @@ export function provider_build_tools_openai(out: *buf.Buf, enable_chai: bool): b
 		return false
 	end
 	buf.buf_clear(out)
-	return _emit_tools_openai(out, enable_chai)
+	return _emit_tools_openai(out, enable_chai, 0)
+end
+
+export function provider_build_tools_openai_ex(out: *buf.Buf, enable_chai: bool, tool_flags: u32): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	buf.buf_clear(out)
+	return _emit_tools_openai(out, enable_chai, tool_flags)
 end
 
 export function provider_build_tools_anthropic(out: *buf.Buf, enable_chai: bool): bool
@@ -653,7 +704,7 @@ export function provider_build_tools_anthropic(out: *buf.Buf, enable_chai: bool)
 		return false
 	end
 	buf.buf_clear(out)
-	return _emit_tools_anthropic(out, enable_chai)
+	return _emit_tools_anthropic(out, enable_chai, 0)
 end
 
 // ============================================================================
@@ -918,7 +969,7 @@ function _build_body_openai(
 	if not ok then
 		return false
 	end
-	if not _emit_tools_openai(out, cfg.enable_chai ~= 0) then
+	if not _emit_tools_openai(out, cfg.enable_chai ~= 0, cfg.tool_flags) then
 		return false
 	end
 	if cfg.kind == PROV_OPENAI_COMPAT and cfg.cache_key.len > 0 and cfg.base_url.len > 0 then
@@ -1269,7 +1320,7 @@ function _build_body_anthropic(
 	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
 		return false
 	end
-	if not _emit_tools_anthropic(out, cfg.enable_chai ~= 0) then
+	if not _emit_tools_anthropic(out, cfg.enable_chai ~= 0, cfg.tool_flags) then
 		return false
 	end
 	return buf.buf_push_byte(out, 125)
@@ -1471,7 +1522,7 @@ function _build_body_responses(
 	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
 		return false
 	end
-	if not _emit_tools_responses(out, cfg.enable_chai ~= 0) then
+	if not _emit_tools_responses(out, cfg.enable_chai ~= 0, cfg.tool_flags) then
 		return false
 	end
 	if cfg.cache_key.len > 0 then
@@ -1816,7 +1867,7 @@ function _build_body_gemini(
 	if not buf.buf_push_cstr(out, "],\"tools\":" as *const u8) then
 		return false
 	end
-	if not _emit_tools_gemini(out, cfg.enable_chai ~= 0) then
+	if not _emit_tools_gemini(out, cfg.enable_chai ~= 0, cfg.tool_flags) then
 		return false
 	end
 	return buf.buf_push_byte(out, 125)

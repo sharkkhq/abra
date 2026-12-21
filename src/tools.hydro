@@ -36,6 +36,46 @@ export struct GrepReq
 	_pad: u32
 end
 
+export struct SubagentTask
+	desc_ptr:   *const u8
+	desc_len:   usize
+	prompt_ptr: *const u8
+	prompt_len: usize
+	model_ptr:  *const u8
+	model_len:  usize
+	agent_ptr:  *const u8
+	agent_len:  usize
+	readonly:   u32
+	_pad:       u32
+end
+const assert(sizeof(SubagentTask) == 72)
+
+export struct SubagentCfg
+	exe_cstr:      *const u8
+	cwd_cstr:      *const u8
+	envp:          *const u64
+	default_model: *const u8
+	timeout_sec:   u32
+	max_parallel:  u32
+	trust_project: u32
+	default_ro:    u32
+end
+const assert(sizeof(SubagentCfg) == 48)
+
+struct SubSlot
+	pid: i64
+	rfd: i64
+	exit_code: i64
+	start_ns: u64
+	wall_ms: u64
+	done: u32
+	timed_out: u32
+	failed: u32
+	truncated: u32
+	out_buf: buf.Buf
+end
+const assert(sizeof(SubSlot) == 80)
+
 struct EditSpan
 	start: usize
 	end_pos: usize
@@ -2717,6 +2757,576 @@ export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
 	buf.buf_free(&fb)
 	_finish_wall(out, start_ns)
 	return true
+end
+
+// ============================================================================
+// Tool 8 — subagent batch (parallel isolated child processes)
+// ============================================================================
+
+function _subagent_build_envp(envp: *const u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if (envp as u64) ~= 0 then
+		local i: usize = 0
+		while true do
+			local ent_u = envp[i]
+			if ent_u == 0 then
+				break
+			end
+			local ent = ent_u as *const u8
+			local elen = buf.cstr_len(ent)
+			if not buf.bytes_starts_with(ent, elen, "ABRA_SUBAGENT=" as *const u8, 14) then
+				if not buf.buf_push_bytes(out, &ent_u as *const u8, 8) then
+					return false
+				end
+			end
+			i += 1
+		end
+	end
+	local sub_u = ("ABRA_SUBAGENT=1" as *const u8) as u64
+	if not buf.buf_push_bytes(out, &sub_u as *const u8, 8) then
+		return false
+	end
+	local zero: u64 = 0
+	return buf.buf_push_bytes(out, &zero as *const u8, 8)
+end
+
+function _subagent_fail_slot(slot: *SubSlot, msg: *const u8, code: i64)
+	local _fm = buf.buf_push_cstr(&slot.out_buf, msg)
+	slot.pid = -1
+	slot.rfd = -1
+	slot.exit_code = code
+	slot.wall_ms = 0
+	slot.done = 1
+	slot.timed_out = 0
+	slot.failed = 1
+	slot.truncated = 0
+end
+
+function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask, envp_child: *const u64, slot: *SubSlot): bool
+	slot.pid = -1
+	slot.rfd = -1
+	slot.exit_code = 0
+	slot.start_ns = 0
+	slot.wall_ms = 0
+	slot.done = 0
+	slot.timed_out = 0
+	slot.failed = 0
+	slot.truncated = 0
+
+	local pb: buf.Buf
+	local mb: buf.Buf
+	local ab: buf.Buf
+	local _pbi = buf.buf_init(&pb, 0)
+	local _mbi = buf.buf_init(&mb, 0)
+	local _abi = buf.buf_init(&ab, 0)
+	defer buf.buf_free(&pb)
+	defer buf.buf_free(&mb)
+	defer buf.buf_free(&ab)
+
+	// Reject null blobs and embedded NUL bytes before spawning anything.
+	local bad = false
+	if task.prompt_len > 0 and ((task.prompt_ptr as u64) == 0 or _has_nul(task.prompt_ptr, task.prompt_len)) then
+		bad = true
+	end
+	if task.model_len > 0 and ((task.model_ptr as u64) == 0 or _has_nul(task.model_ptr, task.model_len)) then
+		bad = true
+	end
+	if task.agent_len > 0 and ((task.agent_ptr as u64) == 0 or _has_nul(task.agent_ptr, task.agent_len)) then
+		bad = true
+	end
+	if bad then
+		_subagent_fail_slot(slot, "Error: task prompt/model/agent contains embedded NUL byte\n" as *const u8, 1)
+		return false
+	end
+
+	if task.prompt_len > 0 then
+		if not buf.buf_push_bytes(&pb, task.prompt_ptr, task.prompt_len) then
+			_subagent_fail_slot(slot, "Error: out of memory preparing subagent task\n" as *const u8, 1)
+			return false
+		end
+	end
+	if not buf.buf_ensure_nul(&pb) then
+		_subagent_fail_slot(slot, "Error: out of memory preparing subagent task\n" as *const u8, 1)
+		return false
+	end
+
+	local model_cstr: *const u8 = 0 as *const u8
+	if task.model_len > 0 then
+		if not buf.buf_push_bytes(&mb, task.model_ptr, task.model_len) or not buf.buf_ensure_nul(&mb) then
+			_subagent_fail_slot(slot, "Error: out of memory preparing subagent task\n" as *const u8, 1)
+			return false
+		end
+		model_cstr = mb.ptr as *const u8
+	elseif (cfg.default_model as u64) ~= 0 and cfg.default_model[0] ~= 0 then
+		model_cstr = cfg.default_model
+	end
+
+	local agent_cstr: *const u8 = 0 as *const u8
+	if task.agent_len > 0 then
+		if not buf.buf_push_bytes(&ab, task.agent_ptr, task.agent_len) or not buf.buf_ensure_nul(&ab) then
+			_subagent_fail_slot(slot, "Error: out of memory preparing subagent task\n" as *const u8, 1)
+			return false
+		end
+		agent_cstr = ab.ptr as *const u8
+	end
+
+	local argv: [14]u64
+	local ac: usize = 0
+	argv[ac] = (cfg.exe_cstr as *const u8) as u64
+	ac += 1
+	argv[ac] = ("--no-plugins" as *const u8) as u64
+	ac += 1
+	argv[ac] = ("--no-session" as *const u8) as u64
+	ac += 1
+	argv[ac] = ("--no-subagents" as *const u8) as u64
+	ac += 1
+	if task.readonly ~= 0 or cfg.default_ro ~= 0 then
+		argv[ac] = ("--readonly" as *const u8) as u64
+		ac += 1
+	end
+	if cfg.trust_project ~= 0 then
+		argv[ac] = ("--trust" as *const u8) as u64
+		ac += 1
+	end
+	if (agent_cstr as u64) ~= 0 then
+		argv[ac] = ("--agent" as *const u8) as u64
+		ac += 1
+		argv[ac] = agent_cstr as u64
+		ac += 1
+	end
+	if (model_cstr as u64) ~= 0 then
+		argv[ac] = ("--model" as *const u8) as u64
+		ac += 1
+		argv[ac] = model_cstr as u64
+		ac += 1
+	end
+	argv[ac] = ("-p" as *const u8) as u64
+	ac += 1
+	argv[ac] = pb.ptr as u64
+	ac += 1
+	argv[ac] = 0
+
+	local fds_out: [3]i64
+	fds_out[0] = -1
+	fds_out[1] = -1
+	fds_out[2] = -1
+
+	local args: [6]u64
+	args[0] = (cfg.exe_cstr as *const u8) as u64
+	args[1] = (&argv[0]) as u64
+	args[2] = 0
+	if (cfg.cwd_cstr as u64) ~= 0 and cfg.cwd_cstr[0] ~= 0 then
+		args[3] = cfg.cwd_cstr as u64
+	else
+		args[3] = 0
+	end
+	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	args[5] = (&fds_out[0]) as u64
+
+	slot.start_ns = host.time_mono_ns()
+	local pid = host.proc_spawn_pg(&args[0], envp_child)
+	if pid <= 0 then
+		_subagent_fail_slot(slot, "Error: failed to spawn subagent\n" as *const u8, 127)
+		return false
+	end
+	local rfd = fds_out[1]
+	if rfd < 0 then
+		local _sk1 = host.proc_kill(0 - pid, 9)
+		local _sk2 = host.proc_kill(pid, 9)
+		local _sw1 = host.proc_wait(pid, 0)
+		_subagent_fail_slot(slot, "Error: missing subagent stdout pipe\n" as *const u8, 1)
+		return false
+	end
+	local _snb = host.net_set_nonblock(rfd, 1)
+	slot.pid = pid
+	slot.rfd = rfd
+	return true
+end
+
+function _subagent_emit_slot(out: *ToolOut, task: *const SubagentTask, slot: *SubSlot, global_idx: usize)
+	_p_str(&out.text, "=== [" as *const u8)
+	_p_u64(&out.text, (global_idx + 1) as u64)
+	_p_str(&out.text, "] " as *const u8)
+	if task.desc_len > 0 and (task.desc_ptr as u64) ~= 0 then
+		local _ed = buf.buf_push_bytes(&out.text, task.desc_ptr, task.desc_len)
+	end
+	_p_str(&out.text, " (" as *const u8)
+	if slot.timed_out ~= 0 then
+		_p_str(&out.text, "timeout" as *const u8)
+	elseif slot.exit_code == 0 and slot.failed == 0 then
+		_p_str(&out.text, "ok" as *const u8)
+	elseif slot.failed ~= 0 and slot.exit_code == 0 then
+		_p_str(&out.text, "error" as *const u8)
+	else
+		_p_str(&out.text, "exit " as *const u8)
+		_p_i64(&out.text, slot.exit_code)
+	end
+	_p_str(&out.text, " | " as *const u8)
+	_p_u64(&out.text, slot.wall_ms)
+	_p_str(&out.text, "ms) ===\n" as *const u8)
+
+	if slot.truncated ~= 0 then
+		local blen = slot.out_buf.len
+		if blen > 24576 then
+			blen = 24576
+		end
+		local cut = blen
+		local k = blen
+		while k > 0 and ((slot.out_buf.ptr[k - 1] & 0xC0) == 0x80) do
+			k -= 1
+		end
+		if k == 0 then
+			cut = 0
+		else
+			local lead = slot.out_buf.ptr[k - 1]
+			local need: usize = 1
+			if (lead & 0xE0) == 0xC0 then
+				need = 2
+			elseif (lead & 0xF0) == 0xE0 then
+				need = 3
+			elseif (lead & 0xF8) == 0xF0 then
+				need = 4
+			end
+			local avail = blen - (k - 1)
+			if avail < need then
+				cut = k - 1
+			end
+		end
+		if cut > 0 then
+			local _ebt = buf.buf_push_bytes(&out.text, slot.out_buf.ptr as *const u8, cut)
+		end
+		_p_str(&out.text, "\n[truncated]" as *const u8)
+		_p_ch(&out.text, 10)
+	else
+		if slot.out_buf.len > 0 then
+			local _ebn = buf.buf_push_bytes(&out.text, slot.out_buf.ptr as *const u8, slot.out_buf.len)
+			if slot.out_buf.ptr[slot.out_buf.len - 1] ~= 10 then
+				_p_ch(&out.text, 10)
+			end
+		end
+	end
+end
+
+export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const SubagentTask, count: usize, out: *ToolOut): bool
+	_out_reset(out)
+	local start_ns = host.time_mono_ns()
+
+	if (cfg as u64) == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: subagent config is null\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if (tasks as u64) == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: tasks array is null\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if count == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: tasks array is empty\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+	if (cfg.exe_cstr as u64) == 0 or cfg.exe_cstr[0] == 0 then
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: subagent executable path is empty\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	// Child envp: copy parent entries minus ABRA_SUBAGENT=, then force ABRA_SUBAGENT=1.
+	local env_buf: buf.Buf
+	local _ebi = buf.buf_init(&env_buf, 0)
+	if not _subagent_build_envp(cfg.envp, &env_buf) then
+		buf.buf_free(&env_buf)
+		out.is_error = 1
+		out.exit_code = 1
+		_p_str(&out.text, "Error: out of memory preparing subagent environment\n" as *const u8)
+		_finish_wall(out, start_ns)
+		return false
+	end
+
+	local tmo_s = cfg.timeout_sec
+	if tmo_s == 0 then
+		tmo_s = 300
+	end
+	local tmo_u = tmo_s as u64
+	local timeout_ns: u64 = 0
+	if tmo_u > 18446744073 then
+		timeout_ns = 18446744073709551615
+	else
+		timeout_ns = tmo_u * 1000000000
+	end
+
+	local wave_limit = count
+	if cfg.max_parallel ~= 0 and (cfg.max_parallel as usize) < count then
+		wave_limit = cfg.max_parallel as usize
+	end
+
+	local any_ok = false
+	local wave_start: usize = 0
+	while wave_start < count do
+		local wave_end = wave_start + wave_limit
+		if wave_end > count then
+			wave_end = count
+		end
+		local wave_sz = wave_end - wave_start
+
+		local slots_buf: buf.Buf
+		local _sbi = buf.buf_init(&slots_buf, 0)
+		local slot_sz = sizeof(SubSlot)
+		local max_slots = ((0 as usize) - 1) / slot_sz
+		if wave_sz > max_slots or not buf.buf_reserve(&slots_buf, wave_sz * slot_sz) then
+			buf.buf_free(&slots_buf)
+			buf.buf_free(&env_buf)
+			out.is_error = 1
+			out.exit_code = 1
+			_p_str(&out.text, "Error: out of memory allocating subagent slots\n" as *const u8)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		local slots = slots_buf.ptr as *SubSlot
+
+		local init_j: usize = 0
+		while init_j < wave_sz do
+			local islot = &slots[init_j]
+			islot.pid = -1
+			islot.rfd = -1
+			islot.exit_code = 0
+			islot.start_ns = 0
+			islot.wall_ms = 0
+			islot.done = 0
+			islot.timed_out = 0
+			islot.failed = 0
+			islot.truncated = 0
+			local _sib = buf.buf_init(&islot.out_buf, 0)
+			init_j += 1
+		end
+
+		local wave_start_ns = host.time_mono_ns()
+		local spawn_j: usize = 0
+		while spawn_j < wave_sz do
+			local gidx_s = wave_start + spawn_j
+			local tptr = ((tasks as u64) + ((gidx_s as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
+			local _spawn_ok = _subagent_spawn_slot(cfg, tptr, env_buf.ptr as *const u64, &slots[spawn_j])
+			spawn_j += 1
+		end
+
+		local chunk: [8192]u8
+		local pfds: [16]i64
+		local pready: [16]u32
+		local pslot: [16]usize
+		local poll_cursor: usize = 0
+
+		while true do
+			local active_total: usize = 0
+			local active_fds: usize = 0
+			local scan_j: usize = 0
+			while scan_j < wave_sz do
+				if slots[scan_j].done == 0 or slots[scan_j].rfd >= 0 then
+					active_total += 1
+				end
+				if slots[scan_j].rfd >= 0 then
+					active_fds += 1
+				end
+				scan_j += 1
+			end
+			if active_total == 0 then
+				break
+			end
+
+			local now_ns = host.time_mono_ns()
+			local wave_elapsed: u64 = 0
+			if now_ns >= wave_start_ns then
+				wave_elapsed = now_ns - wave_start_ns
+			end
+			if wave_elapsed >= timeout_ns then
+				local kill_j: usize = 0
+				while kill_j < wave_sz do
+					local kslot = &slots[kill_j]
+					if kslot.done == 0 then
+						if kslot.pid > 0 then
+							local _kk1 = host.proc_kill(0 - kslot.pid, 9)
+							local _kk2 = host.proc_kill(kslot.pid, 9)
+							local ec_k = host.proc_wait(kslot.pid, 0)
+							kslot.exit_code = ec_k
+						end
+						local now_k = host.time_mono_ns()
+						if now_k >= kslot.start_ns then
+							kslot.wall_ms = (now_k - kslot.start_ns) / 1000000
+						else
+							kslot.wall_ms = 0
+						end
+						kslot.timed_out = 1
+						kslot.done = 1
+					end
+					if kslot.rfd >= 0 then
+						local _kclose = host.fs_close(kslot.rfd)
+						kslot.rfd = -1
+					end
+					kill_j += 1
+				end
+				break
+			end
+
+			if active_fds > 0 then
+				local remaining_ns = timeout_ns - wave_elapsed
+				local poll_ms: u64 = (remaining_ns + 999999) / 1000000
+				if poll_ms > 200 then
+					poll_ms = 200
+				end
+				if poll_ms == 0 then
+					poll_ms = 1
+				end
+				local ring_start = poll_cursor
+				if ring_start >= wave_sz then
+					ring_start = 0
+				end
+				local walk = ring_start
+				local slots_left = wave_sz
+				local first_batch = true
+				while slots_left > 0 do
+					local batch_n: usize = 0
+					while slots_left > 0 and batch_n < 16 do
+						if slots[walk].rfd >= 0 then
+							pfds[batch_n] = slots[walk].rfd
+							pready[batch_n] = 0
+							pslot[batch_n] = walk
+							batch_n += 1
+						end
+						walk += 1
+						if walk >= wave_sz then
+							walk = 0
+						end
+						slots_left -= 1
+					end
+					if batch_n > 0 then
+						local batch_tmo: i64 = 0
+						if first_batch then
+							batch_tmo = poll_ms as i64
+							first_batch = false
+						end
+						local pr: i64 = 0
+						while true do
+							pr = host.poll_fds(&pfds[0], batch_n as u64, batch_tmo, &pready[0])
+							if pr == -4 then
+								continue // -EINTR
+							end
+							break
+						end
+						if pr > 0 then
+							local dk: usize = 0
+							while dk < batch_n do
+								if pready[dk] ~= 0 then
+									local dslot = &slots[pslot[dk]]
+									if dslot.rfd >= 0 then
+										local draining = true
+										local drain_reads: usize = 0
+										while draining and drain_reads < 16 do
+											drain_reads += 1
+											local nrd = host.fd_read(dslot.rfd, &chunk[0], 8192)
+											if nrd > 0 then
+												local un = nrd as usize
+												local room: usize = 0
+												if dslot.out_buf.len < 24576 then
+													room = 24576 - dslot.out_buf.len
+												end
+												if room > 0 and dslot.failed == 0 then
+													local take = un
+													if take > room then
+														take = room
+														dslot.truncated = 1
+													end
+													if not buf.buf_push_bytes(&dslot.out_buf, &chunk[0] as *const u8, take) then
+														dslot.failed = 1
+														dslot.truncated = 1
+													end
+													if take < un then
+														dslot.truncated = 1
+													end
+												else
+													dslot.truncated = 1
+												end
+											elseif nrd == 0 then
+												local _cl1 = host.fs_close(dslot.rfd)
+												dslot.rfd = -1
+												draining = false
+											elseif nrd == -4 or nrd == -11 then
+												draining = false // -EINTR / -EAGAIN
+											else
+												local _cl2 = host.fs_close(dslot.rfd)
+												dslot.rfd = -1
+												draining = false
+											end
+										end
+									end
+								end
+								dk += 1
+							end
+						end
+					end
+				end
+				poll_cursor = ring_start + 16
+				while poll_cursor >= wave_sz do
+					poll_cursor -= wave_sz
+				end
+			else
+				local _slp = host.sleep_ns(5000000)
+			end
+
+			// Reap finished children without blocking.
+			local reap_j: usize = 0
+			while reap_j < wave_sz do
+				local rslot = &slots[reap_j]
+				if rslot.done == 0 and rslot.pid > 0 then
+					local ec_r = host.proc_wait(rslot.pid, 1)
+					if ec_r ~= -2 then
+						rslot.exit_code = ec_r
+						local now_r = host.time_mono_ns()
+						if now_r >= rslot.start_ns then
+							rslot.wall_ms = (now_r - rslot.start_ns) / 1000000
+						else
+							rslot.wall_ms = 0
+						end
+						rslot.done = 1
+					end
+				end
+				reap_j += 1
+			end
+		end
+
+		local emit_j: usize = 0
+		while emit_j < wave_sz do
+			local eslot = &slots[emit_j]
+			local gidx_e = wave_start + emit_j
+			local etptr = ((tasks as u64) + ((gidx_e as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
+			_subagent_emit_slot(out, etptr, eslot, gidx_e)
+			if eslot.exit_code == 0 and eslot.timed_out == 0 and eslot.failed == 0 then
+				any_ok = true
+			end
+			buf.buf_free(&eslot.out_buf)
+			emit_j += 1
+		end
+		buf.buf_free(&slots_buf)
+		wave_start = wave_end
+	end
+
+	buf.buf_free(&env_buf)
+	if any_ok then
+		out.is_error = 0
+		out.exit_code = 0
+	else
+		out.is_error = 1
+		out.exit_code = 1
+	end
+	_finish_wall(out, start_ns)
+	return out.is_error == 0
 end
 
 end
