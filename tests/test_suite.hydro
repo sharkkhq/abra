@@ -20,6 +20,7 @@ import "abra/providers_store.asm" as pstore
 import "abra/tui.asm" as tui
 import "abra/server.asm" as srv
 import "abra/client.asm" as cli
+import "abra/acp.asm" as acp
 
 region text
 
@@ -2745,6 +2746,44 @@ function test_subagents_settings(envp: *const u64): i64
 	if not has_sub(&sub_out.text, "SUB=1") or not has_sub(&sub_out.text, "--no-subagents") or not has_sub(&sub_out.text, "--readonly") or not has_sub(&sub_out.text, "--agent auditor") or not has_sub(&sub_out.text, "--model deepseek/deepseek-chat") then
 		return fail(name, "tool_subagent_batch argv/env mismatch")
 	end
+
+	// 15d. ACP provider defaults, model resolution & client lifecycle
+	local acp_store: pstore.ProviderStore
+	pstore.provider_store_init(&acp_store)
+	defer pstore.provider_store_free(&acp_store)
+	local _acp_ens = pstore.provider_store_ensure_acp(&acp_store)
+	if acp_store.count == 0 then
+		return fail(name, "provider_store_ensure_acp did not add ACP provider")
+	end
+	local acp_cfg: prov.ProviderCfg
+	prov.provider_cfg_init(&acp_cfg)
+	defer prov.provider_cfg_free(&acp_cfg)
+	local spec1 = "acp/gemini-4-neon-high" as *const u8
+	if not pstore.provider_store_resolve_model(&acp_store as *const pstore.ProviderStore, spec1, buf.cstr_len(spec1), envp, &acp_cfg) then
+		return fail(name, "resolve acp/gemini-4-neon-high failed")
+	end
+	if acp_cfg.kind ~= prov.PROV_ACP or not has_sub(&acp_cfg.base_url, "acp://agy") or not has_sub(&acp_cfg.model, "gemini-4-neon-high") then
+		return fail(name, "acp/gemini-4-neon-high resolve mismatch")
+	end
+	// Empty-store explicit acp/<model> and bare unambiguous ACP model routing
+	local empty_acp: pstore.ProviderStore
+	pstore.provider_store_init(&empty_acp)
+	defer pstore.provider_store_free(&empty_acp)
+	prov.provider_cfg_free(&acp_cfg)
+	prov.provider_cfg_init(&acp_cfg)
+	local spec2 = "acp/gemini-4-hydrogen-high" as *const u8
+	if not pstore.provider_store_resolve_model(&empty_acp as *const pstore.ProviderStore, spec2, buf.cstr_len(spec2), envp, &acp_cfg) or acp_cfg.kind ~= prov.PROV_ACP then
+		return fail(name, "empty-store explicit acp/ resolution failed")
+	end
+	prov.provider_cfg_free(&acp_cfg)
+	prov.provider_cfg_init(&acp_cfg)
+	local spec3 = "claude-opus-5-5-high" as *const u8
+	if not pstore.provider_store_resolve_model(&acp_store as *const pstore.ProviderStore, spec3, buf.cstr_len(spec3), envp, &acp_cfg) or acp_cfg.kind ~= prov.PROV_ACP then
+		return fail(name, "bare claude-opus-5-5-high ACP routing failed")
+	end
+	local ac_c: acp.AcpClient
+	acp.acp_client_init(&ac_c, envp)
+	acp.acp_client_free(&ac_c)
 
 	pass(name)
 	return 0

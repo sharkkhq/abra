@@ -11,6 +11,7 @@ import "session.hydro" as sess
 import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
+import "acp.hydro" as acp
 import "codemode.hydro" as cm
 import "plugins.hydro" as plugins
 import "compact.hydro" as comp
@@ -125,6 +126,7 @@ export struct AgentState
 	readonly_mode:      u32
 	in_serve:           u32
 	_pad3:              u32
+	acp_cli:            acp.AcpClient
 end
 
 region text
@@ -266,6 +268,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	cm.codemode_ctx_init(&a.cm_ctx, a.safe_envp.ptr as *const u64, a.cwd.ptr as *const u8)
 	tui.tui_init(&a.tui_st)
 	plugins.plugins_init(&a.plugins_rt, envp, &a.tui_st, 0)
+	acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
 	return true
 end
 
@@ -291,6 +294,7 @@ function agent_free(a: *AgentState)
 		a.has_session = 0
 	end
 	cm.codemode_ctx_free(&a.cm_ctx)
+	acp.acp_client_free(&a.acp_cli)
 	pstore.provider_store_free(&a.prov_store)
 	buf.buf_free(&a.prov_store_path)
 	prov.provider_cfg_free(&a.p_cfg)
@@ -345,6 +349,15 @@ function sync_tool_flags(a: *AgentState)
 	end
 end
 
+function sync_acp_client(a: *AgentState)
+	if a.p_cfg.kind == prov.PROV_ACP then
+		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
+		local _ac = acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
+	else
+		a.p_cfg.acp_cli = 0 as *u8
+	end
+end
+
 function agent_rebuild_system_prompt(a: *AgentState): bool
 	buf.buf_clear(&a.sys_prompt)
 	if a.sys_override.len > 0 then
@@ -394,7 +407,11 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	if a.no_plugins == 0 then
 		local _ps = plugins.plugins_run_system_prompt(&a.plugins_rt, &a.sys_prompt)
 	end
-	return buf.buf_ensure_nul(&a.sys_prompt)
+	local ok = buf.buf_ensure_nul(&a.sys_prompt)
+	if ok then
+		sync_acp_client(a)
+	end
+	return ok
 end
 
 function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
@@ -1808,6 +1825,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			a.p_cfg.stream_cb_fn = _noop_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = 0
 		end
+		sync_acp_client(a)
 		local ok = prov.provider_complete(
 			&a.p_cfg,
 			a.sys_prompt.ptr as *const u8, a.sys_prompt.len,
@@ -2226,8 +2244,8 @@ function print_help()
 	print_stdout("  abra sessions relocate <file> <proj>    Relocate session to new project ID\n")
 	print_stdout("  abra sessions search <file> <query>     BM25 search over ABRA1 session\n\n")
 	print_stdout("Options:\n")
-	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot>\n")
-	print_stdout("  --model <id>              Model ID (default per provider)\n")
+	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot|acp>\n")
+	print_stdout("  --model <id>              Model ID (or acp/<gemini-model> for Gemini via ACP)\n")
 	print_stdout("  --base-url <url>          Override API base URL\n")
 	print_stdout("  --connect <url>           Connect to remote `abra serve` HTTP/SSE server\n")
 	print_stdout("  --token <secret>          Bearer token for serve/--connect (or ABRA_SERVER_TOKEN)\n")
@@ -2910,11 +2928,63 @@ function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usiz
 	end
 end
 
+function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): bool
+	local spec: buf.Buf
+	if not buf.buf_init(&spec, 64) then
+		return false
+	end
+	defer buf.buf_free(&spec)
+	local s: usize = 0
+	local e: usize = arg_len
+	if arg_len > 0 and (arg_ptr as u64) ~= 0 then
+		while s < e and (arg_ptr[s] == 32 or arg_ptr[s] == 9) do
+			s += 1
+		end
+		while e > s and (arg_ptr[e - 1] == 32 or arg_ptr[e - 1] == 9) do
+			e -= 1
+		end
+	end
+	local an = e - s
+	local ap = ((arg_ptr as u64) + (s as u64)) as *const u8
+	if an == 0 then
+		local _ha0 = buf.buf_push_cstr(&spec, "acp/gemini-4-neon-high")
+	elseif an == 4 and buf.bytes_ieq(ap, 4, "neon", 4) then
+		local _ha1 = buf.buf_push_cstr(&spec, "acp/gemini-4-neon-high")
+	elseif an == 8 and buf.bytes_ieq(ap, 8, "hydrogen", 8) then
+		local _ha2 = buf.buf_push_cstr(&spec, "acp/gemini-4-hydrogen-high")
+	elseif an == 6 and buf.bytes_ieq(ap, 6, "carbon", 6) then
+		local _ha3 = buf.buf_push_cstr(&spec, "acp/gemini-4-carbon-high")
+	elseif an == 6 and buf.bytes_ieq(ap, 6, "helium", 6) then
+		local _ha4 = buf.buf_push_cstr(&spec, "acp/gemini-helium-high")
+	elseif (an >= 4 and buf.bytes_ieq(ap, 4, "acp/", 4)) or (an >= 11 and buf.bytes_ieq(ap, 11, "acp-gemini/", 11)) then
+		local _ha5 = buf.buf_push_bytes(&spec, ap, an)
+	else
+		local _ha6 = buf.buf_push_cstr(&spec, "acp/")
+		local _ha7 = buf.buf_push_bytes(&spec, ap, an)
+	end
+	local _han = buf.buf_ensure_nul(&spec)
+	local _eacp = pstore.provider_store_ensure_acp(&a.prov_store)
+	if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, spec.ptr as *const u8, spec.len, a.envp, &a.p_cfg) then
+		a.provider_configured = 1
+		sync_tool_flags(a)
+		local _rb = agent_rebuild_system_prompt(a)
+		sync_acp_client(a)
+		sync_tui_status(a)
+		notify_model_switched(a)
+		return true
+	end
+	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch to ACP provider.")
+	return false
+end
+
 function handle_cmd_model(a: *AgentState)
 	if a.remote_mode == 0 and a.prov_store.count == 0 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "No providers configured yet — run /provider to add one.")
 		handle_cmd_provider(a)
 		return
+	end
+	if a.remote_mode == 0 then
+		local _acp_e = pstore.provider_store_ensure_acp(&a.prov_store)
 	end
 
 	local menu: tui.TuiMenu
@@ -3042,6 +3112,7 @@ function handle_cmd_model(a: *AgentState)
 			notify_model_switched(a)
 		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, custom_m.ptr as *const u8, custom_m.len, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
+			sync_acp_client(a)
 			notify_model_switched(a)
 		else
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider or model. Use <provider>/<model>.")
@@ -3053,6 +3124,7 @@ function handle_cmd_model(a: *AgentState)
 			notify_model_switched(a)
 		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mp_sel, ml_sel, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
+			sync_acp_client(a)
 			notify_model_switched(a)
 		else
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch model.")
@@ -5038,6 +5110,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				local pref = pstore.provider_store_find(&a.prov_store, cli_model.ptr as *const u8, scan_i)
 				if pref >= 0 then
 					slash_ok = true
+				elseif buf.bytes_ieq(cli_model.ptr as *const u8, scan_i, "acp" as *const u8, 3) or buf.bytes_ieq(cli_model.ptr as *const u8, scan_i, "acp-gemini" as *const u8, 10) then
+					slash_ok = true
 				end
 				break
 			end
@@ -5271,7 +5345,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /model [id] /tab [new|next|prev|close|rename|N|name] /tabs /new [name] /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\nShortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: PgUp/PgDn or Shift+Up/Down scroll\n"
+			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /acp [model] /model [id] /tab [new|next|prev|close|rename|N|name] /tabs /new [name] /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off> /compact /tree /pivot /cd <dir> /reload /clear /quit\nShortcuts: Shift+Enter / Alt+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: PgUp/PgDn or Shift+Up/Down scroll\nACP: /acp [neon|hydrogen|carbon|acp/<model>] · --model acp/gemini-4-neon-high · --readonly for plan-only\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
@@ -5358,6 +5432,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) then
 			handle_cmd_provider_direct(&a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
 			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/acp", 4) then
+			local _acp0 = handle_cmd_acp(&a, "" as *const u8, 0)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/acp ", 5) then
+			local _acp1 = handle_cmd_acp(&a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
+			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/model", 6) then
 			handle_cmd_model(&a)
 			continue
@@ -5380,6 +5460,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					notify_model_switched(&a)
 				elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mspec, mlen, a.envp, &a.p_cfg) then
 					a.provider_configured = 1
+					sync_acp_client(&a)
 					notify_model_switched(&a)
 				elseif a.provider_configured == 0 then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No provider configured — run /provider first.")

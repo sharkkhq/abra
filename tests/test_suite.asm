@@ -23,6 +23,7 @@ import "abra/providers_store.asm" as apstore
 import "abra/tui.asm" as atui
 import "abra/server.asm" as aserver
 import "abra/client.asm" as aclient
+import "abra/acp.asm" as aacp
 import "abra/test_suite.asm" as tsuite
 
 if_arch x86
@@ -57,6 +58,7 @@ emit_once apstore.text
 emit_once atui.text
 emit_once aserver.text
 emit_once aclient.text
+emit_once aacp.text
 emit_once tsuite.text
 
 emit_once host.rodata
@@ -76,6 +78,7 @@ emit_once apstore.rodata
 emit_once atui.rodata
 emit_once aserver.rodata
 emit_once aclient.rodata
+emit_once aacp.rodata
 emit_once tsuite.rodata
 
 text_end:
