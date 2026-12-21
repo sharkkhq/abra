@@ -57,13 +57,14 @@ export struct ProviderCfg
 	copilot_api_url: buf.Buf
 	copilot_expires_at: u64
 	ca_pem: buf.Buf
+	cache_key: buf.Buf
 	stream_cb_fn: u64
 	stream_cb_ctx: u64
 	aborted: u32
 	_pad_stream: u32
 	conn: http.HttpConn
 end
-const assert(sizeof(ProviderCfg) == 280)
+const assert(sizeof(ProviderCfg) == 304)
 
 // Private helpers' structs
 struct TcParts
@@ -142,6 +143,11 @@ export function provider_cfg_init(cfg: *ProviderCfg)
 	local _b4 = buf.buf_init(&cfg.copilot_token, 0)
 	local _b5 = buf.buf_init(&cfg.copilot_api_url, 0)
 	local _b6 = buf.buf_init(&cfg.ca_pem, 0)
+	local _b7 = buf.buf_init(&cfg.cache_key, 32)
+	local rnd: [16]u8
+	if host.rand_fill(&rnd[0], 16) == 0 then
+		local _hex = buf.buf_push_hex(&cfg.cache_key, &rnd[0] as *const u8, 16)
+	end
 	http.http_conn_init(&cfg.conn)
 end
 
@@ -156,6 +162,7 @@ export function provider_cfg_free(cfg: *ProviderCfg)
 	buf.buf_free(&cfg.copilot_token)
 	buf.buf_free(&cfg.copilot_api_url)
 	buf.buf_free(&cfg.ca_pem)
+	buf.buf_free(&cfg.cache_key)
 	cfg.kind = 0
 	cfg.enable_chai = 0
 	cfg.is_agent_turn = 0
@@ -914,6 +921,25 @@ function _build_body_openai(
 	if not _emit_tools_openai(out, cfg.enable_chai ~= 0) then
 		return false
 	end
+	if cfg.kind == PROV_OPENAI_COMPAT and cfg.cache_key.len > 0 and cfg.base_url.len > 0 then
+		// Strictly match parsed URL host == "api.openai.com" (rejects substring spoofing or third-party endpoints)
+		local uw: [12]u32
+		if host.url_parse(cfg.base_url.ptr as *const u8, cfg.base_url.len, &uw[0]) then
+			local h_off = uw[2] as usize
+			local h_len = uw[3] as usize
+			if h_len == 14 and h_off + h_len <= cfg.base_url.len then
+				local h_ptr = ((cfg.base_url.ptr as u64) + (h_off as u64)) as *const u8
+				if buf.bytes_ieq(h_ptr, 14, "api.openai.com" as *const u8, 14) then
+					if not buf.buf_push_cstr(out, ",\"prompt_cache_key\":" as *const u8) then
+						return false
+					end
+					if not buf.buf_push_json_str(out, cfg.cache_key.ptr as *const u8, cfg.cache_key.len) then
+						return false
+					end
+				end
+			end
+		end
+	end
 	if cfg.stream_cb_fn ~= 0 then
 		return buf.buf_push_cstr(out, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}" as *const u8)
 	end
@@ -948,6 +974,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 	local cur_role: u32 = 0
 	local emitted_msgs: u32 = 0
 	local blocks: u32 = 0
+	local last_block_end: usize = 0
 	local i: u32 = 0
 	while i < count do
 		local mi = json.json_arr_get(doc, arr_idx, i)
@@ -1008,6 +1035,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 					if not buf.buf_push_byte(out, 125) then
 						return false
 					end
+					last_block_end = out.len - 1
 					blocks += 1
 				end
 				// Assistant tool_calls
@@ -1060,6 +1088,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 								if not buf.buf_push_byte(out, 125) then
 									return false
 								end
+								last_block_end = out.len - 1
 								blocks += 1
 							end
 							k += 1
@@ -1070,6 +1099,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 					if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":\"\"}" as *const u8) then
 						return false
 					end
+					last_block_end = out.len - 1
 					blocks = 1
 				end
 			else
@@ -1098,6 +1128,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 					if not buf.buf_push_byte(out, 125) then
 						return false
 					end
+					last_block_end = out.len - 1
 					blocks += 1
 				else
 					local cidx = _json_get(doc, mi, "content" as *const u8)
@@ -1121,6 +1152,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 									if not buf.buf_push_byte(out, 125) then
 										return false
 									end
+									last_block_end = out.len - 1
 									blocks += 1
 								end
 							elseif ctok.kind == json.JSON_ARR then
@@ -1148,6 +1180,7 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 												if not buf.buf_push_byte(out, 125) then
 													return false
 												end
+												last_block_end = out.len - 1
 												blocks += 1
 											end
 										end
@@ -1161,12 +1194,31 @@ function _emit_anthropic_messages(out: *buf.Buf, doc: *const json.JsonDoc, arr_i
 						if not buf.buf_push_cstr(out, "{\"type\":\"text\",\"text\":\"\"}" as *const u8) then
 							return false
 						end
+						last_block_end = out.len - 1
 						blocks = 1
 					end
 				end
 			end
 		end
 		i += 1
+	end
+	if last_block_end > 0 and last_block_end < out.len and out.ptr[last_block_end] == 125 then
+		local cc = ",\"cache_control\":{\"type\":\"ephemeral\"}" as *const u8
+		local cc_len: usize = 37
+		if not buf.buf_reserve(out, cc_len) then
+			return false
+		end
+		local tail = out.len
+		while tail > last_block_end do
+			tail -= 1
+			out.ptr[tail + cc_len] = out.ptr[tail]
+		end
+		local ci: usize = 0
+		while ci < cc_len do
+			out.ptr[last_block_end + ci] = cc[ci]
+			ci += 1
+		end
+		out.len = out.len + cc_len
 	end
 	if cur_role ~= 0 then
 		if not buf.buf_push_cstr(out, "]}" as *const u8) then
@@ -1421,6 +1473,14 @@ function _build_body_responses(
 	end
 	if not _emit_tools_responses(out, cfg.enable_chai ~= 0) then
 		return false
+	end
+	if cfg.cache_key.len > 0 then
+		if not buf.buf_push_cstr(out, ",\"prompt_cache_key\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(out, cfg.cache_key.ptr as *const u8, cfg.cache_key.len) then
+			return false
+		end
 	end
 	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
 end

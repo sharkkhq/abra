@@ -995,8 +995,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 	_p_ch(&out.spill_path, 45)
 	local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 6)
 	_p_str(&out.spill_path, ".log" as *const u8)
-	local _d42 = buf.buf_ensure_nul(&out.spill_path)
-	if out.spill_path.ptr ~= (0 as *u8) then
+	if buf.buf_ensure_nul(&out.spill_path) and out.spill_path.ptr ~= (0 as *u8) then
 		spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
 	end
 	if not spill_ok then
@@ -2118,7 +2117,16 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 
 	local dbuf: [8192]u8
 	local oom = false
-	while offs_buf.len >= 8 and not oom do
+	// When max_files > 0, bound directory traversal so running in `/` or a huge monorepo never stalls or OOMs.
+	local scan_budget: usize = 0
+	if max_files > 0 then
+		scan_budget = max_files * 32
+		if scan_budget < 512 then
+			scan_budget = 512
+		end
+	end
+	local hit_budget = false
+	while offs_buf.len >= 8 and not oom and not hit_budget do
 		local top_off = offs_buf.len - 8
 		local slot = ((offs_buf.ptr as u64) + (top_off as u64)) as *const usize
 		local start_off = slot[0]
@@ -2209,10 +2217,17 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 								oom = true
 								break
 							end
+							if scan_budget > 0 and (files_meta.len / 16) >= scan_budget then
+								hit_budget = true
+								break
+							end
 						end
 					end
 				end
 				pos += reclen
+			end
+			if hit_budget then
+				break
 			end
 		end
 		local _lr_cl = host.fs_close(fd)
@@ -2247,9 +2262,15 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 		ei += 1
 	end
 	if truncated then
-		_p_str(out, "... (" as *const u8)
-		_p_u64(out, total as u64)
-		_p_str(out, " files total)\n" as *const u8)
+		if hit_budget then
+			_p_str(out, "... (more than " as *const u8)
+			_p_u64(out, total as u64)
+			_p_str(out, " files)\n" as *const u8)
+		else
+			_p_str(out, "... (" as *const u8)
+			_p_u64(out, total as u64)
+			_p_str(out, " files total)\n" as *const u8)
+		end
 	end
 
 	buf.buf_free(&files_meta)

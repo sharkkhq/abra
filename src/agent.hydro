@@ -115,7 +115,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	host.mem_zero(a as *u8, sizeof(AgentState))
 	a.envp = envp
 	prov.provider_cfg_init(&a.p_cfg)
-	a.p_cfg.enable_chai = 1 // hybrid Code Mode by default
+	a.p_cfg.enable_chai = 0 // native tools (off) by default; --code-mode hybrid opts in
 	pstore.provider_store_init(&a.prov_store)
 
 	local ok = buf.buf_init(&a.safe_envp, 512)
@@ -265,14 +265,55 @@ end
 
 function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
 	local obj: buf.Buf
-	if not buf.buf_init(&obj, text_len + 64) then
+	if not buf.buf_init(&obj, text_len + 1024) then
 		return false
 	end
 	defer buf.buf_free(&obj)
 	if not buf.buf_push_cstr(&obj, "{\"role\":\"user\",\"content\":") then
 		return false
 	end
-	if not buf.buf_push_json_str(&obj, text_ptr, text_len) or not buf.buf_push_byte(&obj, 125) then
+	local content_ok = false
+	local obj_pre_len = obj.len
+	if a.msg_count == 0 and a.cwd.len > 0 then
+		// Compact Turn-1 workspace context; immutable for Turns 2..N (KV-cache friendly).
+		local enriched: buf.Buf
+		if buf.buf_init(&enriched, text_len + 1024) then
+			defer buf.buf_free(&enriched)
+			local eok = buf.buf_push_cstr(&enriched, "Working directory: ")
+			eok = eok and buf.buf_push_bytes(&enriched, a.cwd.ptr as *const u8, a.cwd.len)
+			eok = eok and buf.buf_push_byte(&enriched, 10)
+			// Skip repo file walk if cwd is filesystem root "/"
+			local is_fs_root = (a.cwd.len == 1 and a.cwd.ptr[0] == 47)
+			if eok and not is_fs_root then
+				local flist: buf.Buf
+				if buf.buf_init(&flist, 2048) then
+					local nfiles = tools.tool_list_repo_files(a.cwd.ptr as *const u8, 80, &flist)
+					if nfiles > 0 and flist.len > 0 then
+						eok = buf.buf_push_cstr(&enriched, "Files:\n") and buf.buf_push_bytes(&enriched, flist.ptr as *const u8, flist.len)
+					end
+					buf.buf_free(&flist)
+				end
+			end
+			if eok then
+				eok = buf.buf_push_byte(&enriched, 10)
+			end
+			if eok then
+				eok = buf.buf_push_bytes(&enriched, text_ptr, text_len)
+			end
+			if eok then
+				content_ok = buf.buf_push_json_str(&obj, enriched.ptr as *const u8, enriched.len)
+				if not content_ok then
+					obj.len = obj_pre_len
+				end
+			end
+		end
+	end
+	if not content_ok then
+		if not buf.buf_push_json_str(&obj, text_ptr, text_len) then
+			return false
+		end
+	end
+	if not buf.buf_push_byte(&obj, 125) then
 		return false
 	end
 	if a.has_session ~= 0 then
@@ -1016,7 +1057,7 @@ function print_help()
 	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot>\n")
 	print_stdout("  --model <id>              Model ID (default per provider)\n")
 	print_stdout("  --base-url <url>          Override API base URL\n")
-	print_stdout("  --code-mode <hybrid|off>  Enable/disable embedded Chai Code Mode (default: hybrid)\n")
+	print_stdout("  --code-mode <off|hybrid>  Enable/disable embedded Chai Code Mode (default: off)\n")
 	print_stdout("  --session <path.abra>     Persist session in ABRA1 binary tree file\n")
 	print_stdout("  --no-session              Ephemeral run\n")
 	print_stdout("  --system-prompt <file>    Override system prompt from file\n")
@@ -2138,6 +2179,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/pivot", 6) then
 			buf.buf_clear(&a.messages)
 			a.msg_count = 0
+			// Rotate session prompt_cache_key for the fresh pivoted conversation
+			local prnd: [16]u8
+			if host.rand_fill(&prnd[0], 16) == 0 then
+				buf.buf_clear(&a.p_cfg.cache_key)
+				local _pkx = buf.buf_push_hex(&a.p_cfg.cache_key, &prnd[0] as *const u8, 16)
+			end
 			local _rb = agent_rebuild_system_prompt(&a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Pivoted cleanly: fresh conversation context.")
 			continue

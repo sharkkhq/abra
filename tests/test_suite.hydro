@@ -1434,6 +1434,97 @@ function test_perf_tools(envp: *const u64): i64
 	end
 	http.http_conn_free(&conn)
 
+	// 12i. tool_list_repo_files: nested sorted listing, skipped dirs, max_files truncation
+	local list_root: *const u8 = "/tmp/opencode/abra_list_test" as *const u8
+	local list_root_len = buf.cstr_len(list_root)
+	cleanup_dir(list_root, list_root_len, envp)
+	local _d0 = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+	local _d1 = host.fs_mkdir(list_root, 493)
+	local _d2 = host.fs_mkdir("/tmp/opencode/abra_list_test/sub" as *const u8, 493)
+	local _d3 = host.fs_mkdir("/tmp/opencode/abra_list_test/.git" as *const u8, 493)
+	local _d4 = host.fs_mkdir("/tmp/opencode/abra_list_test/__pycache__" as *const u8, 493)
+	if host.fs_is_dir(list_root) ~= 1
+		or host.fs_write_all("/tmp/opencode/abra_list_test/b.txt" as *const u8, "b\n" as *const u8, 2) < 0
+		or host.fs_write_all("/tmp/opencode/abra_list_test/a.txt" as *const u8, "a\n" as *const u8, 2) < 0
+		or host.fs_write_all("/tmp/opencode/abra_list_test/sub/c.txt" as *const u8, "c\n" as *const u8, 2) < 0
+		or host.fs_write_all("/tmp/opencode/abra_list_test/.git/HEAD" as *const u8, "ref\n" as *const u8, 4) < 0
+		or host.fs_write_all("/tmp/opencode/abra_list_test/__pycache__/x.pyc" as *const u8, "pyc\n" as *const u8, 4) < 0 then
+		cleanup_dir(list_root, list_root_len, envp)
+		return fail(name, "failed creating list test tree")
+	end
+
+	local lout1: buf.Buf
+	local lout2: buf.Buf
+	if not buf.buf_init(&lout1, 256) or not buf.buf_init(&lout2, 256) then
+		buf.buf_free(&lout1)
+		buf.buf_free(&lout2)
+		cleanup_dir(list_root, list_root_len, envp)
+		return fail(name, "list output buf init failed")
+	end
+	defer buf.buf_free(&lout1)
+	defer buf.buf_free(&lout2)
+	local lcnt1 = tools.tool_list_repo_files(list_root, 0, &lout1)
+	local lcnt2 = tools.tool_list_repo_files(list_root, 2, &lout2)
+	cleanup_dir(list_root, list_root_len, envp)
+
+	local lexp = "a.txt\nb.txt\nsub/c.txt\n"
+	if lcnt1 ~= 3 or lout1.len ~= buf.cstr_len(lexp) or not buf.bytes_eq(lout1.ptr as *const u8, lout1.len, lexp as *const u8, buf.cstr_len(lexp)) then
+		return fail(name, "tool_list_repo_files sorted output mismatch")
+	end
+	if lcnt2 ~= 3 or not has_sub(&lout2, "a.txt\nb.txt\n... (3 files total)\n") then
+		return fail(name, "tool_list_repo_files max_files truncation mismatch")
+	end
+
+	// 12j. Tail-biased _emit_captured truncation keeps head + tail and spills full output
+	local big_cmd = "i=1; while [ $i -le 300 ]; do echo LINE_$i; i=$((i+1)); done"
+	if not tools.tool_bash(big_cmd, buf.cstr_len(big_cmd), "/tmp/opencode" as *const u8, 10, envp, &out) or out.is_error ~= 0 then
+		return fail(name, "tool_bash long output command failed")
+	end
+	local had_spill = out.spill_path.len > 0
+	if had_spill then
+		local _ul_spill = host.fs_unlink(out.spill_path.ptr as *const u8)
+	end
+	if out.truncated ~= 1 then
+		return fail(name, "tool_bash long output was not truncated")
+	end
+	if not has_sub(&out.text, "LINE_1\n") or not has_sub(&out.text, "LINE_300\n") then
+		return fail(name, "tool_bash truncation missing head or tail")
+	end
+	if not had_spill then
+		return fail(name, "tool_bash truncation did not spill full output")
+	end
+
+	// 12k. Chai tools.grep(...) parity
+	local grep_tmp: *const u8 = "/tmp/opencode/abra_chai_grep.txt" as *const u8
+	local _gw = host.fs_write_all(grep_tmp, "hello_chai_grep\n" as *const u8, 16)
+	if _gw < 0 then
+		return fail(name, "failed writing chai grep temp file")
+	end
+	local cmctx: codemode.CodeModeCtx
+	codemode.codemode_ctx_init(&cmctx, envp, "/tmp/opencode" as *const u8)
+	defer codemode.codemode_ctx_free(&cmctx)
+	local py: buf.Buf
+	if not buf.buf_init(&py, 256) then
+		local _ul_g0 = host.fs_unlink(grep_tmp)
+		return fail(name, "chai grep py buf init failed")
+	end
+	defer buf.buf_free(&py)
+	local _p1 = buf.buf_push_cstr(&py, "res = tools.grep('hello_chai_grep', '/tmp/opencode/abra_chai_grep.txt')\nprint(res)\n")
+	if not codemode.codemode_eval(&cmctx, py.ptr as *const u8, py.len, 0, 0, &out) or out.is_error ~= 0 then
+		local _ul_g1 = host.fs_unlink(grep_tmp)
+		return fail(name, "chai tools.grep eval failed")
+	end
+	if not has_sub(&out.text, "hello_chai_grep") then
+		local _ul_g2 = host.fs_unlink(grep_tmp)
+		return fail(name, "chai tools.grep output missing match")
+	end
+	local _ul_g3 = host.fs_unlink(grep_tmp)
+
+	// 12l. ProviderCfg init/free lifecycle
+	local pcfg: prov.ProviderCfg
+	prov.provider_cfg_init(&pcfg)
+	prov.provider_cfg_free(&pcfg)
+
 	pass(name)
 	return 0
 end
