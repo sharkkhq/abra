@@ -18,6 +18,8 @@ import "abra/http.asm" as http
 import "abra/provider.asm" as prov
 import "abra/providers_store.asm" as pstore
 import "abra/tui.asm" as tui
+import "abra/server.asm" as srv
+import "abra/client.asm" as cli
 
 region text
 
@@ -2041,6 +2043,393 @@ function test_extensions(envp: *const u64): i64
 end
 
 // ============================================================================
+// Test 14: tabs, transcript export/import, client validation, live HTTP/SSE server
+// ============================================================================
+
+function _test_prompt_cb(
+	host_ctx: u64,
+	sess: *srv.ServerSession,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	sse_fd: i64,
+	out_text: *buf.Buf
+): i32
+	local _hc = host_ctx
+	local _se = sess
+	buf.buf_clear(out_text)
+	if sse_fd >= 0 then
+		local delta = "{\"text\":\"hi\"}"
+		local _sd = srv.server_sse_send(sse_fd, "delta" as *const u8, delta, buf.cstr_len(delta))
+	end
+	local _ep = buf.buf_push_cstr(out_text, "echo:")
+	if msg_len > 0 and (msg_ptr as u64) ~= 0 then
+		local _mp = buf.buf_push_bytes(out_text, msg_ptr, msg_len)
+	end
+	return 0
+end
+
+function srv_roundtrip(s: *srv.AbraServer, req_ptr: *const u8, req_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local fd = host.net_tcp_connect(0x0100007F as u32, s.port)
+	if fd < 0 then
+		return false
+	end
+	local sr = host.net_send_all(fd, req_ptr, req_len)
+	if sr < 0 or (sr as usize) ~= req_len then
+		local _c0 = host.net_close(fd as i32)
+		return false
+	end
+	local served: i32 = 0
+	local tries: usize = 0
+	while served == 0 and tries < 10 do
+		served = srv.server_serve_one(s, 1000)
+		tries = tries + 1
+	end
+	if served ~= 1 then
+		local _c1 = host.net_close(fd as i32)
+		return false
+	end
+	local chunk: [2048]u8
+	local ok = true
+	while true do
+		local n = host.net_recv_some(fd, &chunk[0], 2048)
+		if n == -4 then
+			continue
+		end
+		if n < 0 then
+			ok = false
+			break
+		end
+		if n == 0 then
+			break
+		end
+		if not buf.buf_push_bytes(out, &chunk[0] as *const u8, n as usize) then
+			ok = false
+			break
+		end
+	end
+	local _c2 = host.net_close(fd as i32)
+	return ok
+end
+
+function srv_http_call(
+	s: *srv.AbraServer,
+	method: *const u8,
+	path_cstr: *const u8,
+	with_auth: bool,
+	body: *const u8,
+	body_len: usize,
+	out: *buf.Buf
+): bool
+	local req: buf.Buf
+	if not buf.buf_init(&req, 256 + body_len) then
+		return false
+	end
+	defer buf.buf_free(&req)
+	local ok = buf.buf_push_cstr(&req, method)
+	ok = ok and buf.buf_push_byte(&req, 32)
+	ok = ok and buf.buf_push_cstr(&req, path_cstr)
+	if ok then
+		ok = buf.buf_push_cstr(&req, " HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+	end
+	if ok and with_auth then
+		ok = buf.buf_push_cstr(&req, "Authorization: Bearer tok123\r\n")
+	end
+	if ok and body_len > 0 then
+		ok = ok and buf.buf_push_cstr(&req, "Content-Type: application/json\r\nContent-Length: ")
+		ok = ok and buf.buf_push_u64(&req, body_len as u64)
+		ok = ok and buf.buf_push_cstr(&req, "\r\n")
+	end
+	ok = ok and buf.buf_push_cstr(&req, "\r\n")
+	if ok and body_len > 0 then
+		ok = ok and buf.buf_push_bytes(&req, body, body_len)
+	end
+	if not ok then
+		return false
+	end
+	return srv_roundtrip(s, req.ptr as *const u8, req.len, out)
+end
+
+function test_tabs_server_client(envp: *const u64): i64
+	local name = "tabs_server_client"
+
+	// --- 14a. TUI tabs + transcript export/import roundtrip + rollback ---
+	local t: tui.TuiState
+	tui.tui_init(&t)
+	defer tui.tui_free(&t)
+
+	local tab_flags: [3]u8
+	tab_flags[0] = 0
+	tab_flags[1] = 1
+	tab_flags[2] = 2
+	local tab_titles = "main\nrefactor\ntests"
+	tui.tui_tabs_set(&t, 1, 3, tab_titles, buf.cstr_len(tab_titles), &tab_flags[0] as *const u8)
+	if t.tab_count ~= 3 or t.tab_active ~= 1 then
+		return fail(name, "tui_tabs_set count/active mismatch")
+	end
+
+	local tx_lines = "hello transcript\nsecond line\n"
+	t.raw_active = 1
+	tui.tui_append_lines(&t, tx_lines, buf.cstr_len(tx_lines), false)
+	t.raw_active = 0
+
+	local exp_pool: buf.Buf
+	local exp_offs: buf.Buf
+	if not buf.buf_init(&exp_pool, 0) or not buf.buf_init(&exp_offs, 0) then
+		buf.buf_free(&exp_pool)
+		buf.buf_free(&exp_offs)
+		return fail(name, "transcript export buf init failed")
+	end
+	defer buf.buf_free(&exp_pool)
+	defer buf.buf_free(&exp_offs)
+	local exp_count: u32 = 0
+	tui.tui_transcript_export(&t, &exp_pool, &exp_offs, &exp_count)
+	if exp_count ~= 2 or exp_pool.len == 0 or exp_offs.len ~= 32 then
+		return fail(name, "transcript_export mismatch")
+	end
+
+	tui.tui_clear_transcript(&t)
+	if t.tx_count ~= 0 or t.tx_pool.len ~= 0 or t.tx_offs.len ~= 0 then
+		return fail(name, "tui_clear_transcript did not clear transcript")
+	end
+
+	tui.tui_transcript_import(&t, exp_pool.ptr as *const u8, exp_pool.len, exp_offs.ptr as *const u8, exp_offs.len, exp_count)
+	if t.tx_count ~= exp_count or t.tx_pool.len ~= exp_pool.len or t.tx_offs.len ~= exp_offs.len then
+		return fail(name, "transcript_import roundtrip length mismatch")
+	end
+	if not buf.bytes_eq(t.tx_pool.ptr as *const u8, t.tx_pool.len, exp_pool.ptr as *const u8, exp_pool.len) then
+		return fail(name, "transcript_import pool mismatch")
+	end
+	if not buf.bytes_eq(t.tx_offs.ptr as *const u8, t.tx_offs.len, exp_offs.ptr as *const u8, exp_offs.len) then
+		return fail(name, "transcript_import offsets mismatch")
+	end
+
+	local cor_offs: buf.Buf
+	if not buf.buf_init(&cor_offs, 0) then
+		return fail(name, "corrupt offs buf init failed")
+	end
+	defer buf.buf_free(&cor_offs)
+	if not buf.buf_push_bytes(&cor_offs, exp_offs.ptr as *const u8, exp_offs.len) then
+		return fail(name, "corrupt offs copy failed")
+	end
+	local cor_pair = cor_offs.ptr as *u64
+	cor_pair[1] = (exp_pool.len as u64) + 64
+	tui.tui_transcript_import(&t, exp_pool.ptr as *const u8, exp_pool.len, cor_offs.ptr as *const u8, cor_offs.len, exp_count)
+	if t.tx_count ~= exp_count or t.tx_pool.len ~= exp_pool.len or t.tx_offs.len ~= exp_offs.len then
+		return fail(name, "corrupt transcript_import did not preserve transcript")
+	end
+	if not buf.bytes_eq(t.tx_pool.ptr as *const u8, t.tx_pool.len, exp_pool.ptr as *const u8, exp_pool.len) then
+		return fail(name, "corrupt transcript_import mutated pool")
+	end
+	if not buf.bytes_eq(t.tx_offs.ptr as *const u8, t.tx_offs.len, exp_offs.ptr as *const u8, exp_offs.len) then
+		return fail(name, "corrupt transcript_import mutated offsets")
+	end
+
+	// --- 14b. Client URL & session ID validation ---
+	local c: cli.RemoteClient
+	local bad_url1 = "http://"
+	local bad_url2 = "http://host?a=1"
+	local bad_tok = "tok\r\nX: y"
+	if cli.client_init(&c, bad_url1, buf.cstr_len(bad_url1), 0 as *const u8, 0, 0) then
+		return fail(name, "client_init accepted empty-host http://")
+	end
+	if cli.client_init(&c, bad_url2, buf.cstr_len(bad_url2), 0 as *const u8, 0, 0) then
+		return fail(name, "client_init accepted query in base URL")
+	end
+	if cli.client_init(&c, "http://127.0.0.1:1", 18, bad_tok, buf.cstr_len(bad_tok), 0) then
+		return fail(name, "client_init accepted CRLF in token")
+	end
+	if not cli.client_init(&c, "http://127.0.0.1:1", 18, "tok123", 6, 0) then
+		return fail(name, "client_init rejected valid loopback URL")
+	end
+	defer cli.client_free(&c)
+	if cli.client_delete_session(&c, "../models", 9) then
+		return fail(name, "client_delete_session accepted ../models")
+	end
+	if cli.client_delete_session(&c, "abc?x=1", 7) then
+		return fail(name, "client_delete_session accepted query in id")
+	end
+
+	// --- 14c. Live loopback HTTP/1.1 + SSE server ---
+	local _env_u = envp
+	local env_buf: buf.Buf
+	if not buf.buf_init(&env_buf, 64) then
+		return fail(name, "mock env buf init failed")
+	end
+	defer buf.buf_free(&env_buf)
+	local _ep1 = buf.buf_push_cstr(&env_buf, "DEEPSEEK_API_KEY=sk-test")
+	if not buf.buf_ensure_nul(&env_buf) then
+		return fail(name, "mock env nul failed")
+	end
+	local mock_envp: [2]u64
+	mock_envp[0] = env_buf.ptr as u64
+	mock_envp[1] = 0
+
+	local ps: pstore.ProviderStore
+	pstore.provider_store_init(&ps)
+	defer pstore.provider_store_free(&ps)
+	local pop_n = pstore.provider_store_populate_env(&ps, &mock_envp[0] as *const u64)
+	if pop_n < 1 then
+		return fail(name, "provider_store_populate_env failed for DEEPSEEK_API_KEY")
+	end
+
+	local s: srv.AbraServer
+	srv.server_init(&s, &ps, _test_prompt_cb as u64, 0)
+	defer srv.server_free(&s)
+	if not srv.server_set_token(&s, "tok123", 6) then
+		return fail(name, "server_set_token failed")
+	end
+	if not srv.server_listen(&s, "127.0.0.1", 0 as u16) then
+		return fail(name, "server_listen failed")
+	end
+	if s.port == 0 then
+		return fail(name, "server_listen did not report ephemeral port")
+	end
+
+	local resp: buf.Buf
+	if not buf.buf_init(&resp, 0) then
+		return fail(name, "response buf init failed")
+	end
+	defer buf.buf_free(&resp)
+
+	// a. GET /v1/health (no auth)
+	if not srv_http_call(&s, "GET", "/v1/health", false, 0 as *const u8, 0, &resp) then
+		return fail(name, "GET /v1/health transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "\"ok\":true") then
+		return fail(name, "GET /v1/health response mismatch")
+	end
+
+	// b. GET /v1/models without auth -> 401
+	if not srv_http_call(&s, "GET", "/v1/models", false, 0 as *const u8, 0, &resp) then
+		return fail(name, "GET /v1/models unauth transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 401 Unauthorized") then
+		return fail(name, "GET /v1/models without auth did not return 401")
+	end
+
+	// c. GET /v1/models with auth -> 200 + deepseek/deepseek-chat
+	if not srv_http_call(&s, "GET", "/v1/models", true, 0 as *const u8, 0, &resp) then
+		return fail(name, "GET /v1/models auth transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "deepseek/deepseek-chat") then
+		return fail(name, "GET /v1/models auth response mismatch")
+	end
+
+	// d. POST /v1/sessions -> 201 + extract id
+	local create_body = "{\"title\":\"alpha\"}"
+	if not srv_http_call(&s, "POST", "/v1/sessions", true, create_body, buf.cstr_len(create_body), &resp) then
+		return fail(name, "POST /v1/sessions transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 201 Created") or not has_sub(&resp, "\"title\":\"alpha\"") then
+		return fail(name, "POST /v1/sessions response mismatch")
+	end
+	local hoff, hfound = buf.bytes_find(resp.ptr as *const u8, resp.len, "\r\n\r\n" as *const u8, 4, 0)
+	if not hfound then
+		return fail(name, "POST /v1/sessions response missing header terminator")
+	end
+	local body_p = ((resp.ptr as u64) + ((hoff + 4) as u64)) as *const u8
+	local body_l = resp.len - hoff - 4
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	if not json.json_parse(&doc, body_p, body_l) then
+		json.json_doc_free(&doc)
+		return fail(name, "POST /v1/sessions response JSON invalid")
+	end
+	local id_idx = json.json_obj_get(&doc, 0, "id" as *const u8, 2)
+	if id_idx < 0 then
+		json.json_doc_free(&doc)
+		return fail(name, "POST /v1/sessions response missing id")
+	end
+	local sid: buf.Buf
+	if not buf.buf_init(&sid, 0) then
+		json.json_doc_free(&doc)
+		return fail(name, "sid buf init failed")
+	end
+	defer buf.buf_free(&sid)
+	if not json.json_unescape(&doc, id_idx, &sid) then
+		json.json_doc_free(&doc)
+		return fail(name, "POST /v1/sessions id unescape failed")
+	end
+	json.json_doc_free(&doc)
+	if sid.len == 0 then
+		return fail(name, "POST /v1/sessions returned empty id")
+	end
+
+	// e. GET /v1/sessions -> 200 + contains alpha
+	if not srv_http_call(&s, "GET", "/v1/sessions", true, 0 as *const u8, 0, &resp) then
+		return fail(name, "GET /v1/sessions transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "alpha") then
+		return fail(name, "GET /v1/sessions missing alpha")
+	end
+
+	// f. PATCH /v1/sessions/<id> -> 200
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then
+		return fail(name, "path buf init failed")
+	end
+	defer buf.buf_free(&path)
+	local _p1 = buf.buf_push_cstr(&path, "/v1/sessions/")
+	local _p2 = buf.buf_push_bytes(&path, sid.ptr as *const u8, sid.len)
+	if not buf.buf_ensure_nul(&path) then
+		return fail(name, "path nul failed")
+	end
+	local patch_body = "{\"title\":\"beta\"}"
+	if not srv_http_call(&s, "PATCH", path.ptr as *const u8, true, patch_body, buf.cstr_len(patch_body), &resp) then
+		return fail(name, "PATCH /v1/sessions/<id> transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "\"title\":\"beta\"") then
+		return fail(name, "PATCH /v1/sessions/<id> response mismatch")
+	end
+
+	// g. POST /v1/sessions/<id>/prompt (stream=false) -> 200 + echo:ping
+	buf.buf_clear(&path)
+	local _p3 = buf.buf_push_cstr(&path, "/v1/sessions/")
+	local _p4 = buf.buf_push_bytes(&path, sid.ptr as *const u8, sid.len)
+	local _p5 = buf.buf_push_cstr(&path, "/prompt")
+	if not buf.buf_ensure_nul(&path) then
+		return fail(name, "prompt path nul failed")
+	end
+	local prompt_plain = "{\"message\":\"ping\",\"stream\":false}"
+	if not srv_http_call(&s, "POST", path.ptr as *const u8, true, prompt_plain, buf.cstr_len(prompt_plain), &resp) then
+		return fail(name, "prompt stream=false transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "echo:ping") then
+		return fail(name, "prompt stream=false response missing echo:ping")
+	end
+
+	// h. POST /v1/sessions/<id>/prompt (stream=true) -> SSE delta + done
+	local prompt_stream = "{\"message\":\"ping\",\"stream\":true}"
+	if not srv_http_call(&s, "POST", path.ptr as *const u8, true, prompt_stream, buf.cstr_len(prompt_stream), &resp) then
+		return fail(name, "prompt stream=true transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK")
+		or not has_sub(&resp, "text/event-stream")
+		or not has_sub(&resp, "event: delta")
+		or not has_sub(&resp, "event: done") then
+		return fail(name, "prompt stream=true SSE response mismatch")
+	end
+
+	// i. DELETE /v1/sessions/<id> -> 200
+	buf.buf_clear(&path)
+	local _p6 = buf.buf_push_cstr(&path, "/v1/sessions/")
+	local _p7 = buf.buf_push_bytes(&path, sid.ptr as *const u8, sid.len)
+	if not buf.buf_ensure_nul(&path) then
+		return fail(name, "delete path nul failed")
+	end
+	if not srv_http_call(&s, "DELETE", path.ptr as *const u8, true, 0 as *const u8, 0, &resp) then
+		return fail(name, "DELETE /v1/sessions/<id> transport failed")
+	end
+	if not has_sub(&resp, "HTTP/1.1 200 OK") then
+		return fail(name, "DELETE /v1/sessions/<id> response mismatch")
+	end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -2079,11 +2468,12 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_tui_primitives() end
 	if rc == 0 then rc = test_perf_tools(envp) end
 	if rc == 0 then rc = test_extensions(envp) end
+	if rc == 0 then rc = test_tabs_server_client(envp) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 13 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 14 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

@@ -23,6 +23,8 @@ import "abra/codemode.asm" as cm
 import "abra/plugins.asm" as plugins
 import "abra/tui.asm" as tui
 import "abra/rpc.asm" as rpc
+import "abra/server.asm" as server
+import "abra/client.asm" as client
 import "abra/agent.asm" as agent
 
 org host_exe.ORG_BASE
@@ -66,6 +68,8 @@ emit_once cm.text
 emit_once plugins.text
 emit_once tui.text
 emit_once rpc.text
+emit_once server.text
+emit_once client.text
 emit_once agent.text
 
 emit_once host.rodata
@@ -85,6 +89,8 @@ emit_once cm.rodata
 emit_once plugins.rodata
 emit_once tui.rodata
 emit_once rpc.rodata
+emit_once server.rodata
+emit_once client.rodata
 emit_once agent.rodata
 
 text_end:
