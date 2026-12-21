@@ -685,7 +685,7 @@ def harness_definitions() -> list[dict]:
         },
         {
             "id": "rebellion",
-            "runtime": "Go + SQLite + Cerebra (2.1.8.5)",
+            "runtime": "Go + SQLite + Cerebra (2.1.8.7)",
             "footprint_paths": ["/opt/rebellion"],
             "binary_path": "/opt/rebellion/rebellion",
             "version_cmd": ["rebellion", "cli", "-version"],
@@ -932,6 +932,19 @@ def main() -> int:
 
         wire = parse_proxy_trace(trace_path, t0, wall_s)
         grade = grade_workspace(ws, orig_sha)
+
+        # Save workspace diff + git status for independent post-run code quality review.
+        diffs_dir = RESULTS_DIR / "diffs"
+        diffs_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            st_p = subprocess.run(["git", "status", "--short"], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
+            df_p = subprocess.run(["git", "diff", "--no-color"], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
+            (diffs_dir / f"{hid}.diff").write_text(
+                f"=== git status ===\n{st_p.stdout}\n=== git diff ===\n{df_p.stdout}",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
         res = {
             "id": hid,

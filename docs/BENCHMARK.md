@@ -1,6 +1,6 @@
 # Coding Agent Harness Benchmark (`deepseek-chat` in Podman)
 
-Reproducible head-to-head benchmark comparing **8 harness configurations across 7 distinct coding agent harnesses** (zero-libc native assembly, Node.js/TypeScript, Bun/Go/TS, Rust, Python, and Go+SQLite+Cerebra) on the **exact same model** (`deepseek-chat`), identical fixture repositories, and identical prompts, routed through a transparent local reverse proxy (`bench/proxy.py`) for ground-truth wire-level telemetry.
+Reproducible head-to-head benchmark comparing **8 harness configurations across 7 distinct coding agent harnesses** (zero-libc native assembly, Node.js/TypeScript, Bun/Go/TS, Rust, Python, and Go+SQLite+Cerebra) on the **exact same model** (`deepseek-chat`), identical fixture repositories, and identical prompts, routed through a transparent local reverse proxy (`bench/proxy.py`) for ground-truth wire-level telemetry, plus an independent line-by-line code quality review of every harness's final `git diff`.
 
 ## Reproduce
 
@@ -17,7 +17,7 @@ BENCH_SUITE=calc ./bench/run.sh
 BENCH_SUITE=battle BENCH_ONLY="abra-core,abra-hybrid,pi,claude-code,rebellion" ./bench/run.sh
 ```
 
-No API keys are ever baked into the Podman image (`bench/Containerfile`); credentials are passed only at container runtime.
+No API keys are ever baked into the Podman image (`bench/Containerfile`); credentials are passed only at container runtime. Per-harness diffs are saved to `bench/results/diffs/<harness>.diff` for auditing.
 
 ---
 
@@ -32,49 +32,54 @@ Unbiased multi-file engineering battleground (`bench/battle_repo/`):
 
 ### Table 1: Leaderboard & Correctness (`battle` suite, `deepseek-chat`)
 
-| Harness | Runtime | Pass | Visible | Hidden | Wall (s) | LLM Net (s) | Harness Overhead (s) | Turns | Tool Calls | Est. Cost ($) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`abra-hybrid` (`0.1.0`)** | Native ASM (Sapphire/Hydro+Chai) | **PASS** | 12/12 | 4/4 | **17.86** | **17.75** | **0.11** | **7** *(tool-calling #1)* | **8** | **$0.00911** *(tool-calling #1)* |
-| `claude-code` (`2.1.353`) | Node.js 22 (Anthropic API) | **PASS** | 12/12 | 4/4 | 26.00 | 25.75 | 0.25 | 8 | 42 | $0.01706 |
-| `codex` (`0.179.0`) | Rust native / Node wrapper | **PASS** | 12/12 | 4/4 | 28.46 | 27.74 | 0.71 | 13 | 23 | $0.01884 |
-| `aider` (`0.86.2`) | Python 3.11 venv (repo-map, no tools) | **PASS** | 12/12 | 4/4 | 30.95 | 23.14 | 7.81 | **4** | 0 | **$0.00828** |
-| **`abra-core` (`0.1.0`)** | Native ASM (Sapphire/Hydro, 5 tools) | **PASS** | 12/12 | 4/4 | 33.68 | 33.47 | 0.21 | 17 | 22 | $0.01724 |
-| `pi` (`1.10.0`) | Node.js 22 / TypeScript | **PASS** | 12/12 | 4/4 | 35.98 | 35.37 | 0.62 | 16 | 26 | $0.01469 |
-| `rebellion` (`2.1.8.5`) | Go + SQLite + Cerebra | **PASS** | 12/12 | 4/4 | 43.50 | 34.85 | 8.65 | 16 | 33 | $0.02413 |
-| `opencode` (`1.19.6`) | Bun / Go / TS | FAIL | 12/12 | 3/4 | 59.29 | 18.35 | 40.94 | 9 | 10 | $0.01041 |
+| Harness | Runtime | Pass | Visible | Hidden | Wall (s) | LLM Net (s) | Harness Overhead (s) | Turns | Tool Calls | Est. Cost ($) | Code Quality |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`abra-hybrid` (`0.1.0`)** | Native ASM (Sapphire/Hydro+Chai) | **PASS** | 12/12 | 4/4 | **15.54** | **15.42** | **0.12** | **5** | **7** | **$0.00754** | 9.0 / 10 |
+| **`abra-core` (`0.1.0`)** | Native ASM (Sapphire/Hydro, 5 tools) | **PASS** | 12/12 | 4/4 | 18.75 | 18.58 | 0.17 | 7 | 11 | $0.00852 | **9.5 / 10** |
+| `pi` (`1.10.0`) | Node.js 22 / TypeScript | **PASS** | 12/12 | 4/4 | 19.01 | 18.57 | 0.44 | 8 | 10 | $0.00912 | 8.5 / 10 |
+| `claude-code` (`2.1.353`) | Node.js 22 (Anthropic API) | **PASS** | 12/12 | 4/4 | 23.84 | 23.56 | 0.27 | 7 | 13 | $0.01303 | 9.4 / 10 |
+| `rebellion` (`2.1.8.7`) | Go + SQLite + Cerebra | **PASS** | 12/12 | 4/4 | 53.56 | 45.24 | 8.32 | 20 | 29 | $0.02693 | 8.4 / 10 |
+| `opencode` (`1.19.6`) | Bun / Go / TS | **PASS** | 12/12 | 4/4 | 58.26 | 15.58 | 42.68 | 8 | 9 | $0.00962 | 8.9 / 10 |
+| `codex` (`0.179.0`) | Rust native / Node wrapper | FAIL | 10/12 | 3/4 | 16.15 | 15.63 | 0.52 | 6 | 12 | $0.00934 | 5.2 / 10 |
+| `aider` (`0.86.2`) | Python 3.11 venv (repo-map) | FAIL | 5/12 | 1/4 | 27.35 | 24.75 | 2.60 | 4 | 0 | $0.01556 | 0.5 / 10 |
 
 ### Table 2: Footprint, Cold Startup & System Resources (`battle` suite)
 
 | Harness | Disk (MiB) | Cold `--version` (ms) | Cold RSS (MiB) | Peak Tree RSS (MiB) | CPU User+Sys (s) | Max Threads | Procs Spawned | Disk I/O R/W (KB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`abra-hybrid`** | **2.3** | **0.24** | **0.6** | **17.7** | **0.02** | **5** | **10** | 152 / 256 |
-| **`abra-core`** | **2.3** | 0.26 | **0.6** | 20.6 | 0.04 | **5** | 18 | 136 / 320 |
-| `rebellion` (`2.1.8.5`) | 313.8 | 4.95 | 19.7 | 96.1 | 0.70 | 30 | 22 | 165,556 / 21,368 |
-| `pi` | 118.8 | 177.97 | 106.3 | 158.9 | 0.74 | 15 | 28 | 5,400 / 612 |
-| `claude-code` | 618.9 | 6.27 | 35.5 | 172.3 | 0.40 | 16 | 16 | 20 / 736 |
-| `codex` | 412.9 | 20.83 | 46.1 | 201.6 | 1.16 | 86 | 33 | 8,116 / 269,656 |
-| `aider` | 632.8 | 335.45 | 72.0 | 312.4 | 6.18 | 67 | 12 | 30,824 / 7,932 |
-| `opencode` | 617.5 | 239.72 | 127.4 | 2,580.6 | 49.42 | 84 | 35 | 15,424 / 215,940 |
+| **`abra-hybrid`** | **2.3** | **0.19** | **0.6** | **21.6** | **0.04** | **5** | 10 | 0 / 364 |
+| **`abra-core`** | **2.3** | 0.20 | 0.8 | **21.6** | 0.07 | **5** | 18 | 0 / 756 |
+| `rebellion` (`2.1.8.7`) | 313.8 | 4.66 | 19.4 | 94.4 | 0.61 | 28 | 30 | 0 / 20,716 |
+| `pi` | 118.8 | 169.01 | 104.5 | 134.5 | 0.60 | 15 | 17 | 128 / 284 |
+| `claude-code` | 618.9 | 6.84 | 35.1 | 173.8 | 0.30 | 26 | 23 | 14,860 / 748 |
+| `codex` | 412.9 | 21.18 | 45.6 | 205.0 | 1.03 | 80 | 18 | 1,692 / 267,808 |
+| `aider` | 632.8 | 333.27 | 72.3 | 291.6 | 5.85 | 64 | **1** | 20 / 7,480 |
+| `opencode` | 617.5 | 226.24 | 127.7 | 2,660.5 | 49.76 | 83 | 31 | 3,232 / 217,252 |
 
 ### Table 3: Prompt Overhead & Wire-Level Token Efficiency (`battle` suite)
 
 | Harness | Sys Prompt (B) | Tools (#) | Tool Schemas (B) | Input Tok | Cache Hit % | Output Tok | Req/Resp (KB) | Time→1st API (ms) | 1st TTFT (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`abra-hybrid`** | 1,270 | 6 | 3,771 | **98,960** *(tool-calling #1)* | 82.0% | 4,405 | **328.7 / 19.3** | **1** | 1,192 |
-| **`abra-core`** | **1,059** | 5 | 3,162 | 306,682 | **93.2%** | 8,014 | 1,050.9 / 38.8 | **1** | 985 |
-| `opencode` | 9,643 | 10 | 21,144 | 138,208 | 85.9% | **3,846** | 537.0 / 1,162.2 | 1,225 | **778** |
-| `claude-code` | 16,839 | 12 | 31,989 | 199,128 | 83.3% | 7,399 | 753.8 / 817.4 | 77 | 912 |
-| `pi` | 2,387 | 4 | **2,956** | 257,716 | 92.9% | 6,846 | 906.9 / 1,968.6 | 242 | 1,353 |
-| `codex` | 18,355 | 8 | 17,262 | 292,555 | 89.4% | 6,806 | 1,258.7 / 124.9 | 93 | 1,749 |
-| `rebellion` (`2.1.8.5`) | 17,064 | 29 | 27,241 | 448,238 | 92.8% | 8,142 | 1,696.4 / 2,348.5 | 5,576 | 1,211 |
-| `aider` | 1,191 | 0 | 0 | 25,432 *(no tools)* | 33.7% | 7,907 | 98.8 / 32.4 | 7,400 | 3,902 |
+| **`abra-hybrid`** | 1,270 | 6 | 3,771 | **62,250** *(PASS #1)* | 76.1% | 4,865 | **209.5 / 19.8** | **1** | 1,626 |
+| **`abra-core`** | **1,059** | 5 | 3,162 | 84,082 | 80.7% | 4,929 | 286.0 / 22.0 | **1** | 801 |
+| `pi` | 2,387 | 4 | **2,956** | 107,026 | 84.4% | 4,585 | 374.9 / 1,386.1 | 228 | 1,068 |
+| `opencode` | 9,643 | 10 | 21,144 | 117,603 | 83.7% | **3,572** | 450.0 / 1,083.5 | 905 | **733** |
+| `claude-code` | 16,839 | 12 | 31,989 | 159,170 | 84.7% | 5,786 | 622.5 / 695.3 | 92 | 2,063 |
+| `rebellion` (`2.1.8.7`) | 17,064 | 29 | 27,241 | 559,101 | **94.6%** | 8,712 | 2,186.5 / 2,527.0 | 5,202 | 1,051 |
+| `codex` *(FAIL)* | 18,355 | 8 | 17,262 | 98,268 | 79.6% | 3,641 | 456.9 / 65.1 | 90 | 1,741 |
+| `aider` *(FAIL)* | 1,191 | 0 | 0 | 44,817 | 5.7% | 8,695 | 174.7 / 34.7 | 2,136 | 4,629 |
 
----
+### Table 4: Independent Code Quality Judgement (Diff Audit)
 
-## Key Highlights
+Scored out of 10 from direct line-by-line review of every harness's final `git diff` (Correctness & Completeness `/4`, Edge-Case & Spec Robustness `/3`, Craft & Helper Reuse `/2`, CLI & Error Hygiene `/1`):
 
-- **`abra-hybrid` takes #1 OVERALL on Wall Time (`17.86 s`) — faster than every harness including Aider (`30.95 s`) and Claude Code (`26.00 s`) — and #1 among all tool-calling agents on Turns (`7`), Tool Calls (`8`), Input Tokens (`98,960`), Cost (`$0.00911`), Overhead (`0.11 s`), Peak RSS (`17.7 MiB`), CPU (`0.02 s`), and Procs (`10`)!**
-- **Zero-Dependency Native Repo Map via Sapphire `std/parse/code_scan`**:
-  - Instead of Aider's 632 MiB Python + tree-sitter + PageRank venv (`7,400 ms` to 1st API request, `312.4 MiB` peak RSS, `33.7%` cache hit), Abra uses Sapphire's Layer 1 freestanding `std/parse/code_scan` module (0-byte import, 6-ABI, 9 languages) to generate a deterministic 1-line-per-file Repo Symbol Map (`path (sym1, sym2, ...)`) in **`< 1.5 ms`** (`1 ms` to 1st API request) while keeping **82–93% KV-cache hit** and **2.3 MiB disk**.
-  - `read(outline=true)` exposes the same freestanding scanner on demand for large files (`<line>: <signature>`), paired with batched `read(paths=[...])` and multi-file atomic `edit(files=[...])`.
-- **Single-Run LLM Sampling Variance Note**: Both `abra-core` (`9 turns / 25.57 s / $0.00918` prior run; `17 turns / 33.68 s / 93.2% cache hit` this run) and `abra-hybrid` (`7 turns / 17.86 s / $0.00911` this run) share the identical native repo map + batched tools and consistently pass `12/12` visible + `4/4` hidden tests at `< 21 MiB` peak RSS and `<= 0.04 s` CPU.
+| Rank | Harness | Score | Strengths & Concrete Findings |
+|---:|---|---:|---|
+| 1 | **`abra-core`** | **9.5 / 10** | Cleanest overall patch: reuses `parse_iso_date` + `currency_scale`, index-based 1-to-1 matching (`set[int]`), skips blank CSV rows, wraps all parse errors into `ReconcileError`, clean 2-phase `projected` commit with exact running balance in `InsufficientFundsError`, flexible positional `<bank_csv>` + negative `--window < 0` rejection (exit 2). Minor nit: doesn't reject unknown `--flags`. |
+| 2 | `claude-code` | **9.4 / 10** | Best CLI parser (`while` loop rejecting unknown `--flags`, missing values, and extra positionals), reuses `parse_iso_date`, index-based matching, clean 2-phase `tentative_balances` commit. Minor nits: doesn't reject negative `--window`, doesn't skip blank CSV lines, duplicates `Decimal(10) ** decimals` instead of calling `currency_scale`. |
+| 3 | **`abra-hybrid`** | **9.0 / 10** | Delivered full 8-file fix in just 5 turns / 15.54 s: clean 2-phase `sim_balances`, `currency_scale`, index-based matching, blank-row skipping, `ReconcileError` wrapping. Minor nits: `_is_opt_value` matches token by value instead of index, doesn't reject negative `--window`, re-implements `_as_date` instead of calling `parse_iso_date`. |
+| 4 | `opencode` | **8.9 / 10** | Very tidy `pick_entry` helper eliminating Pass-1/Pass-2 duplication, reuses `parse_iso_date` + `currency_scale`, index-based matching, rejects `window < 0`. Minor nits: CLI requires `<bank_csv>` strictly at `rest[0]`, `load_bank_csv` doesn't strip header whitespace or skip blank lines, bad `--window` returns exit 1 instead of 2. |
+| 5 | `pi` | **8.5 / 10** | Clean 2-phase `staged` commit, reuses `parse_iso_date` + `currency_scale`, strips headers and skips blank CSV lines. Flaws: dead duplicate `currency_decimals(currency)` call left in `money.py`, ID-keyed sets (`set[str]`) fragile on duplicate IDs, unwrapped `CurrencyError` in `load_bank_csv`, strict `rest[0]` CLI arg order. |
+| 6 | `rebellion` (`2.1.8.7`) | **8.4 / 10** | Clean `deltas` 2-phase commit and `candidates_for` helper, clean exit-2 on bad `--window`. Flaws: `InsufficientFundsError` logs pre-batch `acc.balance_minor` instead of projected balance, omits `"reference"` from `REQUIRED_COLUMNS`, doesn't skip blank CSV lines, uses ID-keyed `set[str]`, re-implements `_parse_iso`. |
+| 7 | `codex` | **5.2 / 10** | Clean fixes on the 6 multi-currency & atomicity files, but stopped early at Turn 6 leaving `ledger/reconcile.py` (`NotImplementedError`) and `ledger/cli.py` completely unimplemented (FAIL 10/12 vis, 3/4 hid). Also overwrites `acc.balance_minor` redundantly per posting leg in commit loop. |
+| 8 | `aider` | **0.5 / 10** | Empty `git diff` (zero edits applied; only created untracked `.gitignore`) — failed 5/12 vis, 1/4 hid while burning $0.01556 at 5.7% cache hit. |
