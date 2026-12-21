@@ -433,6 +433,57 @@ function extract_path_arg(doc: *const json.JsonDoc, root: i32, key: *const u8, k
 	return true
 end
 
+// Extract a JSON string token at idx as a validated non-empty path (no embedded NUL).
+function extract_path_at(doc: *const json.JsonDoc, idx: i32, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if idx < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(doc, idx)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+		return false
+	end
+	if not json.json_unescape(doc, idx, out) or out.len == 0 then
+		buf.buf_clear(out)
+		return false
+	end
+	local i: usize = 0
+	while i < out.len do
+		if out.ptr[i] == 0 then
+			buf.buf_clear(out)
+			return false
+		end
+		i = i + 1
+	end
+	if not buf.buf_ensure_nul(out) then
+		buf.buf_clear(out)
+		return false
+	end
+	return true
+end
+
+// Zero-schema-cost edit key aliases: old_text / oldText / old_string.
+function extract_edit_old(doc: *const json.JsonDoc, obj_idx: i32, out: *buf.Buf): bool
+	if extract_str_arg(doc, obj_idx, "old_text", 8, out) then
+		return true
+	end
+	if extract_str_arg(doc, obj_idx, "oldText", 7, out) then
+		return true
+	end
+	return extract_str_arg(doc, obj_idx, "old_string", 10, out)
+end
+
+// Zero-schema-cost edit key aliases: new_text / newText / new_string (empty allowed).
+function extract_edit_new(doc: *const json.JsonDoc, obj_idx: i32, out: *buf.Buf): bool
+	if extract_str_arg(doc, obj_idx, "new_text", 8, out) then
+		return true
+	end
+	if extract_str_arg(doc, obj_idx, "newText", 7, out) then
+		return true
+	end
+	return extract_str_arg(doc, obj_idx, "new_string", 10, out)
+end
+
 function truncate_target_line(out: *buf.Buf)
 	local i: usize = 0
 	while i < out.len do
@@ -454,7 +505,33 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
 		return
 	end
-	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) or buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) or buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
+	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) then
+		local paths_idx = json.json_obj_get(&doc, 0, "paths", 5)
+		if paths_idx >= 0 then
+			local ptok = json.json_tok_get(&doc, paths_idx)
+			if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR then
+				if ptok.size > 0 then
+					local cur: i32 = paths_idx + 1
+					if cur >= 0 and (cur as u32) < doc.count then
+						if extract_path_at(&doc, cur, out) then
+							truncate_target_line(out)
+							if ptok.size > 1 then
+								local _a = buf.buf_push_cstr(out, " (+")
+								local _b = buf.buf_push_u64(out, (ptok.size - 1) as u64)
+								local _c = buf.buf_push_byte(out, 41)
+								local _d = buf.buf_ensure_nul(out)
+							end
+						end
+					end
+				end
+				return
+			end
+		end
+		local _p = extract_str_arg(&doc, 0, "path", 4, out)
+		truncate_target_line(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) or buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
 		local _p = extract_str_arg(&doc, 0, "path", 4, out)
 		return
 	end
@@ -585,11 +662,6 @@ function dispatch_tool(
 	defer buf.buf_free(&s3)
 
 	if buf.bytes_ieq(name_ptr, name_len, "read", 4) then
-		if not extract_path_arg(&doc, 0, "path", 4, &s1) then
-			out.is_error = 1
-			local _e = buf.buf_push_cstr(&out.text, "Error: read requires valid 'path'")
-			return
-		end
 		local offset: u64 = 1
 		local limit: u64 = 2000
 		local oi = json.json_obj_get(&doc, 0, "offset", 6)
@@ -605,6 +677,71 @@ function dispatch_tool(
 			if lok and lv > 0 then
 				limit = lv as u64
 			end
+		end
+		local paths_idx = json.json_obj_get(&doc, 0, "paths", 5)
+		if paths_idx >= 0 then
+			local ptok = json.json_tok_get(&doc, paths_idx)
+			if (ptok as u64) ~= 0 and ptok.kind ~= json.JSON_NULL then
+				if ptok.kind ~= json.JSON_ARR or ptok.size == 0 then
+					out.is_error = 1
+					local _pe = buf.buf_push_cstr(&out.text, "Error: read 'paths' must be a non-empty array")
+					return
+				end
+				local sub_out: tools.ToolOut
+				tools.tool_out_init(&sub_out)
+				defer tools.tool_out_free(&sub_out)
+				local any_ok = false
+				local max_total_bytes: usize = 196608
+				local elem_i: u32 = 0
+				local cur: i32 = paths_idx + 1
+				while elem_i < ptok.size and cur >= 0 and (cur as u32) < doc.count do
+					if out.text.len >= max_total_bytes then
+						out.truncated = 1
+						local _om = buf.buf_push_cstr(&out.text, "[truncated: remaining paths omitted due to output budget]\n")
+						break
+					end
+					local cur_tok = json.json_tok_get(&doc, cur)
+					if (cur_tok as u64) == 0 then
+						break
+					end
+					if not extract_path_at(&doc, cur, &s1) then
+						local _ie = buf.buf_push_cstr(&out.text, "=== (invalid path) ===\nError: read 'paths' entries must be non-empty path strings\n")
+					else
+						local rem = max_total_bytes - out.text.len
+						if rem > 65536 then
+							rem = 65536
+						end
+						local _rr = tools.tool_read(s1.ptr as *const u8, offset, limit, rem, &sub_out)
+						out.wall_ms += sub_out.wall_ms
+						if sub_out.truncated ~= 0 then
+							out.truncated = 1
+						end
+						local _h1 = buf.buf_push_cstr(&out.text, "=== ")
+						local _h2 = buf.buf_push_bytes(&out.text, s1.ptr as *const u8, s1.len)
+						local _h3 = buf.buf_push_cstr(&out.text, " ===\n")
+						if sub_out.text.len > 0 then
+							local _tb = buf.buf_push_bytes(&out.text, sub_out.text.ptr as *const u8, sub_out.text.len)
+						end
+						if out.text.len == 0 or out.text.ptr[out.text.len - 1] ~= 10 then
+							local _nl = buf.buf_push_byte(&out.text, 10)
+						end
+						if sub_out.is_error == 0 then
+							any_ok = true
+						end
+					end
+					elem_i += 1
+					cur = cur_tok.next_sib
+				end
+				if not any_ok then
+					out.is_error = 1
+				end
+				return
+			end
+		end
+		if not extract_path_arg(&doc, 0, "path", 4, &s1) then
+			out.is_error = 1
+			local _e = buf.buf_push_cstr(&out.text, "Error: read requires valid 'path'")
+			return
 		end
 		local _r = tools.tool_read(s1.ptr as *const u8, offset, limit, 65536, out)
 		return
@@ -656,20 +793,22 @@ function dispatch_tool(
 						bad_entry = true
 						break
 					end
-					local oi = json.json_obj_get(&doc, cur, "old_text", 8)
-					local ni = json.json_obj_get(&doc, cur, "new_text", 8)
-					if oi < 0 or ni < 0 then
+					if not extract_edit_old(&doc, cur, &s2) then
 						bad_entry = true
 						break
 					end
 					local old_off = str_pool.len
-					if not json.json_unescape(&doc, oi, &str_pool) then
+					if not buf.buf_push_bytes(&str_pool, s2.ptr as *const u8, s2.len) then
 						bad_entry = true
 						break
 					end
 					local old_len = str_pool.len - old_off
+					if not extract_edit_new(&doc, cur, &s3) then
+						bad_entry = true
+						break
+					end
 					local new_off = str_pool.len
-					if not json.json_unescape(&doc, ni, &str_pool) then
+					if not buf.buf_push_bytes(&str_pool, s3.ptr as *const u8, s3.len) then
 						bad_entry = true
 						break
 					end
@@ -730,14 +869,8 @@ function dispatch_tool(
 				return
 			end
 		end
-		local has_old = extract_str_arg(&doc, 0, "old_text", 8, &s2)
-		if not has_old then
-			has_old = extract_str_arg(&doc, 0, "oldText", 7, &s2)
-		end
-		local has_new = extract_str_arg(&doc, 0, "new_text", 8, &s3)
-		if not has_new then
-			has_new = extract_str_arg(&doc, 0, "newText", 7, &s3)
-		end
+		local has_old = extract_edit_old(&doc, 0, &s2)
+		local has_new = extract_edit_new(&doc, 0, &s3)
 		if not has_old or not has_new then
 			out.is_error = 1
 			local _e = buf.buf_push_cstr(&out.text, "Error: edit requires 'old_text' and 'new_text'")

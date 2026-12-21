@@ -524,6 +524,138 @@ end
 // Tool 3 — edit
 // ============================================================================
 
+function _append_nearest_hint(fb: *const buf.Buf, old_ptr: *const u8, old_len: usize, out: *buf.Buf)
+	if (fb as u64) == 0 or (fb.ptr as u64) == 0 or fb.len == 0 or (old_ptr as u64) == 0 or old_len == 0 then
+		return
+	end
+
+	// Skip binary files (NUL byte in first 8 KiB) to avoid emitting raw binary into JSON error strings.
+	local probe_len = fb.len
+	if probe_len > 8192 then
+		probe_len = 8192
+	end
+	local pi: usize = 0
+	while pi < probe_len do
+		if fb.ptr[pi] == 0 then
+			return
+		end
+		pi += 1
+	end
+
+	// Extract first non-empty line of old_ptr, stripping leading/trailing space, tab, CR.
+	local anchor_start: usize = 0
+	local anchor_len: usize = 0
+	local op: usize = 0
+	while op < old_len do
+		local lstart = op
+		while op < old_len and old_ptr[op] ~= 10 do
+			op += 1
+		end
+		local lend = op
+		if op < old_len and old_ptr[op] == 10 then
+			op += 1
+		end
+		while lstart < lend and (old_ptr[lstart] == 32 or old_ptr[lstart] == 9 or old_ptr[lstart] == 13) do
+			lstart += 1
+		end
+		while lend > lstart and (old_ptr[lend - 1] == 32 or old_ptr[lend - 1] == 9 or old_ptr[lend - 1] == 13) do
+			lend -= 1
+		end
+		if lend > lstart then
+			anchor_start = lstart
+			anchor_len = lend - lstart
+			break
+		end
+	end
+
+	if anchor_len < 3 then
+		return
+	end
+
+	local anchor_ptr = ((old_ptr as u64) + (anchor_start as u64)) as *const u8
+	local hit, found = buf.bytes_find(fb.ptr as *const u8, fb.len, anchor_ptr, anchor_len, 0)
+	if not found then
+		return
+	end
+
+	local hit_line: u64 = 1
+	local si: usize = 0
+	while si < hit and si < fb.len do
+		if fb.ptr[si] == 10 then
+			hit_line += 1
+		end
+		si += 1
+	end
+
+	local win_start: u64 = 1
+	if hit_line > 3 then
+		win_start = hit_line - 3
+	end
+	local win_end: u64 = hit_line + 8
+
+	_p_str(out, "\nNearest match around line " as *const u8)
+	_p_u64(out, hit_line)
+	_p_str(out, ":\n" as *const u8)
+
+	local cur_line: u64 = 1
+	local pos: usize = 0
+	while pos < fb.len and cur_line <= win_end do
+		local lend = pos
+		while lend < fb.len and fb.ptr[lend] ~= 10 do
+			lend += 1
+		end
+		if cur_line >= win_start then
+			local clen = lend - pos
+			if clen > 0 and fb.ptr[pos + clen - 1] == 13 then
+				clen -= 1
+			end
+			local slice_start = pos
+			local leading_trunc = false
+			local trailing_trunc = false
+			if clen > 200 then
+				// If this long line contains `hit`, center the 200-byte window around `hit`.
+				if hit >= pos and hit < pos + clen and hit > pos + 80 then
+					slice_start = hit - 80
+					while slice_start < pos + clen and (fb.ptr[slice_start] & 0xC0) == 0x80 do
+						slice_start += 1
+					end
+					leading_trunc = slice_start > pos
+				end
+				local rem_len = (pos + clen) - slice_start
+				if rem_len > 200 then
+					clen = 200
+					trailing_trunc = true
+					// Back up to a valid UTF-8 boundary so multi-byte code points are never split.
+					while clen > 0 and (fb.ptr[slice_start + clen] & 0xC0) == 0x80 do
+						clen -= 1
+					end
+				else
+					clen = rem_len
+				end
+			end
+			_p_u64(out, cur_line)
+			_p_str(out, ": " as *const u8)
+			if leading_trunc then
+				_p_str(out, "..." as *const u8)
+			end
+			if clen > 0 then
+				local seg = ((fb.ptr as u64) + (slice_start as u64)) as *const u8
+				local _hp = buf.buf_push_bytes(out, seg, clen)
+			end
+			if trailing_trunc then
+				_p_str(out, "..." as *const u8)
+			end
+			_p_ch(out, 10)
+		end
+		if lend < fb.len and fb.ptr[lend] == 10 then
+			pos = lend + 1
+		else
+			pos = fb.len
+		end
+		cur_line += 1
+	end
+end
+
 function _tool_edit_impl(req: *const EditReq): bool
 	local path_cstr = req.path_cstr
 	local old_ptr = req.old_ptr
@@ -589,6 +721,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 		out.is_error = 1
 		_p_str(&out.text, "Error: old_text not found in " as *const u8)
 		_p_str(&out.text, path_cstr)
+		_append_nearest_hint(&fb, old_ptr, old_len, &out.text)
 		buf.buf_free(&fb)
 		_finish_wall(out, start_ns)
 		return false
@@ -830,6 +963,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 			_p_u64(&out.text, (k + 1) as u64)
 			_p_str(&out.text, " old_text not found in " as *const u8)
 			_p_str(&out.text, path_cstr)
+			_append_nearest_hint(&fb, p_old_ptr, p_old_len, &out.text)
 			buf.buf_free(&spans_buf)
 			buf.buf_free(&fb)
 			_finish_wall(out, start_ns)

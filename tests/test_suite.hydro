@@ -1525,6 +1525,47 @@ function test_perf_tools(envp: *const u64): i64
 	prov.provider_cfg_init(&pcfg)
 	prov.provider_cfg_free(&pcfg)
 
+	// 12m. Provider tool schema is valid JSON with read paths[] and edit edits[]
+	local tools_buf: buf.Buf
+	if not buf.buf_init(&tools_buf, 0) then
+		return fail(name, "tools_buf init failed")
+	end
+	defer buf.buf_free(&tools_buf)
+	if not prov.provider_build_tools_openai(&tools_buf, false) then
+		return fail(name, "provider_build_tools_openai failed")
+	end
+	local tdoc: json.JsonDoc
+	json.json_doc_init(&tdoc)
+	defer json.json_doc_free(&tdoc)
+	if not json.json_parse(&tdoc, tools_buf.ptr as *const u8, tools_buf.len) then
+		return fail(name, "provider_build_tools_openai emitted invalid JSON")
+	end
+	if not has_sub(&tools_buf, "\"name\":\"read\"") or not has_sub(&tools_buf, "\"paths\":{\"type\":\"array\"") then
+		return fail(name, "read tool schema missing paths array")
+	end
+	if not has_sub(&tools_buf, "\"name\":\"edit\"") or not has_sub(&tools_buf, "\"edits\":{\"type\":\"array\"") then
+		return fail(name, "edit tool schema missing edits array")
+	end
+	buf.buf_clear(&tools_buf)
+	if not prov.provider_build_tools_anthropic(&tools_buf, false) then
+		return fail(name, "provider_build_tools_anthropic failed")
+	end
+	if not json.json_parse(&tdoc, tools_buf.ptr as *const u8, tools_buf.len) then
+		return fail(name, "provider_build_tools_anthropic emitted invalid JSON")
+	end
+	if not has_sub(&tools_buf, "\"paths\":{\"type\":\"array\"") or not has_sub(&tools_buf, "\"cache_control\":{\"type\":\"ephemeral\"}") then
+		return fail(name, "anthropic tool schema missing paths or cache_control")
+	end
+
+	// 12n. tool_edit missing old_text suggests nearest match around line
+	local near_old = "gamma three\nmissing next line\n"
+	if tools.tool_edit(temp_path, near_old, buf.cstr_len(near_old), "X", 1, &out) or out.is_error == 0 then
+		return fail(name, "tool_edit near-match should miss")
+	end
+	if not has_sub(&out.text, "Nearest match around line") then
+		return fail(name, "tool_edit missing old_text lacks nearest match hint")
+	end
+
 	pass(name)
 	return 0
 end

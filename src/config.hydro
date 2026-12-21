@@ -10,7 +10,7 @@ import "buf.hydro" as buf
 region text
 
 export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): bool
-	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Read files or list directories.\n- edit: Surgical replacements; supports `edits[]` batching.\n- write: Create or overwrite files.\n- bash: Run shell commands.\n- grep: Fast ripgrep code search (regex, glob, path).\n") then
+	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Read files (`path` or `paths[]` for multiple files in one call) or list directories.\n- edit: Surgical replacements; supports `edits[]` batching.\n- write: Create or overwrite files.\n- bash: Run shell commands.\n- grep: Fast ripgrep code search (regex, glob, path).\n") then
 		return false
 	end
 	if enable_chai then
@@ -18,11 +18,11 @@ export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): 
 			return false
 		end
 	end
-	if not buf.buf_push_cstr(out, "\nGuidelines:\n- Read files before editing; prefer `edit` over `write` for existing files.\n- Call independent `read`/`grep`/`bash` tools in parallel in one turn; batch multiple changes to the same file in a single `edit` call using `edits`.\n- Use `grep` to locate symbols/files instead of shelling out to `grep`/`find`; use `bash` for builds, tests, and git.\n") then
+	if not buf.buf_push_cstr(out, "\nGuidelines:\n- Use `read` (with `paths[]` or parallel calls) instead of `bash` cat/nl/head/sed; read complete target files before editing.\n- Minimize turns: batch independent `read`/`grep`/`bash` calls in one turn, and batch all edits across files in one turn (using `edits[]` for multiple changes per file).\n- Use `grep` to locate symbols/files; use `bash` for builds, tests, and git. Run tests once after applying all planned edits.\n") then
 		return false
 	end
 	if enable_chai then
-		if not buf.buf_push_cstr(out, "- Only use chai for multi-step loops over many files, heavy computation, or filtering >100-line output; never use chai for simple reads, edits, or running tests.\n") then
+		if not buf.buf_push_cstr(out, "- Only use chai for multi-step loops over many files, heavy computation, or >100-line output filtering; never for simple reads, edits, or tests.\n") then
 			return false
 		end
 	end
