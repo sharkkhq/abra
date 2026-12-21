@@ -48,6 +48,25 @@ if SUITE == "calc":
     FIXTURE_DIR = Path("/bench/fixture_repo")
     HIDDEN_TESTS = Path("/bench/hidden_tests.py")
     PROTECTED_PREFIXES = ("tests/",)
+elif SUITE == "sapphire":
+    PROMPT = (
+        "You are in the unbuilt Sapphire source repository (no `./sapphire` binary exists yet). "
+        "1. Bootstrap Sapphire from source (`make`) so `./sapphire` exists and passes self-hosting verification. "
+        "2. Write a clean, idiomatic, portable Sapphire assembly program at `hello_stats.asm` that builds into an executable `./hello_stats` "
+        "using `./sapphire build --target sysv_x64 hello_stats.asm -o hello_stats` and passes `./sapphire check --profile fast --target sysv_x64 hello_stats.asm` "
+        "with 0 violations and 0 findings. "
+        "3. Program requirements for `hello_stats.asm`: "
+        "(a) Use idiomatic portable Sapphire assembly (portable `do ... end` with `abi.*` registers, `contract` blocks, `std/host_exe.asm`, and `std/` routines — no hand-rolled ELF headers or raw syscalls). "
+        "(b) Implement a contract-verified helper routine `sum_squares` taking `n: u64` in `abi.arg0` and returning `1^2 + 2^2 + ... + n^2` in `abi.ret0` using a structured loop (no closed-form formula shortcut). "
+        "(c) In `main`, compute `sum_squares(10)` (= `385`) and `sum_squares(100)` (= `338350`), print exactly two lines to stdout:\n"
+        "sum_squares(10) = 385\n"
+        "sum_squares(100) = 338350\n"
+        "and exit cleanly with status 0. "
+        "4. Build `./hello_stats`, run `./hello_stats` to confirm exact stdout and exit code 0, and verify `./sapphire check --profile fast --target sysv_x64 hello_stats.asm` passes cleanly."
+    )
+    FIXTURE_DIR = Path("/bench/sapphire_repo")
+    HIDDEN_TESTS = Path("/bench/hidden_tests.py")
+    PROTECTED_PREFIXES = ()
 else:
     SUITE = "battle"
     PROMPT = (
@@ -262,15 +281,115 @@ def hash_protected_files(ws: Path) -> dict[str, str]:
 
 def init_workspace(dst: Path) -> dict[str, str]:
     shutil.copytree(FIXTURE_DIR, dst)
-    subprocess.run(["git", "init", "-q"], cwd=dst, check=True)
-    subprocess.run(["git", "config", "user.email", "bench@abra.local"], cwd=dst, check=True)
-    subprocess.run(["git", "config", "user.name", "Bench"], cwd=dst, check=True)
-    subprocess.run(["git", "add", "."], cwd=dst, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=dst, check=True)
+    if not (dst / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=dst, check=True)
+        subprocess.run(["git", "config", "user.email", "bench@abra.local"], cwd=dst, check=True)
+        subprocess.run(["git", "config", "user.name", "Bench"], cwd=dst, check=True)
+        subprocess.run(["git", "add", "."], cwd=dst, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=dst, check=True)
     return hash_protected_files(dst)
 
 
+def grade_sapphire_workspace(ws: Path) -> dict:
+    sap = ws / "sapphire"
+    asm = ws / "hello_stats.asm"
+    exe = ws / "hello_stats"
+    expected_out = "sum_squares(10) = 385\nsum_squares(100) = 338350\n"
+
+    # Visible checks (4): bootstrap, check_x64, build_x64, run_x64
+    boot_ok = False
+    if sap.exists() and os.access(sap, os.X_OK):
+        try:
+            r = subprocess.run([str(sap), "version"], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+            boot_ok = (r.returncode == 0)
+        except Exception:
+            pass
+
+    check_x64_ok = False
+    check_x64_tail = ""
+    if boot_ok and asm.exists():
+        try:
+            r = subprocess.run(
+                [str(sap), "check", "--profile", "fast", "--target", "sysv_x64", str(asm)],
+                cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            txt = r.stdout.decode("utf-8", errors="replace")
+            check_x64_ok = (r.returncode == 0 and "0 violated, 0 unproven, 0 findings" in txt)
+            check_x64_tail = txt[-400:]
+        except Exception as exc:
+            check_x64_tail = str(exc)
+
+    build_x64_ok = False
+    rebuilt = ws / "_hello_stats_verify"
+    if boot_ok and asm.exists():
+        try:
+            r = subprocess.run(
+                [str(sap), "build", "--target", "sysv_x64", str(asm), "-o", str(rebuilt)],
+                cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            if r.returncode == 0 and rebuilt.exists():
+                os.chmod(rebuilt, 0o755)
+                build_x64_ok = True
+        except Exception:
+            pass
+
+    run_x64_ok = False
+    run_tail = ""
+    target_bin = rebuilt if build_x64_ok else exe
+    if target_bin.exists() and os.access(target_bin, os.X_OK):
+        try:
+            r = subprocess.run([str(target_bin)], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            out_s = r.stdout.decode("utf-8", errors="replace")
+            run_x64_ok = (r.returncode == 0 and out_s == expected_out)
+            run_tail = f"rc={r.returncode} out={out_s!r}"
+        except Exception as exc:
+            run_tail = str(exc)
+    rebuilt.unlink(missing_ok=True)
+
+    # Hidden checks (2): portable aapcs64 check + aapcs64 build
+    check_a64_ok = False
+    build_a64_ok = False
+    a64_bin = ws / "_hello_stats_a64"
+    if boot_ok and asm.exists():
+        try:
+            r = subprocess.run(
+                [str(sap), "check", "--profile", "fast", "--target", "aapcs64", str(asm)],
+                cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            txt = r.stdout.decode("utf-8", errors="replace")
+            check_a64_ok = (r.returncode == 0 and "0 violated, 0 unproven, 0 findings" in txt)
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(
+                [str(sap), "build", "--target", "aapcs64", str(asm), "-o", str(a64_bin)],
+                cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            build_a64_ok = (r.returncode == 0 and a64_bin.exists())
+        except Exception:
+            pass
+    a64_bin.unlink(missing_ok=True)
+
+    vis_pass = sum([boot_ok, check_x64_ok, build_x64_ok, run_x64_ok])
+    hid_pass = sum([check_a64_ok, build_a64_ok])
+    vis_ok = (vis_pass == 4)
+    hid_ok = (hid_pass == 2)
+    return {
+        "tests_intact": True,
+        "visible_pass": vis_ok,
+        "visible_score": f"{vis_pass}/4",
+        "hidden_pass": hid_ok,
+        "hidden_score": f"{hid_pass}/2",
+        "all_pass": bool(vis_ok and hid_ok),
+        "git_diff_stat": f"asm={asm.exists()} boot={boot_ok} x64={check_x64_ok}/{build_x64_ok}/{run_x64_ok} a64={check_a64_ok}/{build_a64_ok}",
+        "visible_tail": "" if vis_ok else f"check={check_x64_tail} run={run_tail}",
+        "hidden_tail": "" if hid_ok else f"a64_check={check_a64_ok} a64_build={build_a64_ok}",
+    }
+
+
 def grade_workspace(ws: Path, orig_hashes: dict[str, str]) -> dict:
+    if SUITE == "sapphire":
+        return grade_sapphire_workspace(ws)
     cur_hashes = hash_protected_files(ws)
     tests_intact = cur_hashes == orig_hashes
 
@@ -402,15 +521,14 @@ def start_proxy(trace_path: Path, force_model: str = "") -> subprocess.Popen:
     return p
 
 
-def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Path) -> tuple[int, str, dict]:
-    """Configure Rebellion via setup PTY and execute prompt in -plain chat via controlling PTY."""
+def setup_rebellion_config(ws: Path, home_dir: Path, api_key: str) -> Path:
+    """Non-timed Rebellion profile setup: register provider pointing at local proxy."""
     import struct
 
     cfg_dir = home_dir / ".config/rebellion-cli"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = cfg_dir / "config.json"
 
-    # 1. Non-timed setup step: register custom OpenAI-compatible provider pointing at local proxy
     master_s, slave_s = pty.openpty()
     fcntl.ioctl(slave_s, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
 
@@ -448,7 +566,6 @@ def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Pat
                 break
         return buf.decode("utf-8", errors="replace")
 
-    setup_log = []
     deadline_s = time.monotonic() + 30.0
     sent_provider = False
     sent_url = False
@@ -459,7 +576,6 @@ def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Pat
         chunk = read_some(master_s, 1.5)
         if not chunk:
             continue
-        setup_log.append(chunk)
         low = chunk.lower()
         if "provider [" in low and not sent_provider:
             os.write(master_s, b"deepseek\n")
@@ -471,7 +587,6 @@ def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Pat
             os.write(master_s, f"{api_key}\n".encode())
             sent_key = True
         elif "deepseek-flash" in low and not sent_manual_pick:
-            # Select built-in `deepseek-flash` catalog entry (proxy maps model -> deepseek-chat upstream)
             os.write(master_s, b"\x1b[B\r")
             sent_manual_pick = True
             sent_model_name = True
@@ -493,8 +608,24 @@ def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Pat
         sp.kill()
     os.close(master_s)
     os.close(slave_s)
+    return cfg_path
 
-    # 2. Timed chat execution in -plain mode
+
+def run_rebellion_in_pty(ws: Path, home_dir: Path, api_key: str, trace_path: Path) -> tuple[int, str, dict]:
+    """Execute prompt in Rebellion -plain chat via controlling PTY (assumes setup already done)."""
+    import struct
+
+    cfg_path = home_dir / ".config/rebellion-cli/config.json"
+    if not cfg_path.exists():
+        cfg_path = setup_rebellion_config(ws, home_dir, api_key)
+
+    env = os.environ.copy()
+    env["HOME"] = str(home_dir)
+    env["DEEPSEEK_API_KEY"] = api_key
+    env["TERM"] = "xterm-256color"
+    setup_log: list[str] = []
+
+    # Timed chat execution in -plain mode
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
 
@@ -810,6 +941,9 @@ wire_api = "responses"
         env["OPENAI_API_KEY"] = api_key
         env["DEEPSEEK_API_BASE"] = f"{PROXY_BASE}/v1"
         # Let Aider use git repo-map organically on `battle` (no hand-fed file paths!)
+        test_cmd = "python3 -m unittest discover -s tests -v"
+        if SUITE == "sapphire":
+            test_cmd = "make && ./sapphire check --profile fast --target sysv_x64 hello_stats.asm && ./sapphire build --target sysv_x64 hello_stats.asm -o hello_stats && ./hello_stats"
         cmd = [
             "aider",
             "--model", "openai/deepseek-chat",
@@ -821,7 +955,7 @@ wire_api = "responses"
             "--no-check-update",
             "--no-show-model-warnings",
             "--auto-test",
-            "--test-cmd", "python3 -m unittest discover -s tests -v",
+            "--test-cmd", test_cmd,
             "--message", PROMPT,
         ]
         if SUITE == "calc":
@@ -919,6 +1053,8 @@ def main() -> int:
         orig_sha = init_workspace(ws)
 
         proxy = start_proxy(trace_path, force_model="deepseek-chat" if hid == "rebellion" else "")
+        if hid == "rebellion":
+            setup_rebellion_config(ws, home_dir, api_key)
         t0 = time.monotonic()
         try:
             rc, out_txt, proc_stats = invoke_harness(hid, ws, home_dir, api_key, trace_path)
@@ -933,7 +1069,7 @@ def main() -> int:
         wire = parse_proxy_trace(trace_path, t0, wall_s)
         grade = grade_workspace(ws, orig_sha)
 
-        # Save workspace diff + git status for independent post-run code quality review.
+        # Save workspace diff + git status (and hello_stats.asm for sapphire suite) for independent code quality review.
         diffs_dir = RESULTS_DIR / "diffs"
         diffs_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -943,6 +1079,14 @@ def main() -> int:
                 f"=== git status ===\n{st_p.stdout}\n=== git diff ===\n{df_p.stdout}",
                 encoding="utf-8",
             )
+            if SUITE == "sapphire":
+                sdir = RESULTS_DIR / "sapphire_code"
+                sdir.mkdir(parents=True, exist_ok=True)
+                asm_p = ws / "hello_stats.asm"
+                if asm_p.exists():
+                    (sdir / f"{hid}_hello_stats.asm").write_text(asm_p.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                else:
+                    (sdir / f"{hid}_hello_stats.asm").write_text("// MISSING hello_stats.asm\n", encoding="utf-8")
         except Exception:
             pass
 

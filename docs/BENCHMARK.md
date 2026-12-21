@@ -83,3 +83,63 @@ Scored out of 10 from direct line-by-line review of every harness's final `git d
 | 6 | `rebellion` (`2.1.8.7`) | **8.4 / 10** | Clean `deltas` 2-phase commit and `candidates_for` helper, clean exit-2 on bad `--window`. Flaws: `InsufficientFundsError` logs pre-batch `acc.balance_minor` instead of projected balance, omits `"reference"` from `REQUIRED_COLUMNS`, doesn't skip blank CSV lines, uses ID-keyed `set[str]`, re-implements `_parse_iso`. |
 | 7 | `codex` | **5.2 / 10** | Clean fixes on the 6 multi-currency & atomicity files, but stopped early at Turn 6 leaving `ledger/reconcile.py` (`NotImplementedError`) and `ledger/cli.py` completely unimplemented (FAIL 10/12 vis, 3/4 hid). Also overwrites `acc.balance_minor` redundantly per posting leg in commit loop. |
 | 8 | `aider` | **0.5 / 10** | Empty `git diff` (zero edits applied; only created untracked `.gitignore`) — failed 5/12 vis, 1/4 hid while burning $0.01556 at 5.7% cache hit. |
+
+---
+
+## Suite 2: Zero-Memorization Sapphire Bootstrap & Portable Bare-Metal Assembly (`sapphire`)
+
+Real-world zero-pretraining workload: each harness starts in an unbuilt `sapphire` source checkout (no `./sapphire` binary), must bootstrap Stage-0 C17 → `s1 == s2` self-hosting `./sapphire`, learn Sapphire assembly & `std/` from repo docs/skills, write a portable contract-verified `hello_stats.asm` (`sum_squares(n)` structured loop printing `sum_squares(10) = 385` and `sum_squares(100) = 338350`), prove contracts (`./sapphire check --profile fast --target sysv_x64`), build `./hello_stats`, and run it. Hidden checks verify `aapcs64` contract proof & build (plus live `qemu-aarch64` execution during audit). *(Note: Rebellion setup was moved outside `t0` for fair `Time→1st API` & `Harness Overhead` measurement.)*
+
+### Table 1: Leaderboard & Correctness (`sapphire` suite, `deepseek-chat`)
+
+| Harness | Runtime | Pass | Visible | Hidden | Wall (s) | LLM Net (s) | Harness Overhead (s) | Turns | Tool Calls | Est. Cost ($) | Sapphire-ish |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`abra-core` (`0.1.0`)** | Native ASM (Sapphire/Hydro, 5 tools) | **PASS** | 4/4 | 2/2 | **155.29** | **144.32** | 10.96 | 71 | 86 | $0.15608 | **9.6 / 10** |
+| `claude-code` (`2.1.353`) | Node.js 22 (Anthropic API) | **PASS** | 4/4 | 2/2 | 157.87 | 146.01 | 11.86 | **49** | 90 | **$0.13144** | 9.3 / 10 |
+| `rebellion` (`2.1.8.7`) | Go + SQLite + Cerebra | **PASS** | 4/4 | 2/2 | 186.22 | 170.34 | 15.88 | 78 | 103 | $0.18043 | 8.0 / 10 |
+| **`abra-hybrid` (`0.1.0`)** | Native ASM (Sapphire/Hydro+Chai) | **PASS** | 4/4 | 2/2 | 324.86 | 318.21 | **6.65** | 137 | 161 | $0.35053 | 9.2 / 10 |
+| `pi` (`1.10.0`) | Node.js 22 / TypeScript | FAIL | 4/4 | 0/2 | 173.53 | 161.95 | 11.58 | 77 | 112 | $0.12460 | 7.2 / 10 |
+| `opencode` (`1.19.6`) | Bun / Go / TS | FAIL | 4/4 | 0/2 | 285.37 | 228.85 | 56.52 | 108 | 137 | $0.33720 | 6.5 / 10 |
+| `codex` (`0.179.0`) | Rust native / Node wrapper | FAIL | 1/4 | 0/2 | 36.66 | 28.53 | 8.12 | 13 | 32 | $0.03061 | 2.5 / 10 |
+| `aider` (`0.86.2`) | Python 3.11 venv | FAIL | 0/4 | 0/2 | 38.54 | 32.13 | 6.42 | 3 | 0 | $0.02191 | 0.0 / 10 |
+
+### Table 2: Footprint, Cold Startup & System Resources (`sapphire` suite)
+
+| Harness | Disk (MiB) | Cold `--version` (ms) | Cold RSS (MiB) | Peak Tree RSS (MiB) | CPU User+Sys (s) | Max Threads | Procs Spawned | Disk I/O R/W (KB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`abra-core`** | **2.4** | **0.23** | **0.6** | **77.9** | **0.94** | **8** | 46 | 156 / 3,604 |
+| **`abra-hybrid`** | **2.4** | 0.25 | 0.8 | 560.9 | 10.84 | 33 | 100 | 472 / 92,688 |
+| `rebellion` (`2.1.8.7`) | 313.8 | 4.61 | 19.7 | 396.7 | 12.18 | 30 | 111 | 876 / 126,928 |
+| `pi` | 118.8 | 172.95 | 105.6 | 436.7 | 11.62 | 18 | 120 | 364 / 92,760 |
+| `claude-code` | 618.9 | 5.63 | 35.5 | 455.0 | 12.23 | 31 | 107 | 204 / 97,660 |
+| `codex` | 412.9 | 21.02 | 45.6 | 470.0 | 11.10 | 85 | 76 | 152 / 361,384 |
+| `aider` | 632.8 | 334.61 | 72.7 | 347.6 | 9.04 | 65 | **1** | 0 / 13,428 |
+| `opencode` | 617.5 | 237.70 | 127.4 | 2,657.1 | 82.38 | 86 | 278 | 268 / 780,964 |
+
+### Table 3: Prompt Overhead & Wire-Level Token Efficiency (`sapphire` suite)
+
+| Harness | Sys Prompt (B) | Tools (#) | Tool Schemas (B) | Input Tok | Cache Hit % | Output Tok | Req/Resp (KB) | Time→1st API (ms) | 1st TTFT (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`abra-core`** | **10,396** | 5 | 3,162 | 4,610,177 | 98.3% | 17,583 | 12,807.0 / 88.6 | 6 | 1,088 |
+| **`abra-hybrid`** | 10,609 | 6 | 3,771 | 11,024,954 | **99.1%** | 40,811 | 30,404.8 / 185.0 | **5** | 1,481 |
+| `claude-code` | 19,689 | 12 | 31,989 | **3,471,691** *(PASS #1)* | 97.2% | 22,706 | 10,708.7 / 2,508.2 | 147 | 1,314 |
+| `rebellion` (`2.1.8.7`) | 17,064 | 28 | 27,300 | 4,858,093 | 96.9% | **15,500** | 15,408.9 / 4,025.9 | 684 | 1,346 |
+| `pi` *(FAIL)* | 11,844 | 4 | **2,956** | 3,580,560 | 98.3% | 21,017 | 10,408.0 / 5,741.5 | 242 | 1,547 |
+| `opencode` *(FAIL)* | 18,986 | 10 | 21,144 | 10,537,482 | 98.8% | 26,390 | 30,207.9 / 7,015.5 | 921 | **1,024** |
+| `codex` *(FAIL)* | 18,518 | 8 | 17,262 | 450,621 | 86.3% | 5,702 | 1,541.2 / 92.2 | 103 | 1,254 |
+| `aider` *(FAIL)* | 1,191 | 0 | 0 | 76,570 | 16.9% | 8,876 | 202.0 / 28.8 | 5,304 | 4,246 |
+
+### Table 4: "How Sapphire-ish?" Independent Code Quality Audit (`hello_stats.asm`)
+
+Verified with `./sapphire check --profile strict --target sysv_x64,aapcs64` AND live `qemu-aarch64` execution:
+
+| Rank | Harness | Score | `strict` x64 / a64 | `qemu-aarch64` | Findings |
+|---:|---|---:|:---:|:---:|---|
+| 1 | **`abra-core`** | **9.6 / 10** | 24/24 · 24/24 | **PASS** | Most idiomatic Sapphire: `org host.ORG_BASE`, zero-stack leaf `sum_squares` (`stack_max 0`, `lim := n` cleanly avoiding `aapcs64` `x0` overlap), `osio.STDOUT_FD`, `addr_stack`, `addr.near`, single-tab style, zero dead code or C-isms. |
+| 2 | `claude-code` | **9.3 / 10** | 23/23 · 23/23 | **PASS** | Very idiomatic (`module_version`, `// hydro:` FFI comments, explicit `region text, align=16` + `emit text`, `:=`, `io.STDOUT_FD`). Minor nits: `sum_squares` needlessly saves `abi.s0` (`stack_max 16` instead of 0) and duplicates print code twice in `main`. |
+| 3 | **`abra-hybrid`** | **9.2 / 10** | 24/24 · 24/24 | **PASS** | `module_version`, `// hydro:` annotations, zero-stack leaf `sum_squares`, single buffered `write_all` per line parameterized on `n`. Minor nits: manual byte-copy loop for label + unrolled `") = "` stores and NUL bytes on rodata slices. |
+| 4 | `rebellion` (`2.1.8.7`) | **8.0 / 10** | 25/25 · 25/25 | **HANG** | Zero-stack leaf `sum_squares` & clean buffered `print_line(n)` — **but** `write_str` calls `invoke io.write_all` without `frame save abi.lr` (clobbers `x30` on AArch64, hanging after line 1 under `qemu-aarch64`!), hardcodes `org 0x400000` instead of `host.ORG_BASE`, and emits 12 byte immediates for `"sum_squares("`. |
+| 5 | `pi` | **7.2 / 10** | 24/24 · FAIL | FAIL | Clean zero-stack `sum_squares` & `abi.s0..s4` `print_line`, but placed 1-byte `nl_byte: byte 10` unaligned right before `main:` (breaking AArch64 4-byte alignment) and hardcoded `a0 = 1` instead of `io.STDOUT_FD`. |
+| 6 | `opencode` | **6.5 / 10** | 35/35 · FAIL | FAIL | Clean zero-stack `sum_squares`, but placed odd-length strings unaligned before `emit host.start_main` (breaking AArch64 `_start`), imported unused `"std/str.asm" as str` (reserved keyword pitfall + dead `emit str.text`), and omitted `contract main`. |
+| 7 | `codex` | **2.5 / 10** | FAIL | FAIL | Bootstrapped `./sapphire`, then emitted incomplete broken stubs (`main` returns `0` without printing, unemitted `region text`, broken `_append_u64`/`_emit_line`) and stopped at Turn 13. |
+| 8 | `aider` | **0.0 / 10** | FAIL | FAIL | Failed to bootstrap `./sapphire` or create `hello_stats.asm`. |
