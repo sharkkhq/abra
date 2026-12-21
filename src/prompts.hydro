@@ -16,6 +16,38 @@ export struct SkillMeta
 end
 const assert(sizeof(SkillMeta) == 40)
 
+export struct AgentMeta
+	name_off:  usize
+	name_len:  usize
+	desc_off:  usize
+	desc_len:  usize
+	model_off: usize
+	model_len: usize
+	tools_off: usize
+	tools_len: usize
+end
+const assert(sizeof(AgentMeta) == 64)
+
+export struct CatalogEntry
+	name_off:    usize
+	name_len:    usize
+	desc_off:    usize
+	desc_len:    usize
+	path_off:    usize
+	path_len:    usize
+	model_off:   usize
+	model_len:   usize
+	flags:       u32   // bit0: disable_model_invocation, bit1: is_project_local
+	_pad:        u32
+end
+const assert(sizeof(CatalogEntry) == 72)
+
+export struct ExtCatalog
+	pool:    buf.Buf   // string storage for names, descriptions, full NUL-terminated paths, models
+	entries: buf.Buf   // array of CatalogEntry (count = entries.len / 72)
+end
+const assert(sizeof(ExtCatalog) == 48)
+
 region text
 
 function trim_ws_span(src: *const u8, s: usize, e: usize): (usize, usize)
@@ -321,6 +353,745 @@ export function expand_prompt_template(
 		i = i + 1
 	end
 	return buf.buf_ensure_nul(out)
+end
+
+// ============================================================================
+// Industry-Standard Agent (`agents/*.md`) Frontmatter Parser & Extension Catalog
+// ============================================================================
+
+export function parse_agent_frontmatter(src: *const u8, len: usize, meta: *AgentMeta): (usize, bool)
+	meta.name_off = 0
+	meta.name_len = 0
+	meta.desc_off = 0
+	meta.desc_len = 0
+	meta.model_off = 0
+	meta.model_len = 0
+	meta.tools_off = 0
+	meta.tools_len = 0
+
+	if len < 4 or src[0] ~= 45 or src[1] ~= 45 or src[2] ~= 45 then
+		return 0, true
+	end
+	local pos: usize = 3
+	if pos < len and src[pos] == 13 then
+		pos = pos + 1
+	end
+	if pos >= len or src[pos] ~= 10 then
+		return 0, true
+	end
+	pos = pos + 1
+
+	while pos < len do
+		local ls = pos
+		while pos < len and src[pos] ~= 10 do
+			pos = pos + 1
+		end
+		local le = pos
+		if pos < len and src[pos] == 10 then
+			pos = pos + 1
+		end
+		local ltrim = le
+		if ltrim > ls and src[ltrim - 1] == 13 then
+			ltrim = ltrim - 1
+		end
+		if ltrim - ls == 3 and src[ls] == 45 and src[ls + 1] == 45 and src[ls + 2] == 45 then
+			return pos, true
+		end
+		local colon = ls
+		while colon < ltrim and src[colon] ~= 58 do
+			colon = colon + 1
+		end
+		if colon < ltrim then
+			local ks, ke = trim_ws_span(src, ls, colon)
+			local vs, ve = trim_ws_span(src, colon + 1, ltrim)
+			local kptr = ((src as u64) + (ks as u64)) as *const u8
+			local klen = ke - ks
+			if buf.bytes_eq(kptr, klen, "name", 4) then
+				meta.name_off = vs
+				meta.name_len = ve - vs
+			elseif buf.bytes_eq(kptr, klen, "description", 11) then
+				meta.desc_off = vs
+				meta.desc_len = ve - vs
+			elseif buf.bytes_eq(kptr, klen, "model", 5) then
+				meta.model_off = vs
+				meta.model_len = ve - vs
+			elseif buf.bytes_eq(kptr, klen, "tools", 5) then
+				meta.tools_off = vs
+				meta.tools_len = ve - vs
+			end
+		end
+	end
+	return 0, false
+end
+
+export function ext_catalog_init(c: *ExtCatalog): bool
+	if not buf.buf_init(&c.pool, 4096) then
+		return false
+	end
+	if not buf.buf_init(&c.entries, 4096) then
+		buf.buf_free(&c.pool)
+		return false
+	end
+	return true
+end
+
+export function ext_catalog_free(c: *ExtCatalog)
+	buf.buf_free(&c.pool)
+	buf.buf_free(&c.entries)
+end
+
+export function ext_catalog_count(c: *const ExtCatalog): usize
+	return c.entries.len / 72
+end
+
+export function ext_catalog_at(c: *const ExtCatalog, idx: usize): *const CatalogEntry
+	local cnt = c.entries.len / 72
+	if idx >= cnt then
+		return 0 as *const CatalogEntry
+	end
+	return ((c.entries.ptr as u64) + ((idx * 72) as u64)) as *const CatalogEntry
+end
+
+export function ext_catalog_find(c: *const ExtCatalog, name: *const u8, name_len: usize): i32
+	local cnt = c.entries.len / 72
+	local i: usize = 0
+	while i < cnt do
+		local e = ((c.entries.ptr as u64) + ((i * 72) as u64)) as *const CatalogEntry
+		local ep = ((c.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+		if buf.bytes_ieq(ep, e.name_len, name, name_len) then
+			return i as i32
+		end
+		i = i + 1
+	end
+	return -1
+end
+
+function pool_push_str(pool: *buf.Buf, src: *const u8, len: usize): (usize, bool)
+	local off = pool.len
+	if len > 0 then
+		if not buf.buf_push_bytes(pool, src, len) then
+			return 0, false
+		end
+	end
+	if not buf.buf_push_byte(pool, 0) then
+		return 0, false
+	end
+	return off, true
+end
+
+function join_path_bytes(base: *const u8, base_len: usize, sub: *const u8, sub_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if not buf.buf_push_bytes(out, base, base_len) then
+		return false
+	end
+	if base_len > 0 and base[base_len - 1] ~= 47 then
+		if not buf.buf_push_byte(out, 47) then
+			return false
+		end
+	end
+	if not buf.buf_push_bytes(out, sub, sub_len) then
+		return false
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+function ends_with_md(name: *const u8, nlen: usize): bool
+	if nlen <= 3 then
+		return false
+	end
+	if name[nlen - 3] ~= 46 then
+		return false
+	end
+	local c1 = name[nlen - 2]
+	local c2 = name[nlen - 1]
+	if (c1 == 109 or c1 == 77) and (c2 == 100 or c2 == 68) then
+		return true
+	end
+	return false
+end
+
+function read_file_head(path_cstr: *const u8, max_bytes: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local fsz = host.fs_file_size(path_cstr)
+	if fsz <= 0 then
+		return false
+	end
+	local fd = host.fs_open_ro(path_cstr)
+	if fd < 0 then
+		return false
+	end
+	local chunk: [4096]u8
+	while out.len < max_bytes do
+		local want = max_bytes - out.len
+		if want > 4096 then
+			want = 4096
+		end
+		local n = host.fd_read(fd, &chunk[0], want)
+		if n == -4 then
+			continue
+		end
+		if n < 0 then
+			local _rc1 = host.fs_close(fd)
+			return false
+		end
+		if n == 0 then
+			break
+		end
+		if not buf.buf_push_bytes(out, &chunk[0] as *const u8, n as usize) then
+			local _rc2 = host.fs_close(fd)
+			return false
+		end
+	end
+	local _rc3 = host.fs_close(fd)
+	return true
+end
+
+function ascii_lower(c: u8): u8
+	if c >= 65 and c <= 90 then
+		return c + 32
+	end
+	return c
+end
+
+function cmp_name_ci(a: *const u8, alen: usize, b: *const u8, blen: usize): i32
+	local min_len = alen
+	if blen < min_len then
+		min_len = blen
+	end
+	local i: usize = 0
+	while i < min_len do
+		local ca = ascii_lower(a[i])
+		local cb = ascii_lower(b[i])
+		if ca < cb then
+			return -1
+		elseif ca > cb then
+			return 1
+		end
+		i = i + 1
+	end
+	if alen < blen then
+		return -1
+	elseif alen > blen then
+		return 1
+	end
+	// Tie-break by exact bytes for deterministic ordering
+	i = 0
+	while i < alen do
+		if a[i] < b[i] then
+			return -1
+		elseif a[i] > b[i] then
+			return 1
+		end
+		i = i + 1
+	end
+	return 0
+end
+
+function ext_catalog_sort(cat: *ExtCatalog)
+	local cnt = cat.entries.len / 72
+	if cnt <= 1 then
+		return
+	end
+	local i: usize = 1
+	while i < cnt do
+		local key: CatalogEntry
+		local src_i = ((cat.entries.ptr as u64) + ((i * 72) as u64)) as *const u8
+		host.mem_copy(&key as *u8, src_i, 72)
+		local key_ptr = ((cat.pool.ptr as u64) + (key.name_off as u64)) as *const u8
+		local j = i
+		while j > 0 do
+			local prev = ((cat.entries.ptr as u64) + (((j - 1) * 72) as u64)) as *const CatalogEntry
+			local prev_ptr = ((cat.pool.ptr as u64) + (prev.name_off as u64)) as *const u8
+			if cmp_name_ci(prev_ptr, prev.name_len, key_ptr, key.name_len) > 0 then
+				local dst_j = ((cat.entries.ptr as u64) + ((j * 72) as u64)) as *u8
+				host.mem_copy(dst_j, prev as *const u8, 72)
+				j = j - 1
+			else
+				break
+			end
+		end
+		local dst_fin = ((cat.entries.ptr as u64) + ((j * 72) as u64)) as *u8
+		host.mem_copy(dst_fin, &key as *const u8, 72)
+		i = i + 1
+	end
+end
+
+function scan_skills_root(root_cstr: *const u8, root_len: usize, is_project: u32, cat: *ExtCatalog)
+	local fd = host.fs_open_ro(root_cstr)
+	if fd < 0 then
+		return
+	end
+	local item_path: buf.Buf
+	local skill_path: buf.Buf
+	local file_buf: buf.Buf
+	if not buf.buf_init(&item_path, 512) then
+		local _sc0 = host.fs_close(fd)
+		return
+	end
+	defer buf.buf_free(&item_path)
+	if not buf.buf_init(&skill_path, 512) then
+		local _sc1 = host.fs_close(fd)
+		return
+	end
+	defer buf.buf_free(&skill_path)
+	if not buf.buf_init(&file_buf, 4096) then
+		local _sc2 = host.fs_close(fd)
+		return
+	end
+	defer buf.buf_free(&file_buf)
+
+	local dbuf: [8192]u8
+	while true do
+		local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+		if n == -4 then
+			continue
+		end
+		if n <= 0 then
+			break
+		end
+		local n_usize = n as usize
+		local pos: usize = 0
+		while pos + 19 <= n_usize do
+			local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen < 19 or pos + reclen > n_usize then
+				break
+			end
+			local dtype = ent[18]
+			local name = ((ent as u64) + 19) as *const u8
+			local nlen = buf.cstr_len(name)
+			pos = pos + reclen
+			if nlen == 0 or name[0] == 46 then
+				continue
+			end
+			if not join_path_bytes(root_cstr, root_len, name, nlen, &item_path) then
+				continue
+			end
+
+			local found_file = false
+			local fb_name_ptr = name
+			local fb_name_len = nlen
+			local is_dir = (dtype == 4)
+			if not is_dir and (dtype == 0 or dtype == 10) then
+				if host.fs_is_dir(item_path.ptr as *const u8) ~= 0 then
+					is_dir = true
+				end
+			end
+
+			if is_dir then
+				if join_path_bytes(item_path.ptr as *const u8, item_path.len, "SKILL.md", 8, &skill_path) then
+					if host.fs_exists(skill_path.ptr as *const u8) ~= 0 and host.fs_is_dir(skill_path.ptr as *const u8) == 0 then
+						found_file = true
+					end
+				end
+				if not found_file then
+					if join_path_bytes(item_path.ptr as *const u8, item_path.len, "skill.md", 8, &skill_path) then
+						if host.fs_exists(skill_path.ptr as *const u8) ~= 0 and host.fs_is_dir(skill_path.ptr as *const u8) == 0 then
+							found_file = true
+						end
+					end
+				end
+			elseif ends_with_md(name, nlen) then
+				if host.fs_is_dir(item_path.ptr as *const u8) == 0 then
+					buf.buf_clear(&skill_path)
+					if buf.buf_push_bytes(&skill_path, item_path.ptr as *const u8, item_path.len) and buf.buf_ensure_nul(&skill_path) then
+						found_file = true
+						fb_name_len = nlen - 3
+					end
+				end
+			end
+
+			if not found_file then
+				continue
+			end
+			if not read_file_head(skill_path.ptr as *const u8, 16384, &file_buf) then
+				continue
+			end
+
+			local meta: SkillMeta
+			local _boff, fm_ok = parse_frontmatter(file_buf.ptr as *const u8, file_buf.len, &meta)
+			local sname_ptr = fb_name_ptr
+			local sname_len = fb_name_len
+			if fm_ok and meta.name_len > 0 then
+				sname_ptr = ((file_buf.ptr as u64) + (meta.name_off as u64)) as *const u8
+				sname_len = meta.name_len
+			end
+			if sname_len == 0 then
+				continue
+			end
+			if ext_catalog_find(cat, sname_ptr, sname_len) >= 0 then
+				continue
+			end
+
+			local ce: CatalogEntry
+			ce.name_off = 0
+			ce.name_len = sname_len
+			ce.desc_off = 0
+			ce.desc_len = 0
+			ce.path_off = 0
+			ce.path_len = skill_path.len
+			ce.model_off = 0
+			ce.model_len = 0
+			ce.flags = (is_project & 1) << 1
+			ce._pad = 0
+			if fm_ok and meta.disable_mod ~= 0 then
+				ce.flags = ce.flags | 1
+			end
+
+			local noff, ok_n = pool_push_str(&cat.pool, sname_ptr, sname_len)
+			if not ok_n then
+				continue
+			end
+			ce.name_off = noff
+
+			if fm_ok and meta.desc_len > 0 then
+				local dptr = ((file_buf.ptr as u64) + (meta.desc_off as u64)) as *const u8
+				local doff, ok_d = pool_push_str(&cat.pool, dptr, meta.desc_len)
+				if not ok_d then
+					continue
+				end
+				ce.desc_off = doff
+				ce.desc_len = meta.desc_len
+			end
+
+			local poff, ok_p = pool_push_str(&cat.pool, skill_path.ptr as *const u8, skill_path.len)
+			if not ok_p then
+				continue
+			end
+			ce.path_off = poff
+
+			local _pe = buf.buf_push_bytes(&cat.entries, &ce as *const u8, 72)
+		end
+	end
+	local _sc3 = host.fs_close(fd)
+end
+
+export function discover_skills(
+	home_ptr: *const u8,
+	home_len: usize,
+	cwd_ptr: *const u8,
+	cwd_len: usize,
+	cat: *ExtCatalog
+): usize
+	local root: buf.Buf
+	if not buf.buf_init(&root, 512) then
+		return ext_catalog_count(cat)
+	end
+	defer buf.buf_free(&root)
+
+	local has_cwd = cwd_len > 0 and (cwd_ptr as u64) ~= 0
+	local has_home = home_len > 0 and (home_ptr as u64) ~= 0
+
+	if has_cwd then
+		if join_path_bytes(cwd_ptr, cwd_len, ".abra/skills", 12, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+		if join_path_bytes(cwd_ptr, cwd_len, ".agents/skills", 14, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+		if join_path_bytes(cwd_ptr, cwd_len, ".claude/skills", 14, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+	end
+	if has_home then
+		if join_path_bytes(home_ptr, home_len, ".abra/skills", 12, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+		if join_path_bytes(home_ptr, home_len, ".agents/skills", 14, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+		if join_path_bytes(home_ptr, home_len, ".claude/skills", 14, &root) then
+			scan_skills_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+	end
+
+	ext_catalog_sort(cat)
+	return ext_catalog_count(cat)
+end
+
+function scan_agents_root(root_cstr: *const u8, root_len: usize, is_project: u32, cat: *ExtCatalog)
+	local fd = host.fs_open_ro(root_cstr)
+	if fd < 0 then
+		return
+	end
+	local item_path: buf.Buf
+	local file_buf: buf.Buf
+	if not buf.buf_init(&item_path, 512) then
+		local _ac0 = host.fs_close(fd)
+		return
+	end
+	defer buf.buf_free(&item_path)
+	if not buf.buf_init(&file_buf, 4096) then
+		local _ac1 = host.fs_close(fd)
+		return
+	end
+	defer buf.buf_free(&file_buf)
+
+	local dbuf: [8192]u8
+	while true do
+		local n = host.fs_getdents64(fd as i32, &dbuf[0], 8192)
+		if n == -4 then
+			continue
+		end
+		if n <= 0 then
+			break
+		end
+		local n_usize = n as usize
+		local pos: usize = 0
+		while pos + 19 <= n_usize do
+			local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen < 19 or pos + reclen > n_usize then
+				break
+			end
+			local dtype = ent[18]
+			local name = ((ent as u64) + 19) as *const u8
+			local nlen = buf.cstr_len(name)
+			pos = pos + reclen
+			if nlen == 0 or name[0] == 46 or dtype == 4 then
+				continue
+			end
+			if not ends_with_md(name, nlen) then
+				continue
+			end
+			if not join_path_bytes(root_cstr, root_len, name, nlen, &item_path) then
+				continue
+			end
+			if host.fs_is_dir(item_path.ptr as *const u8) ~= 0 then
+				continue
+			end
+			if not read_file_head(item_path.ptr as *const u8, 16384, &file_buf) then
+				continue
+			end
+
+			local meta: AgentMeta
+			local _abo, fm_ok = parse_agent_frontmatter(file_buf.ptr as *const u8, file_buf.len, &meta)
+			local aname_ptr = name
+			local aname_len = nlen - 3
+			if fm_ok and meta.name_len > 0 then
+				aname_ptr = ((file_buf.ptr as u64) + (meta.name_off as u64)) as *const u8
+				aname_len = meta.name_len
+			end
+			if aname_len == 0 then
+				continue
+			end
+			if ext_catalog_find(cat, aname_ptr, aname_len) >= 0 then
+				continue
+			end
+
+			local ce: CatalogEntry
+			ce.name_off = 0
+			ce.name_len = aname_len
+			ce.desc_off = 0
+			ce.desc_len = 0
+			ce.path_off = 0
+			ce.path_len = item_path.len
+			ce.model_off = 0
+			ce.model_len = 0
+			ce.flags = (is_project & 1) << 1
+			ce._pad = 0
+
+			local noff, ok_n = pool_push_str(&cat.pool, aname_ptr, aname_len)
+			if not ok_n then
+				continue
+			end
+			ce.name_off = noff
+
+			if fm_ok and meta.desc_len > 0 then
+				local dptr = ((file_buf.ptr as u64) + (meta.desc_off as u64)) as *const u8
+				local doff, ok_d = pool_push_str(&cat.pool, dptr, meta.desc_len)
+				if not ok_d then
+					continue
+				end
+				ce.desc_off = doff
+				ce.desc_len = meta.desc_len
+			end
+
+			local poff, ok_p = pool_push_str(&cat.pool, item_path.ptr as *const u8, item_path.len)
+			if not ok_p then
+				continue
+			end
+			ce.path_off = poff
+
+			if fm_ok and meta.model_len > 0 then
+				local mptr = ((file_buf.ptr as u64) + (meta.model_off as u64)) as *const u8
+				local moff, ok_m = pool_push_str(&cat.pool, mptr, meta.model_len)
+				if not ok_m then
+					continue
+				end
+				ce.model_off = moff
+				ce.model_len = meta.model_len
+			end
+
+			local _ae = buf.buf_push_bytes(&cat.entries, &ce as *const u8, 72)
+		end
+	end
+	local _ac2 = host.fs_close(fd)
+end
+
+export function discover_agents(
+	home_ptr: *const u8,
+	home_len: usize,
+	cwd_ptr: *const u8,
+	cwd_len: usize,
+	cat: *ExtCatalog
+): usize
+	local root: buf.Buf
+	if not buf.buf_init(&root, 512) then
+		return ext_catalog_count(cat)
+	end
+	defer buf.buf_free(&root)
+
+	local has_cwd = cwd_len > 0 and (cwd_ptr as u64) ~= 0
+	local has_home = home_len > 0 and (home_ptr as u64) ~= 0
+
+	if has_cwd then
+		if join_path_bytes(cwd_ptr, cwd_len, ".abra/agents", 12, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+		if join_path_bytes(cwd_ptr, cwd_len, ".agents/agents", 14, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+		if join_path_bytes(cwd_ptr, cwd_len, ".claude/agents", 14, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 1, cat)
+		end
+	end
+	if has_home then
+		if join_path_bytes(home_ptr, home_len, ".abra/agents", 12, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+		if join_path_bytes(home_ptr, home_len, ".agents/agents", 14, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+		if join_path_bytes(home_ptr, home_len, ".claude/agents", 14, &root) then
+			scan_agents_root(root.ptr as *const u8, root.len, 0, cat)
+		end
+	end
+
+	ext_catalog_sort(cat)
+	return ext_catalog_count(cat)
+end
+
+export function append_skills_index(cat: *const ExtCatalog, out: *buf.Buf): bool
+	local cnt = ext_catalog_count(cat)
+	local invocable: usize = 0
+	local i: usize = 0
+	while i < cnt do
+		local e = ext_catalog_at(cat, i)
+		if (e.flags & 1) == 0 then
+			invocable = invocable + 1
+		end
+		i = i + 1
+	end
+	if invocable == 0 then
+		return true
+	end
+	if not buf.buf_push_cstr(out, "\n\n<available_skills>\n") then
+		return false
+	end
+	i = 0
+	while i < cnt do
+		local e = ext_catalog_at(cat, i)
+		if (e.flags & 1) == 0 then
+			local nptr = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+			local pptr = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
+			if not buf.buf_push_cstr(out, "- ") then
+				return false
+			end
+			if not buf.buf_push_bytes(out, nptr, e.name_len) then
+				return false
+			end
+			if not buf.buf_push_cstr(out, " (") then
+				return false
+			end
+			if not buf.buf_push_bytes(out, pptr, e.path_len) then
+				return false
+			end
+			if not buf.buf_push_byte(out, 41) then
+				return false
+			end
+			if e.desc_len > 0 then
+				local dptr = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+				if not buf.buf_push_cstr(out, ": ") then
+					return false
+				end
+				if not buf.buf_push_bytes(out, dptr, e.desc_len) then
+					return false
+				end
+			end
+			if not buf.buf_push_byte(out, 10) then
+				return false
+			end
+		end
+		i = i + 1
+	end
+	return buf.buf_push_cstr(out, "</available_skills>\n")
+end
+
+export function load_skill_expanded(
+	cat: *const ExtCatalog,
+	idx: usize,
+	raw_args: *const u8,
+	raw_args_len: usize,
+	out: *buf.Buf
+): bool
+	local e = ext_catalog_at(cat, idx)
+	if (e as u64) == 0 then
+		return false
+	end
+	local path_cstr = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 4096) then
+		return false
+	end
+	defer buf.buf_free(&raw)
+	if not buf.read_file_all(path_cstr, &raw) then
+		return false
+	end
+	local meta: SkillMeta
+	local body_off, fm_ok = parse_frontmatter(raw.ptr as *const u8, raw.len, &meta)
+	if not fm_ok then
+		body_off = 0
+	end
+	local body_ptr = ((raw.ptr as u64) + (body_off as u64)) as *const u8
+	local body_len = raw.len - body_off
+	return expand_prompt_template(body_ptr, body_len, raw_args, raw_args_len, out)
+end
+
+export function load_agent_body(cat: *const ExtCatalog, idx: usize, out_body: *buf.Buf): bool
+	local e = ext_catalog_at(cat, idx)
+	if (e as u64) == 0 then
+		return false
+	end
+	local path_cstr = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 4096) then
+		return false
+	end
+	defer buf.buf_free(&raw)
+	if not buf.read_file_all(path_cstr, &raw) then
+		return false
+	end
+	local meta: AgentMeta
+	local body_off, fm_ok = parse_agent_frontmatter(raw.ptr as *const u8, raw.len, &meta)
+	if not fm_ok then
+		body_off = 0
+	end
+	local a = body_off
+	local b = raw.len
+	while a < b and (raw.ptr[a] == 32 or raw.ptr[a] == 9 or raw.ptr[a] == 10 or raw.ptr[a] == 13) do
+		a = a + 1
+	end
+	while b > a and (raw.ptr[b - 1] == 32 or raw.ptr[b - 1] == 9 or raw.ptr[b - 1] == 10 or raw.ptr[b - 1] == 13) do
+		b = b - 1
+	end
+	if b > a then
+		local ptr = ((raw.ptr as u64) + (a as u64)) as *const u8
+		if not buf.buf_push_bytes(out_body, ptr, b - a) then
+			return false
+		end
+	end
+	return buf.buf_ensure_nul(out_body)
 end
 
 end

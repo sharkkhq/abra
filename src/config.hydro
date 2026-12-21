@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "prompts.hydro" as prompts
 
 region text
 
@@ -301,6 +302,18 @@ export function build_system_prompt(
 				if not append_notes_filtered(cwd_ptr, cwd_len, tmp.ptr as *const u8, tmp.len, out) then
 					return false
 				end
+			end
+		end
+	end
+
+	// 5. Discovered Agent Skills index (<available_skills>) — 0 bytes when 0 skills exist
+	if not no_context then
+		local scat: prompts.ExtCatalog
+		if prompts.ext_catalog_init(&scat) then
+			defer prompts.ext_catalog_free(&scat)
+			local _scnt = prompts.discover_skills(home_ptr, home_len, cwd_ptr, cwd_len, &scat)
+			if not prompts.append_skills_index(&scat, out) then
+				return false
 			end
 		end
 	end
