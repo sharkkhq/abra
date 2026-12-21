@@ -16,6 +16,7 @@ import "abra/http.asm" as http
 import "abra/config.asm" as cfgmod
 import "abra/prompts.asm" as prompts
 import "abra/mcp.asm" as mcp
+import "abra/acp.asm" as acp
 import "abra/copilot_sdk.asm" as copilot_sdk
 import "abra/compact.asm" as comp
 import "abra/provider.asm" as prov
@@ -62,6 +63,7 @@ emit_once http.text
 emit_once cfgmod.text
 emit_once prompts.text
 emit_once mcp.text
+emit_once acp.text
 emit_once copilot_sdk.text
 emit_once comp.text
 emit_once prov.text
@@ -83,6 +85,7 @@ emit_once http.rodata
 emit_once cfgmod.rodata
 emit_once prompts.rodata
 emit_once mcp.rodata
+emit_once acp.rodata
 emit_once copilot_sdk.rodata
 emit_once comp.rodata
 emit_once prov.rodata

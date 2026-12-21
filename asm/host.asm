@@ -226,6 +226,10 @@ alias proc_getpid = osproc.getpid
 alias proc_sigpipe_set = osproc.sigpipe_set
 // hydro: function proc_exit(code: i64)
 alias proc_exit = osproc.exit
+// hydro: function proc_fcntl(fd: i32, cmd: i32, arg: u64): i64
+alias proc_fcntl = osproc.fcntl
+// hydro: function proc_find_on_path(name_cstr: *const u8, envp: **const u8, dst_buf: *u8, cap: usize): usize
+alias proc_find_on_path = osproc.find_on_path
 
 // ---- Custom Portable Wrappers (Contracts) ----
 
@@ -253,6 +257,14 @@ end
 // Polls up to 16 fds for POLL_READ; writes 1/0 into out_ready[i]; returns ready count or -errno
 contract poll_fds
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, flags
+	stack_net 0
+end
+
+// hydro: function poll_fd_write(fd: i64, timeout_ms: i64): i64
+contract poll_fd_write
+	inputs    abi.arg0, abi.arg1
 	outputs   abi.ret0
 	clobbers  abi.volatile_gp, flags
 	stack_net 0
@@ -1407,6 +1419,51 @@ poll_fds:
 			addr_stack @a0, frame.p
 			invoke ospoll.close
 			r0 := cnt_s
+		.done:
+		end
+		ret
+	end
+
+align 16
+poll_fd_write:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, rc @ abi.s0, fd_s @ abi.s1, tmo_s @ abi.s2
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(p: ospoll.Poller, ev: ospoll.PollEvent), align 16
+			fd_s := a0
+			tmo_s := a1
+			addr_stack @a0, frame.p
+			invoke ospoll.open
+			if r0 <s 0 then
+				goto .done
+			end
+			addr_stack @a0, frame.p
+			a1 := fd_s
+			a2 = POLL_WRITE
+			a3 = 0
+			invoke ospoll.add
+			if r0 <s 0 then
+				rc := r0
+				addr_stack @a0, frame.p
+				invoke ospoll.close
+				r0 := rc
+				goto .done
+			end
+			addr_stack @a0, frame.p
+			addr_stack @a1, frame.ev
+			a2 = 1
+			a3 := tmo_s
+			invoke ospoll.wait
+			rc := r0
+			addr_stack @a0, frame.p
+			invoke ospoll.close
+			if rc >s 0 then
+				r0 = 1
+			elseif rc == 0 then
+				r0 = 0
+			else
+				r0 := rc
+			end
 		.done:
 		end
 		ret

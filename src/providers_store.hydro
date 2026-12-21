@@ -318,6 +318,8 @@ export function wire_kind_to_cstr(wire: u32): *const u8
 		return "gemini"
 	elseif wire == prov.PROV_GITHUB_COPILOT then
 		return "github-copilot"
+	elseif wire == prov.PROV_ACP then
+		return "acp"
 	end
 	return "openai-compat"
 end
@@ -337,6 +339,9 @@ export function wire_cstr_to_kind(ptr: *const u8, len: usize): u32
 	end
 	if buf.bytes_ieq(ptr, len, "github-copilot" as *const u8, 14) or buf.bytes_ieq(ptr, len, "copilot" as *const u8, 7) then
 		return prov.PROV_GITHUB_COPILOT
+	end
+	if buf.bytes_ieq(ptr, len, "acp" as *const u8, 3) or buf.bytes_ieq(ptr, len, "acp-gemini" as *const u8, 10) then
+		return prov.PROV_ACP
 	end
 	return prov.PROV_OPENAI_COMPAT
 end
@@ -592,7 +597,7 @@ export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bo
 			end
 		elseif kind == toml.TOML_KV_INT then
 			if in_prov ~= 0 and _ev_key_is(&ev, "wire" as *const u8, 4) then
-				if ev.int_val >= 0 and ev.int_val <= 4 then
+				if ev.int_val >= 0 and ev.int_val <= 5 then
 					cur.wire = ev.int_val as u32
 				end
 			end
@@ -923,6 +928,11 @@ export function provider_builtin_defaults(name_ptr: *const u8, name_len: usize, 
 		url_s = "https://generativelanguage.googleapis.com" as *const u8
 		model_s = "gemini-2.5-pro" as *const u8
 		env_s = "GEMINI_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "acp" as *const u8, 3) or buf.bytes_ieq(name_ptr, name_len, "acp-gemini" as *const u8, 10) then
+		wire = prov.PROV_ACP
+		url_s = "acp://agy" as *const u8
+		model_s = "gemini-4-neon-high" as *const u8
+		env_s = "" as *const u8
 	elseif buf.bytes_ieq(name_ptr, name_len, "openrouter" as *const u8, 10) then
 		wire = prov.PROV_OPENAI_COMPAT
 		url_s = "https://openrouter.ai/api/v1" as *const u8
@@ -997,6 +1007,35 @@ export function provider_store_populate_env(s: *ProviderStore, envp: *const u64)
 	return s.count
 end
 
+export function provider_store_ensure_acp(s: *ProviderStore): bool
+	if (s as u64) == 0 then
+		return false
+	end
+	local i: usize = 0
+	while i < s.count do
+		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+		if p.wire == prov.PROV_ACP then
+			return true
+		end
+		i = i + 1
+	end
+	local tmp: SavedProvider
+	saved_provider_init(&tmp)
+	tmp.wire = prov.PROV_ACP
+	local ok = buf.buf_push_cstr(&tmp.name, "acp" as *const u8)
+	ok = ok and buf.buf_push_cstr(&tmp.base_url, "acp://agy" as *const u8)
+	ok = ok and buf.buf_ensure_nul(&tmp.base_url)
+	ok = ok and buf.buf_push_cstr(&tmp.default_model, "gemini-4-neon-high" as *const u8)
+	ok = ok and buf.buf_ensure_nul(&tmp.default_model)
+	ok = ok and buf.buf_push_cstr(&tmp.api_key_env, "" as *const u8)
+	ok = ok and buf.buf_ensure_nul(&tmp.api_key_env)
+	if ok then
+		ok = provider_store_upsert(s, &tmp)
+	end
+	saved_provider_free(&tmp)
+	return ok
+end
+
 function _bytes_istarts_with(hay: *const u8, hlen: usize, pfx: *const u8, plen: usize): bool
 	if plen == 0 then
 		return true
@@ -1018,7 +1057,69 @@ function _find_provider_with_alias(s: *const ProviderStore, name: *const u8, nam
 	if buf.bytes_ieq(name, name_len, "copilot" as *const u8, 7) then
 		return provider_store_find(s as *ProviderStore, "github-copilot" as *const u8, 14)
 	end
+	local is_acp_alias = buf.bytes_ieq(name, name_len, "acp" as *const u8, 3) or buf.bytes_ieq(name, name_len, "acp-gemini" as *const u8, 10)
+	if is_acp_alias then
+		if buf.bytes_ieq(name, name_len, "acp-gemini" as *const u8, 10) then
+			idx = provider_store_find(s as *ProviderStore, "acp" as *const u8, 3)
+			if idx >= 0 then
+				return idx
+			end
+		end
+		local i: usize = 0
+		while i < s.count do
+			local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
+			if p.wire == prov.PROV_ACP then
+				return i as i32
+			end
+			i = i + 1
+		end
+	end
 	return -1
+end
+
+function _is_acp_model_spec(ptr: *const u8, len: usize): bool
+	if (ptr as u64) == 0 or len == 0 then
+		return false
+	end
+	if _bytes_istarts_with(ptr, len, "gemini-helium-" as *const u8, 14) then
+		return true
+	end
+	if _bytes_istarts_with(ptr, len, "gemini-pro-orchestrator" as *const u8, 23) then
+		return true
+	end
+	if _bytes_istarts_with(ptr, len, "claude-opus-5-5" as *const u8, 15) then
+		return true
+	end
+	if _bytes_istarts_with(ptr, len, "claude-sonnet-5-5" as *const u8, 17) then
+		return true
+	end
+	if _bytes_istarts_with(ptr, len, "gemini-4-" as *const u8, 9) then
+		if len >= 4 then
+			local tail4 = ((ptr as u64) + ((len - 4) as u64)) as *const u8
+			if buf.bytes_ieq(tail4, 4, "-low" as *const u8, 4) then
+				return true
+			end
+		end
+		if len >= 7 then
+			local tail7 = ((ptr as u64) + ((len - 7) as u64)) as *const u8
+			if buf.bytes_ieq(tail7, 7, "-medium" as *const u8, 7) then
+				return true
+			end
+		end
+		if len >= 5 then
+			local tail5 = ((ptr as u64) + ((len - 5) as u64)) as *const u8
+			if buf.bytes_ieq(tail5, 5, "-high" as *const u8, 5) then
+				return true
+			end
+		end
+		if len >= 6 then
+			local tail6 = ((ptr as u64) + ((len - 6) as u64)) as *const u8
+			if buf.bytes_ieq(tail6, 6, "-xhigh" as *const u8, 6) then
+				return true
+			end
+		end
+	end
+	return false
 end
 
 function _set_cfg_model(cfg: *prov.ProviderCfg, ptr: *const u8, len: usize): bool
@@ -1027,6 +1128,15 @@ function _set_cfg_model(cfg: *prov.ProviderCfg, ptr: *const u8, len: usize): boo
 		return false
 	end
 	return buf.buf_ensure_nul(&cfg.model)
+end
+
+function _set_cfg_acp_endpoint(cfg: *prov.ProviderCfg): bool
+	cfg.kind = prov.PROV_ACP
+	buf.buf_clear(&cfg.base_url)
+	if not buf.buf_push_cstr(&cfg.base_url, "acp://agy" as *const u8) then
+		return false
+	end
+	return buf.buf_ensure_nul(&cfg.base_url)
 end
 
 function _close_if_endpoint_changed(cfg: *prov.ProviderCfg, prev_kind: u32, prev_url: *const buf.Buf)
@@ -1093,35 +1203,50 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 	end
 
 	// Case A: explicit "<provider>/<model>" (split on first '/')
-	if (s as u64) ~= 0 and s.count > 0 then
-		local slash_pos: usize = 0
-		local has_slash = false
-		while slash_pos < spec_len do
-			if spec_ptr[slash_pos] == 47 then
-				has_slash = true
-				break
+	local slash_pos: usize = 0
+	local has_slash = false
+	while slash_pos < spec_len do
+		if spec_ptr[slash_pos] == 47 then
+			has_slash = true
+			break
+		end
+		slash_pos = slash_pos + 1
+	end
+	if has_slash and (slash_pos == 0 or (slash_pos + 1) >= spec_len) then
+		return false
+	end
+	if has_slash and slash_pos > 0 and (slash_pos + 1) < spec_len then
+		local pidx: i32 = -1
+		if (s as u64) ~= 0 and s.count > 0 then
+			pidx = _find_provider_with_alias(s, spec_ptr, slash_pos)
+		end
+		if pidx >= 0 then
+			if not provider_store_apply(s as *ProviderStore, pidx as usize, envp, cfg) then
+				return false
 			end
-			slash_pos = slash_pos + 1
-		end
-		if has_slash and (slash_pos == 0 or (slash_pos + 1) >= spec_len) then
-			return false
-		end
-		if has_slash and slash_pos > 0 and (slash_pos + 1) < spec_len then
-			local pidx = _find_provider_with_alias(s, spec_ptr, slash_pos)
-			if pidx >= 0 then
-				if not provider_store_apply(s as *ProviderStore, pidx as usize, envp, cfg) then
-					return false
-				end
-				local mptr = ((spec_ptr as u64) + ((slash_pos + 1) as u64)) as *const u8
-				local mlen = spec_len - slash_pos - 1
-				if not _set_cfg_model(cfg, mptr, mlen) then
-					return false
-				end
-				_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
-				return true
+			local mptr = ((spec_ptr as u64) + ((slash_pos + 1) as u64)) as *const u8
+			local mlen = spec_len - slash_pos - 1
+			if not _set_cfg_model(cfg, mptr, mlen) then
+				return false
 			end
+			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
+			return true
 		end
+		if buf.bytes_ieq(spec_ptr, slash_pos, "acp" as *const u8, 3) or buf.bytes_ieq(spec_ptr, slash_pos, "acp-gemini" as *const u8, 10) then
+			if not _set_cfg_acp_endpoint(cfg) then
+				return false
+			end
+			local mptr = ((spec_ptr as u64) + ((slash_pos + 1) as u64)) as *const u8
+			local mlen = spec_len - slash_pos - 1
+			if not _set_cfg_model(cfg, mptr, mlen) then
+				return false
+			end
+			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
+			return true
+		end
+	end
 
+	if (s as u64) ~= 0 and s.count > 0 then
 		// Case B.1: exact default_model match across all active providers
 		local i: usize = 0
 		while i < s.count do
@@ -1138,7 +1263,37 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 			end
 			i = i + 1
 		end
+	end
 
+	// Case B.1.5: bare ACP models route to the ACP provider when configured.
+	if _is_acp_model_spec(spec_ptr, spec_len) then
+		local aidx: i32 = -1
+		if (s as u64) ~= 0 and s.count > 0 then
+			aidx = _find_provider_with_alias(s, "acp" as *const u8, 3)
+		end
+		if aidx >= 0 then
+			if not provider_store_apply(s as *ProviderStore, aidx as usize, envp, cfg) then
+				return false
+			end
+			if not _set_cfg_model(cfg, spec_ptr, spec_len) then
+				return false
+			end
+			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
+			return true
+		end
+		if cfg.base_url.len == 0 or buf.bytes_eq(cfg.base_url.ptr as *const u8, cfg.base_url.len, "acp://agy" as *const u8, 9) then
+			if not _set_cfg_acp_endpoint(cfg) then
+				return false
+			end
+			if not _set_cfg_model(cfg, spec_ptr, spec_len) then
+				return false
+			end
+			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)
+			return true
+		end
+	end
+
+	if (s as u64) ~= 0 and s.count > 0 then
 		// Case B.2: prefix routing across active providers
 		local ridx = _find_prefix_provider(s, spec_ptr, spec_len)
 		if ridx >= 0 then
@@ -1271,6 +1426,24 @@ function _models_acc_emit_cstr(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u
 	return _models_acc_emit(a, out, prov_ptr, prov_len, model_cstr, buf.cstr_len(model_cstr))
 end
 
+function _emit_acp_models(acc: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, prov_len: usize): bool
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-high" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-xhigh" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-medium" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-low" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-high" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-xhigh" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-medium" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-low" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-high" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-medium" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-low" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-helium-high" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-helium-xhigh" as *const u8) then return false end
+	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-pro-orchestrator-neon" as *const u8) then return false end
+	return _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-pro-orchestrator" as *const u8)
+end
+
 export function provider_store_models_json(s: *const ProviderStore, out: *buf.Buf): bool
 	if (out as u64) == 0 then
 		return false
@@ -1347,6 +1520,10 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "gemini-4-carbon" as *const u8) then
 					return false
 				end
+			elseif p.wire == prov.PROV_ACP then
+				if not _emit_acp_models(&acc, out, nptr, nlen) then
+					return false
+				end
 			end
 		end
 		i = i + 1
@@ -1380,6 +1557,7 @@ export function provider_store_builtin_models_json(out: *buf.Buf): bool
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-neon" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-hydrogen" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-carbon" as *const u8) then return false end
+	if not _emit_acp_models(&acc, out, "acp" as *const u8, 3) then return false end
 	return buf.buf_push_byte(out, 93)
 end
 
