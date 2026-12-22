@@ -192,6 +192,7 @@ export struct TuiMenu
 	pool: buf.Buf     // UTF-8 string bytes
 	entries: buf.Buf  // 4 x u64 per item (32 bytes): label_off, label_len, desc_off, desc_len
 	count: usize
+	provider_groups: usize // Display-only headings; labels retain the searchable provider/model.
 end
 
 struct SelectCtx
@@ -5175,18 +5176,21 @@ export function tui_menu_init(m: *TuiMenu)
 	local _a = buf.buf_init(&m.pool, 0)
 	local _b = buf.buf_init(&m.entries, 0)
 	m.count = 0
+	m.provider_groups = 0
 end
 
 export function tui_menu_free(m: *TuiMenu)
 	buf.buf_free(&m.pool)
 	buf.buf_free(&m.entries)
 	m.count = 0
+	m.provider_groups = 0
 end
 
 export function tui_menu_clear(m: *TuiMenu)
 	buf.buf_clear(&m.pool)
 	buf.buf_clear(&m.entries)
 	m.count = 0
+	m.provider_groups = 0
 end
 
 export function tui_menu_add(
@@ -5268,6 +5272,49 @@ function match_get(matches: *const buf.Buf, idx: usize): usize
 	local base = (matches.ptr as u64) + ((idx * 8) as u64)
 	local p = base as *const u64
 	return p[0] as usize
+end
+
+// Headings occupy rows, never selection indices. A viewport starting in the
+// middle of a group repeats its heading. Keep the full ID on one-row screens.
+function provider_length(p: *const u8, n: usize): usize
+	local slash, found = buf.bytes_find(p, n, "/", 1, 0)
+	if found and slash + 1 < n then return slash end
+	return 0
+end
+
+function needs_heading(menu: *const TuiMenu, matches: *const buf.Buf, i: usize, adjacent: usize): bool
+	if menu.provider_groups == 0 then return false end
+	local p, n = menu_get_label(menu, match_get(matches, i))
+	local len = provider_length(p, n)
+	if len == 0 or i == adjacent then return len > 0 end
+	local other, size = menu_get_label(menu, match_get(matches, adjacent))
+	return not buf.bytes_eq(p, len, other, provider_length(other, size))
+end
+
+function select_window(menu: *const TuiMenu, matches: *const buf.Buf, sc: *SelectCtx, rows: usize): usize
+	local count = matches.len / 8
+	if count == 0 then sc.sel = 0; sc.scroll_off = 0; sc.max_vis = 1; return 0 end
+	if sc.sel >= count then sc.sel = count - 1 end
+	local first = sc.sel
+	local last = first + 1
+	local left = rows - 1
+	if left > 0 and needs_heading(menu, matches, first, first) then left -= 1 end
+	// Preserve the old top item when possible, then fill either edge.
+	while left > 0 do
+		local up = first > 0 and (first > sc.scroll_off or last == count)
+		local cost: usize = 1
+		if up then
+			if needs_heading(menu, matches, first - 1, first) then cost += 1 end
+		elseif last < count then
+			if needs_heading(menu, matches, last, last - 1) then cost += 1 end
+		else break end
+		if cost > left then break end
+		if up then first -= 1 else last += 1 end
+		left -= cost
+	end
+	sc.scroll_off = first
+	sc.max_vis = last - first
+	return last
 end
 
 function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *buf.Buf): usize
@@ -5353,33 +5400,9 @@ function render_select_frame(
 	if padded then chrome += 4 end
 	local max_vis = (rows - chrome) as usize
 	if padded and max_vis > ((rows / 2) as usize) then max_vis = (rows / 2) as usize end
-	sc.max_vis = max_vis
-
 	local mcount = matches.len / 8
-	if mcount == 0 then
-		sc.sel = 0
-		sc.scroll_off = 0
-	else
-		if sc.sel >= mcount then
-			sc.sel = mcount - 1
-		end
-		if sc.sel < sc.scroll_off then
-			sc.scroll_off = sc.sel
-		end
-		if sc.sel >= sc.scroll_off + max_vis then
-			sc.scroll_off = sc.sel - max_vis + 1
-		end
-		if mcount <= max_vis then
-			sc.scroll_off = 0
-		elseif sc.scroll_off + max_vis > mcount then
-			sc.scroll_off = mcount - max_vis
-		end
-	end
-
-	local vis_end = sc.scroll_off + max_vis
-	if vis_end > mcount then
-		vis_end = mcount
-	end
+	local vis_end = select_window(menu, matches, sc, max_vis)
+	local grouped = menu.provider_groups > 0 and max_vis > 1
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
@@ -5428,7 +5451,9 @@ function render_select_frame(
 		local _dp, dl = menu_get_desc(menu, idx)
 		if dl > 0 then
 			local lp, ll = menu_get_label(menu, idx)
-			local w = str_display_width(lp, ll)
+			local skip: usize = 0
+			if grouped then skip = provider_length(lp, ll); if skip > 0 then skip += 1 end end
+			local w = str_display_width(((lp as u64) + (skip as u64)) as *const u8, ll - skip)
 			if w > widest and w + 16 < max_w then widest = w end
 		end
 		j += 1
@@ -5445,6 +5470,22 @@ function render_select_frame(
 			local orig_idx = match_get(matches, vi)
 			local lp, ll = menu_get_label(menu, orig_idx)
 			local dp, dl = menu_get_desc(menu, orig_idx)
+			if grouped then
+				local len = provider_length(lp, ll)
+				if len > 0 then
+					if vi == sc.scroll_off or needs_heading(menu, matches, vi, vi - 1) then
+						buf.buf_clear(&line)
+						shade.paint(&t.palette, &line, shade.ACCENT)
+						local _bold = push_esc(&line, "[1m")
+						local pad: u32 = 0
+						if max_w >= 8 then pad = 2; push_spaces(&line, pad) end
+						local _name = push_trunc_str(&line, lp, len, max_w - pad)
+						frame_push_line(&frame, line.ptr, line.len)
+					end
+					lp = ((lp as u64) + ((len + 1) as u64)) as *const u8
+					ll -= len + 1
+				end
+			end
 			local is_sel = (vi == sc.sel)
 			local used = choice_start(t, &line, is_sel, max_w)
 			local end_col = max_w
@@ -5471,7 +5512,7 @@ function render_select_frame(
 
 	// Keep the search field stationary as filtering changes the match count.
 	if filter then
-		local slots = menu.count
+		local slots = menu.count + menu.provider_groups
 		if slots > max_vis then slots = max_vis end
 		local filled = (frame.count - first_item) as usize
 		while filled < slots do frame_push_line(&frame, "", 0); filled += 1 end
@@ -5482,7 +5523,7 @@ function render_select_frame(
 		shade.paint(&t.palette, &line, shade.SECONDARY)
 		local hint = "  ↑/↓ move  Enter select  Esc cancel"
 		local used = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
-		if mcount > max_vis then
+		if mcount > sc.max_vis then
 			local before = line.len
 			local _index = buf.buf_push_cstr(&line, "  ") and buf.buf_push_u64(&line, (sc.sel + 1) as u64) and buf.buf_push_byte(&line, 47) and buf.buf_push_u64(&line, mcount as u64)
 			if line.len - before > ((max_w - used) as usize) then line.len = before end

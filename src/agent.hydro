@@ -3192,12 +3192,35 @@ end
 struct _ModelOption
 	spec_off: usize
 	base_len: usize
+	provider_len: usize
 	levels: u32
 	plain: bool
 end
 
 function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u8
 	return ((pool.ptr as u64) + (o.spec_off as u64)) as *const u8
+end
+
+// Sort the cached records once. Keep the provider's order within each group,
+// including its preferred default and any merged effort variants.
+function _provider_before(pool: *const buf.Buf, a: *const _ModelOption, b: *const _ModelOption): bool
+	local ap = _model_spec_ptr(pool, a)
+	local bp = _model_spec_ptr(pool, b)
+	local i: usize = 0
+	local tie: usize = 0
+	while i < a.provider_len and i < b.provider_len do
+		local x = ap[i]
+		local y = bp[i]
+		if x ~= y then
+			if tie == 0 then tie = i + 1 end
+			if x >= 65 and x <= 90 then x += 32 end
+			if y >= 65 and y <= 90 then y += 32 end
+			if x ~= y then return x < y end
+		end
+		i += 1
+	end
+	if a.provider_len ~= b.provider_len then return a.provider_len < b.provider_len end
+	return tie > 0 and ap[tie - 1] < bp[tie - 1]
 end
 
 // One record per provider/model. A saved default may precede the other variants
@@ -3208,6 +3231,8 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 	local o: _ModelOption
 	o.spec_off = pool.len
 	o.base_len = spec.len
+	o.provider_len = 0
+	if prefixed and slash + 1 < spec.len then o.provider_len = slash end
 	o.levels = 0
 	o.plain = true
 	if acp_wire or not prefixed then
@@ -3231,7 +3256,16 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 			i += 1
 		end
 	end
-	return buf.buf_push_bytes(pool, sp, o.base_len) and buf.buf_push_bytes(recs, &o as *const u8, sizeof(_ModelOption))
+	if not buf.buf_push_bytes(pool, sp, o.base_len) or not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
+	local options = recs.ptr as *_ModelOption
+	local pos = recs.len / sizeof(_ModelOption)
+	while pos > 0 and _provider_before(pool, &o, &options[pos - 1]) do
+		options[pos] = options[pos - 1]
+		pos -= 1
+	end
+	options[pos] = o
+	recs.len += sizeof(_ModelOption)
+	return true
 end
 
 function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
@@ -3321,6 +3355,9 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	while i < count do
 		local opt = &options[i]
 		local label = _model_spec_ptr(pool, opt)
+		if opt.provider_len > 0 and (i == 0 or not buf.bytes_eq(label, opt.provider_len, _model_spec_ptr(pool, &options[i - 1]), options[i - 1].provider_len)) then
+			menu.provider_groups += 1
+		end
 		buf.buf_clear(&desc)
 		local rank: u32 = 0
 		while rank < acp.ACP_EFFORT_COUNT do
@@ -3332,12 +3369,9 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		end
 		local base = label
 		local n = opt.base_len
-		if not qualified and cur_len > 0 then
-			local sep, has_provider = buf.bytes_find(label, n, "/", 1, 0)
-			if has_provider then
-				base = ((label as u64) + ((sep + 1) as u64)) as *const u8
-				n -= sep + 1
-			end
+		if not qualified and opt.provider_len > 0 then
+			base = ((label as u64) + ((opt.provider_len + 1) as u64)) as *const u8
+			n -= opt.provider_len + 1
 		end
 		if buf.bytes_eq(cur_ptr, cur_len, base, n) then
 			init_sel = menu.count as i32

@@ -170,7 +170,8 @@ def model_picker(cmd, work, remote=False):
         tty.send(b'/model\r')
         tty.expect(b'Select Model')
         models = tty.expect(b'Esc cancel')
-        assert models.count(b'custom/gemini-4-neon') == 1 and b'neon-high' not in models, models
+        assert b'\x1b[1m  custom' in models and b'custom/gemini' not in models, models
+        assert models.count(b'gemini-4-neon') == 1 and b'neon-high' not in models, models
         assert 'low · medium · high · xhigh'.encode() in models, models
         tty.send(b'\r')
         tty.expect('Select effort · custom/gemini-4-hydrogen'.encode())
@@ -231,7 +232,8 @@ def remote_catalog(cmd, work):
         def do_GET(self):
             if self.path == '/v1/models':
                 calls.append(self.path)
-                rows = [dict(spec=f'remote/catalog-{len(calls)}')]
+                rows = [dict(spec=f'remote/catalog-{len(calls)}'), dict(spec='Alpha/org/model'),
+                        dict(spec='remote/shared'), dict(spec='Alpha/shared')]
             else:
                 rows = [dict(id='session', title='main')]
             body = json.dumps(rows).encode()
@@ -250,8 +252,14 @@ def remote_catalog(cmd, work):
                     tty.send(b'/reload\r')
                     tty.expect(b'Reloaded system prompt')
                 tty.send(b'/model\r')
-                tty.expect(f'remote/catalog-{attempt}'.encode())
+                tty.expect(b'Select Model')
+                menu = tty.expect(b'Esc cancel')
+                assert menu.index(b'\x1b[1m  Alpha') < menu.index(b'org/model') < menu.index(b'\x1b[1m  remote')
+                assert menu.count(b'\x1b[1m  remote') == 1 and menu.count(b'shared') == 2
+                assert f'catalog-{attempt}'.encode() in menu and b'remote/catalog-' not in menu
                 assert len(calls) == attempt, calls
+                tty.send(b'Alpha/org')
+                tty.expect(b'Alpha/org')
                 tty.send(b'\x03')
         finally:
             tty.close()

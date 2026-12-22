@@ -93,7 +93,8 @@ def test(cmd, work):
         try:
             tty.expect(b'github-copilot')
             tty.send(b'/model\r')
-            tty.expect(b'github-copilot/seat-only-high')
+            tty.expect(b'\x1b[1m  github-copilot')
+            tty.expect(b'seat-only-high')
             assert (work / 'discovery').exists() == corrupt
             assert cache.read_text().splitlines() == ['auto', 'seat-only-high', 'mai-code-2']
         finally:
@@ -106,7 +107,8 @@ def test(cmd, work):
         tty.expect(b'Use existing sign-in')
         tty.send(b'\r')
         tty.expect(b'Select Model')
-        tty.expect(b'github-copilot/seat-only-high')
+        tty.expect(b'\x1b[1m  github-copilot')
+        tty.expect(b'seat-only-high')
         assert 'old-model' not in cache.read_text()
         tty.send(b'mai-code-2\r')
         tty.expect(b'Switched model -> github-copilot/mai-code-2')
