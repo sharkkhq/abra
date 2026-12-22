@@ -150,6 +150,26 @@ def run(cmd, root, mock):
         failed = subprocess.run([*cmd,'--no-session','--no-plugins','-p',prompt],cwd=root,env=env,capture_output=True,timeout=8)
         assert failed.returncode and not (root/'made').exists(), (prompt,failed.stderr)
 
+    # Input and output fields have different meanings. Match only the selected
+    # model and keep provider overrides and discovery results separate.
+    for wire, route, catalog, wanted in [
+        ('anthropic','/v1/models',dict(data=[dict(id='chosen',max_input_tokens=210000,max_tokens=8192)]),210000),
+        ('gemini','/v1beta/models',dict(models=[dict(name='models/chosen',inputTokenLimit=750000,outputTokenLimit=1024)]),750000),
+        ('openai-responses','/models',dict(data=[dict(id='chosen',capabilities=dict(limits=dict(max_context_window_tokens=333333)))]),333333),
+    ]:
+        mock.catalog = catalog
+        config.write_text(settings.replace('openai-compat',wire).replace('family/large','chosen').replace(base,base[:-3]))
+        p = subprocess.Popen([*cmd,'serve','--port','0','--token','fixture','--no-plugins'],env=env,cwd=root,
+                             stderr=subprocess.PIPE,text=True)
+        try:
+            url = p.stderr.readline().split()[-1]
+            target = 'sessions/'+req('sessions',{'ephemeral':True},status=201)['id']
+            info = req(target+'/context')
+            assert mock.lookups[-1]==route and info['advertisedWindow']==info['contextWindow']==wanted, (wire,info,mock.lookups[-1])
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
 
 if __name__=='__main__':
     cmd = [*sys.argv[1:-1],str(Path(sys.argv[-1]).resolve())]

@@ -103,7 +103,7 @@ Resuming restores the saved conversation using the current provider, model, work
 
 ## Working context and recovery
 
-- `/context` shows the estimated working window, avoided input tokens and journal size. `--context-window N` or `ABRA_CONTEXT_WINDOW=N` overrides the scheduling estimate. Set it to the model's actual capacity when known. Defaults are 200,000 for `claude-…`, 1,000,000 for `gemini-…`, and 128,000 otherwise. Provider limits and tokenization vary.
+- `/context` shows working usage, window, folded tokens and journal size. Explicit `--context-window N`, `ABRA_CONTEXT_WINDOW=N` or session `contextWindow` settings take priority. Otherwise Abra uses the selected model's advertised capacity, including local runtime limits. Fallbacks are 1,048,576 for DeepSeek Flash and V4 Pro, 200,000 for `claude-…`, 1,000,000 for `gemini-…`, and 128,000 otherwise. Provider limits and tokenization vary.
 - Abra uses reported prompt usage, including cached tokens, to calibrate estimates. It reserves one eighth for output and starts reducing older observations earlier when it sees no cache reuse. Short turns add no memory prompt or tool definitions. `/compact` forces a pass without a model call. No reduction is required when the available history is already small.
 - User requests stay verbatim. Older tool observations and long replies can become source references with extracts. Under stronger pressure, complete old read/grep exchanges can collapse together. If protected instructions and actions cannot fit, Abra reports it instead of silently dropping them. `/pivot` starts a separate conversation.
 - `read` accepts `session:3` or `session:3-8` for original message ordinals on the active branch. Use the returned continuation for long lines (`session:3@4097` starts at byte 4,097). `grep` with `path: "session:"` or a range performs literal search, optionally case-insensitive. ACP receives folded evidence through a private sealed Linux memory file when starting its MCP client. A live ACP provider manages its own internal context.
@@ -121,6 +121,14 @@ abra storage unpin bash-1234-0123456789abcdef.log
 Shell and grep output can spill to private `~/.abra/artifacts/` logs, including during ephemeral runs. Abra requires an account-owned artifacts directory with no group or other access and a parent `.abra` directory writable only by its owner. Plain `gc` cleans orphan manifests. Only an explicit age or byte policy authorizes deletion of completed, unpinned temporary logs. The byte target includes protected logs; a live worker or pin can keep usage above it. Pin evidence you need to retain. Session journals and independent user files are never GC targets. A historical spill path can outlive its temporary file.
 
 `make test-vapor` runs the [deterministic VAPOR campaigns](tests/vapor.md), real crash recovery, context/recall, storage and ACP tests. It requires the sibling `../vapor` checkout, QEMU ARM64 and Linux `libseccomp.so.2` for the sync fault test. `make test-context` includes a measured repeated-read replay; set `ABRA_REPLAY_TURNS=256` to extend it. These tests use isolated fixtures and local mock providers.
+
+### Tool batching and provider capabilities
+
+The default prompt asks for independent tool calls together and for dependent steps to wait. `read(paths=[…])` and `edit(files=[…])` can also group work within a single call. Adjacent shell calls may execute concurrently. Other calls run in order, with one result per call ID. Multi-file edits can partially succeed; check each result before retrying.
+
+Abra checks the selected provider's model metadata on first use in a worker and reuses it across turns. A new one-shot CLI process does its own lookup. A missing or unavailable catalog falls back to the estimates above. The built-in DeepSeek preset now selects `deepseek-flash`; saved model IDs remain as configured.
+
+By default Abra leaves the provider's parallel-call option unset when support is unknown. To override it, add `parallel_tool_calls = true` or `parallel_tool_calls = false` to the relevant `[[provider]]` in `~/.abra/providers.toml`, then restart the server. Use `true` only if the endpoint accepts the flag. Use `false` for a model that invents arguments for dependent steps. Abra then executes only the first native call and returns explicit skipped results for any extra calls. Packed file operations still work. See [small-model experiments and caveats](bench/BATCHING.md).
 
 ## GitHub Copilot OAuth
 

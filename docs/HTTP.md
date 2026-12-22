@@ -58,13 +58,15 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 | `GET /sessions/:id` | Metadata and committed `messages` in conversation order. |
 | `PATCH /sessions/:id` | Change options, `{"reset":true}` to clear messages, counters and replay, or `{"reload":true}` to rebuild worker context on next use. Returns the updated session. |
 | `DELETE /sessions/:id` | Remove the live binding and release its worker. Project history is unaffected. |
-| `GET /sessions/:id/context` | Working estimate `contextUsed`, `contextWindow`, `original`, `folded`, `cacheRead`, `boundary`, `messages` (count), `nodes`, `leaf`, `journalBytes`. |
+| `GET /sessions/:id/context` | Working estimate `contextUsed`, effective `contextWindow`, `advertisedWindow` (zero if unknown), `parallelToolCalls` (true, false, or null for unspecified), `original`, `folded`, `cacheRead`, `boundary`, `messages` (count), `nodes`, `leaf`, `journalBytes`. |
 | `POST /sessions/:id/compact` | `{}` → same metrics after a deterministic reduction. Preserves history. |
 | `GET /sessions/:id/capabilities` | Tools, agents, skills and plugin commands for this working directory and permission set. |
 
 Session options: `title`, absolute server-side `cwd`, `model`, `agent` (empty to clear), and boolean `readOnly`, `codeMode`, `subagents`. On creation, `messages` can seed a conversation from a previous response. Preserve assistant tool calls, IDs and matching tool results together. A foreground server's `--readonly`, `--code-mode hybrid|off` and `--subagents` / `--no-subagents` govern what sessions may enable. A terminal launched with `--readonly` stays read-only. Session metadata also includes `id`, `attached` (managed terminal), `busy`, `updatedMs`, `msg_count`, `turns`, `in_tokens` and `out_tokens`.
 
 Use `ephemeral:true` at creation for temporary work. A positive `contextWindow` on creation or PATCH overrides the model window estimate. A bound conversation's `cwd` must remain in its project; create a different session to switch projects. `durable`, `cold`, `interrupted`, `uncertain` and `needsBinding` report persistence state. For cold sessions list metadata can be stale; fetch the ID to load the current branch. A writer already holding that journal can return `409`.
+
+The first context inspection, compaction or prompt may fetch the provider's model catalog. The worker uses only metadata for the exact selected ID. `advertisedWindow` stays separate from explicit overrides. `parallelToolCalls` reflects the effective provider policy, including a configured override. A model change or worker reload refreshes discovery. ACP usage updates can refine the window during a conversation.
 
 ## Driving turns
 
