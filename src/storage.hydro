@@ -1,0 +1,286 @@
+// src/storage.hydro — read-only storage accounting and owned-artifact GC.
+// Session journals are never deleted. Only manifest-owned files below
+// ~/.abra/artifacts are eligible for reclamation.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "session.hydro" as sess
+
+region text
+
+function push_path(dst: *buf.Buf, home: *const buf.Buf, suffix: *const u8): bool
+  buf.buf_clear(dst)
+  return buf.buf_push_bytes(dst, home.ptr, home.len) and buf.buf_push_cstr(dst, suffix)
+end
+
+function arg_eq(argv: *const u64, i: i64, text: *const u8): bool
+  local p = argv[i] as *const u8
+  return buf.bytes_eq(p, buf.cstr_len(p), text, buf.cstr_len(text))
+end
+
+function write_line(label: *const u8, value: u64)
+  local out: buf.Buf
+  local _ = buf.buf_init(&out, 0)
+  local _a = buf.buf_push_cstr(&out, label)
+  local _v = buf.buf_push_u64(&out, value)
+  local _n = buf.buf_push_byte(&out, 10)
+  if out.ptr ~= (0 as *u8) then local _w = host.fd_write_all(host.STDOUT_FD, out.ptr as *const u8, out.len) end
+  buf.buf_free(&out)
+end
+
+function account_sessions(home: *const buf.Buf, out_count: *u64, out_total: *u64, out_payload: *u64, out_meta: *u64): bool
+  local root: buf.Buf
+  local path: buf.Buf
+  if not buf.buf_init(&root, 0) or not buf.buf_init(&path, 0) then
+    buf.buf_free(&root); buf.buf_free(&path); return false
+  end
+  defer buf.buf_free(&root)
+  defer buf.buf_free(&path)
+  if not push_path(&root, home, "/.abra/sessions") or not buf.buf_ensure_nul(&root) then return false end
+  local projects = host.fs_open_ro(root.ptr)
+  if projects < 0 then return projects == -2 end
+  defer do local _c = host.fs_close(projects) end
+  local block: [8192]u8
+  while true do
+    local nr = host.fs_getdents64(projects as i32, &block[0], 8192)
+    if nr == -4 then continue end
+    if nr <= 0 then return nr == 0 end
+    local pos: usize = 0
+    while pos + 20 <= (nr as usize) do
+      local ent = ((&block[0] as u64) + (pos as u64)) as *const u8
+      local span = (ent[16] as usize) | ((ent[17] as usize) << 8)
+      if span < 20 or pos + span > (nr as usize) then return false end
+      pos += span
+      if ent[18] ~= 4 and ent[18] ~= 0 then continue end
+      local n: usize = 19
+      while n < span and ent[n] ~= 0 do n += 1 end
+      if n == span or n == 19 then continue end
+      if (n == 20 and ent[19] == 46) or (n == 21 and ent[19] == 46 and ent[20] == 46) then continue end
+      buf.buf_clear(&path)
+      if not buf.buf_push_bytes(&path, root.ptr, root.len) or not buf.buf_push_byte(&path, 47) or
+         not buf.buf_push_bytes(&path, ((ent as u64) + 19) as *const u8, n - 19) or not buf.buf_ensure_nul(&path) then return false end
+      local dir = host.fs_open_ro(path.ptr)
+      if dir < 0 then continue end
+      local dblock: [8192]u8
+      while true do
+        local dn = host.fs_getdents64(dir as i32, &dblock[0], 8192)
+        if dn == -4 then continue end
+        if dn <= 0 then break end
+        local dp: usize = 0
+        while dp + 20 <= (dn as usize) do
+          local de = ((&dblock[0] as u64) + (dp as u64)) as *const u8
+          local ds = (de[16] as usize) | ((de[17] as usize) << 8)
+          if ds < 20 or dp + ds > (dn as usize) then break end
+          dp += ds
+          if de[18] ~= 8 and de[18] ~= 0 then continue end
+          local en: usize = 19
+          while en < ds and de[en] ~= 0 do en += 1 end
+          local en_len = (en as i64) - 19
+          if en == ds or en_len < 6 or not buf.bytes_eq(((de as u64) + ((en - 5) as u64)) as *const u8, 5, ".abra", 5) then continue end
+          local file_path: buf.Buf
+          if not buf.buf_init(&file_path, path.len + (en - 19) + 2) then local _x = host.fs_close(dir); return false end
+          local pok = buf.buf_push_bytes(&file_path, path.ptr, path.len) and buf.buf_push_byte(&file_path, 47) and
+            buf.buf_push_bytes(&file_path, ((de as u64) + 19) as *const u8, en - 19) and buf.buf_ensure_nul(&file_path)
+          if pok then
+            local total = host.fs_file_size(file_path.ptr)
+            if total >= 0 then
+              local h: sess.AbraHdr
+              local fd = host.fs_open_ro(file_path.ptr)
+              if fd >= 0 then
+                local got = host.fs_pread(fd, &h as *u8, 64, 0)
+                local _fc = host.fs_close(fd)
+                if got == 64 and h.magic == sess.ABRA_HDR_MAGIC and h.version == sess.ABRA_VERSION then
+                  local payload: u64 = 0
+                  local meta: u64 = 64
+                  local entry_fd = host.fs_open_ro(file_path.ptr)
+                  if entry_fd >= 0 then
+                    local rec: sess.AbraRecHdr
+                    local off: u64 = 64
+                    local i: u32 = 0
+                    while i < h.entry_count and off + 40 <= (total as u64) do
+                      if host.fs_pread(entry_fd, &rec as *u8, 40, off) ~= 40 then break end
+                      if rec.magic ~= sess.ABRA_REC_MAGIC then break end
+                      payload += rec.disk_len as u64
+                      meta += 40
+                      off += 40 + (rec.disk_len as u64)
+                      i += 1
+                    end
+                    local _ec = host.fs_close(entry_fd)
+                    if i ~= h.entry_count then meta = total as u64 - payload end
+                  else meta = total as u64
+                  end
+                  out_count[0] += 1
+                  out_total[0] += total as u64
+                  out_payload[0] += payload
+                  out_meta[0] += meta
+                end
+              end
+            end
+          end
+          buf.buf_free(&file_path)
+        end
+      end
+      local _dc = host.fs_close(dir)
+    end
+  end
+end
+
+function artifact_path(home: *const buf.Buf, name: *const u8, name_len: usize, path: *buf.Buf): bool
+  return push_path(path, home, "/.abra/artifacts/") and buf.buf_push_bytes(path, name, name_len) and buf.buf_ensure_nul(path)
+end
+
+function process_alive(pid: i64): bool
+  if pid <= 0 then return false end
+  return host.proc_kill(pid, 0) == 0
+end
+
+// Manifest format: pid born_ns bytes flags. The manifest's basename identifies its owned artifact.
+function account_artifacts(home: *const buf.Buf, older_ns: u64, dry: bool, limit_active: bool, reclaim_limit: u64,
+                          out_count: *u64, out_bytes: *u64, out_reclaim: *u64, out_removed: *u64): bool
+  local dir_path: buf.Buf
+  if not buf.buf_init(&dir_path, 0) or not push_path(&dir_path, home, "/.abra/artifacts") or not buf.buf_ensure_nul(&dir_path) then
+    buf.buf_free(&dir_path); return false
+  end
+  defer buf.buf_free(&dir_path)
+  local fd = host.fs_open_ro(dir_path.ptr)
+  if fd < 0 then return fd == -2 end
+  defer do local _close = host.fs_close(fd) end
+  local block: [8192]u8
+  local now = host.time_real_ns()
+  while true do
+    local nr = host.fs_getdents64(fd as i32, &block[0], 8192)
+    if nr == -4 then continue end
+    if nr <= 0 then return nr == 0 end
+    local pos: usize = 0
+    while pos + 20 <= (nr as usize) do
+      local ent = ((&block[0] as u64) + (pos as u64)) as *const u8
+      local span = (ent[16] as usize) | ((ent[17] as usize) << 8)
+      if span < 20 or pos + span > (nr as usize) then return false end
+      pos += span
+      if ent[18] ~= 8 and ent[18] ~= 0 then continue end
+      local n: usize = 19
+      while n < span and ent[n] ~= 0 do n += 1 end
+      local manifest_name_len = (n as i64) - 19
+      if n == span or manifest_name_len < 10 or not buf.bytes_eq(((ent as u64) + ((n - 9) as u64)) as *const u8, 9, ".manifest", 9) then continue end
+      local stem_len = (n - 19) - 9
+      local man: buf.Buf
+      if not buf.buf_init(&man, 0) then return false end
+      local mpath: buf.Buf
+      if not buf.buf_init(&mpath, 0) then buf.buf_free(&man); return false end
+      local mok = artifact_path(home, ((ent as u64) + 19) as *const u8, n - 19, &mpath) and buf.read_file_all(mpath.ptr, &man)
+      if mok then
+        local parse = 0 as usize
+        local pid: u64 = 0; local born: u64 = 0; local bytes: u64 = 0; local flags: u64 = 0
+        local valid = true
+        local vals: [4]u64
+        local field: usize = 0
+        while field < 4 and valid do
+          local endp = parse
+          while endp < man.len and man.ptr[endp] ~= 32 and man.ptr[endp] ~= 10 do endp += 1 end
+          local digit_ptr = ((man.ptr as u64) + (parse as u64)) as *const u8
+          local v, ok = buf.parse_u64(digit_ptr, endp - parse)
+          if not ok then valid = false else vals[field] = v end
+          parse = endp
+          while parse < man.len and (man.ptr[parse] == 32 or man.ptr[parse] == 10) do parse += 1 end
+          field += 1
+        end
+        if valid and field == 4 then
+          pid = vals[0]; born = vals[1]; bytes = vals[2]; flags = vals[3]
+          local file_path: buf.Buf
+          if buf.buf_init(&file_path, 0) and artifact_path(home, ((ent as u64) + 19) as *const u8, stem_len, &file_path) then
+            local actual = host.fs_file_size(file_path.ptr)
+            local exists = actual >= 0
+            if not exists and not dry then local _orphan = host.fs_unlink(mpath.ptr) end
+            if exists and (actual as u64) == bytes then
+              out_count[0] += 1; out_bytes[0] += bytes
+              local pinned = (flags & 1) ~= 0
+              local in_use = pid > 9223372036854775807 or process_alive(pid as i64)
+              local old_enough = born <= now and now - born >= older_ns
+              local eligible = not pinned and not in_use and old_enough
+              if limit_active and out_reclaim[0] >= reclaim_limit then eligible = false end
+              if eligible then
+                out_reclaim[0] += bytes
+                if not dry then
+                  if host.fs_unlink(file_path.ptr) == 0 then
+                    local _m = host.fs_unlink(mpath.ptr)
+                    out_removed[0] += bytes
+                  end
+                end
+              end
+            end
+          end
+          buf.buf_free(&file_path)
+        end
+      end
+      buf.buf_free(&mpath); buf.buf_free(&man)
+    end
+  end
+end
+
+function parse_bytes_arg(argv: *const u64, argc: i64, i: *i64, out: *u64): bool
+  if i[0] + 1 >= argc then return false end
+  local p = argv[i[0] + 1] as *const u8
+  local v, ok = buf.parse_u64(p, buf.cstr_len(p))
+  if not ok then return false end
+  out[0] = v; i[0] += 1; return true
+end
+
+export function run(home: *const buf.Buf, argc: i64, argv: *const u64): i64
+  if argc < 2 or (home as u64) == 0 or home.len == 0 or (argv as u64) == 0 or not arg_eq(argv, 1, "storage") then return 64 end
+  local gc = false
+  local dry = false
+  local max_bytes: u64 = 0
+  local older_ns: u64 = 0
+  local keep_bytes: u64 = 0
+  local budget_set = false
+  local age_set = false
+  local i: i64 = 2
+  while i < argc do
+    if i == 2 and arg_eq(argv, i, "gc") then gc = true
+    elseif arg_eq(argv, i, "--dry-run") then dry = true
+    elseif arg_eq(argv, i, "--max-bytes") then
+      if budget_set or not parse_bytes_arg(argv, argc, &i, &max_bytes) then return 64 end
+      budget_set = true
+    elseif arg_eq(argv, i, "--older-than") then
+      if age_set or not parse_bytes_arg(argv, argc, &i, &older_ns) then return 64 end
+      age_set = true
+      if older_ns > 18446744073709551 then return 64 end
+      older_ns *= 1000000000
+    elseif arg_eq(argv, i, "--keep-bytes") then
+      if budget_set or not parse_bytes_arg(argv, argc, &i, &keep_bytes) then return 64 end
+      max_bytes = keep_bytes
+      budget_set = true
+    else return 64
+    end
+    i += 1
+  end
+  if not gc and (dry or budget_set or age_set) then return 64 end
+  local sc: u64 = 0; local sb: u64 = 0; local sp: u64 = 0; local sm: u64 = 0
+  if not account_sessions(home, &sc, &sb, &sp, &sm) then return 1 end
+  local ac: u64 = 0; local ab: u64 = 0; local ar: u64 = 0; local rm: u64 = 0
+  if not account_artifacts(home, older_ns, true, false, 0, &ac, &ab, &ar, &rm) then return 1 end
+  local excess: u64 = 0
+  if budget_set and ab > max_bytes then excess = ab - max_bytes end
+  if gc then
+    local dc: u64 = 0; local db: u64 = 0; local selected: u64 = 0; local removed: u64 = 0
+    if not account_artifacts(home, older_ns, dry, budget_set, excess, &dc, &db, &selected, &removed) then return 1 end
+    ar = selected
+    rm = removed
+  end
+  write_line("sessions.count=", sc)
+  write_line("sessions.bytes=", sb)
+  write_line("sessions.payload_bytes=", sp)
+  write_line("sessions.metadata_bytes=", sm)
+  write_line("artifacts.temporary.count=", ac)
+  write_line("artifacts.temporary.bytes=", ab)
+  write_line("artifacts.reclaimable_bytes=", ar)
+  write_line("artifacts.removed_bytes=", rm)
+  if gc and not dry then write_line("artifacts.mode=", 1)
+  else write_line("artifacts.mode=", 0)
+  end
+  return 0
+end
+
+end
