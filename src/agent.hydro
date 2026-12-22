@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "progress.hydro" as progress
 import "json.hydro" as json
 import "tools.hydro" as tools
 import "session.hydro" as sess
@@ -114,6 +115,7 @@ export struct AgentState
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
 	tui_st:           tui.TuiState
+	ui_progress:      progress.Progress
 	plugins_rt:       plugins.PluginRuntime
 	active_agent_name: buf.Buf
 	active_agent_body: buf.Buf
@@ -1666,9 +1668,13 @@ function run_tool_server(a: *AgentState): i64
 	return 0
 end
 
+function _tui_tick(ctx: u64): bool
+	return tui.tui_poll_abort(ctx as *tui.TuiState)
+end
+
 function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	local a = ctx_u as *AgentState
-	if tui.tui_poll_abort(&a.tui_st) then
+	if progress.tick(a.p_cfg.progress) then
 		return 1
 	end
 	if len > 0 then
@@ -1920,6 +1926,7 @@ end
 
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	a.ui_progress.cancelled = false
 	if a.provider_configured == 0 and a.p_cfg.api_key.len == 0 and a.p_cfg.base_url.len == 0 then
 		local np_msg = "No provider configured. Run /provider or set an API key env var (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY)."
 		if a.mode == MODE_TUI then
@@ -2001,15 +2008,9 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			tui.tui_set_progress(&a.tui_st, false)
 			tui.tui_spinner_clear(&a.tui_st)
 			tui.tui_stream_end(&a.tui_st)
-			a.p_cfg.stream_cb_fn = 0
-			a.p_cfg.stream_cb_ctx = 0
-		elseif a.sse_out_fd >= 0 then
-			a.p_cfg.stream_cb_fn = 0
-			a.p_cfg.stream_cb_ctx = 0
-		else
-			a.p_cfg.stream_cb_fn = 0
-			a.p_cfg.stream_cb_ctx = 0
 		end
+		a.p_cfg.stream_cb_fn = 0
+		a.p_cfg.stream_cb_ctx = 0
 
 		if not ok or reply.is_error ~= 0 then
 			agent_reset_acp_session(a)
@@ -4940,7 +4941,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	if extract_str_arg(&doc as *const json.JsonDoc, 0, "text", 4, &tmp) and tmp.len > 0 then
 		ctx.saw_delta = 1
 		if ctx.to_tui ~= 0 then
-			if tui.tui_poll_abort(&ctx.a.tui_st) then
+			if progress.tick(ctx.a.remote_cli.progress) then
 				return 1
 			end
 			tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr as *const u8, tmp.len)
@@ -5056,6 +5057,7 @@ function remote_populate_tabs(a: *AgentState)
 end
 
 function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	a.ui_progress.cancelled = false
 	local t = tab_at(a, a.active_tab)
 	if (t as u64) == 0 then
 		return -1
@@ -5093,6 +5095,10 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	t.flags = t.flags & (~1 as u32) // clear busy
 	sync_tui_status(a)
 	tabs_sync_tui(a)
+	if a.ui_progress.cancelled then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
+		return -1
+	end
 	if (not ok) or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
 		return -1
@@ -5458,6 +5464,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		a.active_tab = 0
 	end
 	local _te = tui.tui_enter(&a.tui_st)
+	if a.tui_st.raw_active ~= 0 then
+		a.ui_progress.on_tick = _tui_tick
+		a.ui_progress.ctx = (&a.tui_st) as u64
+		a.p_cfg.progress = &a.ui_progress
+		if a.remote_mode ~= 0 then a.remote_cli.progress = &a.ui_progress end
+	end
 	sync_tui_status(&a)
 	tabs_sync_tui(&a)
 	append_tui_banner(&a)

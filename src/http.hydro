@@ -6,7 +6,10 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "progress.hydro" as progress
 import "std/net/tls.asm" as tls
+import "std/net/tls12.asm" as tls12
+import "std/net/tls13.asm" as tls13
 import "std/net/ca_bundle.asm" as ca
 import "std/compress/gzip.asm" as gzip
 import "std/compress/deflate.asm" as deflate
@@ -69,8 +72,9 @@ export struct HttpReqOpts
 	insecure_tls:      u32
 	ca_pem_ptr:        *const u8
 	ca_pem_len:        usize
+	progress:          *progress.Progress
 end
-const assert(sizeof(HttpReqOpts) == 88)
+const assert(sizeof(HttpReqOpts) == 96)
 
 export struct HttpConn
 	fd:           i64
@@ -990,6 +994,76 @@ export function http_request_pooled(
 	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx)
 end
 
+// Only interactive requests need a wakeup while waiting for the next bytes.
+function _read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress): i64
+	local ready: u32 = 0
+	while not progress.tick(ui) do
+		local rc = host.poll_fds(&fd, 1, progress.WAIT_MS, &ready)
+		if rc == -4 or rc == 0 then continue end
+		if rc < 0 then return -1 end
+		local n = host.net_recv_some(fd, dst, cap)
+		if n ~= -4 and n ~= -11 then return n as i64 end
+	end
+	return -1
+end
+
+// tls.recv can block across several records (notably a post-handshake ticket
+// followed by a long wait for inference). Pump input between partial reads and
+// let the same Sapphire engines process each complete record.
+function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progress.Progress): i64
+	local modern = c.active_version == tls.VERSION_TLS13
+	local v13 = &c.eng as *tls13.Tls13Conn
+	local v12 = &c.eng as *tls12.Tls12Conn
+	while true do
+		local pending: usize = 0
+		if modern then
+			pending = tls13.read_pending(v13, dst, cap)
+		else
+			pending = tls12.read_pending(v12, dst, cap)
+		end
+		if pending > 0 then return pending as i64 end
+		local need: usize = 5
+		local got: usize = 0
+		while got < need do
+			local n = _read_interactive(c.fd as i64, &c.rec_buf[got], need - got, ui)
+			if n == 0 and got == 0 then return 0 end
+			if n <= 0 then return -1 end
+			got += n as usize
+			if got == 5 then
+				need += ((c.rec_buf[3] as usize) << 8) + (c.rec_buf[4] as usize)
+				if need > tls.REC_BUF_CAP then return -1 end
+			end
+		end
+		local status: i64 = 0
+		local tx: usize = 0
+		local app: usize = 0
+		if modern then
+			local io: tls13.Tls13Io
+			io.tx_buf = (&c.tx_buf[0]) as u64
+			io.tx_cap = tls.REC_BUF_CAP
+			io.tx_len = 0
+			io.app_buf = dst as u64
+			io.app_cap = cap as u64
+			io.app_len = 0
+			status = tls13.feed_record(v13, &c.rec_buf[0], got, &io)
+			tx = io.tx_len as usize
+			app = io.app_len as usize
+		else
+			local io: tls12.Tls12Io
+			io.tx_buf = &c.tx_buf[0]
+			io.tx_cap = tls.REC_BUF_CAP
+			io.tx_len = 0
+			status = tls12.feed_record(v12, &c.rec_buf[0], got, &io)
+			tx = io.tx_len
+		end
+		if tx > 0 and host.net_send_all(c.fd as i64, &c.tx_buf[0], tx) ~= (tx as isize) then return -1 end
+		if status < 0 then return -1 end
+		if app > 0 then return app as i64 end
+		if status == tls13.TLS_CLOSED then return 0 end
+	end
+	return -1
+end
+
 function _http_request_impl(
 	conn: *HttpConn,
 	opts: *const HttpReqOpts,
@@ -1398,7 +1472,14 @@ function _http_request_impl(
 		local no_body_status = false
 		while true do
 			local n: i64 = 0
-			if is_https then
+			if (opts.progress as u64) ~= 0 then
+				if is_https then
+					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress)
+				else
+					n = _read_interactive(fd, &tmp[0], 8192, opts.progress)
+				end
+				if opts.progress.cancelled then return HTTP_ERR_ABORTED end
+			elseif is_https then
 				local tr = tls.recv(tls_conn, &tmp[0], 8192)
 				n = tr as i64
 			else

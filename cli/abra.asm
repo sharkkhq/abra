@@ -9,6 +9,7 @@ import "std/toml.asm" as toml_std
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as cb
 import "abra/buf.asm" as buf
+import "abra/progress.asm" as progress
 import "abra/json.asm" as json
 import "abra/tools.asm" as tools
 import "abra/session.asm" as sess
@@ -57,6 +58,7 @@ emit_once mcp_std.text
 emit_once code_scan.text
 emit_once toml_std.text
 emit_once buf.text
+emit_once progress.text
 emit_once json.text
 emit_once tools.text
 emit_once sess.text

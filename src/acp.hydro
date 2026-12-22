@@ -6,6 +6,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 import "tools.hydro" as tools
+import "progress.hydro" as progress
 import "std/os/poll.asm" as poll
 import "std/enc/codec.asm" as codec
 
@@ -55,6 +56,7 @@ export struct AcpClient
 	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
 	update_ctx:      u64
+	progress:        *progress.Progress
 	next_terminal:   u64
 	cwd:             buf.Buf
 	sys_prompt:      buf.Buf
@@ -126,8 +128,9 @@ function _write_all_deadline(c: *AcpClient, p: *const u8, n: usize, deadline_ns:
 			if rem_ms == 0 and rem_ns > 0 then
 				rem_ms = 1
 			end
-			if rem_ms > 200 then
-				rem_ms = 200
+			if progress.tick(c.progress) then return false end
+			if rem_ms > progress.WAIT_MS then
+				rem_ms = progress.WAIT_MS
 			end
 			local pw = host.poll_fd_write(c.wr_fd, rem_ms as i64)
 			if pw == -4 or pw == 0 then
@@ -967,6 +970,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 	end
 	defer buf.buf_free(&line)
 	while true do
+		if progress.tick(c.progress) then return false end
 		if not _terminals_pump(c) then return false end
 		local ls = _next_line(c, &line)
 		while ls > 0 do
@@ -1025,8 +1029,8 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 			return false
 		end
 		local rem_ms = timeout_ms - ((now - start) / 1000000)
-		if rem_ms > 200 then
-			rem_ms = 200
+		if rem_ms > progress.WAIT_MS then
+			rem_ms = progress.WAIT_MS
 		end
 		local pr = poll.wait(&c.poller, &event, 1, rem_ms as i32)
 		if pr == -4 then
@@ -1637,8 +1641,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			return false
 		end
 		// Esc must interrupt quiet turns and long-running tools, too.
-		if (req.aborted_ptr as u64) ~= 0 and req.stream_cb_fn ~= 0 and
-			host.call_stream_cb(req.stream_cb_fn, req.stream_cb_ctx, 0 as *const u8, 0) ~= 0 then
+		if (req.aborted_ptr as u64) ~= 0 and progress.tick(c.progress) then
 			req.aborted_ptr[0] = 1
 		end
 		if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
@@ -1672,7 +1675,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
-		local pr = poll.wait(&c.poller, &event, 1, 200)
+		local pr = poll.wait(&c.poller, &event, 1, progress.WAIT_MS)
 		if pr == -4 then
 			continue
 		end

@@ -9,6 +9,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 import "http.hydro" as http
+import "progress.hydro" as progress
 import "acp.hydro" as acp
 
 // ---- Provider Kinds ----
@@ -71,8 +72,9 @@ export struct ProviderCfg
 	tool_flags: u32
 	conn: http.HttpConn
 	acp_cli: *u8
+	progress: *progress.Progress
 end
-const assert(sizeof(ProviderCfg) == 312)
+const assert(sizeof(ProviderCfg) == 320)
 
 // Private helpers' structs
 struct TcParts
@@ -875,6 +877,7 @@ export function copilot_exchange_token(cfg: *ProviderCfg): bool
 
 	local url = "https://api.github.com/copilot_internal/v2/token" as *const u8
 	local opts: http.HttpReqOpts
+	opts.progress = cfg.progress
 	opts.method = "GET" as *const u8
 	opts.method_len = 3
 	opts.url = url
@@ -893,6 +896,7 @@ export function copilot_exchange_token(cfg: *ProviderCfg): bool
 	end
 
 	local rc = http.http_request(&opts, &resp)
+	if rc == http.HTTP_ERR_ABORTED then cfg.aborted = 1 end
 	if rc ~= 0 then
 		return false
 	end
@@ -3127,6 +3131,10 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 	local last_rc: i32 = 0
 	while true do
 		last_rc = http.http_request_pooled(&cfg.conn, opts, &resp, cb_fn_u, state_u)
+		if last_rc == http.HTTP_ERR_ABORTED and (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+			cfg.aborted = 1
+			state.aborted = 1
+		end
 		if resp.status_code ~= 0 then
 			out.http_status = resp.status_code
 		end
@@ -3151,7 +3159,11 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 			elseif retry == 3 then
 				delay = 2000000000
 			end
-			local _ssleep = host.sleep_ns(delay)
+			if progress.delay(cfg.progress, delay) then
+				cfg.aborted = 1
+				state.aborted = 1
+				break
+			end
 			continue
 		end
 		break
@@ -3321,6 +3333,7 @@ export function provider_complete(
 		end
 		defer buf.buf_free(&acp_prompt)
 		local acp_client = cfg.acp_cli as *acp.AcpClient
+		acp_client.progress = cfg.progress
 		if nmsg > 1 and acp_client.session_active == 0 then
 			// Replay as context in a single turn. Never resubmit old tool calls for execution.
 			local prev = json.json_arr_get(&acp_doc, 0, nmsg - 2)
@@ -3359,6 +3372,11 @@ export function provider_complete(
 				ccwd = acp_client.cwd.ptr as *const u8
 			end
 			if not acp.acp_client_connect(acp_client, ccwd, acp_client.readonly_mode, sys_ptr, sys_len) then
+				if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+					cfg.aborted = 1
+					_mark_reply_aborted(out)
+					return true
+				end
 				buf.buf_clear(&out.error_msg)
 				local ep0, el0 = acp.acp_client_last_error(acp_client)
 				if el0 > 0 and (ep0 as u64) ~= 0 then
@@ -3373,6 +3391,11 @@ export function provider_complete(
 		end
 		if cfg.model.len > 0 then
 			if not acp.acp_client_set_model(acp_client, cfg.model.ptr as *const u8, cfg.model.len) then
+				if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+					cfg.aborted = 1
+					_mark_reply_aborted(out)
+					return true
+				end
 				buf.buf_clear(&out.error_msg)
 				local ep, el = acp.acp_client_last_error(acp_client)
 				if el > 0 and (ep as u64) ~= 0 then
@@ -3386,6 +3409,7 @@ export function provider_complete(
 			end
 		end
 		local acp_ok = acp.acp_client_prompt(acp_client, &areq)
+		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then cfg.aborted = 1 end
 		out.prompt_tokens = areq.prompt_tokens
 		out.completion_tokens = areq.completion_tokens
 		out.cached_tokens = areq.cached_tokens
@@ -3415,6 +3439,10 @@ export function provider_complete(
 
 	if cfg.kind == PROV_GITHUB_COPILOT then
 		if not copilot_exchange_token(cfg) then
+			if cfg.aborted ~= 0 then
+				_mark_reply_aborted(out)
+				return true
+			end
 			buf.buf_clear(&out.error_msg)
 			local _e = buf.buf_push_cstr(&out.error_msg, "copilot token exchange failed" as *const u8)
 			out.is_error = 1
@@ -3478,6 +3506,7 @@ export function provider_complete(
 	end
 
 	local opts: http.HttpReqOpts
+	opts.progress = cfg.progress
 	opts.method = "POST" as *const u8
 	opts.method_len = 4
 	opts.url = url.ptr as *const u8

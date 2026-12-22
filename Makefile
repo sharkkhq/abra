@@ -13,6 +13,7 @@ HYDRO_FLAGS  := -t portable -I . -I $(CHAI_DIR) -S $(SAPPHIRE_STD)
 
 HYDRO_MODS := \
 	abra/buf.asm \
+	abra/progress.asm \
 	abra/json.asm \
 	abra/tools.asm \
 	abra/session.asm \
@@ -48,6 +49,11 @@ hydro: abra $(HYDRO_MODS)
 
 abra/buf.asm: src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/progress.asm: src/progress.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/http.asm abra/provider.asm abra/tools.asm abra/client.asm abra/acp.asm abra/agent.asm: src/progress.hydro
 
 abra/json.asm: src/json.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@

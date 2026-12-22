@@ -1,0 +1,45 @@
+// Optional, caller-owned input and animation pump for synchronous waits.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+
+export struct Progress
+	on_tick: function(u64): bool
+	ctx: u64
+	next_ns: u64
+	cancelled: bool
+end
+
+export const WAIT_MS = 80
+
+region text
+
+// Never let a fast stream or a verbose subprocess turn into a busy input loop.
+export function tick(p: *Progress): bool
+	if (p as u64) == 0 then return false end
+	if p.cancelled then return true end
+	local now = host.time_mono_ns()
+	if now >= p.next_ns then
+		p.next_ns = now + 16000000
+		p.cancelled = p.on_tick(p.ctx)
+	end
+	return p.cancelled
+end
+
+export function delay(p: *Progress, ns: u64): bool
+	if (p as u64) == 0 then
+		local _sleep = host.sleep_ns(ns)
+		return false
+	end
+	local until_ns = host.time_mono_ns() + ns
+	while not tick(p) do
+		local now = host.time_mono_ns()
+		if now >= until_ns then return false end
+		local remaining = until_ns - now
+		if remaining > WAIT_MS * 1000000 then remaining = WAIT_MS * 1000000 end
+		local _slice = host.sleep_ns(remaining)
+	end
+	return true
+end
+
+end
