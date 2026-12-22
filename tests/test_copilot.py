@@ -35,11 +35,26 @@ def copilot():
             assert 'antigravity' not in params.get('_meta', {})
             ids = ['auto', 'auto', 'seat-only-high', 'mai-code-2', 'disabled', 'bad\nmodel']
             models = [dict(modelId=m, _meta={'copilotEnablement': 'disabled' if m == 'disabled' else 'enabled'}) for m in ids]
-            result = dict(sessionId='copilot-session', models=dict(availableModels=models))
+            result = dict(sessionId='copilot-session', models=dict(availableModels=models),
+                          configOptions=[dict(id='model', currentValue='auto')])
             if params['mcpServers']:
                 assert params['mcpServers'][0]['name'] == 'abra'
         elif method == 'session/set_config_option':
-            assert params['configId'] == 'mode' and params['value'].endswith('#plan')
+            key, value = params['configId'], params['value']
+            if key == 'model':
+                assert value in ('auto', 'mai-code-2', 'seat-only-high')
+                if value == 'seat-only-high':
+                    print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='Unavailable'))), flush=True)
+                    continue
+                options = [dict(id='model', currentValue=value)]
+                if value == 'mai-code-2':
+                    options.append(dict(id='reasoning_effort', options=[dict(value=x) for x in ['low', 'high', 'max']]))
+                result = dict(configOptions=options)
+            elif key == 'reasoning_effort':
+                assert (home / 'picked').read_text() == 'mai-code-2'
+                (home / 'effort').write_text(value)
+            else:
+                assert key == 'mode' and value.endswith('#plan')
         elif method == 'session/set_model':
             (home / 'picked').write_text(params['modelId'])
         elif method == 'session/prompt':
@@ -80,10 +95,14 @@ def test(cmd, work):
     assert 'seat-only-high' not in config.read_text()
     assert run('--readonly', '--model', 'github-copilot/seat-only-high', '-p', 'hello').strip() == 'OK'
     assert (work / 'picked').read_text() == 'seat-only-high'
+    assert not (work / 'effort').exists()
+    assert run('--model', 'github-copilot/mai-code-2#effort=high', '-p', 'hello').strip() == 'OK'
+    assert (work / 'effort').read_text() == 'high'
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'
     cache = config.with_name('copilot-models')
-    assert cache.read_text().splitlines() == ['auto', 'seat-only-high', 'mai-code-2']
+    cached = ['auto\t0', 'seat-only-high\t0', 'mai-code-2\t84']
+    assert cache.read_text().splitlines() == cached
     assert cache.stat().st_mode & 0o077 == 0
     (work / 'discovery').unlink()
     for corrupt in (False, True):
@@ -96,7 +115,10 @@ def test(cmd, work):
             tty.expect(b'\x1b[1m  github-copilot')
             tty.expect(b'seat-only-high')
             assert (work / 'discovery').exists() == corrupt
-            assert cache.read_text().splitlines() == ['auto', 'seat-only-high', 'mai-code-2']
+            assert cache.read_text().splitlines() == cached
+            assert 'low · high · max'.encode() in tty.expect(b'Esc cancel')
+            tty.send(b'auto\r')
+            tty.expect(b'Switched model -> github-copilot/auto')
         finally:
             tty.close()
     cache.write_text('old-model\n')
@@ -111,9 +133,45 @@ def test(cmd, work):
         tty.expect(b'seat-only-high')
         assert 'old-model' not in cache.read_text()
         tty.send(b'mai-code-2\r')
-        tty.expect(b'Switched model -> github-copilot/mai-code-2')
+        tty.expect('Select effort · github-copilot/mai-code-2'.encode())
+        levels = tty.expect(b'Esc cancel')
+        assert b'max' in levels and b'medium' not in levels and b'xhigh' not in levels
+        tty.send(b'max\r')
+        tty.expect(b'Switched model -> github-copilot/mai-code-2#effort=max')
+        tty.send(b'hello\r')
+        tty.expect(b'OK')
+        assert (work / 'picked').read_text() == 'mai-code-2' and (work / 'effort').read_text() == 'max'
+        tty.send(b'/model\r\r')
+        tty.expect('Select effort · github-copilot/mai-code-2'.encode())
+        tty.send(b'\r')
+        tty.expect(b'Switched model -> github-copilot/mai-code-2#effort=max')
+        tty.send(b'/acp neon\r')
+        tty.expect(b'Switched model -> acp/gemini-4-neon-high')
+        tty.send(b'/model\rmai-code-2\r')
+        tty.expect('Select effort · github-copilot/mai-code-2'.encode())
+        tty.send(b'\r')
+        tty.expect(b'Switched model -> github-copilot/mai-code-2\x1b')
     finally:
         tty.close()
+    server = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'local'],
+                              env=env, cwd=work, stderr=subprocess.PIPE, text=True)
+    try:
+        url = server.stderr.readline().strip().split()[-1]
+        tty = Terminal([*cmd, '--no-plugins', '--connect', url, '--token', 'local'], work, path=path)
+        try:
+            tty.expect(b'\x1b[?25h')
+            tty.send(b'/model\rgithub-copilot/mai-code-2\r')
+            tty.expect('Select effort · github-copilot/mai-code-2'.encode())
+            tty.send(b'low\r')
+            tty.expect(b'Switched model -> github-copilot/mai-code-2#effort=low')
+            tty.send(b'hello\r')
+            tty.expect(b'OK')
+            assert (work / 'effort').read_text() == 'low'
+        finally:
+            tty.close()
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
     config.write_text('version = 1\nactive = "github-copilot"\n[[provider]]\nname = "github-copilot"\nwire = "github-copilot"\nbase_url = "https://api.githubcopilot.com"\ndefault_model = "existing"\n')
     run('copilot', 'login')
     saved = tomllib.loads(config.read_text())

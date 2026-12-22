@@ -26,12 +26,13 @@ export struct ProviderStore
 	items: buf.Buf
 	count: usize
 	active_name: buf.Buf
-	seat_models: buf.Buf // enabled Copilot IDs only; never written to providers.toml
+	seat_models: buf.Buf // enabled Copilot IDs and effort masks, separate from providers.toml
 end
 const assert(sizeof(ProviderStore) == 80)
 
 struct _ModelsAcc
 	acp_wire: bool
+	copilot_levels: u32
 	seen_pool: buf.Buf
 	seen_meta: buf.Buf
 	tmp_id: buf.Buf
@@ -767,8 +768,19 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 	return _save_private(path_cstr, &out)
 end
 
-// Discovery is expensive. Persist only the validated newline-separated IDs,
-// never an ACP response, provider settings or authentication information.
+// ID, tab, decimal effort mask. Old ID-only caches trigger one rediscovery.
+function _seat_record(p: *const u8, n: usize): (usize, u32)
+	local i: usize = 0
+	while i < n and p[i] ~= 9 do
+		if p[i] < 33 or p[i] > 126 then return 0, 0 end
+		i += 1
+	end
+	if i == 0 or i + 1 >= n then return 0, 0 end
+	local mask, ok = buf.parse_u64(((p as u64) + ((i + 1) as u64)) as *const u8, n - i - 1)
+	if not ok or mask >= ((1 as u64) << acp.ACP_EFFORT_COUNT) then return 0, 0 end
+	return i, mask as u32
+end
+
 export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
 	if s.seat_models.len > 0 then return true end
 	local path: buf.Buf
@@ -781,10 +793,10 @@ export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
 	if not buf.read_file_all(path.ptr, &ids) or ids.len == 0 or ids.ptr[ids.len - 1] ~= 10 then return false end
 	local i: usize = 0
 	while i < ids.len do
-		local c = ids.ptr[i]
-		if c == 10 then
-			if i == 0 or ids.ptr[i - 1] == 10 then return false end
-		elseif c < 33 or c > 126 then return false end
+		local start = i
+		while i < ids.len and ids.ptr[i] ~= 10 do i += 1 end
+		local n, _mask = _seat_record(((ids.ptr as u64) + (start as u64)) as *const u8, i - start)
+		if n == 0 then return false end
 		i += 1
 	end
 	return buf.buf_push_bytes(&s.seat_models, ids.ptr, ids.len)
@@ -1468,6 +1480,21 @@ function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, pr
 		return false
 	end
 	if a.acp_wire and not buf.buf_push_cstr(out, ",\"wire\":\"acp\"") then return false end
+	if a.copilot_levels ~= 0 then
+		if not buf.buf_push_cstr(out, ",\"wire\":\"copilot-oauth\",\"efforts\":[") then return false end
+		local rank: u32 = 0
+		local comma = false
+		while rank < acp.ACP_EFFORT_COUNT do
+			if (a.copilot_levels & ((1 as u32) << rank)) ~= 0 then
+				local level = acp.acp_effort_name(rank)
+				if comma and not buf.buf_push_byte(out, 44) then return false end
+				if not buf.buf_push_json_str(out, level, buf.cstr_len(level)) then return false end
+				comma = true
+			end
+			rank += 1
+		end
+		if not buf.buf_push_byte(out, 93) then return false end
+	end
 	if not buf.buf_push_byte(out, 125) then
 		return false
 	end
@@ -1516,13 +1543,16 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 		local nptr = p.name.ptr as *const u8
 		local nlen = p.name.len
 		acc.acp_wire = p.wire == prov.PROV_ACP
+		acc.copilot_levels = 0
 		if p.wire == prov.PROV_COPILOT_OAUTH then
 			local start: usize = 0
 			while start < s.seat_models.len do
 				local stop = start
 				while stop < s.seat_models.len and s.seat_models.ptr[stop] ~= 10 do stop += 1 end
 				local model = ((s.seat_models.ptr as u64) + (start as u64)) as *const u8
-				if not _models_acc_emit(&acc, out, nptr, nlen, model, stop - start) then return false end
+				local id_len, mask = _seat_record(model, stop - start)
+				acc.copilot_levels = mask
+				if id_len == 0 or not _models_acc_emit(&acc, out, nptr, nlen, model, id_len) then return false end
 				start = stop + 1
 			end
 		elseif nlen > 0 then

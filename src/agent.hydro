@@ -383,7 +383,7 @@ function sync_acp_client(a: *AgentState): bool
 		// session also clears any prior explicit effort when choosing Default.
 		if a.acp_cli.current_model.len > 0 and not buf.bytes_eq(a.acp_cli.current_model.ptr, a.acp_cli.current_model.len, a.p_cfg.model.ptr, a.p_cfg.model.len) then
 			local _base, effort = acp.acp_split_effort_variant(a.p_cfg.model.ptr, a.p_cfg.model.len)
-			if subagents ~= 0 or effort == 0 then agent_reset_acp_session(a) end
+			if copilot or subagents ~= 0 or effort == 0 then agent_reset_acp_session(a) end
 		end
 		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents then
 			agent_reset_acp_session(a)
@@ -1915,6 +1915,14 @@ function sync_tui_status(a: *AgentState)
 	local lbl: buf.Buf
 	if buf.buf_init(&lbl, 128) then
 		local _pl = provider_status_label(a, &lbl)
+		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH or a.remote_mode ~= 0 then
+			local base, level = acp.copilot_split_effort(lbl.ptr, lbl.len)
+			if level > 0 then
+				local rank = acp.acp_effort_bit(((lbl.ptr as u64) + ((lbl.len - level) as u64)) as *const u8, level)
+				lbl.len = base
+				local _effort = buf.buf_push_cstr(&lbl, " · ") and buf.buf_push_cstr(&lbl, acp.acp_effort_name(ctz32(rank)))
+			end
+		end
 		tui.tui_set_model(&a.tui_st, lbl.ptr as *const u8, lbl.len)
 		buf.buf_free(&lbl)
 	else
@@ -2845,7 +2853,20 @@ function run_subcmd_copilot(a: *AgentState, argc: i64, argv: *const u64): i64
 		return 1
 	end
 	if list then
-		local _w = host.fd_write_all(host.STDOUT_FD, a.prov_store.seat_models.ptr, a.prov_store.seat_models.len)
+		// Keep `copilot models` pipe-friendly: one unqualified ID per line.
+		local rows = &a.prov_store.seat_models
+		local i: usize = 0
+		local n: usize = 0
+		while i < rows.len do
+			if rows.ptr[i] == 9 then
+				while i < rows.len and rows.ptr[i] ~= 10 do i += 1 end
+				if i == rows.len then break end
+			end
+			rows.ptr[n] = rows.ptr[i]
+			n += 1
+			i += 1
+		end
+		local _w = host.fd_write_all(host.STDOUT_FD, rows.ptr, n)
 	else
 		if login and not copilot_activate(a) then
 			print_stderr("Copilot access verified, but saving the provider failed.\n")
@@ -3195,6 +3216,7 @@ struct _ModelOption
 	provider_len: usize
 	levels: u32
 	plain: bool
+	copilot: bool
 end
 
 function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u8
@@ -3225,7 +3247,7 @@ end
 
 // One record per provider/model. A saved default may precede the other variants
 // by many entries, so collect levels by base name, independent of catalog order.
-function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf): bool
+function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, copilot_levels: u32): bool
 	local sp = spec.ptr as *const u8
 	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
 	local o: _ModelOption
@@ -3233,9 +3255,10 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 	o.base_len = spec.len
 	o.provider_len = 0
 	if prefixed and slash + 1 < spec.len then o.provider_len = slash end
-	o.levels = 0
+	o.levels = copilot_levels
+	o.copilot = copilot_levels ~= 0
 	o.plain = true
-	if acp_wire or not prefixed then
+	if acp_wire or (not prefixed and not o.copilot) then
 		local prefix: usize = 0
 		if prefixed then prefix = slash + 1 end
 		local base, level = acp.acp_split_effort_variant(((sp as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
@@ -3305,7 +3328,11 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 				// Older servers only advertise the provider name.
 				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
 			end
-			if not _model_add(is_acp, pool, recs, &tmp) then return false end
+			local levels: u32 = 0
+			if buf.bytes_eq(wp, wn, "copilot-oauth", 13) then
+				levels = acp.effort_options(&doc, json.json_obj_get(&doc, ei, "efforts", 7))
+			end
+			if not _model_add(is_acp, pool, recs, &tmp, levels) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
@@ -3350,6 +3377,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
 	local _slash, qualified = buf.bytes_find(cur_ptr, cur_len, "/", 1, 0)
+	local cp_base, cp_level = acp.copilot_split_effort(cur_ptr, cur_len)
 	local matches: usize = 0
 	local i: usize = 0
 	while i < count do
@@ -3377,9 +3405,11 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			init_sel = menu.count as i32
 			current_level = 0
 			matches += 1
-		elseif opt.levels ~= 0 and cur_len > n + 1 and cur_ptr[n] == 45 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
-			local suffix = ((cur_ptr as u64) + ((n + 1) as u64)) as *const u8
-			local bit = acp.acp_effort_bit(suffix, cur_len - n - 1)
+		elseif opt.levels ~= 0 and cur_len > n + 1 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
+			local level: usize = 0
+			if opt.copilot and n == cp_base then level = cp_level
+			elseif not opt.copilot and cur_ptr[n] == 45 then level = cur_len - n - 1 end
+			local bit = acp.acp_effort_bit(((cur_ptr as u64) + ((cur_len - level) as u64)) as *const u8, level)
 			if (opt.levels & bit) ~= 0 then
 				init_sel = menu.count as i32
 				current_level = bit
@@ -3441,7 +3471,8 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		if not tui.tui_menu_add_cstr(&emenu, "default", "use model default") then return 0 end
 	end
 	local offset = emenu.count
-	if not sel.plain and (choice ~= init_sel or current_level == 0) then current_level = acp.acp_effort_bit("high", 4) end
+	if choice ~= init_sel then current_level = 0 end
+	if not sel.plain and current_level == 0 then current_level = acp.acp_effort_bit("high", 4) end
 	local r: u32 = 0
 	while r < acp.ACP_EFFORT_COUNT do
 		local bit = (1 as u32) << r
@@ -3457,7 +3488,9 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local effort = tui.tui_select(&a.tui_st, desc.ptr, &emenu, init_eff, true)
 	if effort < 0 or (effort as usize) >= emenu.count then return 0 end
 	if (effort as usize) < offset then return 1 end
-	if not buf.buf_push_byte(out_spec, 45) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[(effort as usize) - offset])) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	local delimiter: *const u8 = "-"
+	if sel.copilot then delimiter = "#effort=" end
+	if not buf.buf_push_cstr(out_spec, delimiter) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[(effort as usize) - offset])) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	return 1
 end
 
