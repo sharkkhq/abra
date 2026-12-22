@@ -196,6 +196,8 @@ test-context: cli
 	$(QEMU_A64) ./$(BUILD_DIR)/context_a64
 	python3 tests/test_recall.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_recall.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+	python3 tests/test_projection.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_projection.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-durable: cli
 	python3 tests/test_durable.py ./$(BUILD_DIR)/abra_x64

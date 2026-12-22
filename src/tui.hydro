@@ -96,6 +96,7 @@ export struct TuiState
 	prev_pool: buf.Buf
 	prev_offs: buf.Buf
 	in_tokens: u64
+	context_window: u64
 	cached_tokens: u64
 	chai_on: u32
 	_pad: u32
@@ -1302,6 +1303,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 26 then return "/tab prev" end
 	if idx == 27 then return "/tab rename" end
 	if idx == 28 then return "/tab close" end
+	if idx == 29 then return "/context" end
 	return ""
 end
 
@@ -1334,6 +1336,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 26 then return "switch to previous tab" end
 	if idx == 27 then return "rename current tab" end
 	if idx == 28 then return "close current tab" end
+	if idx == 29 then return "show working context and savings" end
 	return "plugin command"
 end
 
@@ -2706,6 +2709,10 @@ function status_hint(t: *const TuiState, hint: *buf.Buf)
 		local _scroll = buf.buf_push_cstr(hint, "↑ ") and buf.buf_push_u64(hint, t.tx_scroll as u64) and buf.buf_push_cstr(hint, " lines")
 	elseif t.in_tokens > 0 and not home_screen(t) then
 		push_tok_compact(hint, t.in_tokens)
+		if t.context_window > 0 then
+			local _slash = buf.buf_push_byte(hint, 47)
+			push_tok_compact(hint, t.context_window)
+		end
 		local pct = (t.cached_tokens * 100) / t.in_tokens
 		if pct > 100 then pct = 100 end
 		local _cache = buf.buf_push_cstr(hint, " tokens · ") and buf.buf_push_u64(hint, pct) and buf.buf_push_cstr(hint, "% cached")

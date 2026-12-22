@@ -1,0 +1,125 @@
+"""Compare two rendering policies over identical recorded observations."""
+import http.server
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import threading
+from test_server import api
+from test_steering import Terminal
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        self.server.sizes.append(len(raw))
+        msgs = json.loads(raw)['messages']
+        self.server.messages = msgs
+        if any(m['role'] == 'user' and m['content'] == 'next' for m in msgs):
+            self.server.follow_up.set()
+        last = msgs[-1]
+        if last['role'] == 'user':
+            call = dict(index=0, id=f'read-{len(self.server.sizes)}', type='function',
+                        function=dict(name='read', arguments=json.dumps(dict(path='fixture.py'))))
+            delta, reason = dict(tool_calls=[call]), 'tool_calls'
+        else:
+            delta, reason = dict(content='Checked.'), 'stop'
+        chunk = dict(choices=[dict(delta=delta, finish_reason=reason)])
+        body = ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def exercise(cmd, root, mock):
+    rng = random.Random(42)
+    (root / 'fixture.py').write_text(''.join(
+        f'ITEM_{i:03d} = ("{rng.getrandbits(48):012x}", {i * 37}, "processor_{i % 8}")\n' for i in range(174)))
+    args = ['--no-plugins', '--readonly', '--provider', 'openai', '--api-key', 'fixture',
+            '--base-url', f'http://127.0.0.1:{mock.server_port}/v1']
+    p = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'fixture', *args],
+                         cwd=root, env=dict(HOME=str(root), PATH=os.environ['PATH']), stderr=subprocess.PIPE, text=True)
+    try:
+        url = p.stderr.readline().split()[-1]
+        def req(*a, **kw):
+            return api(url, 'fixture', *a, **kw)
+
+        rounds = int(os.getenv('ABRA_REPLAY_TURNS', '64'))
+        policy = []
+        for window in (rounds * 10000 + 32000, 32000):
+            path = 'sessions/' + req('sessions', {'contextWindow': window}, status=201)['id']
+            mock.sizes = []
+            for i in range(rounds):
+                prompt = 'Never modify the database' if i == 0 else f'Check step {i+1}'
+                reply = req(path + '/prompt', {'message': prompt})
+                assert reply['text'] == 'Checked.' and reply['contextWindow'] == window
+            assert len(mock.sizes) == rounds * 2
+            canonical = req(path)['messages']
+            assert len(canonical) == 4 * rounds
+            assert len({m['content'] for m in canonical if m['role'] == 'tool'}) == 1
+            assert 'Never modify the database' in mock.messages[1]['content']
+            info = req(path + '/context')
+            assert info['journalBytes'] == next(root.rglob(req(path + '/save', {})['id'])).stat().st_size
+            policy.append((sum(mock.sizes), mock.sizes[-1], info['journalBytes']))
+            if window == 32000 and rounds >= 16:
+                assert info['folded'] and info['boundary'] > 0
+                assert any('[read session:3]' in (m.get('content') or '') for m in mock.messages)
+                calls = [c['id'] for m in mock.messages for c in m.get('tool_calls', [])]
+                assert calls == [m['tool_call_id'] for m in mock.messages if m['role'] == 'tool']
+                assert policy[1][0] < policy[0][0] and info['journalBytes'] < sum(len(m.get('content') or '') for m in canonical) // 4
+        before = len(mock.sizes)
+        compact = req(path + '/compact', {})
+        assert compact['messages'] == len(canonical) and req(path)['messages'] == canonical
+        assert len(mock.sizes) == before
+        req(path, {'reload': True}, method='PATCH')
+        recalled = req(path + '/tool', {'name': 'read', 'arguments': {'path': 'session:3'}})
+        assert 'ITEM_120' in recalled['text']
+        assert req(path + '/context')['boundary'] == compact['boundary']
+        req(path, {'reset': True}, method='PATCH')
+        assert req(path + '/context')['boundary'] == 0
+        assert req(path + '/tool', {'name': 'read', 'arguments': {'path': 'session:3'}})['isError']
+        assert len(mock.sizes) == before
+        print(f'{rounds} turns (wire bytes, last request, journal bytes), full / folded: {policy}')
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+
+    for flags in ([], ['--standalone']):
+        mock.follow_up.clear()
+        tty = Terminal([*cmd, *args, *flags, '--context-window', '32000', 'fixture'], root)
+        try:
+            tty.expect(b'Checked.')
+            tty.expect(b'Follow up')
+            before = len(mock.sizes)
+            tty.send(b'/compact\r')
+            tty.expect(b'Context ~')
+            tty.expect(b'/32000 tokens')
+            tty.send(b'/context\r')
+            tty.expect(b'Context ~')
+            assert len(mock.sizes) == before
+            tty.send(b'next\r')
+            assert mock.follow_up.wait(5), tty.screen[-300:]
+            assert mock.messages[1]['content'].endswith('fixture') and '[read session:3]' in mock.messages[3]['content'], (flags, [(m['role'], (m.get('content') or '')[:40]) for m in mock.messages[:5]])
+            tty.expect(b'Checked.')
+        finally:
+            tty.close()
+
+
+if __name__ == '__main__':
+    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as mock:
+        mock.follow_up = threading.Event()
+        threading.Thread(target=mock.serve_forever, daemon=True).start()
+        try:
+            exercise(cmd, Path(tmp), mock)
+        finally:
+            mock.shutdown()
+    print('PASS semantic projection:', *cmd)

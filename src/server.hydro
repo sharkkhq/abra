@@ -19,6 +19,8 @@ export const COMMAND: u8 = 3
 export const CATALOG: u8 = 4
 export const HISTORY: u8 = 5
 export const SAVE: u8 = 6
+export const CONTEXT: u8 = 7
+export const COMPACT: u8 = 8
 
 export struct ServerSession
 	id:         buf.Buf
@@ -32,6 +34,10 @@ export struct ServerSession
 	rebind: bool
 	boundary: u64
 	cached: u64
+	window: u64
+	used: u64
+	folded: u64
+	cache_read: u64
 	title:      buf.Buf
 	cwd:        buf.Buf
 	model:      buf.Buf
@@ -664,6 +670,7 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 	ok = ok and buf.buf_push_cstr(out, ",\"interrupted\":") and _bool(out, s.interrupted)
 	ok = ok and buf.buf_push_cstr(out, ",\"uncertain\":") and _bool(out, s.uncertain)
 	ok = ok and buf.buf_push_cstr(out, ",\"needsBinding\":") and _bool(out, s.rebind)
+	ok = ok and context_fields(s, out)
 	ok = ok and buf.buf_push_cstr(out, ",\"msg_count\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, s.msg_count)
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
@@ -689,6 +696,13 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 	return ok
 end
 
+function context_fields(s: *const ServerSession, out: *buf.Buf): bool
+	return buf.buf_push_cstr(out, ",\"contextWindow\":") and buf.buf_push_u64(out, s.window) and
+		buf.buf_push_cstr(out, ",\"contextUsed\":") and buf.buf_push_u64(out, s.used) and
+		buf.buf_push_cstr(out, ",\"folded\":") and buf.buf_push_u64(out, s.folded) and
+		buf.buf_push_cstr(out, ",\"cacheRead\":") and buf.buf_push_u64(out, s.cache_read)
+end
+
 function _bool(out: *buf.Buf, value: bool): bool
 	if value then return buf.buf_push_cstr(out, "true") end
 	return buf.buf_push_cstr(out, "false")
@@ -704,6 +718,11 @@ function _option(doc: *const json.JsonDoc, name: *const u8, value: *bool): bool
 end
 
 function _configure(srv: *const AbraServer, s: *ServerSession, doc: *const json.JsonDoc): bool
+	if json.json_obj_get(doc, 0, "contextWindow", 13) >= 0 then
+		local n = number(doc, 0, "contextWindow")
+		if n == 0 then return false end
+		s.window = n
+	end
 	local ro = s.readonly
 	local code = s.code_mode
 	local subs = s.subagents
@@ -852,6 +871,7 @@ export function catalog_open(srv: *AbraServer, home: *const buf.Buf, managed: bo
 		s.code_mode = not s.readonly and (managed or srv.code_mode) and flag(&doc, obj, "codeMode")
 		s.subagents = not s.readonly and (managed or srv.subagents) and flag(&doc, obj, "subagents")
 		s.updated_ms = number(&doc, obj, "updatedMs")
+		s.window = number(&doc, obj, "contextWindow")
 		s.msg_count = number(&doc, obj, "msg_count")
 		obj = doc.toks[obj as usize].next_sib
 	end
@@ -1146,6 +1166,7 @@ function _build_prompt_result(sess: *const ServerSession, out_text: *const buf.B
 	ok = ok and buf.buf_push_u64(out, sess.in_tokens)
 	ok = ok and buf.buf_push_cstr(out, ",\"out_tokens\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, sess.out_tokens)
+	ok = ok and context_fields(sess, out)
 	ok = ok and buf.buf_push_byte(out, 125)
 	return ok
 end
@@ -1452,7 +1473,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	if pt ~= 0 then title_b = previous.title end
 	if pc ~= 0 then cwd_b = previous.cwd end
 	if pm ~= 0 then model_b = previous.model end
-	if pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
+	if pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "contextWindow", 13) >= 0 or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
 		json.json_obj_get(&doc, 0, "codeMode", 8) >= 0 or json.json_obj_get(&doc, 0, "subagents", 9) >= 0 then _retire(srv, sess) end
 	if reset_session then
 			if sess.lease >= 0 then
@@ -1463,6 +1484,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 				if not session.session_set_leaf(&file, 0) then local _io = _send_error(fd, 500, "reset failed"); return end
 			end
 			sess.interrupted = false; sess.uncertain = false; sess.boundary = 0; sess.cached = 0
+			sess.used = 0; sess.folded = 0; sess.cache_read = 0
 			buf.buf_clear(&sess.messages)
 			buf.buf_clear(&sess.events)
 			sess.msg_count = 0
@@ -1757,7 +1779,9 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "command", 7) then op = COMMAND
 		elseif get and buf.bytes_eq(suffix_ptr, suffix_len, "capabilities", 12) then op = CATALOG
 		elseif get and (buf.bytes_eq(suffix_ptr, suffix_len, "history", 7) or (suffix_len > 8 and buf.bytes_eq(suffix_ptr, 8, "history/", 8))) then op = HISTORY
-		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "save", 4) then op = SAVE end
+		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "save", 4) then op = SAVE
+		elseif get and buf.bytes_eq(suffix_ptr, suffix_len, "context", 7) then op = CONTEXT
+		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "compact", 7) then op = COMPACT end
 		if op ~= TURN then
 			local idx = _find_session(srv, id_ptr, slash)
 			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
@@ -2013,6 +2037,12 @@ struct Commit
 	turns: u64
 	in_tokens: u64
 	out_tokens: u64
+	cached: u64
+	used: u64
+	window: u64
+	folded: u64
+	boundary: u64
+	cache_read: u64
 end
 
 function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
@@ -2060,6 +2090,8 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		c.turns = s.turns
 		c.in_tokens = s.in_tokens
 		c.out_tokens = s.out_tokens
+		c.cached = s.cached; c.used = s.used; c.window = s.window
+		c.folded = s.folded; c.boundary = s.boundary; c.cache_read = s.cache_read
 		if host.fd_write_all(fd, &c as *const u8, sizeof(Commit)) < 0 then return end
 		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
@@ -2069,7 +2101,9 @@ end
 
 function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): bool
 	if s.worker ~= 0 and (s.worker as *Peer).closing then _retire(srv, s) end
-	if s.worker == 0 and not register(srv, s) then return false end
+	local inspect = s.operation == CONTEXT or s.operation == CATALOG or s.operation == HISTORY or s.operation == COMPACT
+	if not inspect and s.file.len == 0 and not s.ephemeral and srv.home.len > 0 then _retire(srv, s) end
+	if s.worker == 0 and (s.file.len > 0 or not inspect) and not register(srv, s) then return false end
 	if s.worker == 0 then
 		local pair: [2]i32
 		if host.local_pair(&pair[0]) < 0 then return false end
@@ -2218,6 +2252,8 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				end
 				s.msg_count = c.count; s.turns = c.turns
 				s.in_tokens = c.in_tokens; s.out_tokens = c.out_tokens
+				s.cached = c.cached; s.used = c.used; s.window = c.window
+				s.folded = c.folded; s.boundary = c.boundary; s.cache_read = c.cache_read
 			end
 			if not ok then text.len = 0 end
 			if c.status ~= 0 and s.file.len > 0 then

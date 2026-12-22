@@ -30,19 +30,7 @@ function has(b: *const buf.Buf, s: *const u8): bool
 end
 
 function zero_state(st: *context.State)
-	st.used = 0
-	st.folded = 0
-	st.window = 0
-	st.original = 0
-	st.boundary = 0
-	st._estimate = 0
-	st._observed = 0
-	st._cached = 0
-	st._source_len = 0
-	st._source_off = 0
-	st.prefix.ptr = 0 as *u8
-	st.prefix.len = 0
-	st.prefix.cap = 0
+	host.mem_zero(st as *u8, sizeof(context.State))
 end
 
 export function main(): i64
@@ -53,11 +41,11 @@ export function main(): i64
 	check(buf.buf_init(&msgs, 0), "input init")
 	check(buf.buf_init(&out, 0), "output init")
 
-	local prefix1 = "{\"role\":\"user\",\"content\":\"must preserve exact UTF8 café and correction\"},{\"role\":\"assistant\",\"content\":\"first old statement\\\\n"
+	local prefix1 = "{\"role\":\"user\",\"content\":\"must preserve exact UTF8 café and correction\"},{\"role\":\"assistant\",\"content\":\"first old statement\\n"
 	local filler = "repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated"
 	local prefix2 = "\\\\nlast old statement\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/a.hydro\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call1\",\"content\":\"HEAD\\\\n"
 	local toolfill = "repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output"
-	local suffix = "\\\\nread path src/a.hydro\\\\nerror: expected bool\\\\nexit=1\\\\nFOOTER bytes=9000\"},{\"role\":\"user\",\"content\":\"correction: do B instead\"},{\"role\":\"assistant\",\"content\":\"newest answer\"}"
+	local suffix = "\\nread path src/a.hydro\\nerror: expected bool\\nexit=1\\nFOOTER bytes=9000\"},{\"role\":\"user\",\"content\":\"correction: do B instead\"},{\"role\":\"assistant\",\"content\":\"newest answer\"}"
 	check(buf.buf_push_cstr(&msgs, prefix1), "input prefix1")
 	check(buf.buf_push_cstr(&msgs, filler), "input filler")
 	check(buf.buf_push_cstr(&msgs, prefix2), "input prefix2")
@@ -75,34 +63,30 @@ export function main(): i64
 	check(has(&out, "correction: do B instead"), "correction retained")
 	check(not has(&out, "[context] Deterministic historical summary"), "no synthetic user summary")
 	check(has(&out, "tool_calls") and has(&out, "tool_call_id"), "tool pair retained")
-	check(has(&out, "[session:4]"), "tool source ordinal")
+	check(has(&out, "[read session:4]") and out.len < msgs.len, "tool source ordinal and size")
 	check(has(&out, "src/a.hydro") and has(&out, "error: expected bool") and has(&out, "exit=1") and has(&out, "FOOTER bytes=9000"), "diagnostic retained")
-	check(has(&out, "[session:2]"), "assistant source ordinal")
+	check(has(&out, "[read session:2]"), "assistant source ordinal")
 	local user0 = "{\"role\":\"user\",\"content\":\"must preserve exact UTF8 café and correction\"}"
 	local user4 = "{\"role\":\"user\",\"content\":\"correction: do B instead\"}"
 	check(has(&out, user0) and has(&out, user4), "user byte exact")
 
 	local prefix_ptr = st.prefix.ptr
 	local prefix_len = st.prefix.len
-	local source_off = st._source_off
+	local source_off = st.consumed
 	local boundary = st.boundary
-	local old_len = msgs.len
-	check(buf.buf_push_cstr(&msgs, ",\"not-json-in-cache-hot-path\""), "append hot path input")
-	msgs.len = old_len
 	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"appended user\"}"), "append message")
 	check(context.render(&st, &msgs, 80, 3000, false, &out), "append reuse")
-	check(st.prefix.ptr == prefix_ptr and st.prefix.len == prefix_len and st.boundary == boundary and st._source_off == source_off, "prefix reused")
+	check(st.prefix.ptr == prefix_ptr and st.prefix.len == prefix_len and st.boundary == boundary and st.consumed == source_off, "prefix reused")
 	check(valid_array(&out), "append valid array")
 	check(has(&out, "appended user") and has(&out, "must preserve exact UTF8 café"), "append preserves history")
-	local saved_source_len = st._source_len
-	buf.buf_clear(&st.prefix)
-	check(context.render(&st, &msgs, 80, 3000, true, &out), "restored boundary rebuild")
-	check(st.boundary == boundary and st.prefix.len == prefix_len and st._source_len == msgs.len, "boundary restored")
-	check(st.prefix.ptr as *const u8 == prefix_ptr as *const u8, "cache allocation reused")
+	context.free(&st)
+	st.boundary = boundary
+	check(context.render(&st, &msgs, 80, 3000, false, &out), "restored boundary rebuild")
+	check(st.boundary == boundary and st.prefix.len == prefix_len and st.consumed == source_off, "boundary restored")
 
 	context.observe(&st, 4000, 1000, 900)
-	check(st._estimate == 4, "calibrate full prompt")
-	check(st._cached == 900, "cache scheduling metric")
+	check(st.rate == 256, "calibrate full prompt")
+	check(st.cached == 900, "cache scheduling metric")
 
 	buf.buf_clear(&msgs)
 	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"irreducible newest instruction\"}"), "tight input")

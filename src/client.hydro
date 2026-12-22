@@ -433,6 +433,21 @@ export function control(c: *const RemoteClient, id: *const buf.Buf, action: *con
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp)
 end
 
+export function session_context(c: *const RemoteClient, id: *const buf.Buf, force: bool, out: *buf.Buf): bool
+	local r: _ReqArgs
+	local method: *const u8 = "GET"
+	local path: *const u8 = "/context"
+	if force then method = "POST"; path = "/compact" end
+	if not _req_init(&r, c, method, buf.cstr_len(method), 0) then return false end
+	defer _req_free(&r)
+	if not _req_url_session(&r, id.ptr, id.len, path) then return false end
+	if force then r.body = "{}"; r.body_len = 2 end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out)
+end
+
 export function get_session(c: *const RemoteClient, id: *const buf.Buf, out: *buf.Buf): bool
 	local r: _ReqArgs
 	if not _req_init(&r, c, "GET", 3, 0) then return false end

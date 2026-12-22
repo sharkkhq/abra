@@ -135,14 +135,14 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 21 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 22 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 13 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 14 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 21 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert any('/tab close' in row for row in last) and any('/resume' in row for row in last), last
+        assert any('… 22 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert any('/tab close' in row for row in last) and any('/context' in row for row in last), last
         tty.send(b'\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
@@ -177,7 +177,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'61 more below')
+        tty.expect(b'62 more below')
         tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -691,5 +691,11 @@ if __name__ == '__main__':
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
             for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'layout', 'markdown', 'table', 'restore', 'tools', 'groups', 'remote-groups', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
-                provider(cmd, work, version, scenario)
+                if scenario.startswith('remote-'):
+                    # Independent foreground launches now restore the same
+                    # project catalog. Each protocol fixture needs a fresh one.
+                    with tempfile.TemporaryDirectory() as isolated:
+                        provider(cmd, Path(isolated), version, scenario)
+                else:
+                    provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)
