@@ -1,0 +1,77 @@
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "abra/buf.asm" as buf
+import "abra/context.asm" as context
+
+region text
+
+function eq(out: *buf.Buf, expected: *const u8): bool
+	return buf.bytes_eq(out.ptr as *const u8, out.len, expected, buf.cstr_len(expected))
+end
+
+function has(out: *buf.Buf, needle: *const u8): bool
+	local _, ok = buf.bytes_find(out.ptr as *const u8, out.len, needle, buf.cstr_len(needle), 0)
+	return ok
+end
+
+function fail(msg: *const u8): i64
+	local _1 = host.fd_write_all(host.STDOUT_FD, "FAIL ", 5)
+	local _2 = host.fd_write_all(host.STDOUT_FD, msg, buf.cstr_len(msg))
+	local _3 = host.fd_write_all(host.STDOUT_FD, "\n", 1)
+	return 1
+end
+
+export function main(): i64
+	local st: context.State
+	st.used = 0
+	st.folded = 0
+	st.window = 0
+	st.original = 0
+	st.boundary = 0
+	st._prefix_ptr = 0 as *u8
+	st._prefix_len = 0
+	st._prefix_cap = 0
+	local msgs: buf.Buf
+	local out: buf.Buf
+	if not buf.buf_init(&msgs, 0) or not buf.buf_init(&out, 0) then return fail("init") end
+	local input = "{\"role\":\"user\",\"content\":\"You must preserve café\"},{\"role\":\"assistant\",\"content\":\"old duplicate observation old duplicate observation\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"x\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"error: failed test\"},{\"role\":\"user\",\"content\":\"correction: do B instead\"},{\"role\":\"assistant\",\"content\":\"verified action completed\"}"
+	if not buf.buf_push_cstr(&msgs, input) then return fail("input") end
+	if not context.render(&st, &msgs, 100, 100000, false, &out) then return fail("passthrough") end
+	if not has(&out, "café") or st.folded ~= 0 or out.ptr[0] ~= 91 or out.ptr[out.len - 1] ~= 93 then return fail("passthrough-content") end
+
+	if not context.render(&st, &msgs, 100, 100000, true, &out) then return fail("force") end
+	if st.boundary == 0 or not has(&out, "Deterministic historical summary") then return fail("force-metrics") end
+	if not has(&out, "session:1=") or not has(&out, "caf") or not has(&out, "correction") or not has(&out, "tool_call_id") or not has(&out, "tool_calls") then return fail("preservation") end
+	local first_len = out.len
+	local first_hash: u64 = 0
+	local i: usize = 0
+	while i < out.len do first_hash = first_hash * 33 + (out.ptr[i] as u64); i = i + 1 end
+	if not context.render(&st, &msgs, 100, 100000, true, &out) or out.len ~= first_len then return fail("repeat-length") end
+	local second_hash: u64 = 0
+	i = 0
+	while i < out.len do second_hash = second_hash * 33 + (out.ptr[i] as u64); i = i + 1 end
+	if first_hash ~= second_hash then return fail("determinism") end
+
+	context.observe(&st, 1000, 200, 100)
+	if not context.render(&st, &msgs, 0, 100000, false, &out) then return fail("calibrated-render") end
+	context.observe(&st, 1000, 200, 0)
+
+	buf.buf_clear(&msgs)
+	if not buf.buf_push_cstr(&msgs, "{broken}") then return fail("malformed-input") end
+	if context.render(&st, &msgs, 0, 100000, false, &out) then return fail("malformed-accepted") end
+	if out.len ~= 0 then return fail("malformed-clears") end
+
+	buf.buf_clear(&msgs)
+	if not buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"irreducible data that is newer\"}") then return fail("tight-input") end
+	if context.render(&st, &msgs, 1000, 300, true, &out) then return fail("tight-accepted") end
+	if out.len ~= 0 or st.used == 0 then return fail("tight-state") end
+
+	context.free(&st)
+	buf.buf_free(&msgs)
+	buf.buf_free(&out)
+	local _ok = host.fd_write_all(host.STDOUT_FD, "PASS context\n", 13)
+	return 0
+end
+
+end

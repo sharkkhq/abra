@@ -1,0 +1,375 @@
+// src/context.hydro — deterministic, cache-aware context window rendering.
+// Canonical unbracketed message JSON remains the source of truth.
+
+module_version 1, 0, 0
+
+import "buf.hydro" as buf
+import "json.hydro" as json
+
+export struct State
+	used: u64
+	folded: u64
+	window: u64
+	original: u64
+	boundary: u64
+	_estimate: u64
+	_observed: u64
+	_source_len: usize
+	_source_sum: u64
+	_prefix_ptr: *u8
+	_prefix_len: usize
+	_prefix_cap: usize
+end
+
+const DEFAULT_BYTES_PER_TOKEN: u64 = 4
+const RESERVE_DIV: u64 = 8
+const MIN_RESERVE: u64 = 512
+const RECENT_MESSAGES: u64 = 4
+
+region text
+
+function cache_get(st: *State, b: *buf.Buf)
+	b.ptr = st._prefix_ptr
+	b.len = st._prefix_len
+	b.cap = st._prefix_cap
+end
+
+function cache_put(st: *State, b: *const buf.Buf)
+	st._prefix_ptr = b.ptr
+	st._prefix_len = b.len
+	st._prefix_cap = b.cap
+end
+
+function push_json_pair(out: *buf.Buf, ptr: *const u8, len: usize): bool
+	if out.len > 1 and not buf.buf_push_byte(out, 44) then
+		return false
+	end
+	return buf.buf_push_bytes(out, ptr, len)
+end
+
+function scan_stream(src: *const u8, len: usize, count: *usize, offsets: *buf.Buf): bool
+	local i: usize = 0
+	local n: usize = 0
+	while i < len do
+		while i < len and (src[i] == 32 or src[i] == 9 or src[i] == 10 or src[i] == 13 or src[i] == 44) do
+			i = i + 1
+		end
+		if i >= len then
+			break
+		end
+		if src[i] ~= 123 then
+			return false
+		end
+		local depth: i64 = 0
+		local in_string = false
+		local escaped = false
+		local start = i
+		while i < len do
+			local c = src[i]
+			if in_string then
+				if escaped then
+					escaped = false
+				elseif c == 92 then
+					escaped = true
+				elseif c == 34 then
+					in_string = false
+				end
+			else
+				if c == 34 then
+					in_string = true
+				elseif c == 123 then
+					depth = depth + 1
+				elseif c == 125 then
+					depth = depth - 1
+					if depth == 0 then
+						i = i + 1
+						break
+					elseif depth < 0 then
+						return false
+					end
+				end
+			end
+			i = i + 1
+		end
+		if depth ~= 0 or in_string then
+			return false
+		end
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		local valid = json.json_parse(&doc, ((src as u64) + (start as u64)) as *const u8, i - start)
+		json.json_doc_free(&doc)
+		if not valid then return false end
+		local span: [2]usize
+		span[0] = start
+		span[1] = i - start
+		if not buf.buf_push_bytes(offsets, &span[0] as *const u8, sizeof([2]usize)) then
+			return false
+		end
+		n = n + 1
+	end
+	count[0] = n
+	return true
+end
+
+function estimate_with(st: *State, bytes: usize): u64
+	local b = bytes as u64
+	local d = st._estimate
+	if d == 0 then
+		d = DEFAULT_BYTES_PER_TOKEN
+	end
+	if b > 18446744073709551615 - (d - 1) then
+		return b / d + 1
+	end
+	return (b + d - 1) / d
+end
+
+function reserve_for(window: u64): u64
+	local reserve = window / RESERVE_DIV
+	if reserve < MIN_RESERVE then
+		reserve = MIN_RESERVE
+	end
+	if reserve >= window then
+		return window
+	end
+	return reserve
+end
+
+function ascii_lower(c: u8): u8
+	if c >= 65 and c <= 90 then return c + 32 end
+	return c
+end
+
+function is_keyword(src: *const u8, len: usize): bool
+	// Instruction, correction, failure and action evidence must survive folding.
+	local terms: [16]*const u8
+	terms[0] = "must"
+	terms[1] = "never"
+	terms[2] = "always"
+	terms[3] = "require"
+	terms[4] = "correction"
+	terms[5] = "instead"
+	terms[6] = "failed"
+	terms[7] = "failure"
+	terms[8] = "error"
+	terms[9] = "command"
+	terms[10] = "edited"
+	terms[11] = "created"
+	terms[12] = "deleted"
+	terms[13] = "tool"
+	terms[14] = "verified"
+	terms[15] = "test"
+	local lens: [16]usize
+	lens[0] = 4
+	lens[1] = 5
+	lens[2] = 6
+	lens[3] = 7
+	lens[4] = 10
+	lens[5] = 7
+	lens[6] = 6
+	lens[7] = 7
+	lens[8] = 5
+	lens[9] = 7
+	lens[10] = 6
+	lens[11] = 7
+	lens[12] = 7
+	lens[13] = 4
+	lens[14] = 8
+	lens[15] = 4
+	local t: usize = 0
+	while t < 16 do
+		local term = terms[t]
+		local n = lens[t]
+		if n <= len then
+			local i: usize = 0
+			while i <= len - n do
+				local j: usize = 0
+				while j < n and ascii_lower(src[i + j]) == term[j] do j = j + 1 end
+				if j == n then return true end
+				i = i + 1
+			end
+		end
+		t = t + 1
+	end
+	return false
+end
+
+function append_summary(st: *State, messages: *const u8, spans: *const [2]usize, count: usize, boundary: usize): bool
+	local prefix: buf.Buf
+	cache_get(st, &prefix)
+	defer cache_put(st, &prefix)
+	buf.buf_clear(&prefix)
+	if not buf.buf_push_cstr(&prefix, "{\"role\":\"user\",\"content\":\"[context] Deterministic historical summary; sources ") then
+		return false
+	end
+	if boundary == 0 then
+		return buf.buf_push_cstr(&prefix, "session:none.\"}")
+	end
+	local i: usize = 0
+	local first = true
+	while i < boundary do
+		local off = spans[i][0]
+		local n = spans[i][1]
+		local p = ((messages as u64) + (off as u64)) as *const u8
+		// Decode raw object through JSON to discover role, but keep the exact original only as source evidence.
+		local important = is_keyword(p, n)
+		if i + 1 == boundary or important then
+			if not first and not buf.buf_push_cstr(&prefix, "; ") then return false end
+			first = false
+			if not buf.buf_push_cstr(&prefix, "session:") or not buf.buf_push_u64(&prefix, (i + 1) as u64) or not buf.buf_push_byte(&prefix, 61) then return false end
+			local take = n
+			if take > 240 then
+				take = 240
+				local back = buf.utf8_incomplete_tail(p, take)
+				if back > 0 and back <= take then take = take - back end
+			end
+			// Object bytes can contain quotes/newlines; escape them through the buffer's JSON writer.
+			// Prefix before this value is already inside a JSON string.
+			local j: usize = 0
+			while j < take do
+				local c = p[j]
+				if c == 34 then
+					if not buf.buf_push_cstr(&prefix, "\\u0022") then return false end
+				elseif c == 92 then
+					if not buf.buf_push_cstr(&prefix, "\\\\") then return false end
+				elseif c == 10 then
+					if not buf.buf_push_cstr(&prefix, "\\n") then return false end
+				elseif c == 13 then
+					if not buf.buf_push_cstr(&prefix, "\\r") then return false end
+				elseif c == 9 then
+					if not buf.buf_push_cstr(&prefix, "\\t") then return false end
+				elseif c < 32 then
+					if not buf.buf_push_byte(&prefix, 32) then return false end
+				else
+					if not buf.buf_push_byte(&prefix, c) then return false end
+				end
+				j = j + 1
+			end
+		end
+		i = i + 1
+	end
+	return buf.buf_push_cstr(&prefix, ". Later original messages follow.\"}")
+end
+
+export function render(st: *State, messages: *const buf.Buf, system_len: usize, window: u64, force: bool, out: *buf.Buf): bool
+	if (st as u64) == 0 or (messages as u64) == 0 or (out as u64) == 0 then return false end
+	buf.buf_clear(out)
+	local src = messages.ptr as *const u8
+	local offsets: buf.Buf
+	if not buf.buf_init(&offsets, 0) then return false end
+	defer buf.buf_free(&offsets)
+	local count: usize = 0
+	if not scan_stream(src, messages.len, &count, &offsets) then return false end
+	local spans = offsets.ptr as *const [2]usize
+	st.window = window
+	st.original = estimate_with(st, system_len + messages.len)
+	if window == 0 then return false end
+	local available = window - reserve_for(window)
+	local projected = st.original
+	if projected <= available and not force then
+		if not buf.buf_push_byte(out, 91) or not buf.buf_push_bytes(out, src, messages.len) or not buf.buf_push_byte(out, 93) then
+			buf.buf_clear(out); return false
+		end
+		st.used = projected
+		st.folded = 0
+		st.boundary = 0
+		return true
+	end
+
+	local keep: usize = count
+	if keep > RECENT_MESSAGES as usize then keep = RECENT_MESSAGES as usize end
+	if keep == 0 then keep = 0 end
+	local boundary = count - keep
+	while boundary < count do
+		// Never cut an assistant/tool exchange: if the retained suffix begins with a tool result, include its call.
+		local p = ((src as u64) + (spans[boundary][0] as u64)) as *const u8
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		local parsed = json.json_parse(&doc, p, spans[boundary][1])
+		local role: i32 = -1
+		if parsed then role = json.json_obj_get(&doc, 0, "role", 4) end
+		local rolep, rolen = json.json_raw_slice(&doc, role)
+		local is_tool = parsed and role >= 0 and rolen == 6 and buf.bytes_eq(rolep, rolen, "\"tool\"", 6)
+		local call_idx: i32 = -1
+		if parsed then call_idx = json.json_obj_get(&doc, 0, "tool_calls", 10) end
+		local has_calls = parsed and call_idx >= 0
+		json.json_doc_free(&doc)
+		if (is_tool or (has_calls and boundary + 1 < count)) and boundary > 0 then
+			boundary = boundary - 1
+			continue
+		end
+		break
+	end
+
+	local reuse = st.boundary == (boundary as u64) and st._source_len == messages.len and st._source_sum == hash_bytes(src, messages.len)
+	if not reuse and not append_summary(st, src, spans, count, boundary) then buf.buf_clear(out); return false end
+	st.boundary = boundary as u64
+	st._source_len = messages.len
+	st._source_sum = hash_bytes(src, messages.len)
+	local prefix: buf.Buf
+	cache_get(st, &prefix)
+
+	if not buf.buf_push_byte(out, 91) or not buf.buf_push_bytes(out, prefix.ptr as *const u8, prefix.len) then buf.buf_clear(out); return false end
+	local suffix_bytes: usize = 0
+	local i = boundary
+	while i < count do
+		local off = spans[i][0]
+		local n = spans[i][1]
+		if not push_json_pair(out, ((src as u64) + (off as u64)) as *const u8, n) then buf.buf_clear(out); return false end
+		suffix_bytes = suffix_bytes + n
+		i = i + 1
+	end
+	if not buf.buf_push_byte(out, 93) then buf.buf_clear(out); return false end
+	local used = estimate_with(st, system_len + prefix.len + suffix_bytes)
+	if used > available then
+		buf.buf_clear(out)
+		st.used = used
+		st.folded = 0
+		return false
+	end
+	st.used = used
+	if st.original > used then st.folded = st.original - used else st.folded = 0 end
+	return true
+end
+
+function hash_bytes(src: *const u8, len: usize): u64
+	local h: u64 = 1469598103934665603
+	local i: usize = 0
+	while i < len do
+		h = (h ^ (src[i] as u64)) * 1099511628211
+		i = i + 1
+	end
+	return h
+end
+
+export function observe(st: *State, bytes: usize, prompt: u64, cached: u64)
+	if (st as u64) == 0 or prompt == 0 then return end
+	local effective = prompt
+	if cached < prompt then effective = prompt - cached end
+	if effective == 0 or bytes == 0 then return end
+	local sample = (bytes as u64) / effective
+	if sample == 0 then sample = 1 end
+	if st._observed == 0 then
+		st._estimate = sample
+	else
+		local old = st._estimate
+		if old == 0 then old = DEFAULT_BYTES_PER_TOKEN end
+		st._estimate = (old * 3 + sample) / 4
+	end
+	st._observed = st._observed + 1
+	st.used = prompt
+end
+
+export function free(st: *State)
+	if (st as u64) == 0 then return end
+	local prefix: buf.Buf
+	cache_get(st, &prefix)
+	buf.buf_free(&prefix)
+	st._prefix_ptr = 0 as *u8
+	st._prefix_len = 0
+	st._prefix_cap = 0
+	st._source_len = 0
+	st._source_sum = 0
+	st.boundary = 0
+end
+
+end
