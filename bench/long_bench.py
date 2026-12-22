@@ -2,6 +2,7 @@
 """Launch concurrent isolated workers, collecting separate turn and API logs."""
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 import select
@@ -31,18 +32,52 @@ def receive(p, timeout):
     return json.loads(line)
 
 
+def validate(rec, task, calls):
+    i = rec['turn']
+    main = [r for r in calls if i in r['markers'] and r['status']==200 and r['completion_tokens']>0]
+    rec.update(calls=len(calls), ok=rec['rc']==0 and any(r['tool_calls']==0 for r in main),
+               previous=any(i-1 in r['markers'] for r in main),
+               correct=any(r.get('correct') for r in main) if 'answer' in task else None)
+
+
+def reconcile(dst, history, tasks):
+    # A streaming CLI can exit on [DONE] before the proxy receives EOF.
+    # Only accept a late record with the exact marker and verified completion.
+    rec = history[-1]
+    calls = [r for r in rows(dst/'wire.jsonl') if r['turn']==rec['turn']]
+    if rec['turn'] != len(history) or rec['kind'] != tasks[len(history)-1]['kind']:
+        raise RuntimeError('mismatched conversation')
+    validate(rec, tasks[len(history)-1], calls)
+    if rec['ok']:
+        rec['late_wire'] = True
+        tmp = dst/'turns.tmp'
+        tmp.write_text(''.join(json.dumps(t)+'\n' for t in history))
+        tmp.replace(dst/'turns.jsonl')
+
+
 def run(hid, root, tasks, key, smoke):
     dst = root / hid
+    dst.mkdir(exist_ok=True)
+    with (dst/'runner.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        run_locked(hid, dst, tasks, key, smoke)
+
+
+def run_locked(hid, dst, tasks, key, smoke):
     work = dst / 'work'
     work.mkdir(parents=True, exist_ok=True)
     repo = work/'repo'
     if not repo.exists():
         shutil.copytree(HERE/'battle_repo', repo, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     history = rows(dst/'turns.jsonl')
+    if history and not history[-1]['ok']:
+        reconcile(dst, history, tasks)
     if len(history) >= len(tasks) and history[-1]['ok']:
         return
     if history and (not history[-1]['ok'] or hid == 'rebellion'):
         raise RuntimeError('inspect incomplete conversation before continuing')
+    if any(r['turn']>len(history) for r in rows(dst/'wire.jsonl')):
+        raise RuntimeError('unsettled generation: inspect before continuing')
     name = 'long-'+hid+'-'+str(os.getpid())
     with tempfile.TemporaryDirectory(dir='/tmp/opencode', prefix='abra-wire-') as td, \
          Wire(Path(td)/'api.sock', dst/'wire.jsonl', key) as wire, (dst/'worker.log').open('a') as log:
@@ -56,20 +91,20 @@ def run(hid, root, tasks, key, smoke):
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             startup = receive(p, 120)
-            (dst/'startup.json').write_text(json.dumps(startup, indent=2))
+            if not history:
+                (dst/'startup.json').write_text(json.dumps(startup, indent=2))
             for i, task in enumerate(tasks[len(history):], len(history)+1):
                 wire.turn = i
                 wire.expected = task.get('answer')
                 payload = dict(first=i==1, prompt=f'[L{i:03d}] '+task['prompt'], files=task.get('files', []))
                 print(json.dumps(payload), file=p.stdin, flush=True)
                 rec = receive(p, 75 if smoke else 630)
-                with wire.lock:
+                with wire.idle:
+                    wire.idle.wait_for(lambda: wire.active == 0)
                     calls = [r for r in wire.records if r['turn']==i]
-                main = [r for r in calls if i in r['markers'] and r['status']==200 and r['completion_tokens']>0]
-                ok = rec['rc']==0 and bool(main) and any(r['tool_calls']==0 for r in main)
-                rec.update(turn=i, kind=task['kind'], calls=len(calls), ok=ok,
-                           previous=any(i-1 in r['markers'] for r in main),
-                           correct=any(r.get('correct') for r in main) if 'answer' in task else None)
+                rec.update(turn=i, kind=task['kind'])
+                validate(rec,task,calls)
+                ok = rec['ok']
                 tail = rec.pop('tail')
                 if not ok or smoke:
                     print(i, repr(tail), file=log, flush=True)

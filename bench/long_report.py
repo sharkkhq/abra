@@ -80,13 +80,14 @@ def analyze(dst, tasks, do_grade):
             raise ValueError(f'Unexpected task order: {dst.name} {i}')
     data = [turn_metrics(t,by_turn[t['turn']]) for t in turns]
     with (dst/'turns.csv').open('w', newline='') as f:
-        writer = csv.DictWriter(f,fieldnames=data[0].keys())
+        writer = csv.DictWriter(f,fieldnames=dict.fromkeys(k for t in data for k in t))
         writer.writeheader()
         writer.writerows(data)
     stats = summarize(data)
     stats['complete'] = stats['verified']==len(tasks)==len(data)
     stats['tool_names'] = collections.Counter(name for r in calls for name in r['tool_names'])
     stats['http_statuses'] = collections.Counter(r['status'] for r in calls)
+    stats['terminal_statuses'] = collections.Counter(t['terminal_status'] for t in data if 'terminal_status' in t)
     stats['model_ids'] = sorted({r['upstream_model'] for r in calls})
     stats['missing_usage'] = sum(r['status']==200 and not r['prompt_tokens'] for r in calls)
     stats['observed_processes'] = sum(t['total_procs_seen'] for t in turns) - ((len(turns)-1) if dst.name=='rebellion' else 0)

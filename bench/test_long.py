@@ -1,14 +1,33 @@
 """Fast offline checks: python3 -m unittest discover -s bench -p test_long.py."""
 import json
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
+from long_bench import reconcile, rows
 from long_report import cost, interval_union, percentile, turn_metrics
 from long_tasks import tasks_for_run
 from long_wire import metrics, event, delta
 
 
 class Endurance(unittest.TestCase):
+    def test_late_wire_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp)
+            tasks = [dict(kind='case',answer='0.02')]
+            history = [dict(turn=1,kind='case',ok=False,rc=0)]
+            call = dict(turn=1,markers=[1],status=200,completion_tokens=3,correct=True,tool_calls=0)
+            for change in (dict(markers=[2]),dict(status=500),dict(completion_tokens=0),dict(tool_calls=1)):
+                (dst/'wire.jsonl').write_text(json.dumps(call|change))
+                reconcile(dst,history,tasks)
+                self.assertFalse(history[-1]['ok'])
+                self.assertFalse((dst/'turns.jsonl').exists())
+            (dst/'wire.jsonl').write_text(json.dumps(call))
+            reconcile(dst,history,tasks)
+            self.assertEqual(rows(dst/'turns.jsonl'),history)
+            self.assertTrue(history[0]['late_wire'] and history[0]['ok'] and history[0]['correct'])
+
     def test_schedule(self):
         tasks = tasks_for_run()
         self.assertEqual(len(tasks),256)

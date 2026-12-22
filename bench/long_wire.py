@@ -66,6 +66,16 @@ class Handler(ProxyHandler):
         return 'local'
 
     def _handle(self, method):
+        with self.server.idle:
+            self.server.active += 1
+        try:
+            self.forward(method)
+        finally:
+            with self.server.idle:
+                self.server.active -= 1
+                self.server.idle.notify_all()
+
+    def forward(self, method):
         path = self.path.split('?')[0]
         if method == 'GET' and path in ('/v1/models', '/models'):
             data = json.dumps({'object': 'list', 'data': [{'object': 'model', 'id': MODEL}]}).encode()
@@ -170,6 +180,8 @@ class Wire(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.turn, self.expected = 0, None
         self.records = []
         self.lock = threading.Lock()
+        self.idle = threading.Condition(self.lock)
+        self.active = 0
         super().__init__(str(sock), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 

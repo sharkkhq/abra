@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import re
 import resource
 import select
 import signal
@@ -109,7 +110,9 @@ class Rebellion:
         end = time.monotonic() + (30 if initial else bench.TIMEOUT_SEC)
         while time.monotonic() < end:
             if not select.select([self.fd], [], [], 0.2)[0]:
-                if data.endswith(b'\n> ') and (not turn or b'\n[complete]\r\n' in data):
+                status = re.search(rb'\n\[(complete|unverified|failed|cancelled|stopped|interrupted)\]\r?\n> $',data)
+                if data.endswith(b'\n> ') and (not turn or status):
+                    self.status = status[1].decode() if status else None
                     return data.decode(errors='replace')
                 continue
             try:
@@ -138,7 +141,8 @@ class Rebellion:
             total = stats[field]
             stats[field] = max(0, total-self.prev.get(field,0))
             self.prev[field] = total
-        return 0, output, stats
+        stats['terminal_status'] = self.status
+        return (0 if self.status in ('complete','unverified') else 1), output, stats
 
     def close(self):
         os.write(self.fd, b'/quit\n')
