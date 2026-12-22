@@ -35,7 +35,7 @@ HYDRO_MODS := \
 	abra/client.asm \
 	abra/agent.asm
 
-.PHONY: all hydro check cli test test-acp clean
+.PHONY: all hydro check cli test test-acp test-steering clean
 
 all: hydro check cli test
 
@@ -53,7 +53,7 @@ abra/buf.asm: src/buf.hydro asm/host.asm | abra
 abra/progress.asm: src/progress.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/http.asm abra/provider.asm abra/tools.asm abra/client.asm abra/acp.asm abra/agent.asm: src/progress.hydro
+abra/http.asm abra/provider.asm abra/tools.asm abra/codemode.asm abra/client.asm abra/acp.asm abra/agent.asm: src/progress.hydro
 
 abra/json.asm: src/json.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -148,6 +148,10 @@ test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 test-acp: cli
 	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_acp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
+test-steering: cli
+	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 clean:
 	rm -rf $(BUILD_DIR) abra/*.asm

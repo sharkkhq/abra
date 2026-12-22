@@ -78,7 +78,50 @@ def provider(cmd, work, version=None, scenario='abort'):
     try:
         first = requests.get(timeout=8)
         assert first[-1]['content'].endswith('original')
-        if scenario == 'abort':
+        if scenario == 'queue':
+            # No response headers or text yet. Animation must be clock-driven.
+            for icon in '⠋⠙⠹':
+                tty.expect(icon.encode())
+            tty.send('wrong\x7ff\r'.encode() + b'\x1b[200~second\nline\x1b[201~\r' + 'draft π'.encode())
+            tty.expect(b'queued 2')
+            tty.expect('draft π'.encode())
+            for text, user in [('first-answer', 'wronf'), ('second-answer', 'second\nline')]:
+                replies.put(dict(content=text))
+                tty.expect(text.encode())
+                turn = requests.get(timeout=4)
+                assert [m['content'] for m in turn[-2:]] == [text, user], turn
+            replies.put(dict(content='third-answer'))
+            tty.expect(b'third-answer')
+            tty.expect(b'\x1b[?25h')
+            tty.send(b'\r')
+            assert requests.get(timeout=4)[-1]['content'] == 'draft π'
+        elif scenario == 'restore':
+            tty.send(b'first correction\rsecond draft')
+            tty.expect(b'queued 1')
+            tty.expect(b'second draft')
+            tty.send(b'\x1b')
+            tty.expect(b'[aborted]')
+            tty.expect(b'first correction')
+            tty.expect(b'second draft')
+            replies.put(None)
+            tty.send(b'\r')
+            turn = requests.get(timeout=4)
+            assert turn[-1]['content'] == 'first correction\nsecond draft', turn
+        elif scenario == 'tools':
+            calls = [dict(index=i, id=f'call-{i}', type='function',
+                          function=dict(name=name, arguments=json.dumps(args)))
+                     for i, (name, args) in enumerate([
+                         ('bash', {'command': 'sleep 0.8; echo running-complete'}),
+                         ('write', {'path': 'stale', 'content': 'do not write'})])]
+            replies.put(dict(tool_calls=calls))
+            tty.expect(b'sleep 0.8')
+            tty.send(b'change direction\r')
+            tty.expect(b'queued 1')
+            turn = requests.get(timeout=5)
+            assert [m['role'] for m in turn[-4:]] == ['assistant', 'tool', 'tool', 'user'], turn
+            assert 'running-complete' in turn[-3]['content'] and 'Skipped' in turn[-2]['content']
+            assert turn[-1]['content'] == 'change direction' and not (work / 'stale').exists()
+        elif scenario == 'abort':
             tty.send(b'\x1b')
             tty.expect(b'[aborted]', 3)
         elif scenario == 'stream':
@@ -99,6 +142,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream']:
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)

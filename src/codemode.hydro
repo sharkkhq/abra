@@ -9,6 +9,7 @@ import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as cb
 import "buf.hydro" as buf
 import "tools.hydro" as tools
+import "progress.hydro" as progress
 
 const NAT_READ:  u32 = 10001
 const NAT_WRITE: u32 = 10002
@@ -34,6 +35,7 @@ export struct CodeModeCtx
 	envp:       *const u64
 	cwd_cstr:   *const u8
 	call_count: u32
+	progress: *progress.Progress
 end
 
 const assert(offsetof(CodeModeCtx, stdout_buf) == 0)
@@ -42,6 +44,7 @@ const assert(offsetof(CodeModeCtx, stderr_buf) == 24)
 region text
 
 export function codemode_ctx_init(ctx: *CodeModeCtx, envp: *const u64, cwd_cstr: *const u8)
+	ctx.progress = 0 as *progress.Progress
 	local _1 = buf.buf_init(&ctx.stdout_buf, 0)
 	local _2 = buf.buf_init(&ctx.stderr_buf, 0)
 	local _3 = buf.buf_init(&ctx.spans_buf, 0)
@@ -318,6 +321,7 @@ function _nat_bash(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 
 	local tout: tools.ToolOut
 	tools.tool_out_init(&tout)
+	tout.progress = ctx.progress
 	local _ok = tools.tool_bash(cptr, clen, ctx.cwd_cstr, timeout_s, ctx.envp, &tout)
 
 	// Return compact JSON {"exit_code":N,"output":"..."}
@@ -393,6 +397,7 @@ function _nat_grep(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 
 	local tout: tools.ToolOut
 	tools.tool_out_init(&tout)
+	tout.progress = ctx.progress
 	local ok = tools.tool_grep(&greq as *const tools.GrepReq, &tout)
 
 	if not ok or tout.is_error ~= 0 then
@@ -534,6 +539,7 @@ function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64)
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "missing CodeModeCtx" as *const u8)
 	end
 	local ctx = ctx_u as *CodeModeCtx
+	if progress.tick(ctx.progress) then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "aborted") end
 	if native_id == (NAT_READ as u64) then
 		return _nat_read(vm, ctx, args, argc)
 	elseif native_id == (NAT_WRITE as u64) then
@@ -609,6 +615,8 @@ end
 // ============================================================================
 
 export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usize, fuel: u64, max_mem: u64, out: *tools.ToolOut): bool
+	ctx.progress = out.progress
+	defer do ctx.progress = 0 as *progress.Progress end
 	local start_ns = host.time_mono_ns()
 	buf.buf_clear(&out.text)
 	buf.buf_clear(&out.spill_path)

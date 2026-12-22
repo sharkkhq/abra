@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "progress.hydro" as progress
 import "std/parse/code_scan.asm" as code_scan
 
 export struct ToolOut
@@ -14,6 +15,7 @@ export struct ToolOut
 	is_error: u32
 	wall_ms: u64
 	truncated: u32
+	progress: *progress.Progress // optional caller hook, preserved across _out_reset
 end
 
 export struct EditPatch
@@ -120,6 +122,7 @@ end
 region text
 
 export function tool_out_init(o: *ToolOut)
+	o.progress = 0 as *progress.Progress
 	local _d2 = buf.buf_init(&o.text, 0)
 	local _d4 = buf.buf_init(&o.spill_path, 0)
 	o.exit_code = 0
@@ -129,6 +132,7 @@ export function tool_out_init(o: *ToolOut)
 end
 
 export function tool_out_free(o: *ToolOut)
+	o.progress = 0 as *progress.Progress
 	buf.buf_free(&o.text)
 	buf.buf_free(&o.spill_path)
 	o.exit_code = 0
@@ -1244,6 +1248,20 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 	out.truncated = 1
 end
 
+function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64): bool
+	local _group = host.proc_kill(0 - pid, 9)
+	local _child = host.proc_kill(pid, 9)
+	local _close = host.fs_close(fd)
+	local _wait = host.proc_wait(pid, 0)
+	_p_str(cap, "\n[aborted]\n")
+	_emit_captured(out, cap)
+	buf.buf_free(cap)
+	out.is_error = 1
+	out.exit_code = 130
+	_finish_wall(out, start_ns)
+	return false
+end
+
 export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
@@ -1347,6 +1365,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	local mem_err = false
 
 	while true do
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
 		local now = host.time_mono_ns()
 		local elapsed = now - start_ns
 		if elapsed >= timeout_ns then
@@ -1667,6 +1686,19 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 	local pslot: [16]usize
 
 	while true do
+		if progress.tick(outs[0].progress) then
+			local j: usize = 0
+			while j < count do
+				if slots[j].done == 0 or slots[j].rfd >= 0 then
+					_bash_kill_slot(&slots[j])
+					slots[j].exit_code = 130
+					slots[j].is_error = 1
+					_p_str(&slots[j].cap, "\n[aborted]\n")
+				end
+				j += 1
+			end
+			break
+		end
 		local now_ns = host.time_mono_ns()
 		local kd: usize = 0
 		while kd < count do
@@ -2099,6 +2131,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	local io_err = false
 
 	while true do
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
 		local now = host.time_mono_ns()
 		local elapsed = now - start_ns
 		if elapsed >= timeout_ns then
@@ -2514,6 +2547,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 
 	local dbuf: [8192]u8
 	while offs_buf.len >= 8 do
+		if progress.tick(out.progress) then break end
 		local top_off = offs_buf.len - 8
 		local slot = ((offs_buf.ptr as u64) + (top_off as u64)) as *const usize
 		local start_off = slot[0]
@@ -2607,6 +2641,14 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	buf.buf_free(&stack_buf)
 	buf.buf_free(&fb)
 
+	if (out.progress as u64) ~= 0 and out.progress.cancelled then
+		buf.buf_free(&cap)
+		out.is_error = 1
+		out.exit_code = 130
+		_p_str(&out.text, "[aborted]\n")
+		_finish_wall(out, start_ns)
+		return false
+	end
 	if total_matches == 0 then
 		out.is_error = 0
 		out.exit_code = 1
@@ -3860,7 +3902,8 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			if now_ns >= wave_start_ns then
 				wave_elapsed = now_ns - wave_start_ns
 			end
-			if wave_elapsed >= timeout_ns then
+			local cancelled = progress.tick(out.progress)
+			if cancelled or wave_elapsed >= timeout_ns then
 				local kill_j: usize = 0
 				while kill_j < wave_sz do
 					local kslot = &slots[kill_j]
@@ -3877,7 +3920,11 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 						else
 							kslot.wall_ms = 0
 						end
-						kslot.timed_out = 1
+						if cancelled then
+							kslot.exit_code = 130
+						else
+							kslot.timed_out = 1
+						end
 						kslot.done = 1
 					end
 					if kslot.rfd >= 0 then
@@ -3892,7 +3939,9 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			if active_fds > 0 then
 				local remaining_ns = timeout_ns - wave_elapsed
 				local poll_ms: u64 = (remaining_ns + 999999) / 1000000
-				if poll_ms > 200 then
+				if (out.progress as u64) ~= 0 and poll_ms > progress.WAIT_MS then
+					poll_ms = progress.WAIT_MS
+				elseif poll_ms > 200 then
 					poll_ms = 200
 				end
 				if poll_ms == 0 then
@@ -4028,6 +4077,14 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			emit_j += 1
 		end
 		buf.buf_free(&slots_buf)
+		if (out.progress as u64) ~= 0 and out.progress.cancelled then
+			buf.buf_free(&env_buf)
+			out.is_error = 1
+			out.exit_code = 130
+			_p_str(&out.text, "[aborted]\n")
+			_finish_wall(out, start_ns)
+			return false
+		end
 		wave_start = wave_end
 	end
 

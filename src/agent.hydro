@@ -1789,6 +1789,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 			tui.tui_stream_begin(&a.tui_st)
 		end
 		show_tool_result(a, name.ptr, name.len, &target, &out)
+		if a.mode == MODE_TUI then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0) end
 	elseif start then
 		if a.mode == MODE_TUI then
 			tui.tui_spinner_tick(&a.tui_st, name.ptr, name.len, 0)
@@ -1927,6 +1928,12 @@ end
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	a.ui_progress.cancelled = false
+	local settled = false
+	defer do
+		if a.mode == MODE_TUI and not settled and tui.tui_queue_count(&a.tui_st) > 0 then
+			tui.tui_queue_restore(&a.tui_st)
+		end
+	end
 	if a.provider_configured == 0 and a.p_cfg.api_key.len == 0 and a.p_cfg.base_url.len == 0 then
 		local np_msg = "No provider configured. Run /provider or set an API key env var (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY)."
 		if a.mode == MODE_TUI then
@@ -2065,7 +2072,8 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			tui.tui_print_meter(a.turn_count, reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
 		end
 
-		if tc_cnt == 0 or a.p_cfg.aborted ~= 0 then
+		if tc_cnt == 0 then
+			settled = a.p_cfg.aborted == 0
 			buf.buf_clear(out_final)
 			if reply.text.len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
@@ -2081,6 +2089,22 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		// concurrently while strictly preserving causality with non-bash tools.
 		local i: usize = 0
 		while i < tc_cnt do
+			// Finish a running batch, but don't start stale work after a correction.
+			// Every advertised tool ID still needs a result before another user turn.
+			if a.p_cfg.aborted ~= 0 or progress.tick(a.p_cfg.progress) or tui.tui_queue_count(&a.tui_st) > 0 then
+				local skipped: *const u8 = "Skipped: user supplied new instructions."
+				if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then skipped = "Skipped: user interrupted." end
+				while i < tc_cnt do
+					local pending = prov.llm_reply_tc_get(&reply, i)
+					local pid = ((reply.tc_pool.ptr as u64) + (pending.id_off as u64)) as *const u8
+					if not agent_append_tool_result(a, pid, pending.id_len, skipped, buf.cstr_len(skipped)) then
+						prov.llm_reply_free(&reply)
+						return -1
+					end
+					i += 1
+				end
+				break
+			end
 			if a.readonly_mode == 0 and i + 1 < tc_cnt then
 				// Count contiguous valid bash/shell calls starting at i
 				local run_end: usize = i
@@ -2237,6 +2261,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 								tui.tui_spinner_tick(&a.tui_st, "bash (parallel)", 15, 0)
 							end
 							if bb_task_cnt > 0 then
+								bb_outs[0].progress = a.p_cfg.progress
 								local _bb_run = tools.tool_bash_batch(a.safe_envp.ptr as *const u64, bb_tasks, bb_task_cnt, bb_outs)
 							end
 							if a.mode == MODE_TUI then
@@ -2345,6 +2370,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 
 			local tout: tools.ToolOut
 			tools.tool_out_init(&tout)
+			tout.progress = a.p_cfg.progress
 			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
 			show_tool_result(a, nm_p, tc.name_len, &targ, &tout)
 
@@ -2359,6 +2385,16 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			i = i + 1
 		end
 		prov.llm_reply_free(&reply)
+		if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
+			if a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
+			end
+			return 0
+		end
+		if tui.tui_queue_count(&a.tui_st) > 0 then
+			settled = true
+			return 0
+		end
 	end
 	return 0
 end
@@ -5095,12 +5131,13 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	t.flags = t.flags & (~1 as u32) // clear busy
 	sync_tui_status(a)
 	tabs_sync_tui(a)
-	if a.ui_progress.cancelled then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
-		return -1
-	end
-	if (not ok) or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
+	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
+		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
+		if a.ui_progress.cancelled then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
+		else
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
+		end
 		return -1
 	end
 	return 0
@@ -5487,6 +5524,18 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	while true do
 		sync_tui_status(&a)
+		// Steering is prompt text, never an implicit slash command or !shell.
+		if tui.tui_queue_count(&a.tui_st) > 0 then
+			if not tui.tui_queue_pop(&a.tui_st, &line) then
+				tui.tui_queue_restore(&a.tui_st)
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not dequeue message.")
+			elseif a.remote_mode ~= 0 then
+				local _remote = remote_run_prompt(&a, line.ptr, line.len, &final)
+			else
+				local _local = agent_run_prompt(&a, line.ptr, line.len, &final)
+			end
+			continue
+		end
 		local act = tui.tui_read_composer(&a.tui_st, &line)
 		if act == tui.TUI_ACT_QUIT then
 			break
