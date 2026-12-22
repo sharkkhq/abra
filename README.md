@@ -8,6 +8,8 @@ Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, f
 
 ## Build & Quick Start
 
+The build uses Python 3.9+ (standard library) to embed Markdown and extract plugin signatures. The installed binary needs neither a Python installation nor a skills directory.
+
 ```bash
 make all           # hydro compile + dual-arch sapphire check + build x64/a64 + run dual-arch tests
 
@@ -64,6 +66,20 @@ The [HTTP and SSE API](docs/HTTP.md) covers discovery, live session changes, pro
 - **Interrupt:** Esc or Ctrl+C stops the active turn and returns unsent messages to the composer as one editable draft. Nothing from that draft is sent until you submit it.
 
 `make test-steering` runs local terminal tests for both architectures, including HTTP and TLS streaming, using Python 3.11+, OpenSSL and QEMU. It requires no provider credentials.
+
+## Extending Abra with its built-in skill
+
+`/skills` includes **abra** even outside a checkout. Ask a question directly or name a topic to send just that reference with your request:
+
+```text
+/skill abra How should I add a review workflow?
+/skill abra plugins: Add a /hello command that shows the current directory.
+/skill abra internals: Trace how a tool result reaches the terminal.
+```
+
+Topics: `configuration`, `skills`, `agents`, `plugins`, `server`, `internals`. The default prompt adds one line: `Abra plugins, configuration & internals: read skill:abra` (+12 tokens in a clean workspace with `o200k_base`). The model can use `read` on `skill:abra` for the index or `skill:abra/plugins` for a single page. `--no-context-files` omits the hint. Explicit invocations still work. Native tools reserve `skill:` for read-only embedded pages; use `./skill:…` for a literal filename.
+
+Keep personal skills in `~/.abra/skills/`. Named lookups prefer project skills, then user skills, then bundled ones. Direct `skill:` reads always select the embedded copy. To ship another skill, add `skills/<name>/SKILL.md` with `name` and `description` frontmatter and optional `references/<topic>.md` files. `make cli` embeds them. The [plugin reference](skills/abra/references/plugins.md) gets its public signatures from the Chai wrappers at build time.
 
 ## Project history
 

@@ -64,7 +64,11 @@ Session options: `title`, absolute server-side `cwd`, `model`, `agent` (empty to
 
 ## Driving turns
 
-`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text. Choose one response style:
+`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text.
+
+For example, `{"skill":"abra","message":"plugins: Add a /hello command"}` sends the bundled plugin reference and the request in one turn. To display the reference without calling a model, `POST /sessions/:id/tool` with `{"name":"read","arguments":{"path":"skill:abra/plugins"}}`. Use `skill:abra` for the topic index.
+
+Choose one response style:
 
 - Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
 - `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...]}` with this turn's new records on the submitting stream.
