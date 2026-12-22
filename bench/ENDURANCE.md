@@ -1,0 +1,31 @@
+# 256-turn ledger benchmark
+
+Each configuration gets an isolated copy of `battle_repo`, a new home, and one continuing conversation. The runner sends 256 ordered user requests per harness and records every model generation separately. Sixteen tickets alternate among money handling, atomic posting, reconciliation, reports, CLI integration, and a final release review. Every ticket includes a brief, ten short scored acceptance examples, an implementation request, a delayed handoff question, a request for regression tests, a code review and verification. There are **64 hands-on code and verification turns**, 160 example questions, 16 briefs, and 16 recall probes. The handoff codes are deterministic and only provided in the corresponding brief.
+
+## Running
+
+These commands use a paid API. Prepare `~/.abra/bench-deepseek.key` as a regular owner-only file (mode 0600) containing the key. Avoid putting the value in command arguments or shell history. Use a unique run name. The full run issues at least 2,048 user prompts plus tool follow-ups and any auxiliary requests.
+
+```sh
+make cli
+podman build -f bench/Containerfile -t localhost/abra-bench:latest .
+python3 -m unittest discover -s bench -p test_long.py
+python3 -u bench/long_bench.py probe --smoke
+python3 -u bench/long_bench.py endurance-256
+python3 bench/long_report.py endurance-256
+```
+
+Use the same local image for all runs. The current host `build/abra_x64` is mounted read-only over the image's Abra executable. The Linux host needs rootless Podman with `keep-id`, a private temporary directory under `/tmp/opencode`, and Python 3.14 for compressed Responses requests. The containers run without external networking. Each has a local HTTP relay to a dedicated Unix socket. Only the host adds the key, only for allowed generation routes on `api.deepseek.com`. The old single-prompt runner is a separate entry point with different credential handling and pricing.
+
+`--only abra-hybrid abra-core pi opencode claude-code codex aider rebellion` selects configurations. A completed run is skipped when invoked again. If a turn fails validation, inspect the private logs and workspace before retrying. A worker failure can leave a completed model call or an edit without a final turn record. Do not blindly resubmit it. Use a new run name for a fresh attempt. Rebellion requires a live terminal for the entire session.
+
+## Comparability and interpretation
+
+- The proxy selects DeepSeek `deepseek-flash` with thinking disabled and native Chat Completions, Anthropic Messages, or Responses as applicable. Tool schemas, prompt construction, automatic compaction, sampling defaults, tool handling and storage are harness decisions. The benchmark preserves native CLI defaults where possible. The commands run concurrently on one host and share a provider account/cache. This is one observation per harness. Cache sharing, host contention and model variation can affect rankings.
+- Abra uses an explicit session file in both code modes. Pi resumes its JSONL file, OpenCode continues the isolated most recent session, Claude Code resumes a named UUID, Codex resumes the last project session, and Aider restores its chat history. Aider gets the same named file targets in its CLI file list for coding turns. These seven configurations include CLI launch and teardown in each turn. Rebellion uses `cli -plain` with a persistent PTY; it has no equivalent one-shot command in this image. Its timing excludes interactive setup. This comparison measures the chosen workflows, including those differences.
+- A verified turn requires a clean CLI return or Rebellion completion, its unique `[Lnnn]` marker in a successful upstream request, positive output usage, and at least one matching generation without a tool call. The previous marker is a continuity diagnostic: natural summarization can remove it. Short answers use exact matching after stripping surrounding whitespace and backticks. Incorrect answers still count as completed turns. Raw upstream prompts and response bodies are not stored by the proxy. Local harness histories and diagnostic logs remain private under ignored `bench/results/`.
+- The report breaks out prompt bytes, tool definitions, token counts, cache hits, output, tool calls, HTTP errors, latencies, installation sizes, version timings, tree RSS, CPU, threads, processes, I/O and home directory bytes. Request totals include the harness payload after HTTP decompression and separately the normalized upstream body. Time outside the union of API intervals includes startup, tools, local I/O and shutdown. First content is a proxy observation, with full-response time for nonstreaming requests. CPU uses child resource counters for one-shot commands. Process-tree monitoring samples every 20 ms; Rebellion uses differences of cumulative samples. Home size includes caches and configuration, excluding the workspace. Installation size uses the harness-specific paths in `run_bench.py`, excluding common OS packages. Cold startup is the median of three fresh version commands, with separate peak RSS measurement.
+- Prices in `long_report.py` use the [published Flash rates](https://api-docs.deepseek.com/quick_start/pricing/) and UTC weekday schedule for the December 2026 run. Update for different pricing periods or holiday exceptions. Estimates exclude setup probes. Missing usage and network interruptions can understate cost.
+- A separate offline container runs pristine visible tests (12), original hidden tests (4), and new release tests (20) against the final production modules. The original fixture scores **7/36**. `tests/` and `legacy/` edits are independently flagged. The candidate's own `check_*.py` tests also run against the final code and the starting version. A failure on the starting version may simply reflect a missing API. Review the diffs for semantic quality; function length and decision counts are diagnostics, never a universal score.
+
+`bench/results/<run>/` contains the task manifest, report and JSON breakdown. Each configuration has its workspace, per-call `wire.jsonl`, per-prompt `turns.jsonl` and `turns.csv`, `startup.json`, `changes.diff`, and `grade.json`. Keep these private. `--metrics-only` skips executing the grader.

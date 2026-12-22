@@ -1,0 +1,166 @@
+"""Reproducible metric reduction and offline grading for long_bench.py."""
+import argparse
+import collections
+import csv
+import datetime
+import json
+import math
+import os
+import statistics
+
+from long_bench import HERE, HARNESSES, rows
+from long_grade import grade
+
+
+def cost(call):
+    # https://api-docs.deepseek.com/quick_start/pricing/ (2026-12-22).
+    dt = datetime.datetime.fromtimestamp(call['ts'],datetime.timezone.utc)
+    peak = dt.weekday()<5 and dt.hour in (1,2,3,6,7,8,9)
+    return (call['cache_hit_tokens']*.003 + call['cache_miss_tokens']*.15 + call['completion_tokens']*.6) * (2 if peak else 1) / 1e6
+
+
+def interval_union(intervals):
+    seconds, last = 0, 0
+    for start,end in sorted(intervals):
+        seconds += max(0,end-max(start,last))
+        last = max(last,end)
+    return seconds
+
+
+def percentile(xs, p):
+    values = sorted(x for x in xs if x is not None)
+    return values[math.ceil(len(values)*p)-1] if values else None
+
+
+def turn_metrics(turn, calls):
+    start = turn['start']
+    end = start+turn['seconds']
+    api = interval_union((max(start,r['ts_mono']),min(end,r['ts_mono']+r['wall_ms']/1000)) for r in calls)
+    main = [r for r in calls if turn['turn'] in r['markers'] and r['status']==200]
+    def first(field):
+        return min(((r['ts_mono']-start)*1000+r[field] for r in main if r.get(field) is not None),default=None)
+    return dict(**turn, **{k:sum(r[k] for r in calls) for k in ('prompt_tokens','completion_tokens','cache_hit_tokens',
+                'cache_miss_tokens','req_bytes','resp_bytes','upstream_bytes','tool_calls')},
+                api_s=api, non_api_s=max(0,turn['seconds']-api), usd=sum(map(cost,calls)),
+                errors=sum(r['status']!=200 or 'transport_error' in r for r in calls),
+                first_request_ms=min(((r['ts_mono']-start)*1000 for r in calls), default=None),
+                first_content_ms=first('ttft_ms'),first_byte_ms=first('first_byte_ms'),
+                context_tokens=max((r['prompt_tokens'] for r in main),default=0),
+                earliest_visible=min((min(r['markers']) for r in main),default=None),
+                visible_count=max((len(r['markers']) for r in main),default=0))
+
+
+def summarize(turns):
+    result = {k:sum(t[k] for t in turns) for k in ('calls','errors','tool_calls','seconds','api_s','non_api_s',
+              'cpu_user_s','cpu_sys_s','io_read_kb','io_write_kb','prompt_tokens','completion_tokens',
+              'cache_hit_tokens','cache_miss_tokens','req_bytes','upstream_bytes','resp_bytes','usd','output_bytes')}
+    for field in ('peak_rss_mib','max_threads','max_concurrent_procs','home_bytes','context_tokens'):
+        result[field] = max(t[field] for t in turns)
+    result.update(verified=sum(t['ok'] for t in turns), attempts=len(turns),
+                  usd_per_turn=result['usd']/len(turns), cache_pct=100*result['cache_hit_tokens']/max(result['prompt_tokens'],1),
+                  previous=sum(t['previous'] for t in turns if t['turn']>1),
+                  median_s=statistics.median(t['seconds'] for t in turns),p95_s=percentile([t['seconds'] for t in turns],.95),
+                  final_home_bytes=turns[-1]['home_bytes'],final_context=turns[-1]['context_tokens'])
+    for k in ('first_request_ms','first_byte_ms','first_content_ms'):
+        result['median_'+k] = percentile([t[k] for t in turns],.5)
+    for k in ('case','recall','brief'):
+        probes = [t for t in turns if t['kind']==k]
+        result[k] = f"{sum(t['correct'] is True for t in probes)}/{len(probes)}"
+    return result
+
+
+def analyze(dst, tasks, do_grade):
+    turns = rows(dst/'turns.jsonl')
+    calls = rows(dst/'wire.jsonl')
+    by_turn = collections.defaultdict(list)
+    for r in calls:
+        by_turn[r['turn']].append(r)
+    for i,t in enumerate(turns,1):
+        if t['turn']!=i or t['kind']!=tasks[i-1]['kind']:
+            raise ValueError(f'Unexpected task order: {dst.name} {i}')
+    data = [turn_metrics(t,by_turn[t['turn']]) for t in turns]
+    with (dst/'turns.csv').open('w', newline='') as f:
+        writer = csv.DictWriter(f,fieldnames=data[0].keys())
+        writer.writeheader()
+        writer.writerows(data)
+    stats = summarize(data)
+    stats['complete'] = stats['verified']==len(tasks)==len(data)
+    stats['tool_names'] = collections.Counter(name for r in calls for name in r['tool_names'])
+    stats['http_statuses'] = collections.Counter(r['status'] for r in calls)
+    stats['model_ids'] = sorted({r['upstream_model'] for r in calls})
+    stats['missing_usage'] = sum(r['status']==200 and not r['prompt_tokens'] for r in calls)
+    stats['observed_processes'] = sum(t['total_procs_seen'] for t in turns) - ((len(turns)-1) if dst.name=='rebellion' else 0)
+    stats['startup'] = json.loads((dst/'startup.json').read_text())
+    for k in ('system_prompt_bytes','tools_count','tools_schema_bytes','messages_count','req_bytes'):
+        stats['max_'+k] = max((r[k] for r in calls),default=0)
+    stats['blocks'] = [summarize(data[i:i+16]) for i in range(0,len(data),16)]
+    stats['kinds'] = {k:summarize([t for t in data if t['kind']==k]) for k in sorted({t['kind'] for t in data})}
+    stats['lost_previous'] = [t['turn'] for t in data if t['turn']>1 and not t['previous']]
+    stats['wrong_cases'] = [t['turn'] for t in data if t['kind']=='case' and not t['correct']]
+    if do_grade:
+        stats['quality'] = grade(dst/'work/repo',dst)
+    return stats
+
+
+def report(all_stats, count):
+    lines = ['# DeepSeek Flash · ledger endurance benchmark', '',
+             f'{count} user prompts per conversation. Model calls include tool follow-ups, retries and auxiliary generations. Partial attempts are identified separately.', '']
+    def table(title,headers,fn):
+        lines.extend(['## '+title,'','| Harness | '+headers+' |','| --- |'+' ---: |'*(headers.count('|')+1)])
+        for name,s in all_stats.items():
+            cells = [str(v) if v is not None else '—' for v in fn(s)]
+            lines.append(f'| {name} | '+ ' | '.join(cells)+' |')
+        lines.append('')
+    table('Completed work','Verified | Calls | HTTP/transport errors | Tools | Cases | Recall | Previous marker | USD estimate',
+          lambda s: [s['verified'],s['calls'],s['errors'],s['tool_calls'],s['case'],s['recall'],s['previous'],round(s['usd'],4)])
+    def score(q,k):
+        r = q['suites'][k]
+        return f"{r['passed']}/{r['expected'] or r['total']}"
+    def quality(s):
+        q = s.get('quality')
+        if not q:
+            return ['—']*7
+        return [q['passed'],*[score(q,k) for k in ('visible','battle_hidden_tests','long_hidden','own')],q['check_files'],len(q['protected'])]
+    table('Isolated grading','External / 36 | Original | Original hidden | Release | Self-tests | Check files / 16 | Protected edits',quality)
+    if all(s.get('quality') for s in all_stats.values()):
+        table('Production code indicators','Lines | Functions | Return annotations | Longest function | Max decisions | Lines >100 | Broad excepts | Stale notes',
+              lambda s:[s['quality'][k] for k in ('lines','functions','annotated','max_function_lines','max_decisions','long_lines','broad_excepts','stale_notes')])
+    table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms',
+          lambda s:[round(s[k],2) if s[k] is not None else None for k in ('seconds','api_s','non_api_s','median_s','p95_s','median_first_request_ms','median_first_content_ms')])
+    table('Tokens','Input | Cache hit | Cache miss | Hit % | Output | Peak request input | Last turn peak input | Missing usage',
+          lambda s:[s['prompt_tokens'],s['cache_hit_tokens'],s['cache_miss_tokens'],round(s['cache_pct'],2),s['completion_tokens'],s['context_tokens'],s['final_context'],s['missing_usage']])
+    table('Payload and state','Requests MiB | Upstream MiB | Responses MiB | Max system B | Max tools | Max schemas B | Final home MiB',
+          lambda s:[*[round(s[k]/2**20,2) for k in ('req_bytes','upstream_bytes','resp_bytes')],s['max_system_prompt_bytes'],s['max_tools_count'],s['max_tools_schema_bytes'],round(s['final_home_bytes']/2**20,3)])
+    table('Runtime','Install MiB | Version ms | Cold RSS MiB | Peak tree MiB | CPU s | Threads | Processes observed | I/O read/write MiB',
+          lambda s:[round(s['startup']['install_bytes']/2**20,2),s['startup']['cold_version_median_ms'],s['startup']['cold_rss_mib'],s['peak_rss_mib'],round(s['cpu_user_s']+s['cpu_sys_s'],2),s['max_threads'],s['observed_processes'],f"{s['io_read_kb']/1024:.1f}/{s['io_write_kb']/1024:.1f}"])
+    lines.extend(['## Context growth by ticket', '', 'Peak input tokens for any main request in each 16-turn block.', ''])
+    blocks = max(len(s['blocks']) for s in all_stats.values())
+    table('Per-block peaks',' | '.join(str(i+1) for i in range(blocks)),lambda s:[b['context_tokens'] for b in s['blocks']]+[None]*(blocks-len(s['blocks'])))
+    lines.extend(['See `results.json` for per-ticket, per-task, tool and quality breakdowns; `turns.csv` for individual prompts.',
+                  '', 'API time merges concurrent request intervals. First content includes text or detected tool deltas; nonstreaming responses arrive in full. Home growth includes caches. RSS, thread counts and I/O are sampled, so short-lived processes may be missed. Process counts can include recurring Rebellion children. Cost uses published Flash rates by UTC request time; the provider invoice is authoritative.'])
+    return '\n'.join(lines)+'\n'
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('name')
+    parser.add_argument('--metrics-only',action='store_true')
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = HERE/'results'/args.name
+    tasks = json.loads((root/'tasks.json').read_text())
+    results = {}
+    for name in HARNESSES:
+        dst = root/name
+        if (dst/'turns.jsonl').is_file():
+            results[name] = analyze(dst,tasks,not args.metrics_only)
+    if not results:
+        raise SystemExit('No attempts recorded')
+    (root/'results.json').write_text(json.dumps(results,indent=2))
+    text = report(results,len(tasks))
+    (root/'REPORT.md').write_text(text)
+    print(text)
+
+
+if __name__ == '__main__':
+    main()
