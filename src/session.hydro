@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "json.hydro" as json
 
 // ---- On-Disk Format Constants ----
 
@@ -29,12 +30,12 @@ export const REC_CUSTOM: u8 = 10
 export const REC_LABEL: u8 = 11
 export const REC_SESSION_INFO: u8 = 12
 export const REC_USAGE: u8 = 13
+export const REC_HEAD: u8 = 14
 export const FLAG_MESSAGE_JSON: u16 = 1
-// Reserved/internal compatibility marker. New reference records keep their
-// public record flags byte-identical to FLAG_MESSAGE_JSON (so existing readers
-// still see REC_TOOL_RESULT structured messages) and mark references with the
-// payload ContentRef magic plus the record-header _pad marker below.
+// On-disk record flag for a validated backward content reference. EntryNode
+// exposes the public flags (FLAG_MESSAGE_JSON) without this internal bit.
 export const FLAG_DEDUP_REF: u16 = 2
+const PUBLIC_REC_FLAGS_MASK: u16 = 65533
 // Header _pad0 holds a CRC32C over the 64-byte header (with _pad0 zeroed).
 // Legacy ABRA1 headers have flags=0 and are accepted as advisory metadata.
 export const ABRA_HDR_FLAG_CHECKSUM: u16 = 1
@@ -45,9 +46,9 @@ const ABRA_REC_HDR_SZ: usize = 40
 const ABRA_REC_CRC_PREFIX_SZ: usize = 32
 const ENTRY_NODE_SZ: usize = 32
 const COMPRESS_MIN_LEN: usize = 256
-const CONTENT_REF_MAGIC: u32 = 0x31435441 // "ATC1" LE
-const CONTENT_REF_REC_PAD: u32 = 0x31444544 // "DED1" LE in AbraRecHdr._pad
-const CONTENT_REF_SZ: usize = 56
+const CONTENT_REF_MAGIC: u32 = 0x31525441 // "ATR1" LE
+const CONTENT_REF_VERSION: u16 = 1
+const CONTENT_REF_SZ: usize = 60
 
 // ---- On-Disk & In-Memory Structures (layout=c) ----
 
@@ -89,17 +90,19 @@ export struct EntryNode
 	flags: u16
 	raw_len: u32
 	disk_len: u32
-	_pad: u32
+	is_ref: u32
 	file_off: u64
 end
 const assert(sizeof(EntryNode) == 32)
 
-// Payload descriptor for FLAG_DEDUP_REF records. The stored record payload is
-// this struct followed by prefix_len bytes (before the JSON content string
-// literal) and suffix_len bytes (after it). The content literal itself lives
-// in the referenced earlier record (no chains, ref_id < own id).
+// Versioned payload descriptor for FLAG_DEDUP_REF records. The stored record
+// payload is this struct followed by prefix_len bytes (before the JSON content
+// string literal) and suffix_len bytes (after it). The content literal itself
+// lives in the referenced earlier record (no chains, ref_id < own id).
 export struct ContentRef
 	magic: u32
+	version: u16
+	flags: u16
 	ref_id: u32
 	prefix_len: u32
 	suffix_len: u32
@@ -107,7 +110,7 @@ export struct ContentRef
 	logical_len: u32
 	content_hash: [32]u8
 end
-const assert(sizeof(ContentRef) == 56)
+const assert(sizeof(ContentRef) == 60)
 
 export struct DedupEntry
 	node_id: u32
@@ -135,10 +138,21 @@ export struct Session
 	dedup_entries_bytes: usize
 	dedup_slots: *u32
 	dedup_slot_cap: u32
-	_pad_dedup: u32
+	failed: u32
 	dedup_slots_bytes: usize
 end
 const assert(sizeof(Session) == 168)
+
+struct AppendOp
+	kind: u32
+	flags: u32
+	parent_id: u32
+	head_mode: u32
+	explicit_leaf: u32
+	_pad: u32
+	len: usize
+	payload: *const u8
+end
 
 export struct Recent
 	path_off: usize
@@ -479,191 +493,56 @@ function rec_kind_cstr(kind: u8): *const u8
 		return "session_info"
 	elseif kind == REC_USAGE then
 		return "usage"
+	elseif kind == REC_HEAD then
+		return "head"
 	end
 	return "unknown"
 end
 
 // ---- Exact tool-result content locating for session-local dedup ----
 
-function json_is_ws(c: u8): bool
-	return c == 32 or c == 9 or c == 10 or c == 13
-end
-
-function json_skip_ws(ptr: *const u8, len: usize, pos: usize): usize
-	local p = pos
-	while p < len and json_is_ws(ptr[p]) do
-		p = p + 1
-	end
-	return p
-end
-
-function json_skip_string(ptr: *const u8, len: usize, pos: usize): (usize, bool)
-	if pos >= len or ptr[pos] ~= 34 then
-		return pos, false
-	end
-	local p = pos + 1
-	while p < len do
-		local c = ptr[p]
-		if c == 92 then
-			p = p + 1
-			if p >= len then
-				return pos, false
-			end
-			p = p + 1
-		elseif c == 34 then
-			return p + 1, true
-		elseif c < 32 then
-			return pos, false
-		else
-			p = p + 1
-		end
-	end
-	return pos, false
-end
-
-function json_skip_value(ptr: *const u8, len: usize, pos: usize): (usize, bool)
-	local p = json_skip_ws(ptr, len, pos)
-	if p >= len then
-		return pos, false
-	end
-	local c = ptr[p]
-	if c == 34 then
-		local sp, sok = json_skip_string(ptr, len, p)
-		return sp, sok
-	end
-	if c == 123 or c == 91 then
-		local depth: usize = 0
-		while p < len do
-			local ch = ptr[p]
-			if ch == 34 then
-				local np, ok = json_skip_string(ptr, len, p)
-				if not ok then
-					return pos, false
-				end
-				p = np
-				continue
-			end
-			if ch == 123 or ch == 91 then
-				depth = depth + 1
-				p = p + 1
-			elseif ch == 125 or ch == 93 then
-				if depth == 0 then
-					return pos, false
-				end
-				depth = depth - 1
-				p = p + 1
-				if depth == 0 then
-					return p, true
-				end
-			else
-				p = p + 1
-			end
-		end
-		return pos, false
-	end
-	local start = p
-	while p < len do
-		local ch = ptr[p]
-		if ch == 44 or ch == 125 or ch == 93 or json_is_ws(ch) then
-			break
-		end
-		p = p + 1
-	end
-	if p == start then
-		return pos, false
-	end
-	return p, true
-end
-
-function is_content_key(ptr: *const u8, qstart: usize, qend: usize): bool
-	if qend - qstart ~= 9 then
-		return false
-	end
-	local p = ((ptr as u64) + ((qstart + 1) as u64)) as *const u8
-	if p[0] == 99 and p[1] == 111 and p[2] == 110 and p[3] == 116 and p[4] == 101 and p[5] == 110 and p[6] == 116 then
-		return true
-	end
-	return false
-end
-
 // Locate the top-level "content" string member. The returned span includes
 // the surrounding JSON quotes and is byte-for-byte the original literal.
 function find_content_span(ptr: *const u8, len: usize, out_off: *usize, out_len: *usize): bool
-	local p = json_skip_ws(ptr, len, 0)
-	if p >= len or ptr[p] ~= 123 then
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, ptr, len) then
 		return false
 	end
-	p = p + 1
-	local found = false
-	local foff: usize = 0
-	local flen: usize = 0
-	while true do
-		p = json_skip_ws(ptr, len, p)
-		if p >= len then
-			return false
-		end
-		if ptr[p] == 125 then
-			break
-		end
-		if ptr[p] ~= 34 then
-			return false
-		end
-		local kend, kok = json_skip_string(ptr, len, p)
-		if not kok then
-			return false
-		end
-		local content_key = is_content_key(ptr, p, kend)
-		p = json_skip_ws(ptr, len, kend)
-		if p >= len or ptr[p] ~= 58 then
-			return false
-		end
-		p = json_skip_ws(ptr, len, p + 1)
-		if p >= len then
-			return false
-		end
-		if content_key then
-			if ptr[p] ~= 34 or found then
-				return false
-			end
-			local vend, vok = json_skip_string(ptr, len, p)
-			if not vok then
-				return false
-			end
-			found = true
-			foff = p
-			flen = vend - p
-			p = vend
-		else
-			local vnext, vok = json_skip_value(ptr, len, p)
-			if not vok then
-				return false
-			end
-			p = vnext
-		end
-		p = json_skip_ws(ptr, len, p)
-		if p >= len then
-			return false
-		end
-		if ptr[p] == 44 then
-			p = p + 1
-		elseif ptr[p] == 125 then
-			break
-		else
-			return false
-		end
-	end
-	if not found then
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
 		return false
 	end
-	out_off[0] = foff
-	out_len[0] = flen
+	local ci = json.json_obj_get(&doc, 0, "content" as *const u8, 7)
+	if ci < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(&doc, ci)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR or tok.start == 0 then
+		return false
+	end
+	local close_idx = tok.end_off as usize
+	if close_idx >= len then
+		return false
+	end
+	local start_off = (tok.start as usize) - 1
+	local end_excl = close_idx + 1
+	if end_excl <= start_off or end_excl > len then
+		return false
+	end
+	if ptr[start_off] ~= 34 or ptr[close_idx] ~= 34 then
+		return false
+	end
+	out_off[0] = start_off
+	out_len[0] = end_excl - start_off
 	return true
 end
 
-// Validate a FLAG_DEDUP_REF record's descriptor against already-indexed
-// earlier nodes. Returns 1 ok, 0 semantically invalid, -1 I/O error.
+// Validate a FLAG_DEDUP_REF descriptor and its backward target structure.
+// Returns 1 ok, 0 semantically invalid, -1 I/O error.
 function validate_content_ref_struct(fd: i64, rec: *const AbraRecHdr, payload_off: u64, s: *Session, out_logical: *u32): i32
-	if rec.disk_len < (CONTENT_REF_SZ as u32) or rec.raw_len ~= rec.disk_len then
+	if rec.disk_len < (CONTENT_REF_SZ as u32) or rec.raw_len ~= rec.disk_len or rec.codec ~= CODEC_RAW then
 		return 0
 	end
 	local ref: ContentRef
@@ -671,13 +550,13 @@ function validate_content_ref_struct(fd: i64, rec: *const AbraRecHdr, payload_of
 	if rrc < 0 then
 		return -1
 	end
-	if rrc == 0 then
+	if rrc ~= 1 then
 		return 0
 	end
-	if ref.magic ~= CONTENT_REF_MAGIC then
+	if ref.magic ~= CONTENT_REF_MAGIC or ref.version ~= CONTENT_REF_VERSION or ref.flags ~= 0 then
 		return 0
 	end
-	if ref.ref_id == 0 or ref.ref_id >= rec.id then
+	if ref.ref_id == 0 or ref.ref_id >= rec.id or ref.ref_id > s.node_count then
 		return 0
 	end
 	if ref.content_len == 0 then
@@ -693,18 +572,53 @@ function validate_content_ref_struct(fd: i64, rec: *const AbraRecHdr, payload_of
 	if (rec.disk_len as u64) ~= (CONTENT_REF_SZ as u64) + pre + suf then
 		return 0
 	end
-	local tidx = (ref.ref_id - 1) as usize
-	if ref.ref_id > s.node_count then
+	local target = &s.nodes[(ref.ref_id - 1) as usize]
+	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 or target.is_ref ~= 0 then
 		return 0
-	end
-	local target = &s.nodes[tidx]
-	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 then
-		return 0
-	end
-	if target._pad ~= 0 or (target.flags & FLAG_DEDUP_REF) ~= 0 then
-		return 0 // no chains
 	end
 	out_logical[0] = ref.logical_len
+	return 1
+end
+
+// Full scan-time validation: structure, backward/non-chain target, target
+// content span, length, and BLAKE3 hash. Returns 1 ok, 0 invalid, -1 I/O,
+// -2 allocation failure.
+function validate_content_ref_full(fd: i64, rec: *const AbraRecHdr, payload_off: u64, s: *Session, out_logical: *u32): i32
+	local sv = validate_content_ref_struct(fd, rec, payload_off, s, out_logical)
+	if sv ~= 1 then
+		return sv
+	end
+	local ref: ContentRef
+	local rrc = pread_exact_rc(fd, &ref as *u8, CONTENT_REF_SZ, payload_off)
+	if rrc < 0 then
+		return -1
+	end
+	if rrc ~= 1 then
+		return 0
+	end
+	local target = &s.nodes[(ref.ref_id - 1) as usize]
+	local tpay: buf.Buf
+	if not buf.buf_init(&tpay, 0) then
+		return -2
+	end
+	defer buf.buf_free(&tpay)
+	if not read_payload(fd, target.file_off + (ABRA_REC_HDR_SZ as u64), target.codec, target.raw_len as usize, target.disk_len as usize, &tpay) then
+		return 0
+	end
+	local toff: usize = 0
+	local tlen: usize = 0
+	if not find_content_span(tpay.ptr as *const u8, tpay.len, &toff, &tlen) then
+		return 0
+	end
+	if tlen ~= (ref.content_len as usize) then
+		return 0
+	end
+	local tptr = ((tpay.ptr as u64) + (toff as u64)) as *const u8
+	local h: [32]u8
+	host.blake3_hash(tptr, tlen, &h[0], 32)
+	if not buf.bytes_eq(&h[0] as *const u8, 32, &ref.content_hash[0] as *const u8, 32) then
+		return 0
+	end
 	return 1
 end
 
@@ -884,7 +798,7 @@ function dedup_ensure_index(s: *Session): bool
 	local ok = true
 	while i < s.node_count and ok do
 		local n = &s.nodes[i as usize]
-		if n.kind == REC_TOOL_RESULT and (n.flags & FLAG_MESSAGE_JSON) ~= 0 and n._pad == 0 and (n.flags & FLAG_DEDUP_REF) == 0 then
+		if n.kind == REC_TOOL_RESULT and (n.flags & FLAG_MESSAGE_JSON) ~= 0 and n.is_ref == 0 then
 			buf.buf_clear(&pay)
 			if read_payload(s.fd, n.file_off + (ABRA_REC_HDR_SZ as u64), n.codec, n.raw_len as usize, n.disk_len as usize, &pay) then
 				local coff: usize = 0
@@ -1212,24 +1126,21 @@ export function sync_parent(path: *const u8): bool
 	return fsync_retry(fd)
 end
 
-function is_out_of_band_kind(kind: u8): bool
-	if kind == REC_USAGE or kind == REC_SESSION_INFO or kind == REC_LABEL or kind == REC_MODEL then
-		return true
-	end
-	return false
-end
-
-// Recover a safe conversation head from committed records: the latest record
-// that is not out-of-band metadata. Never trusts the in-place header.
+// Recover the head from committed records: the most recent record wins
+// (including metadata records, which append links into the active branch),
+// unless that record is an explicit durable head marker.
 function recover_head_id(s: *const Session): u32
-	local i = s.node_count
-	while i > 0 do
-		if not is_out_of_band_kind(s.nodes[(i - 1) as usize].kind) then
-			return i
+	local cur = s.node_count
+	local steps: u32 = 0
+	while cur > 0 and steps < s.node_count do
+		local n = &s.nodes[(cur - 1) as usize]
+		if n.kind ~= REC_HEAD then
+			return cur
 		end
-		i = i - 1
+		cur = n.parent_id
+		steps = steps + 1
 	end
-	return 0
+	return cur
 end
 
 // Scan and CRC-validate every committed record.
@@ -1240,6 +1151,7 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 	local valid_off: u64 = ABRA_HDR_SZ as u64
 	local expected_id: u32 = 1
 	local last_ts: u64 = 0
+	local hdr_ok = session_header_checksum_valid(&s.hdr)
 	while off < fsz do
 		if fsz - off < (ABRA_REC_HDR_SZ as u64) then
 			out_valid_off[0] = valid_off
@@ -1258,6 +1170,9 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		end
 		local payload_off = off + (ABRA_REC_HDR_SZ as u64)
 		if not rec_header_sane(&rec, expected_id, fsz, payload_off) then
+			if rec.magic == ABRA_REC_MAGIC and rec.id == expected_id and hdr_ok and s.hdr.entry_count >= rec.id then
+				return -2
+			end
 			local sf = has_valid_suffix(fd, off + 1, fsz)
 			if sf < 0 then
 				return -1
@@ -1283,37 +1198,40 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 			if sf > 0 or rec_end < fsz then
 				return -2
 			end
-			out_valid_off[0] = valid_off
-			out_last_ts[0] = last_ts
-			return 0
+			// A complete record at exact EOF with a bad checksum is only a
+			// recoverable torn append if the committed header never included it.
+			if hdr_ok and s.hdr.entry_count < rec.id then
+				out_valid_off[0] = valid_off
+				out_last_ts[0] = last_ts
+				return 0
+			end
+			return -2
+		end
+		if rec.kind == REC_HEAD then
+			if rec.codec ~= CODEC_RAW or rec.flags ~= 0 or rec.raw_len ~= 0 or rec.disk_len ~= 0 then
+				return -2
+			end
 		end
 		local node_raw_len = rec.raw_len
+		local node_flags: u16 = rec.flags
 		local node_is_ref: u32 = 0
-		local maybe_ref = rec._pad == CONTENT_REF_REC_PAD or (rec.flags & FLAG_DEDUP_REF) ~= 0
-		if not maybe_ref and rec.kind == REC_TOOL_RESULT and (rec.flags & FLAG_MESSAGE_JSON) ~= 0 and
-			rec.codec == CODEC_RAW and rec.raw_len == rec.disk_len and (rec.disk_len as usize) >= CONTENT_REF_SZ then
-			local m: u32 = 0
-			local mrc = pread_exact_rc(fd, &m as *u8, 4, payload_off)
-			if mrc < 0 then
-				return -1
-			end
-			if mrc == 1 and m == CONTENT_REF_MAGIC then
-				maybe_ref = true
-			end
-		end
-		if maybe_ref then
-			if rec.kind ~= REC_TOOL_RESULT or (rec.flags & FLAG_MESSAGE_JSON) == 0 or rec.codec ~= CODEC_RAW then
+		if (rec.flags & FLAG_DEDUP_REF) ~= 0 then
+			if rec.kind ~= REC_TOOL_RESULT or (rec.flags & FLAG_MESSAGE_JSON) == 0 then
 				return -2
 			end
 			local logical: u32 = 0
-			local vv = validate_content_ref_struct(fd, &rec, payload_off, s, &logical)
+			local vv = validate_content_ref_full(fd, &rec, payload_off, s, &logical)
 			if vv < 0 then
+				if vv == -2 then
+					return -3
+				end
 				return -1
 			end
 			if vv ~= 1 then
 				return -2
 			end
 			node_raw_len = logical
+			node_flags = rec.flags & PUBLIC_REC_FLAGS_MASK
 			node_is_ref = 1
 		end
 		if not session_ensure_node_cap(s, expected_id) then
@@ -1325,10 +1243,10 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		nodes[idx].parent_id = rec.parent_id
 		nodes[idx].kind = rec.kind
 		nodes[idx].codec = rec.codec
-		nodes[idx].flags = rec.flags
+		nodes[idx].flags = node_flags
 		nodes[idx].raw_len = node_raw_len
 		nodes[idx].disk_len = rec.disk_len
-		nodes[idx]._pad = node_is_ref
+		nodes[idx].is_ref = node_is_ref
 		nodes[idx].file_off = off
 		s.node_count = expected_id
 		expected_id = expected_id + 1
@@ -1471,10 +1389,14 @@ end
 // returning success; this remains useful as an idempotent sync point and
 // propagates fsync errors. Returns false for unopened/readonly sessions.
 export function session_sync(s: *Session): bool
-	if (s as u64) == 0 or s.fd < 0 or s.readonly ~= 0 then
+	if (s as u64) == 0 or s.fd < 0 or s.readonly ~= 0 or s.failed ~= 0 then
 		return false
 	end
-	return fsync_retry(s.fd)
+	if not fsync_retry(s.fd) then
+		session_poison(s)
+		return false
+	end
+	return true
 end
 
 export function session_close(s: *Session)
@@ -1489,28 +1411,39 @@ export function session_close(s: *Session)
 	s.readonly = 0
 end
 
-export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32, payload: *const u8, len: usize): u32
-	if s.fd < 0 or s.readonly ~= 0 then
-		return 0
-	end
-	if (flags & FLAG_DEDUP_REF) ~= 0 then
-		return 0
-	end
-	if parent_id > s.node_count then
-		return 0
-	end
-	if len > (4294967295 as usize) or s.node_count == 4294967295 then
-		return 0
-	end
+function session_poison(s: *Session)
+	s.failed = 1
+	s.readonly = 1
+end
 
+// Attempt a durable rollback to the prior committed boundary, then poison the
+// session so no further operations can use the uncertain file description.
+function rollback_commit(s: *Session, rec_off: u64)
+	local _t = host.fs_ftruncate(s.fd, rec_off)
+	local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+	local _fs = fsync_retry(s.fd)
+	session_poison(s)
+end
+
+// Shared record+header commit for normal appends and durable head markers.
+// head_mode 0: leaf becomes the new record id; head_mode 1: leaf = explicit_leaf.
+function commit_op(s: *Session, op: *const AppendOp): u32
+	local kind = op.kind as u8
+	local flags = op.flags as u16
+	local parent_id = op.parent_id
+	local head_mode = op.head_mode
+	local explicit_leaf = op.explicit_leaf
+	local payload = op.payload
+	local len = op.len
 	local new_id: u32 = s.node_count + 1
 	local rec_off = s.write_off
-	local rec_flags: u16 = flags
 
 	local codec: u8 = CODEC_RAW
 	local disk_ptr: *const u8 = payload
 	local disk_len: usize = len
 	local node_raw_len: usize = len
+	local node_flags: u16 = flags
+	local disk_flags: u16 = flags
 
 	local span_found = false
 	local index_ready = false
@@ -1543,6 +1476,8 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 					local suffix_len = len - coff - clen
 					local ref: ContentRef
 					ref.magic = CONTENT_REF_MAGIC
+					ref.version = CONTENT_REF_VERSION
+					ref.flags = 0
 					ref.ref_id = match_id
 					ref.prefix_len = coff as u32
 					ref.suffix_len = suffix_len as u32
@@ -1557,6 +1492,7 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 						codec = CODEC_RAW
 						disk_ptr = ref_buf.ptr as *const u8
 						disk_len = ref_buf.len
+						disk_flags = flags | FLAG_DEDUP_REF
 					end
 				end
 			end
@@ -1575,11 +1511,10 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 				end
 			end
 		end
-	else
-		node_raw_len = len
 	end
 
 	if not session_ensure_node_cap(s, new_id) then
+		session_poison(s)
 		return 0
 	end
 
@@ -1588,7 +1523,7 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	rec.magic = ABRA_REC_MAGIC
 	rec.kind = kind
 	rec.codec = codec
-	rec.flags = rec_flags
+	rec.flags = disk_flags
 	rec.id = new_id
 	rec.parent_id = parent_id
 	rec.ts_ms = ts
@@ -1599,20 +1534,17 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	end
 	rec.disk_len = disk_len as u32
 	rec._pad = 0
-	if use_diff then
-		rec._pad = CONTENT_REF_REC_PAD
-	end
 	rec.crc32c = rec_crc32c(&rec, disk_ptr, disk_len)
 
 	// Write the complete checksummed record, then the advisory header, then
 	// fsync. On any failure roll back to the prior committed boundary.
 	if not pwrite_exact(s.fd, &rec as *const u8, ABRA_REC_HDR_SZ, rec_off) then
-		local _ = host.fs_ftruncate(s.fd, rec_off)
+		rollback_commit(s, rec_off)
 		return 0
 	end
 	if disk_len > 0 then
 		if not pwrite_exact(s.fd, disk_ptr, disk_len, rec_off + (ABRA_REC_HDR_SZ as u64)) then
-			local _ = host.fs_ftruncate(s.fd, rec_off)
+			rollback_commit(s, rec_off)
 			return 0
 		end
 	end
@@ -1620,17 +1552,19 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	local new_hdr: AbraHdr
 	host.mem_copy(&new_hdr as *u8, &s.hdr as *const u8, ABRA_HDR_SZ)
 	new_hdr.entry_count = new_id
-	new_hdr.leaf_id = new_id
+	if head_mode == 1 then
+		new_hdr.leaf_id = explicit_leaf
+	else
+		new_hdr.leaf_id = new_id
+	end
 	new_hdr.updated_ms = ts
 	session_header_seal(&new_hdr)
 	if not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) then
-		local _ = host.fs_ftruncate(s.fd, rec_off)
-		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+		rollback_commit(s, rec_off)
 		return 0
 	end
 	if not fsync_retry(s.fd) then
-		local _ = host.fs_ftruncate(s.fd, rec_off)
-		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+		rollback_commit(s, rec_off)
 		return 0
 	end
 
@@ -1640,12 +1574,12 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	nodes[idx].parent_id = parent_id
 	nodes[idx].kind = kind
 	nodes[idx].codec = codec
-	nodes[idx].flags = rec_flags
+	nodes[idx].flags = node_flags
 	nodes[idx].raw_len = node_raw_len as u32
 	nodes[idx].disk_len = disk_len as u32
-	nodes[idx]._pad = 0
+	nodes[idx].is_ref = 0
 	if use_diff then
-		nodes[idx]._pad = 1
+		nodes[idx].is_ref = 1
 	end
 	nodes[idx].file_off = rec_off
 
@@ -1657,6 +1591,26 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 		local _added = dedup_add(s, new_id, span_off as u32, span_len as u32, &span_hash[0])
 	end
 	return new_id
+end
+
+export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32, payload: *const u8, len: usize): u32
+	if s.fd < 0 or s.readonly ~= 0 or s.failed ~= 0 then
+		return 0
+	end
+	if (flags & FLAG_DEDUP_REF) ~= 0 or parent_id > s.node_count or len > (4294967295 as usize) or s.node_count == 4294967295 then
+		session_poison(s)
+		return 0
+	end
+	local op: AppendOp
+	op.kind = kind as u32
+	op.flags = flags as u32
+	op.parent_id = parent_id
+	op.head_mode = 0
+	op.explicit_leaf = 0
+	op._pad = 0
+	op.len = len
+	op.payload = payload
+	return commit_op(s, &op)
 end
 
 function read_content_ref_payload(s: *const Session, node_id: u32, node: *const EntryNode, out: *buf.Buf): bool
@@ -1675,7 +1629,10 @@ function read_content_ref_payload(s: *const Session, node_id: u32, node: *const 
 	tmp.len = stored_len
 	local ref: ContentRef
 	host.mem_copy(&ref as *u8, tmp.ptr as *const u8, CONTENT_REF_SZ)
-	if ref.magic ~= CONTENT_REF_MAGIC or ref.ref_id == 0 or ref.ref_id >= node_id then
+	if ref.magic ~= CONTENT_REF_MAGIC or ref.version ~= CONTENT_REF_VERSION or ref.flags ~= 0 then
+		return false
+	end
+	if ref.ref_id == 0 or ref.ref_id >= node_id then
 		return false
 	end
 	if ref.content_len == 0 then
@@ -1696,10 +1653,7 @@ function read_content_ref_payload(s: *const Session, node_id: u32, node: *const 
 	end
 	local tidx = (ref.ref_id - 1) as usize
 	local target = &s.nodes[tidx]
-	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 then
-		return false
-	end
-	if target._pad ~= 0 or (target.flags & FLAG_DEDUP_REF) ~= 0 then
+	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 or target.is_ref ~= 0 then
 		return false // no chains
 	end
 	local target_pay: buf.Buf
@@ -1744,12 +1698,12 @@ function read_content_ref_payload(s: *const Session, node_id: u32, node: *const 
 end
 
 export function session_read_payload(s: *const Session, node_id: u32, out: *buf.Buf): bool
-	if s.fd < 0 or node_id == 0 or node_id > s.node_count then
+	if s.fd < 0 or s.failed ~= 0 or node_id == 0 or node_id > s.node_count then
 		return false
 	end
 
 	local node = &s.nodes[(node_id - 1) as usize]
-	if node._pad ~= 0 or (node.flags & FLAG_DEDUP_REF) ~= 0 then
+	if node.is_ref ~= 0 then
 		return read_content_ref_payload(s, node_id, node, out)
 	end
 	return read_payload(s.fd, node.file_off + (ABRA_REC_HDR_SZ as u64), node.codec, node.raw_len as usize, node.disk_len as usize, out)
@@ -1803,6 +1757,9 @@ function read_payload(fd: i64, payload_off: u64, codec: u8, raw_len: usize, disk
 end
 
 export function session_branch_path(s: *const Session, leaf_id: u32, out_ids: *buf.Buf): bool
+	if s.failed ~= 0 then
+		return false
+	end
 	if leaf_id == 0 then
 		return true
 	end
@@ -1849,33 +1806,70 @@ export function session_branch_path(s: *const Session, leaf_id: u32, out_ids: *b
 end
 
 export function session_set_leaf(s: *Session, node_id: u32): bool
-	if s.readonly ~= 0 then
+	if s.failed ~= 0 or s.readonly ~= 0 then
 		return false
 	end
 	if node_id > s.node_count then
+		session_poison(s)
 		return false
+	end
+	if s.fd < 0 then
+		local hdr: AbraHdr
+		host.mem_copy(&hdr as *u8, &s.hdr as *const u8, ABRA_HDR_SZ)
+		hdr.leaf_id = node_id
+		hdr.updated_ms = now_ms()
+		session_header_seal(&hdr)
+		host.mem_copy(&s.hdr as *u8, &hdr as *const u8, ABRA_HDR_SZ)
+		return true
+	end
+	// Explicit branch selection or reset needs a durable journal marker when
+	// it differs from the natural recovery head (most recent record).
+	local need_marker = true
+	if s.node_count == 0 then
+		need_marker = false
+	else
+		local last = &s.nodes[(s.node_count - 1) as usize]
+		if last.kind == REC_HEAD and last.parent_id == node_id then
+			need_marker = false
+		elseif last.kind ~= REC_HEAD and node_id == s.node_count then
+			need_marker = false
+		end
+	end
+	if need_marker then
+		local op: AppendOp
+		op.kind = REC_HEAD as u32
+		op.flags = 0
+		op.parent_id = node_id
+		op.head_mode = 1
+		op.explicit_leaf = node_id
+		op._pad = 0
+		op.len = 0
+		op.payload = 0 as *const u8
+		return commit_op(s, &op) ~= 0
 	end
 	local new_hdr: AbraHdr
 	host.mem_copy(&new_hdr as *u8, &s.hdr as *const u8, ABRA_HDR_SZ)
 	new_hdr.leaf_id = node_id
 	new_hdr.updated_ms = now_ms()
 	session_header_seal(&new_hdr)
-	if s.fd >= 0 then
-		if not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) then
-			local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
-			return false
-		end
-		if not fsync_retry(s.fd) then
-			local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
-			return false
-		end
+	if not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) then
+		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+		local _fs = fsync_retry(s.fd)
+		session_poison(s)
+		return false
+	end
+	if not fsync_retry(s.fd) then
+		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+		local _fs = fsync_retry(s.fd)
+		session_poison(s)
+		return false
 	end
 	host.mem_copy(&s.hdr as *u8, &new_hdr as *const u8, ABRA_HDR_SZ)
 	return true
 end
 
 export function session_export_jsonl(s: *const Session, out: *buf.Buf): bool
-	if s.fd < 0 then
+	if s.fd < 0 or s.failed ~= 0 then
 		return false
 	end
 
