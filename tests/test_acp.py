@@ -184,12 +184,18 @@ def history(cmd, work, env):
         turns = [json.loads(s) for s in (work / 'requests').read_text().splitlines()]
         assert turns[0][0] == turns[1][0] and turns[1][1] == 'second A', turns
         assert turns[1][0] != turns[2][0] and 'first A' not in turns[2][1], turns
-        restored = turns[3][1]
-        assert turns[2][0] != turns[3][0] and 'first B' not in restored, turns
+        # Alternating clients keep separate warm ACP sessions. Explicit
+        # reconfiguration retires a worker and replays only its own history.
+        assert turns[3] == [turns[0][0], 'third A'], turns
+        post(f'/{a}', method='PATCH', model='acp/gemini-4-neon-high')
+        post(f'/{a}/prompt', message='fourth A')
+        turns = [json.loads(s) for s in (work / 'requests').read_text().splitlines()]
+        restored = turns[4][1]
+        assert turns[4][0] != turns[0][0] and 'first B' not in restored, turns
         context, current = restored.split('\nCurrent request:\n')
         prior = json.loads(context.split('\n', 1)[1])
-        assert current == 'third A' and prior[0]['content'].endswith('first A')
-        assert [m['content'] for m in prior[1:]] == ['ack', 'second A', 'ack']
+        assert current == 'fourth A' and prior[0]['content'].endswith('first A')
+        assert [m['content'] for m in prior[1:]] == ['ack', 'second A', 'ack', 'third A', 'ack']
         models = (work / 'models').read_text().splitlines()
         assert models == ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-neon'], models
         post(f'/{a}', method='PATCH', reset=True)

@@ -54,8 +54,7 @@ end
 struct ServerContext
 	a: *AgentState
 	baseline: pstore.SavedProvider
-	owner: buf.Buf
-	model: buf.Buf
+	initialized: bool
 end
 
 struct _RemoteSseCtx
@@ -5279,61 +5278,47 @@ function _client_disconnected(ctx: u64): bool
 	return host.poll_fds(&fd, 1, 0, &ready) > 0 and ready ~= 0
 end
 
+function _worker_cleanup(host_ctx: u64)
+	local ctx = host_ctx as *ServerContext
+	agent_free(ctx.a)
+end
+
 function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *const u8, text_len: usize, sse_fd: i64, out_text: *buf.Buf): i32
 	local ctx = host_ctx as *ServerContext
 	if (ctx as u64) == 0 or (s as u64) == 0 then
 		return -1
 	end
 	local a = ctx.a
-	// A bare model inherits the server's startup endpoint, never the last session's.
-	if not buf.bytes_eq(ctx.model.ptr, ctx.model.len, s.model.ptr, s.model.len) then
-		buf.buf_clear(&ctx.owner)
-	end
-	if s.messages.len == 0 or not buf.bytes_eq(ctx.owner.ptr, ctx.owner.len, s.id.ptr, s.id.len) then
-		agent_reset_acp_session(a)
-		buf.buf_clear(&ctx.owner)
+	// One worker owns one session. Configuration changes retire the worker;
+	// consecutive turns keep its warm transport and provider context.
+	if not ctx.initialized then
+		if s.cwd.len > 0 then
+			if not buf.buf_ensure_nul(&s.cwd) or host.fs_chdir(s.cwd.ptr) ~= 0 then return -1 end
+			if not tab_buf_copy(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
+			a.cm_ctx.cwd_cstr = a.cwd.ptr
+		end
 		if not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1 end
 		if s.model.len > 0 and not buf.bytes_eq(s.model.ptr, s.model.len, ctx.baseline.name.ptr, ctx.baseline.name.len) then
 			if not pstore.provider_store_resolve_model(&a.prov_store, s.model.ptr, s.model.len, a.envp, &a.p_cfg) then return -1 end
 		end
-		if a.p_cfg.base_url.len == 0 or not tab_buf_copy(&ctx.model, s.model.ptr, s.model.len) or not tab_buf_copy(&ctx.owner, s.id.ptr, s.id.len) then
-			return -1
-		end
+		if a.p_cfg.base_url.len == 0 then return -1 end
 		a.provider_configured = 1
-	end
-	if not tab_buf_copy(&a.messages, s.messages.ptr as *const u8, s.messages.len) then
-		return -1
-	end
-	a.msg_count = s.msg_count
-	a.turn_count = s.turns
-	a.total_in_tok = s.in_tokens
-	a.total_out_tok = s.out_tokens
-
-	// Save server baseline cwd so per-session cwd changes never leak to other sessions.
-	local orig_cwd: buf.Buf
-	local cwd_switched = false
-	if buf.buf_init(&orig_cwd, a.cwd.len + 1) then
-		local _oc1 = buf.buf_push_bytes(&orig_cwd, a.cwd.ptr as *const u8, a.cwd.len)
-		local _oc2 = buf.buf_ensure_nul(&orig_cwd)
-	end
-	defer buf.buf_free(&orig_cwd)
-
-	if s.cwd.len > 0 and not buf.bytes_eq(s.cwd.ptr as *const u8, s.cwd.len, a.cwd.ptr as *const u8, a.cwd.len) then
-		local scwd: buf.Buf
-		if buf.buf_init(&scwd, s.cwd.len + 1) then
-			if buf.buf_push_bytes(&scwd, s.cwd.ptr as *const u8, s.cwd.len) and buf.buf_ensure_nul(&scwd) then
-				if host.fs_chdir(scwd.ptr as *const u8) == 0 then
-					if tab_buf_copy(&a.cwd, scwd.ptr as *const u8, scwd.len) and buf.buf_ensure_nul(&a.cwd) then
-						a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
-						local _rb = agent_rebuild_system_prompt(a)
-						cwd_switched = true
-					end
-				end
-			end
-			buf.buf_free(&scwd)
+		if s.readonly then a.readonly_mode = 1 end
+		if not s.subagents then a.no_subagents = 1 end
+		if not s.code_mode then a.p_cfg.enable_chai = 0 end
+		if a.no_plugins == 0 then
+			local _load = plugins.plugins_load(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0)
 		end
+		if s.agent.len > 0 and not apply_agent_by_name(a, s.agent.ptr, s.agent.len, false) then return -1 end
+		sync_tool_flags(a)
+		if not agent_rebuild_system_prompt(a) or not tab_buf_copy(&a.messages, s.messages.ptr, s.messages.len) then return -1 end
+		a.msg_count = s.msg_count
+		a.turn_count = s.turns
+		a.total_in_tok = s.in_tokens
+		a.total_out_tok = s.out_tokens
+		ctx.initialized = true
 	end
-
+	local old = a.messages.len
 	a.sse_out_fd = sse_fd
 	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
 		a.ui_progress.on_tick = _client_disconnected
@@ -5344,24 +5329,64 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	a.p_cfg.progress = 0 as *progress.Progress
 	a.sse_out_fd = -1
 
-	if cwd_switched and orig_cwd.len > 0 then
-		if host.fs_chdir(orig_cwd.ptr as *const u8) == 0 then
-			if tab_buf_copy(&a.cwd, orig_cwd.ptr as *const u8, orig_cwd.len) and buf.buf_ensure_nul(&a.cwd) then
-				a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
-				local _rb2 = agent_rebuild_system_prompt(a)
-			end
-		end
-	end
+	if rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0 or a.messages.len < old then return -1 end
+	if not buf.buf_push_bytes(&s.messages, ((a.messages.ptr as u64) + (old as u64)) as *const u8, a.messages.len - old) then return -1 end
+	s.msg_count = a.msg_count
+	s.turns = a.turn_count
+	s.in_tokens = a.total_in_tok
+	s.out_tokens = a.total_out_tok
+	return 0
+end
 
-	if rc == 0 then
-		if tab_buf_copy(&s.messages, a.messages.ptr as *const u8, a.messages.len) then
-			s.msg_count = a.msg_count
-			s.turns = a.turn_count
-			s.in_tokens = a.total_in_tok
-			s.out_tokens = a.total_out_tok
-		end
+function describe_catalog(a: *AgentState, out: *buf.Buf, agents: bool): bool
+	local cat: prompts.ExtCatalog
+	if not prompts.ext_catalog_init(&cat) then return false end
+	defer prompts.ext_catalog_free(&cat)
+	if agents then local _agents = prompts.discover_agents(a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, &cat)
+	else local _skills = prompts.discover_skills(a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, &cat) end
+	if not buf.buf_push_byte(out, 91) then return false end
+	local i: usize = 0
+	while i < prompts.ext_catalog_count(&cat) do
+		local e = prompts.ext_catalog_at(&cat, i)
+		local name = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+		local desc = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+		if i > 0 and not buf.buf_push_byte(out, 44) then return false end
+		if not buf.buf_push_cstr(out, "{\"name\":") or not buf.buf_push_json_str(out, name, e.name_len) or
+			not buf.buf_push_cstr(out, ",\"description\":") or not buf.buf_push_json_str(out, desc, e.desc_len) or not buf.buf_push_byte(out, 125) then return false end
+		i += 1
 	end
-	return rc
+	return buf.buf_push_byte(out, 93)
+end
+
+function describe_server(a: *AgentState, srv: *server.AbraServer): bool
+	local caps = &srv.capabilities
+	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
+	ok = ok and buf.buf_push_cstr(caps, ",\"defaultModel\":") and buf.buf_push_json_str(caps, srv.default_model.ptr, srv.default_model.len)
+	ok = ok and buf.buf_push_cstr(caps, ",\"agents\":") and describe_catalog(a, caps, true)
+	ok = ok and buf.buf_push_cstr(caps, ",\"skills\":") and describe_catalog(a, caps, false)
+	ok = ok and buf.buf_push_cstr(caps, ",\"pluginCommands\":[")
+	local meta = a.plugins_rt.cmd_meta.ptr as *const u64
+	local k: usize = 0
+	while k < (a.plugins_rt.cmd_count as usize) do
+		if k > 0 then ok = ok and buf.buf_push_byte(caps, 44) end
+		ok = ok and buf.buf_push_json_str(caps, ((a.plugins_rt.cmd_pool.ptr as u64) + meta[k * 3]) as *const u8, meta[k * 3 + 1] as usize)
+		k += 1
+	end
+	ok = ok and buf.buf_push_cstr(caps, "]}")
+	// Public provider metadata is an allowlist. Never serialize SavedProvider.
+	local providers = &srv.providers
+	ok = ok and buf.buf_push_byte(providers, 91)
+	local i: usize = 0
+	while i < a.prov_store.count do
+		local p = pstore.provider_store_at(&a.prov_store, i)
+		if i > 0 then ok = ok and buf.buf_push_byte(providers, 44) end
+		local wire = pstore.wire_kind_to_cstr(p.wire)
+		ok = ok and buf.buf_push_cstr(providers, "{\"id\":") and buf.buf_push_json_str(providers, p.name.ptr, p.name.len)
+		ok = ok and buf.buf_push_cstr(providers, ",\"wire\":") and buf.buf_push_json_str(providers, wire, buf.cstr_len(wire))
+		ok = ok and buf.buf_push_cstr(providers, ",\"defaultModel\":") and buf.buf_push_json_str(providers, p.default_model.ptr, p.default_model.len) and buf.buf_push_byte(providers, 125)
+		i += 1
+	end
+	return ok and buf.buf_push_byte(providers, 93) and prov.provider_build_tools_mcp(&srv.tools, srv.code_mode, a.p_cfg.tool_flags)
 end
 
 function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
@@ -5526,8 +5551,6 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	local ctx: ServerContext
 	host.mem_zero(&ctx as *u8, sizeof(ServerContext))
 	ctx.a = &a
-	defer buf.buf_free(&ctx.owner)
-	defer buf.buf_free(&ctx.model)
 	pstore.saved_provider_init(&ctx.baseline)
 	defer pstore.saved_provider_free(&ctx.baseline)
 	ctx.baseline.wire = a.p_cfg.kind
@@ -5537,6 +5560,12 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		not provider_status_label(&a, &ctx.baseline.name) then return 1 end
 	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&ctx as *ServerContext) as u64)
 	defer server.server_free(&srv)
+	srv.cleanup_fn = _worker_cleanup as u64
+	srv.readonly = a.readonly_mode ~= 0
+	srv.code_mode = a.p_cfg.enable_chai ~= 0
+	srv.subagents = (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0
+	if not tab_buf_copy(&srv.default_cwd, a.cwd.ptr, a.cwd.len) or not tab_buf_copy(&srv.default_model, ctx.baseline.name.ptr, ctx.baseline.name.len) then return 1 end
+	if not describe_server(&a, &srv) then return 1 end
 
 	local had_tok = tok_buf.len > 0
 	if had_tok then
@@ -5553,6 +5582,9 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	local banner: buf.Buf
 	if buf.buf_init(&banner, 192) then
+		if port ~= 0 and srv.port ~= port then
+			local _warning = buf.buf_push_cstr(&banner, "Warning: port ") and buf.buf_push_u64(&banner, port as u64) and buf.buf_push_cstr(&banner, " is already in use; selected a free port. ")
+		end
 		local _b1 = buf.buf_push_cstr(&banner, "Abra server listening on http://")
 		local _b2 = buf.buf_push_cstr(&banner, host_str)
 		local _b3 = buf.buf_push_byte(&banner, 58)

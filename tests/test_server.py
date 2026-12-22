@@ -1,0 +1,131 @@
+"""Concurrent clients and the authenticated HTTP/SSE API. No real providers."""
+import concurrent.futures
+import http.server
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        text = req['messages'][-1]['content'].splitlines()[-1]
+        if text == 'hold':
+            self.server.started.set()
+            self.server.release.wait(timeout=10)
+        elif text == 'cancel':
+            self.server.cancelling.set()
+            self.connection.settimeout(6)
+            if not self.connection.recv(1):
+                self.server.cancelled.set()
+            return
+        chunk = dict(choices=[dict(delta=dict(content='reply ' + text), finish_reason='stop')],
+                     usage=dict(prompt_tokens=11, completion_tokens=2))
+        body = ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def api(url, token, path, body=None, method=None, status=200, stream=False, timeout=5):
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    if stream:
+        headers['Accept'] = 'text/event-stream'
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        res = urllib.request.urlopen(urllib.request.Request(url + '/v1/' + path, data, headers, method=method), timeout=timeout)
+    except urllib.error.HTTPError as error:
+        res = error
+    with res:
+        data = res.read()
+        assert res.status == status, (path, res.status, data[:160])
+        return data.decode() if stream else json.loads(data)
+
+
+def exercise(cmd, root, provider):
+    env = dict(PATH=os.environ['PATH'], HOME=str(root))
+    with socket.create_server(('127.0.0.1', 0)) as occupied:
+        port = occupied.getsockname()[1]
+        proc = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--readonly', '--port', str(port),
+                                 '--token', 'test-only', '--provider', 'openai', '--base-url',
+                                 f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'mock-value'],
+                                env=env, cwd=root, stderr=subprocess.PIPE, text=True)
+        try:
+            banner = proc.stderr.readline().strip()
+            assert 'already in use' in banner, banner
+            url = banner.split()[-1]
+            actual = int(url.split(':')[-1])
+            assert actual and actual != port
+            def request(*args, **kwargs):
+                return api(url, 'test-only', *args, **kwargs)
+            assert api(url, '', 'health')['port'] == actual
+            api(url, '', 'sessions', status=401)
+            assert request('capabilities')['abort']
+            assert {tool['name'] for tool in request('tools')} == {'read', 'grep'}
+            assert 'mock-value' not in json.dumps(request('providers'))
+            request('sessions', {'readOnly': False}, status=400)
+            request('sessions', {'cwd': '/does-not-exist'}, status=400)
+            first = request('sessions', {'title': 'slow'}, status=201)['id']
+            second = request('sessions', {'title': 'fast'}, status=201)['id']
+            a, b = 'sessions/' + first, 'sessions/' + second
+            with socket.create_connection(('127.0.0.1', actual)) as slow, concurrent.futures.ThreadPoolExecutor(24) as pool:
+                slow.sendall(b'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n')
+                active = pool.submit(request, a + '/prompt', {'message': 'hold'}, stream=True, timeout=12)
+                assert provider.started.wait(3), 'blocked by partial headers'
+                assert request(a, timeout=1)['busy']
+                request(a + '/prompt', {'message': 'overlap'}, status=409)
+                request(a, {'reset': True}, method='PATCH', status=409)
+                request(a, method='DELETE', status=409)
+                watcher = pool.submit(request, a + '/events', stream=True, timeout=12)
+                assert request(b + '/prompt', {'message': 'fast'}, timeout=2)['text'] == 'reply fast'
+                clients = [pool.submit(request, 'sessions', {'title': str(j)}, status=201) for j in range(32)]
+                assert len({f.result()['id'] for f in clients}) == 32
+                provider.release.set()
+                events = active.result()
+                assert 'event: delta' in events and 'event: done' in events and 'reply hold' in events
+                assert watcher.result() == events == request(a + '/events', stream=True)
+            assert request(a)['messages'][-1]['content'] == 'reply hold'
+            assert request(b)['messages'][-1]['content'] == 'reply fast'
+            request(b + '/prompt', {'message': 'cancel', 'async': True}, status=202)
+            assert provider.cancelling.wait(3)
+            request(b + '/abort', {})
+            assert provider.cancelled.wait(3)
+            assert 'cancelled' in request(b + '/events', stream=True)
+            assert not request(b)['busy']
+            assert request(b + '/prompt', {'message': 'again'})['text'] == 'reply again'
+            assert request(b, {'reset': True}, method='PATCH')['messages'] == []
+            request(b, method='DELETE')
+            request(b, status=404)
+        finally:
+            provider.release.set()
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+if __name__ == '__main__':
+    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
+        server.started = threading.Event()
+        server.release = threading.Event()
+        server.cancelling = threading.Event()
+        server.cancelled = threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            exercise(cmd, Path(tmp), server)
+        finally:
+            server.shutdown()
+    print('PASS concurrent HTTP/SSE sessions and port fallback:', *cmd)

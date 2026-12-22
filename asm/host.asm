@@ -230,6 +230,17 @@ alias crc32c_update = crc32c.update
 // ---- Process & Poll ----
 // hydro: function proc_fork(): i64
 alias proc_fork = osproc.fork
+// hydro: function proc_setsid(): i32
+alias proc_setsid = osproc.setsid
+// hydro: function proc_dup2(oldfd: i32, newfd: i32): i32
+alias proc_dup2 = osproc.dup2
+// hydro: function local_pair(fds: *i32): i64
+contract local_pair
+	inputs abi.arg0
+	outputs abi.ret0
+	clobbers abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function pipe_create(fds: *i32): i32
 alias pipe_create = osproc.pipe_create
 // hydro: function proc_kill(pid: i64, sig: i64): i64
@@ -1321,6 +1332,32 @@ aquajet_decompress:
 			invoke caq.decode_quantum
 		end
 		ret
+	end
+
+// Full-duplex session channel, closed on exec by provider and tool children.
+align 16
+local_pair:
+	if_abi linux
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		a3 = a0
+		a0 = 1 // AF_UNIX
+		movi @a1, 0x80001 // SOCK_STREAM | SOCK_CLOEXEC
+		a2 = 0
+		if_arch x86
+			mov r10, @a3
+			sys_trap 53
+		elseif_arch aarch64
+			sys_trap 199
+		end
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
 	end
 
 align 16
