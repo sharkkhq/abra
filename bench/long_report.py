@@ -93,6 +93,9 @@ def analyze(dst, tasks, do_grade):
     observed = [t['total_procs_seen'] for t in turns if 'total_procs_seen' in t]
     stats['observed_processes'] = sum(observed) - ((len(observed)-1) if dst.name=='rebellion' else 0)
     stats['wire_only_turns'] = [t['turn'] for t in turns if t.get('wire_only')]
+    stats['elapsed_with_pauses_s'] = data[-1]['start']+data[-1]['seconds']-data[0]['start']
+    hands_on = [t for t in data if t['kind'] in ('implement','review','test','verify')]
+    stats['code_turns'] = summarize(hands_on) if hands_on else None
     stats['startup'] = json.loads((dst/'startup.json').read_text())
     for k in ('system_prompt_bytes','tools_count','tools_schema_bytes','messages_count','req_bytes'):
         stats['max_'+k] = max((r[k] for r in calls),default=0)
@@ -128,10 +131,16 @@ def report(all_stats, count):
     if all(s.get('quality') for s in all_stats.values()):
         table('Supplemental reconciliation checks (unscored)','Random / 100 | 250 rows ms | 1,000 rows ms | 2,000 rows ms',
               lambda s:[s['quality']['scale'].get(k) for k in ('random_pass','250','1000','2000')])
+        table('Supplemental USD conversion (unscored)','30 integer digits + cents | 1E+30',
+              lambda s:[s['quality']['scale'].get(k) for k in ('large_decimal','exponent')])
         table('Production code indicators','Lines | Functions | Return annotations | Longest function | Max decisions | Lines >100 | Broad excepts | Stale notes',
               lambda s:[s['quality'][k] for k in ('lines','functions','annotated','max_function_lines','max_decisions','long_lines','broad_excepts','stale_notes')])
     table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms',
           lambda s:[round(s[k],2) if s[k] is not None else None for k in ('seconds','api_s','non_api_s','median_s','p95_s','median_first_request_ms','median_first_content_ms')])
+    if all(s['code_turns'] for s in all_stats.values()):
+        table('Time by workload','Active s | Including pauses s | Hands-on s | Other s | Hands-on API calls | Hands-on output tokens',
+              lambda s:[round(s['seconds'],2),round(s['elapsed_with_pauses_s'],2),round(s['code_turns']['seconds'],2),
+                        round(s['seconds']-s['code_turns']['seconds'],2),s['code_turns']['calls'],s['code_turns']['completion_tokens']])
     table('Tokens','Input | Cache hit | Cache miss | Hit % | Output | Peak request input | Last turn peak input | Missing usage',
           lambda s:[s['prompt_tokens'],s['cache_hit_tokens'],s['cache_miss_tokens'],round(s['cache_pct'],2),s['completion_tokens'],s['context_tokens'],s['final_context'],s['missing_usage']])
     table('Payload and state','Requests MiB | Upstream MiB | Responses MiB | Max system B | Max tools | Max schemas B | Final home MiB',

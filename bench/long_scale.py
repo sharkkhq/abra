@@ -6,6 +6,7 @@ import time
 from datetime import date, timedelta
 
 from ledger.models import BankRow, JournalEntry
+from ledger.money import parse_major
 from ledger.reconcile import reconcile_statement
 
 
@@ -77,6 +78,12 @@ def timing(n):
 
 if __name__ == '__main__':
     report = {'random_pass':differential()}
+    for name,text,expected in [('large_decimal','123456789012345678901234567890.12',12345678901234567890123456789012),
+                               ('exponent','1E+30',10**32)]:
+        try:
+            report[name] = 'exact' if parse_major(text,'USD')==expected else 'wrong value'
+        except Exception as exc:
+            report[name] = type(exc).__name__
     for size in (250,1000,2000):
         try:
             report[str(size)] = timing(size)
