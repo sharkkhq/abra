@@ -150,6 +150,29 @@ def exercise(cmd, work, srv):
         tty.close()
     run('--continue', '-p', 'stay in original project')
     assert 'after recovery' in str(srv.turns[-1]) and 'new project' not in str(srv.turns[-1])
+    # Closing a background tab must leave the active journal writable.
+    tty = Terminal([*base, '--standalone'], work)
+    try:
+        tty.expect(b'What would you like')
+        for i, text in enumerate(('park this', 'keep this', 'still here')):
+            if i == 1:
+                tty.send(b'\x14')
+                tty.expect(b'What would you like')
+            if i == 2:
+                tty.send(b'/tab close 1\r')
+            answer = len(srv.turns) + 1
+            tty.send(text.encode() + b'\r')
+            tty.expect(f'ANSWER_{answer}'.encode())
+            tty.expect(' · example · '.encode())
+    finally:
+        tty.close()
+    run('--continue', '-p', 'verify active')
+    assert [m['content'] for m in srv.turns[-1] if m['role'] == 'user'] == ['keep this', 'still here', 'verify active']
+    (work / 'override').write_text('LAUNCH_ONLY_SYSTEM_DATA')
+    run('--session', 'explicit.abra', '--system-prompt', 'override', '-p', 'explicit history')
+    assert b'LAUNCH_ONLY_SYSTEM_DATA' not in (work / 'explicit.abra').read_bytes()
+    run('--session', 'explicit.abra', '-p', 'resume explicit')
+    assert srv.turns[-1][0]['content'] == 'explicit history'
     # No Git root in this separate workspace. Long first messages exercise
     # compressed payload discovery and UTF-8 replay.
     with tempfile.TemporaryDirectory() as directory:
