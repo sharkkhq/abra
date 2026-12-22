@@ -1,0 +1,689 @@
+// src/tool_server.hydro — Minimal Native Stdio MCP Server for Abra
+// NDJSON JSON-RPC 2.0: initialize, notifications, ping, tools/list, tools/call.
+// Accepts OpenAI tools JSON (array of {"type":"function","function":{name,description,parameters}})
+// or an object wrapper {"tools":[...]}, or MCP-style {"name","description","inputSchema"} entries.
+// Only listed tools may be called. Zero artificial limits; all buffers grow dynamically.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "tools.hydro" as tools
+
+struct Server
+	ctx: u64
+	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
+	catalog: buf.Buf
+	names: buf.Buf
+	resp: buf.Buf
+end
+
+region text
+
+function is_ws(c: u8): bool
+	return c == 32 or c == 9 or c == 10 or c == 13
+end
+
+function trim_span(ptr: *const u8, len: usize): (*const u8, usize)
+	local s: usize = 0
+	local e = len
+	while s < e and is_ws(ptr[s]) do
+		s = s + 1
+	end
+	while e > s and is_ws(ptr[e - 1]) do
+		e = e - 1
+	end
+	return ((ptr as u64) + (s as u64)) as *const u8, e - s
+end
+
+function push_u32_le(out: *buf.Buf, v: u32): bool
+	if not buf.buf_push_byte(out, (v & 255) as u8) then
+		return false
+	end
+	if not buf.buf_push_byte(out, ((v >> 8) & 255) as u8) then
+		return false
+	end
+	if not buf.buf_push_byte(out, ((v >> 16) & 255) as u8) then
+		return false
+	end
+	return buf.buf_push_byte(out, ((v >> 24) & 255) as u8)
+end
+
+function read_u32_le(ptr: *const u8): u32
+	local b0 = ptr[0] as u32
+	local b1 = ptr[1] as u32
+	local b2 = ptr[2] as u32
+	local b3 = ptr[3] as u32
+	return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+function names_contains(names: *const buf.Buf, name_ptr: *const u8, name_len: usize): bool
+	local off: usize = 0
+	while off + 4 <= names.len do
+		local n = read_u32_le(((names.ptr as u64) + (off as u64)) as *const u8) as usize
+		off = off + 4
+		if n > names.len - off then
+			return false
+		end
+		if buf.bytes_eq(((names.ptr as u64) + (off as u64)) as *const u8, n, name_ptr, name_len) then
+			return true
+		end
+		off = off + n
+	end
+	return false
+end
+
+function names_add(names: *buf.Buf, name_ptr: *const u8, name_len: usize): bool
+	if name_len > 4294967295 then
+		return false
+	end
+	if not push_u32_le(names, name_len as u32) then
+		return false
+	end
+	return buf.buf_push_bytes(names, name_ptr, name_len)
+end
+
+function build_catalog(schema_ptr: *const u8, schema_len: usize, catalog: *buf.Buf, names: *buf.Buf): bool
+	if (schema_ptr as u64) == 0 or schema_len == 0 then
+		return false
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, schema_ptr, schema_len) or doc.count == 0 then
+		return false
+	end
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 then
+		return false
+	end
+
+	local arr_idx: i32 = -1
+	if root.kind == json.JSON_ARR then
+		arr_idx = 0
+	elseif root.kind == json.JSON_OBJ then
+		local ti = json.json_obj_get(&doc, 0, "tools" as *const u8, 5)
+		if ti < 0 then
+			return false
+		end
+		local tarr = json.json_tok_get(&doc, ti)
+		if (tarr as u64) == 0 or tarr.kind ~= json.JSON_ARR then
+			return false
+		end
+		arr_idx = ti
+	else
+		return false
+	end
+
+	local arr_tok = json.json_tok_get(&doc, arr_idx)
+	if (arr_tok as u64) == 0 then
+		return false
+	end
+	local count = arr_tok.size
+
+	local name_buf: buf.Buf
+	local desc_buf: buf.Buf
+	if not buf.buf_init(&name_buf, 0) then
+		return false
+	end
+	defer buf.buf_free(&name_buf)
+	if not buf.buf_init(&desc_buf, 0) then
+		return false
+	end
+	defer buf.buf_free(&desc_buf)
+
+	buf.buf_clear(catalog)
+	buf.buf_clear(names)
+	if not buf.buf_push_byte(catalog, 91) then
+		return false
+	end
+
+	local i: u32 = 0
+	while i < count do
+		local ei = json.json_arr_get(&doc, arr_idx, i)
+		if ei < 0 then
+			return false
+		end
+		local etok = json.json_tok_get(&doc, ei)
+		if (etok as u64) == 0 or etok.kind ~= json.JSON_OBJ then
+			return false
+		end
+
+		// OpenAI wrapper {"type":"function","function":{...}} or direct MCP tool object.
+		local fn_idx = ei
+		local fld = json.json_obj_get(&doc, ei, "function" as *const u8, 8)
+		if fld >= 0 then
+			local ftok = json.json_tok_get(&doc, fld)
+			if (ftok as u64) == 0 or ftok.kind ~= json.JSON_OBJ then
+				return false
+			end
+			fn_idx = fld
+		end
+
+		local name_i = json.json_obj_get(&doc, fn_idx, "name" as *const u8, 4)
+		if name_i < 0 then
+			return false
+		end
+		local ntok = json.json_tok_get(&doc, name_i)
+		if (ntok as u64) == 0 or ntok.kind ~= json.JSON_STR then
+			return false
+		end
+		buf.buf_clear(&name_buf)
+		if not json.json_unescape(&doc, name_i, &name_buf) or name_buf.len == 0 then
+			return false
+		end
+		if names_contains(names, name_buf.ptr as *const u8, name_buf.len) then
+			return false
+		end
+
+		local has_desc = false
+		local desc_i = json.json_obj_get(&doc, fn_idx, "description" as *const u8, 11)
+		if desc_i >= 0 then
+			local dtok = json.json_tok_get(&doc, desc_i)
+			if (dtok as u64) == 0 then
+				return false
+			end
+			if dtok.kind == json.JSON_STR then
+				buf.buf_clear(&desc_buf)
+				if not json.json_unescape(&doc, desc_i, &desc_buf) then
+					return false
+				end
+				has_desc = true
+			elseif dtok.kind ~= json.JSON_NULL then
+				return false
+			end
+		end
+
+		local params_i = json.json_obj_get(&doc, fn_idx, "parameters" as *const u8, 10)
+		if params_i < 0 then
+			params_i = json.json_obj_get(&doc, fn_idx, "inputSchema" as *const u8, 11)
+		end
+		local schema_raw_ptr: *const u8 = 0 as *const u8
+		local schema_raw_len: usize = 0
+		if params_i >= 0 then
+			local ptok = json.json_tok_get(&doc, params_i)
+			if (ptok as u64) == 0 then
+				return false
+			end
+			if ptok.kind == json.JSON_OBJ then
+				local rp, rl = json.json_raw_slice(&doc, params_i)
+				if (rp as u64) == 0 or rl == 0 then
+					return false
+				end
+				schema_raw_ptr = rp
+				schema_raw_len = rl
+			elseif ptok.kind ~= json.JSON_NULL then
+				return false
+			end
+		end
+
+		if i > 0 then
+			if not buf.buf_push_byte(catalog, 44) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(catalog, "{\"name\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(catalog, name_buf.ptr as *const u8, name_buf.len) then
+			return false
+		end
+		if has_desc then
+			if not buf.buf_push_cstr(catalog, ",\"description\":" as *const u8) then
+				return false
+			end
+			if not buf.buf_push_json_str(catalog, desc_buf.ptr as *const u8, desc_buf.len) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(catalog, ",\"inputSchema\":" as *const u8) then
+			return false
+		end
+		if schema_raw_len > 0 then
+			if not buf.buf_push_bytes(catalog, schema_raw_ptr, schema_raw_len) then
+				return false
+			end
+		else
+			if not buf.buf_push_cstr(catalog, "{\"type\":\"object\",\"properties\":{}}" as *const u8) then
+				return false
+			end
+		end
+		if not buf.buf_push_byte(catalog, 125) then
+			return false
+		end
+		if not names_add(names, name_buf.ptr as *const u8, name_buf.len) then
+			return false
+		end
+		i = i + 1
+	end
+	return buf.buf_push_byte(catalog, 93)
+end
+
+function append_quoted_raw(out: *buf.Buf, ptr: *const u8, len: usize): bool
+	if not buf.buf_push_byte(out, 34) then
+		return false
+	end
+	if not buf.buf_push_bytes(out, ptr, len) then
+		return false
+	end
+	return buf.buf_push_byte(out, 34)
+end
+
+function push_id(out: *buf.Buf, doc: *const json.JsonDoc, id_idx: i32): bool
+	if id_idx < 0 or (doc as u64) == 0 then
+		return buf.buf_push_cstr(out, "null" as *const u8)
+	end
+	local tok = json.json_tok_get(doc, id_idx)
+	if (tok as u64) == 0 then
+		return buf.buf_push_cstr(out, "null" as *const u8)
+	end
+	local ptr, slen = json.json_raw_slice(doc, id_idx)
+	if tok.kind == json.JSON_STR then
+		return append_quoted_raw(out, ptr, slen)
+	end
+	if (ptr as u64) == 0 or slen == 0 then
+		return buf.buf_push_cstr(out, "null" as *const u8)
+	end
+	return buf.buf_push_bytes(out, ptr, slen)
+end
+
+function tok_str_eq(doc: *const json.JsonDoc, idx: i32, lit_ptr: *const u8, lit_len: usize): bool
+	local tok = json.json_tok_get(doc, idx)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+		return false
+	end
+	if (tok.flags & json.JSON_FLAG_ESCAPED) == 0 then
+		local p, l = json.json_raw_slice(doc, idx)
+		return buf.bytes_eq(p, l, lit_ptr, lit_len)
+	end
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 0) then
+		return false
+	end
+	defer buf.buf_free(&tmp)
+	if not json.json_unescape(doc, idx, &tmp) then
+		return false
+	end
+	return buf.bytes_eq(tmp.ptr as *const u8, tmp.len, lit_ptr, lit_len)
+end
+
+function write_resp(s: *Server): bool
+	local n = host.fd_write_all(1, s.resp.ptr as *const u8, s.resp.len)
+	return n == (s.resp.len as i64)
+end
+
+function result_begin(s: *Server, doc: *const json.JsonDoc, id_idx: i32): bool
+	buf.buf_clear(&s.resp)
+	if not buf.buf_push_cstr(&s.resp, "{\"jsonrpc\":\"2.0\",\"id\":" as *const u8) then
+		return false
+	end
+	if not push_id(&s.resp, doc, id_idx) then
+		return false
+	end
+	return buf.buf_push_cstr(&s.resp, ",\"result\":" as *const u8)
+end
+
+function finish_result(s: *Server): bool
+	if not buf.buf_push_cstr(&s.resp, "}\n" as *const u8) then
+		return false
+	end
+	return write_resp(s)
+end
+
+function send_error(s: *Server, doc: *const json.JsonDoc, id_idx: i32, code: i64, msg_cstr: *const u8): bool
+	buf.buf_clear(&s.resp)
+	if not buf.buf_push_cstr(&s.resp, "{\"jsonrpc\":\"2.0\",\"id\":" as *const u8) then
+		return false
+	end
+	if not push_id(&s.resp, doc, id_idx) then
+		return false
+	end
+	if not buf.buf_push_cstr(&s.resp, ",\"error\":{\"code\":" as *const u8) then
+		return false
+	end
+	if not buf.buf_push_i64(&s.resp, code) then
+		return false
+	end
+	if not buf.buf_push_cstr(&s.resp, ",\"message\":" as *const u8) then
+		return false
+	end
+	local mlen = buf.cstr_len(msg_cstr)
+	if not buf.buf_push_json_str(&s.resp, msg_cstr, mlen) then
+		return false
+	end
+	if not buf.buf_push_cstr(&s.resp, "}}\n" as *const u8) then
+		return false
+	end
+	return write_resp(s)
+end
+
+function params_obj_or_absent(doc: *const json.JsonDoc, p_i: i32): bool
+	if p_i < 0 then
+		return true
+	end
+	local tok = json.json_tok_get(doc, p_i)
+	if (tok as u64) == 0 then
+		return false
+	end
+	return tok.kind == json.JSON_OBJ or tok.kind == json.JSON_NULL
+end
+
+function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
+	local tp, tl = trim_span(line_ptr, line_len)
+	if tl == 0 then
+		return true
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, tp, tl) or doc.count == 0 then
+		return send_error(s, 0 as *const json.JsonDoc, -1, -32700, "Parse error" as *const u8)
+	end
+
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_OBJ then
+		return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+	end
+
+	local id_i = json.json_obj_get(&doc, 0, "id" as *const u8, 2)
+	local has_id = false
+	if id_i >= 0 then
+		has_id = true
+		local idtok = json.json_tok_get(&doc, id_i)
+		if (idtok as u64) == 0 then
+			return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+		end
+		if idtok.kind ~= json.JSON_STR and idtok.kind ~= json.JSON_NUM and idtok.kind ~= json.JSON_NULL then
+			return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+		end
+	end
+
+	local jv_i = json.json_obj_get(&doc, 0, "jsonrpc" as *const u8, 7)
+	if jv_i < 0 or not tok_str_eq(&doc, jv_i, "2.0" as *const u8, 3) then
+		if has_id then
+			return send_error(s, &doc, id_i, -32600, "Invalid Request" as *const u8)
+		end
+		return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+	end
+
+	local m_i = json.json_obj_get(&doc, 0, "method" as *const u8, 6)
+	if m_i < 0 then
+		if has_id then
+			return send_error(s, &doc, id_i, -32600, "Invalid Request" as *const u8)
+		end
+		return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+	end
+	local mtok = json.json_tok_get(&doc, m_i)
+	if (mtok as u64) == 0 or mtok.kind ~= json.JSON_STR then
+		if has_id then
+			return send_error(s, &doc, id_i, -32600, "Invalid Request" as *const u8)
+		end
+		return send_error(s, &doc, -1, -32600, "Invalid Request" as *const u8)
+	end
+
+	// Notifications (no id) never produce a response and never invoke tools.
+	if not has_id then
+		return true
+	end
+
+	local p_i = json.json_obj_get(&doc, 0, "params" as *const u8, 6)
+
+	if tok_str_eq(&doc, m_i, "initialize" as *const u8, 10) then
+		if not params_obj_or_absent(&doc, p_i) then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		local ver_ptr: *const u8 = 0 as *const u8
+		local ver_len: usize = 0
+		if p_i >= 0 then
+			local ptok = json.json_tok_get(&doc, p_i)
+			if (ptok as u64) ~= 0 and ptok.kind == json.JSON_OBJ then
+				local vi = json.json_obj_get(&doc, p_i, "protocolVersion" as *const u8, 15)
+				if vi >= 0 then
+					local vtok = json.json_tok_get(&doc, vi)
+					if (vtok as u64) ~= 0 and vtok.kind == json.JSON_STR then
+						local vp, vl = json.json_raw_slice(&doc, vi)
+						if vl > 0 then
+							ver_ptr = vp
+							ver_len = vl
+						end
+					end
+				end
+			end
+		end
+		if not result_begin(s, &doc, id_i) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "{\"protocolVersion\":" as *const u8) then
+			return false
+		end
+		if ver_len > 0 then
+			if not append_quoted_raw(&s.resp, ver_ptr, ver_len) then
+				return false
+			end
+		else
+			if not buf.buf_push_cstr(&s.resp, "\"2025-11-25\"" as *const u8) then
+				return false
+			end
+		end
+		if not buf.buf_push_cstr(&s.resp, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8) then
+			return false
+		end
+		return finish_result(s)
+	end
+
+	if tok_str_eq(&doc, m_i, "ping" as *const u8, 4) then
+		if not params_obj_or_absent(&doc, p_i) then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		if not result_begin(s, &doc, id_i) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "{}" as *const u8) then
+			return false
+		end
+		return finish_result(s)
+	end
+
+	if tok_str_eq(&doc, m_i, "tools/list" as *const u8, 10) then
+		if not params_obj_or_absent(&doc, p_i) then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		if not result_begin(s, &doc, id_i) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "{\"tools\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_bytes(&s.resp, s.catalog.ptr as *const u8, s.catalog.len) then
+			return false
+		end
+		if not buf.buf_push_byte(&s.resp, 125) then
+			return false
+		end
+		return finish_result(s)
+	end
+
+	if tok_str_eq(&doc, m_i, "tools/call" as *const u8, 10) then
+		if p_i < 0 then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		local ptok = json.json_tok_get(&doc, p_i)
+		if (ptok as u64) == 0 or ptok.kind ~= json.JSON_OBJ then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		local name_i = json.json_obj_get(&doc, p_i, "name" as *const u8, 4)
+		if name_i < 0 then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		local ntok = json.json_tok_get(&doc, name_i)
+		if (ntok as u64) == 0 or ntok.kind ~= json.JSON_STR then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		local name_buf: buf.Buf
+		if not buf.buf_init(&name_buf, 0) then
+			return false
+		end
+		defer buf.buf_free(&name_buf)
+		if not json.json_unescape(&doc, name_i, &name_buf) or name_buf.len == 0 then
+			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+		end
+		if not names_contains(&s.names, name_buf.ptr as *const u8, name_buf.len) then
+			return send_error(s, &doc, id_i, -32602, "Unknown tool" as *const u8)
+		end
+
+		local args_ptr: *const u8 = "{}" as *const u8
+		local args_len: usize = 2
+		local a_i = json.json_obj_get(&doc, p_i, "arguments" as *const u8, 9)
+		if a_i >= 0 then
+			local atok = json.json_tok_get(&doc, a_i)
+			if (atok as u64) == 0 then
+				return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+			end
+			if atok.kind == json.JSON_OBJ then
+				local ap, al = json.json_raw_slice(&doc, a_i)
+				if (ap as u64) == 0 or al == 0 then
+					return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
+				end
+				args_ptr = ap
+				args_len = al
+			elseif atok.kind ~= json.JSON_NULL then
+				return send_error(s, &doc, id_i, -32602, "Invalid params: arguments must be an object" as *const u8)
+			end
+		end
+
+		local tout: tools.ToolOut
+		tools.tool_out_init(&tout)
+		defer tools.tool_out_free(&tout)
+		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
+		if not ok then
+			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
+		end
+
+		if not result_begin(s, &doc, id_i) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "{\"content\":[{\"type\":\"text\",\"text\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&s.resp, tout.text.ptr as *const u8, tout.text.len) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "}],\"isError\":" as *const u8) then
+			return false
+		end
+		if tout.is_error ~= 0 then
+			if not buf.buf_push_cstr(&s.resp, "true" as *const u8) then
+				return false
+			end
+		else
+			if not buf.buf_push_cstr(&s.resp, "false" as *const u8) then
+				return false
+			end
+		end
+		if not buf.buf_push_byte(&s.resp, 125) then
+			return false
+		end
+		return finish_result(s)
+	end
+
+	return send_error(s, &doc, id_i, -32601, "Method not found" as *const u8)
+end
+
+function drain_lines(s: *Server, rx: *buf.Buf): bool
+	local start: usize = 0
+	local i: usize = 0
+	local total = rx.len
+	while i < total do
+		if rx.ptr[i] == 10 then
+			local fp = ((rx.ptr as u64) + (start as u64)) as *const u8
+			local fl = i - start
+			local tp, tl = trim_span(fp, fl)
+			if tl > 0 then
+				if not handle_line(s, tp, tl) then
+					return false
+				end
+			end
+			start = i + 1
+		end
+		i = i + 1
+	end
+	if start > 0 then
+		local rem = rx.len - start
+		if rem > 0 then
+			host.mem_copy(rx.ptr, ((rx.ptr as u64) + (start as u64)) as *const u8, rem)
+		end
+		rx.len = rem
+	end
+	return true
+end
+
+export function tool_server_run(
+	ctx: u64,
+	schema_ptr: *const u8,
+	schema_len: usize,
+	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
+): bool
+	if cb == nil then
+		return false
+	end
+
+	local s: Server
+	s.ctx = ctx
+	s.cb = cb
+	if not buf.buf_init(&s.catalog, 0) then
+		return false
+	end
+	defer buf.buf_free(&s.catalog)
+	if not buf.buf_init(&s.names, 0) then
+		return false
+	end
+	defer buf.buf_free(&s.names)
+	if not buf.buf_init(&s.resp, 0) then
+		return false
+	end
+	defer buf.buf_free(&s.resp)
+	if not build_catalog(schema_ptr, schema_len, &s.catalog, &s.names) then
+		return false
+	end
+
+	local rx: buf.Buf
+	if not buf.buf_init(&rx, 0) then
+		return false
+	end
+	defer buf.buf_free(&rx)
+
+	local chunk: [8192]u8
+	while true do
+		local n = host.fd_read(0, &chunk[0], 8192)
+		if n == -4 then
+			continue
+		end
+		if n < 0 then
+			return false
+		end
+		if n == 0 then
+			break
+		end
+		if not buf.buf_push_bytes(&rx, &chunk[0] as *const u8, n as usize) then
+			return false
+		end
+		if not drain_lines(&s, &rx) then
+			return false
+		end
+	end
+
+	if rx.len > 0 then
+		local tp, tl = trim_span(rx.ptr as *const u8, rx.len)
+		if tl > 0 then
+			if not handle_line(&s, tp, tl) then
+				return false
+			end
+		end
+		rx.len = 0
+	end
+	return true
+end
+
+end
