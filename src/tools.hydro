@@ -77,6 +77,8 @@ const assert(sizeof(SubagentCfg) == 48)
 struct SubSlot
 	pid: i64
 	rfd: i64
+	live_fd: i64
+	live_rx: buf.Buf
 	exit_code: i64
 	start_ns: u64
 	wall_ms: u64
@@ -86,7 +88,12 @@ struct SubSlot
 	truncated: u32
 	out_buf: buf.Buf
 end
-const assert(sizeof(SubSlot) == 80)
+const assert(sizeof(SubSlot) == 112)
+
+struct Preview
+	sent: usize
+	next_ns: u64
+end
 
 struct _BashSlot
 	pid:         i64
@@ -102,6 +109,7 @@ struct _BashSlot
 	err_kind:    u32
 	_pad:        u32
 	cap:         buf.Buf
+	preview: Preview
 end
 
 struct EditSpan
@@ -1286,6 +1294,25 @@ function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_n
 	return false
 end
 
+// Coalesce pipe reads at display cadence. A flood of output should cost at
+// most one normal tool-result budget per refresh; the full capture is intact.
+function preview(p: *progress.Progress, pid: i64, state: *Preview, cap: *const buf.Buf, final: bool)
+	if not progress.watching(p) or state.sent == cap.len then return end
+	local now = host.time_mono_ns()
+	if not final and now < state.next_ns then return end
+	local stop = cap.len
+	if not final then stop -= buf.utf8_incomplete_tail(cap.ptr, stop) end
+	if stop <= state.sent then return end
+	if stop - state.sent > 16384 then
+		progress.activity(p, pid, progress.OUTPUT, "\n...\n", 5)
+		state.sent = stop - 16384
+		while state.sent < stop and (cap.ptr[state.sent] & 192) == 128 do state.sent += 1 end
+	end
+	progress.activity(p, pid, progress.OUTPUT, ((cap.ptr as u64) + (state.sent as u64)) as *const u8, stop - state.sent)
+	state.sent = stop
+	state.next_ns = now + progress.WAIT_MS * 1000000
+end
+
 export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
@@ -1381,6 +1408,10 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 
 	local cap: buf.Buf
 	local _d58 = buf.buf_init(&cap, 0)
+	local live: Preview
+	live.sent = 0; live.next_ns = 0
+	progress.activity(out.progress, pid, progress.SHELL, cmd_ptr, cmd_len)
+	defer progress.finished(out.progress, pid, out.is_error ~= 0)
 	local pfds: [1]i64
 	pfds[0] = out_r
 	local ready: [1]u32
@@ -1389,6 +1420,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	local mem_err = false
 
 	while true do
+		preview(out.progress, pid, &live, &cap, false)
 		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
 		local now = host.time_mono_ns()
 		local elapsed = now - start_ns
@@ -1425,6 +1457,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		end
 	end
 
+	preview(out.progress, pid, &live, &cap, true)
 	if mem_err then
 		local _d64 = host.proc_kill(0 - pid, 9)
 		local _d65 = host.proc_kill(pid, 9)
@@ -1705,13 +1738,16 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 		islot.timed_out = 0
 		islot.err_kind = 0
 		islot._pad = 0
+		islot.preview.sent = 0; islot.preview.next_ns = 0
 		local _si1 = buf.buf_init(&islot.cap, 0)
 		ij += 1
 	end
 
 	local sj: usize = 0
 	while sj < count do
-		local _sp = _bash_spawn_task(&tasks[sj], envp, &slots[sj])
+		if _bash_spawn_task(&tasks[sj], envp, &slots[sj]) then
+			progress.activity(outs[0].progress, slots[sj].pid, progress.SHELL, tasks[sj].cmd_ptr, tasks[sj].cmd_len)
+		end
 		sj += 1
 	end
 
@@ -1728,6 +1764,7 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 					_bash_kill_slot(&slots[j])
 					slots[j].exit_code = 130
 					slots[j].is_error = 1
+					if slots[j].pid > 0 then progress.finished(outs[0].progress, slots[j].pid, true) end
 					_p_str(&slots[j].cap, "\n[aborted]\n")
 				end
 				j += 1
@@ -1766,6 +1803,14 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 					if sd.rfd < 0 then
 						sd.end_ns = now_ns
 					end
+				end
+			end
+			if sd.pid > 0 then
+				local ended = sd.done ~= 0 and sd.rfd < 0
+				preview(outs[0].progress, sd.pid, &sd.preview, &sd.cap, ended)
+				if ended then
+					progress.finished(outs[0].progress, sd.pid, sd.is_error ~= 0)
+					sd.pid = -1
 				end
 			end
 			kd += 1
@@ -3594,7 +3639,7 @@ function _subagent_fail_slot(slot: *SubSlot, msg: *const u8, code: i64)
 	slot.truncated = 0
 end
 
-function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask, envp_child: *const u64, slot: *SubSlot): bool
+function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask, envp_child: *const u64, slot: *SubSlot, live: bool): bool
 	slot.pid = -1
 	slot.rfd = -1
 	slot.exit_code = 0
@@ -3692,6 +3737,10 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 		argv[ac] = model_cstr as u64
 		ac += 1
 	end
+	if live then
+		argv[ac] = ("--live-child" as *const u8) as u64
+		ac += 1
+	end
 	argv[ac] = ("-p" as *const u8) as u64
 	ac += 1
 	argv[ac] = pb.ptr as u64
@@ -3713,6 +3762,9 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 		args[3] = 0
 	end
 	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	// A live child writes display-only events to stdout and its final answer
+	// to the diagnostic pipe. Never feed the live stream back to the model.
+	if live then args[4] = 150 end
 	args[5] = (&fds_out[0]) as u64
 
 	slot.start_ns = host.time_mono_ns()
@@ -3722,6 +3774,11 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 		return false
 	end
 	local rfd = fds_out[1]
+	if live then
+		slot.live_fd = rfd
+		local _nb = host.net_set_nonblock(rfd, 1)
+		rfd = fds_out[2]
+	end
 	if rfd < 0 then
 		local _sk1 = host.proc_kill(0 - pid, 9)
 		local _sk2 = host.proc_kill(pid, 9)
@@ -3733,6 +3790,30 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 	slot.pid = pid
 	slot.rfd = rfd
 	return true
+end
+
+function drain_activity(slot: *SubSlot, p: *progress.Progress, chunk: *u8)
+	local n = host.fd_read(slot.live_fd, chunk, 8192)
+	if n == -4 or n == -11 then return end
+	local rx = &slot.live_rx
+	if n <= 0 or not buf.buf_push_bytes(rx, chunk, n as usize) then
+		local _close = host.fs_close(slot.live_fd)
+		slot.live_fd = -1
+		return
+	end
+	local i = rx.len - (n as usize)
+	local start: usize = 0
+	while i < rx.len do
+		if rx.ptr[i] == 10 then
+			if i > start then progress.activity(p, slot.pid, progress.RELAY, ((rx.ptr as u64) + (start as u64)) as *const u8, i - start) end
+			start = i + 1
+		end
+		i += 1
+	end
+	if start > 0 then
+		rx.len -= start
+		if rx.len > 0 then host.mem_copy(rx.ptr, ((rx.ptr as u64) + (start as u64)) as *const u8, rx.len) end
+	end
 end
 
 function _subagent_emit_slot(out: *ToolOut, task: *const SubagentTask, slot: *SubSlot, global_idx: usize)
@@ -3888,6 +3969,8 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		local init_j: usize = 0
 		while init_j < wave_sz do
 			local islot = &slots[init_j]
+			islot.live_fd = -1
+			local _live = buf.buf_init(&islot.live_rx, 0)
 			islot.pid = -1
 			islot.rfd = -1
 			islot.exit_code = 0
@@ -3906,7 +3989,12 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		while spawn_j < wave_sz do
 			local gidx_s = wave_start + spawn_j
 			local tptr = ((tasks as u64) + ((gidx_s as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
-			local _spawn_ok = _subagent_spawn_slot(cfg, tptr, env_buf.ptr as *const u64, &slots[spawn_j])
+			if _subagent_spawn_slot(cfg, tptr, env_buf.ptr as *const u64, &slots[spawn_j], progress.watching(out.progress)) then
+				local label = tptr.desc_ptr
+				local size = tptr.desc_len
+				if size == 0 then label = tptr.prompt_ptr; size = tptr.prompt_len end
+				progress.activity(out.progress, slots[spawn_j].pid, progress.SUBAGENT, label, size)
+			end
 			spawn_j += 1
 		end
 
@@ -3921,8 +4009,16 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			local active_fds: usize = 0
 			local scan_j: usize = 0
 			while scan_j < wave_sz do
-				if slots[scan_j].done == 0 or slots[scan_j].rfd >= 0 then
+				local slot = &slots[scan_j]
+				if slot.live_fd >= 0 then
+					drain_activity(slot, out.progress, &chunk[0])
+					if slot.live_fd >= 0 then active_fds += 1 end
+				end
+				if slot.done == 0 or slot.rfd >= 0 or slot.live_fd >= 0 then
 					active_total += 1
+				elseif slot.pid > 0 then
+					progress.finished(out.progress, slot.pid, slot.exit_code ~= 0 or slot.failed ~= 0)
+					slot.pid = -1
 				end
 				if slots[scan_j].rfd >= 0 then
 					active_fds += 1
@@ -3993,6 +4089,13 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 				while slots_left > 0 do
 					local batch_n: usize = 0
 					while slots_left > 0 and batch_n < 16 do
+						if batch_n == 15 and slots[walk].live_fd >= 0 and slots[walk].rfd >= 0 then break end
+						if slots[walk].live_fd >= 0 then
+							pfds[batch_n] = slots[walk].live_fd
+							pready[batch_n] = 0
+							pslot[batch_n] = walk
+							batch_n += 1
+						end
 						if slots[walk].rfd >= 0 then
 							pfds[batch_n] = slots[walk].rfd
 							pready[batch_n] = 0
@@ -4024,7 +4127,9 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 							while dk < batch_n do
 								if pready[dk] ~= 0 then
 									local dslot = &slots[pslot[dk]]
-									if dslot.rfd >= 0 then
+									if pfds[dk] == dslot.live_fd then
+										drain_activity(dslot, out.progress, &chunk[0])
+									elseif dslot.rfd >= 0 then
 										local draining = true
 										local drain_reads: usize = 0
 										while draining and drain_reads < 16 do
@@ -4103,6 +4208,9 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		local emit_j: usize = 0
 		while emit_j < wave_sz do
 			local eslot = &slots[emit_j]
+			if eslot.live_fd >= 0 then local _close = host.fs_close(eslot.live_fd) end
+			if eslot.pid > 0 then progress.finished(out.progress, eslot.pid, true) end
+			buf.buf_free(&eslot.live_rx)
 			local gidx_e = wave_start + emit_j
 			local etptr = ((tasks as u64) + ((gidx_e as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
 			_subagent_emit_slot(out, etptr, eslot, gidx_e)

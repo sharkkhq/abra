@@ -260,6 +260,20 @@ end
 
 // ---- C-string & Byte Slice Helpers ----
 
+// Bytes to retain across reads when a UTF-8 sequence straddles a chunk.
+export function utf8_incomplete_tail(ptr: *const u8, len: usize): usize
+	local back: usize = 1
+	while back <= 3 and back <= len do
+		local b = ptr[len - back]
+		if (b & 192) ~= 128 then
+			if ((b & 224) == 192 and back < 2) or ((b & 240) == 224 and back < 3) or (b & 248) == 240 then return back end
+			return 0
+		end
+		back += 1
+	end
+	return 0
+end
+
 export function cstr_len(s: *const u8): usize
 	if (s as u64) == 0 then
 		return 0

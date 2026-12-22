@@ -101,6 +101,42 @@ export function background(p: *Palette, s: *const u8, n: usize): bool
 	return true
 end
 
+// Pulse the ink, keeping the width and background of the activity row fixed.
+export function activity(p: *const Palette, line: *buf.Buf, shell: bool, frame: u32)
+	local phase = frame % 6
+	if phase > 3 then phase = 6 - phase end
+	local code: u32 = 34
+	if shell then code = 33 end
+	local _esc = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, "[22;")
+	if p.mode == 24 then
+		local low: u32 = 0x629ADD
+		local high: u32 = 0xAEDCFF
+		if shell then low = 0xD3A52D; high = 0xFFEB87 end
+		if p.light then
+			low = 0x376BA9; high = 0x08449A
+			if shell then low = 0x967100; high = 0x725000 end
+		end
+		local rgb = mix(low, high, phase * 33)
+		local _rgb = buf.buf_push_cstr(line, "38;2;") and buf.buf_push_u64(line, (rgb >> 16) as u64) and buf.buf_push_byte(line, 59) and
+			buf.buf_push_u64(line, ((rgb >> 8) & 255) as u64) and buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, (rgb & 255) as u64)
+	elseif p.mode == 256 then
+		local index: u32 = 75
+		if p.light then
+			index = 27 - phase
+			if shell then index = 136; if phase >= 2 then index = 94 end end
+		elseif shell then
+			index = 220
+			if phase == 0 then index = 178 elseif phase == 2 then index = 221 elseif phase == 3 then index = 227 end
+		elseif phase == 0 then index = 68 elseif phase == 2 then index = 111 elseif phase == 3 then index = 117 end
+		local _color = buf.buf_push_cstr(line, "38;5;") and buf.buf_push_u64(line, index as u64)
+	else
+		if phase >= 2 and not p.light then code += 60 end
+		if phase == 1 or phase == 3 then local _bold = buf.buf_push_cstr(line, "1;") end
+		local _color = buf.buf_push_u64(line, code as u64)
+	end
+	local _end = buf.buf_push_byte(line, 109)
+end
+
 export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 	local _esc = buf.buf_push_byte(line, 27)
 	local rgb = p.colors[level]

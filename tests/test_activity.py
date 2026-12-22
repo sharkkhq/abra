@@ -1,0 +1,154 @@
+"""Live process monitor with real pipes, a PTY and an isolated local provider."""
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import tempfile
+import termios
+import threading
+
+from test_steering import Terminal
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        messages = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
+        task = messages[1]['content'].splitlines()[-1]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+
+        def emit(delta, finish=None):
+            data = json.dumps(dict(choices=[dict(delta=delta, finish_reason=finish)]))
+            self.wfile.write(f'data: {data}\n\n'.encode())
+
+        def call(i, name, **args):
+            return dict(index=i, id=f'job-{i}', type='function', function=dict(name=name, arguments=json.dumps(args)))
+
+        if messages[-1]['role'] == 'tool':
+            if task == 'Review changes':
+                self.server.result = messages[-1]['content']
+            emit({'content': 'Checks finished'}, 'stop')
+        elif task == 'Review changes':
+            tasks = [dict(description='Review parser', prompt='Check parser'),
+                     dict(description='Run tests', prompt='Check build')]
+            emit(dict(tool_calls=[call(0, 'subagent', tasks=tasks)]), 'tool_calls')
+        elif task == 'Check parser':
+            emit({'content': 'Reviewing parser constraints. '})
+            self.server.release.wait(30)
+            emit({'content': 'Parser ready.'}, 'stop')
+        else:
+            emit(dict(tool_calls=[call(0, 'bash', command='sh build.sh'),
+                                  call(1, 'bash', command='sh lint.sh')]), 'tool_calls')
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+def setup(work, server):
+    server.release = threading.Event()
+    (work / '.abra').mkdir()
+    (work / '.abra/providers.toml').write_text(
+        'version = 1\nactive = "fixture"\n[[provider]]\nname = "fixture"\nwire = "openai-compat"\n'
+        f'base_url = "http://127.0.0.1:{server.server_port}/v1"\napi_key = "local"\ndefault_model = "example"\n')
+    (work / 'build.sh').write_text('echo Compiling modules\nread gate < build.gate\necho Build passed\n')
+    (work / 'lint.sh').write_text('echo Checking formatting\nread gate < lint.gate\necho Lint passed\n')
+    for gate in ('build.gate', 'lint.gate'):
+        os.mkfifo(work / gate)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def direct_shell(cmd, work):
+    os.mkfifo(work / 'output.gate')
+    gate = os.open(work / 'output.gate', os.O_RDWR | os.O_NONBLOCK)
+    (work / 'output.sh').write_text('seq 1 100 | sed "s/^/line-/"\nread gate < output.gate\nexit 1\n')
+    tty = Terminal([*cmd, '--standalone', '--no-plugins', '--no-session'], work)
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'!sh output.sh\r')
+        tty.expect(b'1 shell')
+        # Clock-driven animation even while the shell has nothing to write.
+        frames = [tty.expect(b'1 shell') for _ in range(3)]
+        colors = {re.findall(rb'\x1b\[22;38;5;(\d+)m$', f)[0] for f in frames}
+        assert len(colors) > 1, colors
+        row = int(re.findall(rb'\x1b\[(\d+);1H', frames[-1])[-1])
+        tty.send(f'\x1b[<0;6;{row}M'.encode())
+        tty.expect(b'Live activity')
+        tty.expect(b'line-100')
+        tty.send(b'\x1b[H')
+        tty.expect(b'line-1 ')
+        termios.tcsetwinsize(tty.fd, (12, 32))
+        os.kill(tty.proc.pid, signal.SIGWINCH)
+        tty.send(b'\x1b[F')
+        tty.expect(b'line-100')
+        os.write(gate, b'go\n')
+        tty.expect(b'Finished')
+        tty.expect(b'failed')
+        tty.send(b'\x1b[27u')
+        tty.expect('Message…'.encode())
+        tty.expect(b'\x1b[?25h')
+    finally:
+        os.write(gate, b'go\n')
+        os.close(gate)
+        tty.close()
+
+
+def exercise(cmd, work, server, nested):
+    setup(work, server)
+    gates = [os.open(work / name, os.O_RDWR | os.O_NONBLOCK) for name in ('build.gate', 'lint.gate')]
+    task = 'Review changes' if nested else 'Check build'
+    tty = Terminal([*cmd, '--no-plugins', '--no-session', '--subagents', task], work)
+    try:
+        before = tty.expect(b'2 shells')
+        if nested:
+            assert re.search(rb'\x1b\[22;38;5;(68|75|111|117)m2 subagents', before)
+        assert re.search(rb'\x1b\[22;38;5;(178|220|221|227)m$', before)
+        tty.expect(b'^G view')
+        tty.send(b'pending draft\x07')
+        tty.expect(b'Live activity')
+        if nested:
+            tty.expect(b'Reviewing parser constraints.')
+            tty.send(b'\x1b[B')
+            tty.expect(b'bash (parallel)')
+            tty.send(b'\x1b[B')
+        tty.expect(b'Compiling modules')
+        tty.send(b'\t')
+        tty.expect(b'Checking formatting')
+        os.write(gates[1], b'go\n')
+        tty.expect(b'Lint passed')
+        tty.expect(b'1 shell')
+        tty.send(b'\x1b')
+        tty.expect(b'^G view')
+        tty.expect(b'pending draft')
+        tty.send(b'\x07')
+        tty.expect(b'Live activity')
+        os.write(gates[0], b'go\n')
+        server.release.set()
+        tty.expect(b'done ')
+        tty.send(b'\x07')
+        tty.expect(b'Checks finished')
+        tty.expect(b'pending draft')
+        if nested:
+            assert 'Parser ready.' in server.result and 'Checks finished' in server.result
+            assert 'Compiling modules' not in server.result and 'bash (parallel)' not in server.result
+    finally:
+        server.release.set()
+        for fd in gates:
+            os.write(fd, b'go\n')
+            os.close(fd)
+        tty.close()
+        server.shutdown()
+
+
+if __name__ == '__main__':
+    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp:
+        direct_shell(cmd, Path(tmp))
+    for nested in (False, True):
+        with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
+            exercise(cmd, Path(tmp), server, nested)
+    print('PASS live shell and subagent activity:', *cmd)

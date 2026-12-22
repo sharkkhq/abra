@@ -107,8 +107,14 @@ def peer():
             if text.endswith('hold-turn'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call', name='waiting-for-queue', status='in_progress')))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', toolCallId='sh', name='bash', status='in_progress', rawInput=dict(command='run tests'))))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call_update', toolCallId='sh', status='in_progress', rawOutput='live ACP output')))
                 with open('resume', 'rb') as fifo:
                     assert fifo.read(1) == b'1'
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call_update', toolCallId='sh', status='completed', rawOutput='ok')))
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -232,6 +238,11 @@ def interactive(cmd, work, env):
         expect('Switched model -> Google Antigravity ACP/Gemini 4 Hydrogen · low'.encode())
         os.write(master, b'hold-turn\r')
         expect(b'waiting-for-queue')
+        expect(b'1 shell')
+        os.write(master, b'\x07')
+        expect(b'live ACP output')
+        os.write(master, b'\x1b[27u')
+        expect(b'^G view')
         os.write(master, b'queued correction\r')
         expect(b'queued 1')
         os.write(resume, b'1')

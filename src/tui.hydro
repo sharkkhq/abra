@@ -11,6 +11,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "markdown.hydro" as md
 import "shades.hydro" as shade
+import "progress.hydro" as progress
 
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
@@ -120,10 +121,37 @@ export struct TuiState
 	queue_offs: buf.Buf
 	queue_head: usize
 	spinner_started_ns: u64
+	jobs: buf.Buf
+	job_open: bool
+	job_dirty: bool
+	job_frame: u64
+	job_row: u32
+	job_index: usize
+	job_first: usize
+	job_list_row: u32
+	job_visible: u32
+	job_height: usize
+	job_top: usize // zero follows the tail, otherwise one-based first line
+	job_wrap: buf.Buf
+	job_width: u32
+	job_wrapped: usize
+	shells: usize
+	subagents: usize
 	paste_active: u32
 	paste_match: u32
 	paste_saw_cr: u32
 	paste_pending: buf.Buf
+end
+
+struct Job
+	id: u64
+	parent: u64
+	kind: u32
+	status: u32
+	started: u64
+	ended: u64
+	label: buf.Buf
+	output: buf.Buf
 end
 
 export struct TuiToolCard
@@ -904,6 +932,10 @@ export function tui_leave(t: *TuiState)
 end
 
 export function tui_free(t: *TuiState)
+	t.job_open = false
+	tui_jobs_finish(t)
+	buf.buf_free(&t.jobs)
+	buf.buf_free(&t.job_wrap)
 	if t.raw_active ~= 0 or t.alt_active ~= 0 then
 		tui_leave(t)
 	end
@@ -2297,7 +2329,7 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 			continue
 		end
 		if pr <= 0 or rdy[0] == 0 then
-			if t.paste_active ~= 0 and t.paste_pending.len > utf8_incomplete_tail(t.paste_pending.ptr, t.paste_pending.len) then
+			if t.paste_active ~= 0 and t.paste_pending.len > buf.utf8_incomplete_tail(t.paste_pending.ptr, t.paste_pending.len) then
 				ev.kind = KEY_PASTE
 				return
 			end
@@ -3656,6 +3688,8 @@ function compose_and_flush_screen(
 		dock_h = avail_rows
 	end
 	local pane_h = avail_rows - dock_h
+	t.job_row = 0
+	if t.shells + t.subagents > 0 and dock_h > 0 then t.job_row = top_bar_h + pane_h + 1 end
 
 	local vis: FrameLines
 	if not frame_init(&vis) then
@@ -4214,7 +4248,7 @@ function render_composer_frame(
 	local text_w = editor_width(width)
 	local top_h = tab_height(t, rows)
 	local eff_rows = rows - top_h
-	local show_activity = (cl as u64) == 0 and (t.spinner_active ~= 0 or tui_queue_count(t) > 0) and eff_rows >= 3
+	local show_activity = (cl as u64) == 0 and (t.spinner_active ~= 0 or t.shells + t.subagents > 0 or tui_queue_count(t) > 0) and eff_rows >= 3
 	if show_activity then eff_rows -= 1 end
 	// Collapse decorative rows first on short terminals.
 	local padded = rows - top_h >= 14 and width >= 28
@@ -4342,6 +4376,17 @@ function render_composer_frame(
 		below -= 1
 	end
 	if padded then frame_push_line(&frame, "", 0) end
+	if t.job_open and t.jobs.len > 0 and (rc.dialog as u64) == 0 then
+		local panel: FrameLines
+		if frame_init(&panel) then
+			defer frame_free(&panel)
+			activity_panel(t, &panel, &line, rows, dialog_width(cols))
+			rc.dialog = &panel
+			compose_and_flush_screen(t, &frame, cur_row, cur_col, rc)
+			rc.dialog = 0 as *const FrameLines
+			return
+		end
+	end
 	compose_and_flush_screen(t, &frame, cur_row, cur_col, rc)
 end
 
@@ -4373,7 +4418,305 @@ export function slash_input(line: *const buf.Buf): bool
 	return i < line.len and line.ptr[i] == 47
 end
 
+// The activity viewer shares the composer's event pump. No nested input loop:
+// providers, pipes, cancellation and frame animation keep making progress.
+function select_job(t: *TuiState, idx: usize)
+	t.job_index = idx
+	t.job_top = 0
+	t.job_width = 0
+	t.job_wrapped = 0
+	buf.buf_clear(&t.job_wrap)
+end
+
+function release_jobs(t: *TuiState)
+	local jobs = t.jobs.ptr as *Job
+	local keep: usize = 0
+	local i: usize = 0
+	while i < t.jobs.len / sizeof(Job) do
+		if jobs[i].status == 0 then
+			if keep ~= i then jobs[keep] = jobs[i] end
+			keep += 1
+		else
+			buf.buf_free(&jobs[i].label)
+			buf.buf_free(&jobs[i].output)
+		end
+		i += 1
+	end
+	t.jobs.len = keep * sizeof(Job)
+	select_job(t, 0)
+	t.job_first = 0
+	buf.buf_free(&t.job_wrap)
+end
+
+export function tui_jobs_finish(t: *TuiState)
+	if t.jobs.len == 0 then return end
+	local jobs = t.jobs.ptr as *Job
+	local i: usize = 0
+	while i < t.jobs.len / sizeof(Job) do
+		if jobs[i].status == 0 then jobs[i].status = progress.FAILED; jobs[i].ended = host.time_mono_ns() end
+		i += 1
+	end
+	t.subagents = 0; t.shells = 0
+	if not t.job_open then release_jobs(t) end
+end
+
+export function tui_job(t: *TuiState, id: u64, parent: u64, event: u32, data: *const u8, n: usize)
+	if t.raw_active == 0 then return end
+	local jobs = t.jobs.ptr as *Job
+	local i: usize = 0
+	while i < t.jobs.len / sizeof(Job) do
+		local j = &jobs[i]
+		i += 1
+		if j.status ~= 0 then continue end
+		if event == progress.DONE or event == progress.FAILED then
+			if j.id ~= id and j.parent ~= id then continue end
+			j.status = event
+			j.ended = host.time_mono_ns()
+			if j.kind == progress.SHELL then t.shells -= 1 else t.subagents -= 1 end
+			t.job_dirty = true
+		elseif j.id == id then
+			if event == progress.OUTPUT then
+				local _out = tui_sanitize_into(&j.output, data, n, true)
+			end
+			return
+		end
+	end
+	if event == progress.DONE or event == progress.FAILED then
+		if not t.job_open then release_jobs(t) end
+		return
+	end
+	if event ~= progress.SUBAGENT and event ~= progress.SHELL then return end
+	local item: Job
+	host.mem_zero(&item as *u8, sizeof(Job))
+	item.id = id; item.parent = parent; item.kind = event
+	item.started = host.time_mono_ns()
+	if not tui_sanitize_into(&item.label, data, n, false) or not buf.buf_push_bytes(&t.jobs, &item as *const u8, sizeof(Job)) then
+		buf.buf_free(&item.label)
+		return
+	end
+	if event == progress.SHELL then t.shells += 1 else t.subagents += 1 end
+	t.job_dirty = true
+end
+
+function job_count(t: *TuiState, line: *buf.Buf, shell: bool, width: u32, short: bool): u32
+	local count = t.subagents
+	local name: *const u8 = " subagent"
+	if shell then count = t.shells; name = " shell" end
+	if count == 0 or width == 0 then return 0 end
+	local text: buf.Buf
+	if not buf.buf_init(&text, 0) then return 0 end
+	defer buf.buf_free(&text)
+	local _num = buf.buf_push_u64(&text, count as u64)
+	if short then
+		if shell then local _sh = buf.buf_push_cstr(&text, " sh") else local _ag = buf.buf_push_cstr(&text, " ag") end
+	else
+		local _name = buf.buf_push_cstr(&text, name)
+		if count ~= 1 then local _s = buf.buf_push_byte(&text, 115) end
+	end
+	shade.activity(&t.palette, line, shell, (t.job_frame % 6) as u32)
+	return push_trunc_str(line, text.ptr, text.len, width)
+end
+
+function job_counts(t: *TuiState, line: *buf.Buf, width: u32): u32
+	local short = width < 15 or (width < 26 and t.shells > 0 and t.subagents > 0)
+	local used = job_count(t, line, false, width, short)
+	if used > 0 and t.shells > 0 and used + 2 < width then push_spaces(line, 2); used += 2 end
+	return used + job_count(t, line, true, width - used, short)
+end
+
+// Cache hard-wrapped offsets for the selected process only. Append to the
+// unfinished line instead of reflowing the entire log on each spinner tick.
+function job_lines(t: *TuiState, text: *const buf.Buf, width: u32): usize
+	local lines = &t.job_wrap
+	if t.job_width ~= width then
+		buf.buf_clear(lines)
+		t.job_wrapped = 0; t.job_width = width
+	end
+	if t.job_wrapped == text.len then return lines.len / 24 end
+	local i = t.job_wrapped
+	local start = i
+	local col: u32 = 0
+	if lines.len >= 24 then
+		lines.len -= 24
+		local last = ((lines.ptr as u64) + (lines.len as u64)) as *const u64
+		start = last[0] as usize; col = last[2] as u32
+	end
+	while i < text.len do
+		local cp, n = utf8_decode_at(text.ptr, text.len, i)
+		if n == 0 then break end
+		local w = cp_display_width(cp)
+		if cp == 9 then w = 1 end
+		if cp == 10 or (col + w > width and i > start) then
+			wrap_line_push(lines, start, i, col)
+			col = 0; start = i
+			if cp == 10 then i += 1; start = i; continue end
+		end
+		col += w; i += n
+	end
+	wrap_line_push(lines, start, i, col)
+	t.job_wrapped = i
+	return lines.len / 24
+end
+
+function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: u32, width: u32)
+	local jobs = t.jobs.ptr as *Job
+	local count = t.jobs.len / sizeof(Job)
+	local height = rows
+	if rows >= 10 then height = rows - rows / 4 end
+	local pad: u32 = 0
+	if width >= 10 then pad = 2 end
+	frame.indent = pad
+	local w = width - pad * 2
+	local log = &jobs[t.job_index].output
+	local total = job_lines(t, log, w)
+	local visible = (height / 3) as usize
+	if visible > count then visible = count end
+	// Leave room for short bursts without making a quiet process fill the screen.
+	local padded = height >= 12
+	if padded then
+		local room = total
+		if room < 4 then room = 4 end
+		if room + visible + 7 < (height as usize) then height = (room + visible + 7) as u32 end
+		frame_push_line(frame, "", 0)
+	end
+	buf.buf_clear(line)
+	local _bold = push_esc(line, "[1m")
+	local used = push_trunc_str(line, "Live activity", 13, w)
+	if used + 4 < w then
+		push_spaces(line, 3)
+		if t.subagents + t.shells > 0 then local _counts = job_counts(t, line, w - used - 3)
+		else
+			shade.paint(&t.palette, line, shade.SECONDARY)
+			local _done = push_trunc_str(line, "Finished", 8, w - used - 3)
+		end
+	end
+	frame_push_line(frame, line.ptr, line.len)
+	if height < 3 then return end
+	if padded then frame_push_line(frame, "", 0) end
+	if t.job_index >= t.job_first + visible then t.job_first = t.job_index + 1 - visible end
+	if t.job_first > t.job_index then t.job_first = t.job_index end
+	t.job_visible = visible as u32
+	t.job_list_row = (rows - height) / 2 + frame.count + 1
+	local i = t.job_first
+	local now = host.time_mono_ns()
+	while i < t.job_first + visible do
+		local j = &jobs[i]
+		buf.buf_clear(line)
+		if t.job_index == i then shade.paint(&t.palette, line, shade.FOCUS) end
+		local shell = j.kind == progress.SHELL
+		if j.status == 0 then shade.activity(&t.palette, line, shell, (t.job_frame % 6) as u32)
+		else shade.paint(&t.palette, line, shade.SECONDARY) end
+		local mark: *const u8 = "  "
+		if i == t.job_index then mark = "› " end
+		local col = push_trunc_str(line, mark, buf.cstr_len(mark), w)
+		local name: *const u8 = "subagent"
+		if shell then name = "shell   " end
+		col += push_trunc_str(line, name, buf.cstr_len(name), w - col)
+		local _fg = push_esc(line, "[22;39m")
+		local clock: buf.Buf
+		local _init = buf.buf_init(&clock, 0)
+		local stop = now
+		if j.status ~= 0 then
+			stop = j.ended
+			if j.status == progress.FAILED then local _failed = buf.buf_push_cstr(&clock, "failed")
+			else local _done = buf.buf_push_cstr(&clock, "done") end
+		end
+		if j.status == 0 or w >= 34 then
+			if clock.len > 0 then local _sep = buf.buf_push_byte(&clock, 32) end
+			push_duration_s(&clock, (stop - j.started) / 1000000)
+		end
+		local right = w
+		if col + 5 + (clock.len as u32) < w then right = w - (clock.len as u32) - 1 end
+		if col + 2 < right then
+			push_spaces(line, 2); col += 2
+			col += push_trunc_str(line, j.label.ptr, j.label.len, right - col)
+		end
+		push_spaces(line, right - col)
+		if right < w then
+			shade.paint(&t.palette, line, shade.SECONDARY)
+			local _time = buf.buf_push_byte(line, 32) and buf.buf_push_bytes(line, clock.ptr, clock.len)
+		end
+		buf.buf_free(&clock)
+		frame_push_line(frame, line.ptr, line.len)
+		i += 1
+	end
+	if height >= 8 then frame_push_line(frame, "", 0) end
+	local footer: u32 = 1
+	if padded then footer = 3 end
+	t.job_height = (height - frame.count - footer) as usize
+	local top: usize = 0
+	if total > t.job_height then top = total - t.job_height end
+	if t.job_top > 0 then
+		if t.job_top - 1 < top then top = t.job_top - 1 else t.job_top = 0 end
+	end
+	i = top
+	while frame.count + footer < height do
+		buf.buf_clear(line)
+		if i < total then
+			local start, stop = wrap_line_get(&t.job_wrap, i)
+			local _body = push_trunc_str(line, ((log.ptr as u64) + (start as u64)) as *const u8, stop - start, w)
+		elseif i == 0 then
+			shade.paint(&t.palette, line, shade.SECONDARY)
+			local empty: *const u8 = "Waiting for output…"
+			if jobs[t.job_index].status ~= 0 then empty = "No output" end
+			local _wait = push_trunc_str(line, empty, buf.cstr_len(empty), w)
+		end
+		frame_push_line(frame, line.ptr, line.len)
+		i += 1
+	end
+	if padded then frame_push_line(frame, "", 0) end
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local hint: *const u8 = "Esc back   ↑↓ switch"
+	if total > t.job_height then hint = "Esc back   ↑↓ switch   PgUp/PgDn scroll   End follow" end
+	if t.job_top > 0 then hint = "Esc back   End follow   ↑↓ switch   PgUp/PgDn scroll" end
+	local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
+	frame_push_line(frame, line.ptr, line.len)
+	if padded then frame_push_line(frame, "", 0) end
+end
+
+function activity_key(t: *TuiState, ev: *const KeyEvent): bool
+	local click = ev.kind == KEY_HOVER and ev.mod_mask == 0
+	local toggle = ev.kind == KEY_CTRL and ev.cp == 103
+	if not t.job_open then
+		if t.jobs.len == 0 or not (toggle or (click and ev.cp == t.job_row)) then return false end
+		t.job_open = true
+		select_job(t, 0)
+		return true
+	end
+	if ev.kind == KEY_RESIZE or ev.kind == KEY_EOF then return false end
+	if ev.kind == KEY_CTRL and ev.cp == 99 then
+		t.job_open = false
+		release_jobs(t)
+		return false
+	end
+	local count = t.jobs.len / sizeof(Job)
+	if toggle or ev.kind == KEY_ESC or ev.kind == KEY_ENTER or (ev.kind == KEY_CHAR and ev.cp == 113) then
+		t.job_open = false
+		release_jobs(t)
+	elseif click and ev.cp >= t.job_list_row and ev.cp < t.job_list_row + t.job_visible then
+		select_job(t, t.job_first + ((ev.cp - t.job_list_row) as usize))
+	elseif ev.kind == KEY_UP or ev.kind == KEY_LEFT or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) then
+		select_job(t, (t.job_index + count - 1) % count)
+	elseif ev.kind == KEY_DOWN or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
+		select_job(t, (t.job_index + 1) % count)
+	elseif ev.kind == KEY_HOME then t.job_top = 1
+	elseif ev.kind == KEY_END then t.job_top = 0
+	elseif ev.kind == KEY_PGUP or ev.kind == KEY_WHEEL_UP then
+		local step = t.job_height
+		if ev.kind == KEY_WHEEL_UP then step = 3 end
+		if t.job_top == 0 and t.job_wrap.len / 24 > t.job_height then t.job_top = t.job_wrap.len / 24 - t.job_height + 1 end
+		if t.job_top > step then t.job_top -= step else t.job_top = 1 end
+	elseif ev.kind == KEY_PGDN or ev.kind == KEY_WHEEL_DOWN then
+		local step = t.job_height
+		if ev.kind == KEY_WHEEL_DOWN then step = 3 end
+		if t.job_top > 0 then t.job_top += step end
+	elseif ev.kind == KEY_PASTE then buf.buf_clear(&t.paste_pending) end
+	return true
+end
+
 function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
+	if activity_key(t, ev) then return false end
 	if ev.kind == KEY_CTRL and ev.cp == 111 then
 		toggle_tools(t, 0)
 		return false
@@ -4482,6 +4825,30 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 end
 
 function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
+	buf.buf_clear(line)
+	if t.subagents + t.shells > 0 then
+		local used = job_counts(t, line, max_w)
+		local _dim = push_esc(line, "[0;2m")
+		local hint: *const u8 = "  ^G view"
+		if max_w < used + 9 then hint = " ^G" end
+		used += push_trunc_str(line, hint, buf.cstr_len(hint), max_w - used)
+		if tui_queue_count(t) > 0 and used + 12 < max_w then
+			local start = line.len
+			local _q = buf.buf_push_cstr(line, "  queued ") and buf.buf_push_u64(line, tui_queue_count(t) as u64)
+			used += (line.len - start) as u32
+		end
+		if used + 6 < max_w then
+			local _sep = buf.buf_push_cstr(line, "  ·  ")
+			if t.subagents + t.shells == 1 then
+				local jobs = t.jobs.ptr as *Job
+				local _label = push_trunc_str(line, jobs[0].label.ptr, jobs[0].label.len, max_w - used - 5)
+			else
+				local _hint = push_trunc_str(line, "esc to interrupt", 16, max_w - used - 5)
+			end
+		end
+		local _end = push_esc(line, "[0m")
+		return
+	end
 	local text: buf.Buf
 	if not buf.buf_init(&text, 128) then return end
 	defer buf.buf_free(&text)
@@ -4596,7 +4963,7 @@ end
 function paste_flush(t: *TuiState, out: *buf.Buf, cursor_ptr: *usize, final: bool)
 	local take = t.paste_pending.len
 	if not final then
-		take = take - utf8_incomplete_tail(t.paste_pending.ptr as *const u8, take)
+		take = take - buf.utf8_incomplete_tail(t.paste_pending.ptr as *const u8, take)
 	end
 	local clean: buf.Buf
 	if buf.buf_init(&clean, take + 16) then
@@ -4691,6 +5058,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 
 		read_key_event(t, &ev)
 
+		if t.job_open and activity_key(t, &ev) then continue end
 		if ev.kind == KEY_RESIZE then
 			local _ws1 = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
@@ -5159,7 +5527,9 @@ export function tui_poll_abort(t: *TuiState): bool
 	end
 	local now_ns = host.time_mono_ns()
 	local animate = t.spinner_active ~= 0 and now_ns >= t.spinner_started_ns and (now_ns - t.spinner_started_ns) / 120000000 ~= t.spinner_elapsed_ms / 120
-	local changed = false
+	local changed = t.job_dirty or (t.shells + t.subagents > 0 and t.job_frame ~= now_ns / 120000000)
+	t.job_frame = now_ns / 120000000
+	t.job_dirty = false
 	while true do
 		local ev: KeyEvent
 		read_key(t, &ev, false)
@@ -5197,37 +5567,6 @@ export function tui_stream_begin(t: *TuiState)
 end
 
 // Returns number of trailing incomplete UTF-8 bytes (0..3) at end of [ptr, len).
-function utf8_incomplete_tail(ptr: *const u8, len: usize): usize
-	if len == 0 then
-		return 0
-	end
-	local max_back: usize = 3
-	if len < max_back then
-		max_back = len
-	end
-	local back: usize = 1
-	while back <= max_back do
-		local b = ptr[len - back]
-		if (b & 192) ~= 128 then
-			// Found lead byte at len - back
-			local need: usize = 0
-			if (b & 224) == 192 then
-				need = 2
-			elseif (b & 240) == 224 then
-				need = 3
-			elseif (b & 248) == 240 then
-				need = 4
-			end
-			if need > back then
-				return back
-			end
-			return 0
-		end
-		back = back + 1
-	end
-	return 0
-end
-
 export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 	local _sc = handle_sigcont_if_needed(t)
 	if (ptr as u64) == 0 or len == 0 then
@@ -5247,7 +5586,7 @@ export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 	if not buf.buf_push_bytes(&raw, ptr, len) then
 		return
 	end
-	local tail = utf8_incomplete_tail(raw.ptr as *const u8, raw.len)
+	local tail = buf.utf8_incomplete_tail(raw.ptr as *const u8, raw.len)
 	if tail > 0 and tail <= 3 then
 		local ti: usize = 0
 		while ti < tail do

@@ -5,6 +5,7 @@ import "asm/host.asm" as host
 
 export struct Progress
 	on_tick: function(u64): bool
+	on_activity: function(u64, i64, u32, *const u8, usize)
 	ctx: u64
 	next_ns: u64
 	cancelled: bool
@@ -12,7 +13,29 @@ end
 
 export const WAIT_MS = 80
 
+// Process lifetime is independent of tool-call lifetime (parallel batches).
+export const SHELL: u32 = 1
+export const SUBAGENT: u32 = 2
+export const OUTPUT: u32 = 3
+export const DONE: u32 = 4
+export const FAILED: u32 = 5
+export const RELAY: u32 = 6
+
 region text
+
+export function watching(p: *Progress): bool
+	return (p as u64) ~= 0 and p.on_activity ~= nil
+end
+
+export function activity(p: *Progress, id: i64, event: u32, ptr: *const u8, size: usize)
+	if watching(p) then p.on_activity(p.ctx, id, event, ptr, size) end
+end
+
+export function finished(p: *Progress, id: i64, failed: bool)
+	local event = DONE
+	if failed then event = FAILED end
+	activity(p, id, event, 0 as *const u8, 0)
+end
 
 // Never let a fast stream or a verbose subprocess turn into a busy input loop.
 export function tick(p: *Progress): bool

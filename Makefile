@@ -38,7 +38,7 @@ HYDRO_MODS := \
 	abra/client.asm \
 	abra/agent.asm
 
-.PHONY: all hydro check cli test test-acp test-steering test-history test-copilot test-server clean
+.PHONY: all hydro check cli test test-acp test-steering test-history test-copilot test-server test-activity clean
 
 all: hydro check cli test
 
@@ -65,7 +65,7 @@ abra/buf.asm: src/buf.hydro asm/host.asm | abra
 abra/progress.asm: src/progress.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/http.asm abra/provider.asm abra/tools.asm abra/codemode.asm abra/client.asm abra/acp.asm abra/agent.asm: src/progress.hydro
+abra/http.asm abra/provider.asm abra/tools.asm abra/codemode.asm abra/client.asm abra/acp.asm abra/tui.asm abra/agent.asm: src/progress.hydro
 
 abra/json.asm: src/json.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -178,6 +178,10 @@ test-history: cli
 test-server: cli
 	python3 tests/test_server.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_server.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
+test-activity: cli
+	python3 tests/test_activity.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_activity.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-copilot: cli
 	python3 tests/test_copilot.py ./$(BUILD_DIR)/abra_x64
