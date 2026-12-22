@@ -66,6 +66,7 @@ def peer():
         elif method == 'session/new':
             server, = params['mcpServers']
             assert server['name'] == 'abra' and server['args'][0] == 'mcp'
+            assert server['args'][1:3] == ['--cwd', params['cwd']]
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
             result = {'sessionId': sid}
@@ -78,6 +79,15 @@ def peer():
             permission(sid, 'unknown', False)
             if text.endswith('terminals'):
                 terminals(sid, readonly)
+            if text.endswith('events'):
+                def update(kind, session=sid, **data):
+                    send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
+                update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
+                update('agent_thought_chunk', content=dict(type='text', text='private'))
+                update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
+                args = dict(ServerName='abra', ToolName='read', Arguments=dict(path='sample.txt'))
+                update('tool_call', rawInput=args, toolCallId='r', status='in_progress')
+                update('tool_call_update', rawInput=args, toolCallId='r', status='completed', rawOutput='result')
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
             send(method='session/update', params=dict(sessionId=sid, update=dict(
@@ -149,6 +159,12 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
         history(cmd, work, env)
+        stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
+                                env=env, timeout=10, check=True, capture_output=True, text=True)
+        assert 'private' not in stream.stdout and 'stale' not in stream.stdout
+        events = {e['type']: e for e in map(json.loads, stream.stdout.splitlines())}
+        assert events['tool_call']['tool'] == 'read' and events['tool_result']['output'] == 'result'
+        assert 'usage_update' in events and events['assistant_message']['text'] == 'ack'
         for flags in [[], ['--readonly']]:
             proc = subprocess.run([*cmd, *flags, '--provider', 'acp', '-p', 'terminals'], cwd=work,
                                   env=env, timeout=10, capture_output=True, text=True)

@@ -51,6 +51,9 @@ export struct AcpClient
 	transport_dead:  u32
 	chai_enabled:    u32
 	subagents:       u32
+	trust_project:   u32
+	on_update:       function(u64, *const json.JsonDoc, i32)
+	update_ctx:      u64
 	next_terminal:   u64
 	cwd:             buf.Buf
 	sys_prompt:      buf.Buf
@@ -1302,7 +1305,8 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	// agy launches this process, so /proc/self/exe would refer to agy itself.
 	ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[{\"name\":\"abra\",\"command\":\"/proc/")
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
-	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\"")
+	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
+	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr, c.cwd.len)
 	if readonly_mode ~= 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--readonly\"")
 	else
@@ -1311,6 +1315,9 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		end
 		if c.subagents ~= 0 then
 			ok = ok and buf.buf_push_cstr(&params, ",\"--subagents\"")
+			if c.trust_project ~= 0 then
+				ok = ok and buf.buf_push_cstr(&params, ",\"--trust\"")
+			end
 		end
 	end
 	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[]}],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":")
@@ -1460,7 +1467,15 @@ export function acp_client_cancel(c: *AcpClient): bool
 	return ok
 end
 
-function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64, cancelled: *u32, was_aborted: *u32): i32
+function _read_usage(req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
+	if usage >= 0 then
+		req.prompt_tokens = _get_num(doc, usage, "inputTokens")
+		req.completion_tokens = _get_num(doc, usage, "outputTokens")
+		req.cached_tokens = _get_num(doc, usage, "cachedReadTokens")
+	end
+end
+
+function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64): i32
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -1469,9 +1484,6 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	end
 	local method = _get(&doc, 0, "method" as *const u8)
 	local iid = _get(&doc, 0, "id" as *const u8)
-	if cancelled[0] ~= 0 then
-		return 0
-	end
 	if method >= 0 and iid >= 0 then
 		if not _acp_handle_reverse(c, &doc) then
 			return -1
@@ -1493,13 +1505,14 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				_set_error_cstr(c, "malformed ACP response" as *const u8)
 				return -1
 			end
-			local usage = _get(&doc, result, "usage" as *const u8)
-			req.prompt_tokens = _get_num(&doc, usage, "inputTokens" as *const u8)
-			req.completion_tokens = _get_num(&doc, usage, "outputTokens" as *const u8)
-			req.cached_tokens = _get_num(&doc, usage, "cachedReadTokens" as *const u8)
+			_read_usage(req, &doc, _get(&doc, result, "usage"))
 			local stop = _get(&doc, result, "stopReason" as *const u8)
 			if _str_eq_tok(&doc, stop, "cancelled" as *const u8, 9) then
+				if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
 				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+				return -1
+			elseif stop < 0 then
+				_set_error_cstr(c, "ACP prompt missing stopReason")
 				return -1
 			end
 			return 1
@@ -1510,9 +1523,15 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		return 0
 	end
 	local params = _get(&doc, 0, "params" as *const u8)
+	if not _str_eq_tok(&doc, _get(&doc, params, "sessionId"), c.session_id.ptr, c.session_id.len) then return 0 end
 	local update = _get(&doc, params, "update" as *const u8)
 	local kind = _get(&doc, update, "sessionUpdate" as *const u8)
 	if not _str_eq_tok(&doc, kind, "agent_message_chunk" as *const u8, 19) then
+		if _str_eq_tok(&doc, kind, "usage_update", 12) then
+			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
+			_read_usage(req, &doc, _get(&doc, meta, "turnUsage"))
+		end
+		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end
 		return 0
 	end
 	local content = _get(&doc, update, "content" as *const u8)
@@ -1534,7 +1553,6 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	if req.stream_cb_fn ~= 0 then
 		local cr = host.call_stream_cb(req.stream_cb_fn, req.stream_cb_ctx, tmp.ptr as *const u8, tmp.len)
 		if cr ~= 0 then
-			was_aborted[0] = 1
 			if (req.aborted_ptr as u64) ~= 0 then
 				req.aborted_ptr[0] = 1
 			end
@@ -1596,19 +1614,18 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	defer buf.buf_free(&line)
-	local started = host.time_mono_ns()
-	local cancelled: u32 = 0
-	local was_aborted: u32 = 0
-	if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
-		was_aborted = 1
-	end
+	local last_activity = host.time_mono_ns()
 	while true do
 		if not _terminals_pump(c) then
 			_terminate_child(c)
 			return false
 		end
+		// Esc must interrupt quiet turns and long-running tools, too.
+		if (req.aborted_ptr as u64) ~= 0 and req.stream_cb_fn ~= 0 and
+			host.call_stream_cb(req.stream_cb_fn, req.stream_cb_ctx, 0 as *const u8, 0) ~= 0 then
+			req.aborted_ptr[0] = 1
+		end
 		if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
-			cancelled = 1
 			local _ext_cancel = acp_client_cancel(c)
 			_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
 			_terminate_child(c)
@@ -1616,14 +1633,11 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		end
 		local ls = _next_line(c, &line)
 		while ls > 0 do
-			local ps = _process_prompt_line(c, req, &line, pid_req, &cancelled, &was_aborted)
+			local ps = _process_prompt_line(c, req, &line, pid_req)
 			if ps > 0 then
 				return true
 			elseif ps < 0 then
-				if cancelled == 0 then
-					cancelled = 1
-					local _pc = _send_cancel(c)
-				end
+				local _pc = _send_cancel(c)
 				_terminate_child(c)
 				return false
 			end
@@ -1636,18 +1650,9 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			return false
 		end
 		local now = host.time_mono_ns()
-		if now - started >= 300000000000 then
+		if now - last_activity >= 300000000000 then
 			local _tc = _send_cancel(c)
 			_set_error_cstr(c, "ACP prompt timeout" as *const u8)
-			_terminate_child(c)
-			return false
-		end
-		if was_aborted ~= 0 then
-			if cancelled == 0 then
-				cancelled = 1
-				local _ca = _send_cancel(c)
-			end
-			_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
 			_terminate_child(c)
 			return false
 		end
@@ -1678,6 +1683,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
+		last_activity = host.time_mono_ns()
 	end
 	return false
 end

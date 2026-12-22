@@ -367,6 +367,9 @@ function sync_acp_client(a: *AgentState): bool
 		end
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.subagents = subagents
+		a.acp_cli.trust_project = a.trust_project
+		a.acp_cli.on_update = acp_update
+		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
 		return acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
 	end
@@ -1636,7 +1639,10 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 end
 
 function run_tool_server(a: *AgentState): i64
-	load_user_settings(a)
+	// Only the caller can enable optional tools. Settings supply child model and scheduling defaults.
+	a.mode = MODE_PRINT
+	if a.explicit_subagents ~= 0 then load_user_settings(a) end
+	a.envp = a.safe_envp.ptr as *const u64
 	sync_tool_flags(a)
 	local schema: buf.Buf
 	if not buf.buf_init(&schema, 0) then
@@ -1679,9 +1685,101 @@ function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	ok = ok and buf.buf_push_json_str(&jb, ptr, len)
 	ok = ok and buf.buf_push_byte(&jb, 125)
 	if ok then
-		local _ss = server.server_sse_send(a.sse_out_fd, "delta" as *const u8, jb.ptr as *const u8, jb.len)
+		if not server.server_sse_send(a.sse_out_fd, "delta" as *const u8, jb.ptr as *const u8, jb.len) then return 1 end
 	end
 	return 0
+end
+
+function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *buf.Buf, out: *tools.ToolOut)
+	if a.mode == MODE_JSON or a.mode == MODE_RPC then
+		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0)
+	elseif a.mode == MODE_TUI then
+		tui.tui_spinner_clear(&a.tui_st)
+		tui.tui_save_tool_out(&a.tui_st, out.text.ptr, out.text.len)
+		local card: tui.TuiToolCard
+		host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
+		card.tool_ptr = name
+		card.tool_len = n
+		card.arg_ptr = target.ptr
+		card.arg_len = target.len
+		if out.is_error ~= 0 then
+			card.err_ptr = out.text.ptr
+			card.err_len = out.text.len
+			card.is_error = 1
+		end
+		card.wall_ms = out.wall_ms
+		tui.tui_append_tool_call(&a.tui_st, &card)
+		if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
+			tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr, a.tui_st.last_tool_out.len, true)
+		end
+	elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
+		tui.tui_print_tool_card(name, n, out.text.ptr, out.text.len, out.is_error ~= 0, out.wall_ms)
+	end
+end
+
+// ACP tool updates describe work already in progress. Never dispatch them a second time.
+function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
+	local a = ctx as *AgentState
+	local kind: buf.Buf
+	local _ki = buf.buf_init(&kind, 0)
+	defer buf.buf_free(&kind)
+	if not extract_str_arg(doc, idx, "sessionUpdate", 13, &kind) then return end
+	if buf.bytes_eq(kind.ptr, kind.len, "agent_thought_chunk", 19) then
+		if a.mode == MODE_TUI then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0) end
+		return
+	end
+	local usage = buf.bytes_eq(kind.ptr, kind.len, "usage_update", 12)
+	local start = buf.bytes_eq(kind.ptr, kind.len, "tool_call", 9)
+	if not usage and not start and not buf.bytes_eq(kind.ptr, kind.len, "tool_call_update", 16) then return end
+	if a.sse_out_fd >= 0 then
+		local raw, len = json.json_raw_slice(doc, idx)
+		if not server.server_sse_send(a.sse_out_fd, kind.ptr, raw, len) then a.p_cfg.aborted = 1 end
+		return
+	end
+	if usage then
+		local used, valid = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "used", 4))
+		if a.mode == MODE_TUI and valid and used > 0 then
+			tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.turn_count, used as u64, a.total_cached_tok)
+		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+			local raw, len = json.json_raw_slice(doc, idx)
+			local _u = rpc.rpc_emit_event_text("usage_update", raw, len)
+		end
+		return
+	end
+	local name: buf.Buf
+	local target: buf.Buf
+	local _ni = buf.buf_init(&name, 0)
+	local _ti = buf.buf_init(&target, 0)
+	defer buf.buf_free(&name)
+	defer buf.buf_free(&target)
+	local input = json.json_obj_get(doc, idx, "rawInput", 8)
+	if extract_str_arg(doc, input, "ToolName", 8, &name) then
+		local args, n = json.json_raw_slice(doc, json.json_obj_get(doc, input, "Arguments", 9))
+		if n > 0 then extract_tool_target(name.ptr, name.len, args, n, &target) end
+	elseif not extract_str_arg(doc, idx, "name", 4, &name) then
+		local _title = extract_str_arg(doc, idx, "title", 5, &name)
+	end
+	if name.len == 0 then local _tool = buf.buf_push_cstr(&name, "tool") end
+	local _status = extract_str_arg(doc, idx, "status", 6, &kind)
+	local failed = buf.bytes_eq(kind.ptr, kind.len, "failed", 6) or buf.bytes_eq(kind.ptr, kind.len, "cancelled", 9)
+	if failed or buf.bytes_eq(kind.ptr, kind.len, "completed", 9) then
+		local out: tools.ToolOut
+		tools.tool_out_init(&out)
+		defer tools.tool_out_free(&out)
+		if failed then out.is_error = 1 end
+		local _raw = extract_str_arg(doc, idx, "rawOutput", 9, &out.text)
+		if a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
+			tui.tui_stream_end(&a.tui_st)
+			tui.tui_stream_begin(&a.tui_st)
+		end
+		show_tool_result(a, name.ptr, name.len, &target, &out)
+	elseif start then
+		if a.mode == MODE_TUI then
+			tui.tui_spinner_tick(&a.tui_st, name.ptr, name.len, 0)
+		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+			local _ev = rpc.rpc_emit_tool_event("tool_call", name.ptr, name.len, target.ptr, target.len, false)
+		end
+	end
 end
 
 function provider_status_label(a: *AgentState, out: *buf.Buf): bool
@@ -2237,39 +2335,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local tout: tools.ToolOut
 			tools.tool_out_init(&tout)
 			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
-
-			if a.mode == MODE_TUI then
-				tui.tui_set_progress(&a.tui_st, false)
-				tui.tui_spinner_clear(&a.tui_st)
-				tui.tui_save_tool_out(&a.tui_st, tout.text.ptr as *const u8, tout.text.len)
-			end
-
-			if a.mode == MODE_JSON or a.mode == MODE_RPC then
-				local _te = rpc.rpc_emit_tool_event("tool_result", nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0)
-			elseif a.mode == MODE_TUI then
-				local card: tui.TuiToolCard
-				card.tool_ptr = nm_p
-				card.tool_len = tc.name_len
-				card.arg_ptr = targ.ptr as *const u8
-				card.arg_len = targ.len
-				if tout.is_error ~= 0 then
-					card.err_ptr = tout.text.ptr as *const u8
-					card.err_len = tout.text.len
-					card.is_error = 1
-				else
-					card.err_ptr = 0 as *const u8
-					card.err_len = 0
-					card.is_error = 0
-				end
-				card.wall_ms = tout.wall_ms
-				card._pad = 0
-				tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
-				if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
-					tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
-				end
-			elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
-				tui.tui_print_tool_card(nm_p, tc.name_len, tout.text.ptr as *const u8, tout.text.len, tout.is_error ~= 0, tout.wall_ms)
-			end
+			show_tool_result(a, nm_p, tc.name_len, &targ, &tout)
 
 			if not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
 				buf.buf_free(&targ)
@@ -4788,6 +4854,10 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 	defer buf.buf_free(&tmp)
 
+	if json.json_obj_get(&doc, 0, "sessionUpdate", 13) >= 0 then
+		if ctx.to_tui ~= 0 then acp_update(ctx.a as u64, &doc, 0) end
+		return 0
+	end
 	local ok_idx = json.json_obj_get(&doc as *const json.JsonDoc, 0, "ok", 2)
 	if ok_idx >= 0 then
 		// Final "done" event
@@ -5028,6 +5098,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			return run_subcmd_serve(argc, argv, envp)
 		elseif buf.bytes_eq(a1, l1, "mcp", 3) then
 			mcp_mode = true
+			if argc >= 3 and buf.bytes_eq(argv[2] as *const u8, buf.cstr_len(argv[2] as *const u8), "--cwd", 5) then
+				if argc < 4 or host.fs_chdir(argv[3] as *const u8) ~= 0 then return 2 end
+				argv = ((argv as u64) + 16) as *const u64
+				argc -= 2
+			end
 		end
 	end
 
