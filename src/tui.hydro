@@ -171,6 +171,7 @@ end
 struct TableScratch
 	line: buf.Buf
 	parts: FrameLines
+	palette: *const shade.Palette
 end
 
 struct RenderCtx
@@ -3057,6 +3058,7 @@ function table_row(vis: *FrameLines, scratch: *TableScratch, cols: *TableColumn,
 		j = 0
 		while j < count do
 			local col = &cols[j]
+			if header then shade.paint(scratch.palette, line, shade.REST) end
 			if row < col.lines then
 				local p, n = frame_line_get(&parts.pool, &parts.offs, col.first + row)
 				local w, _longest = measure_ansi(p, n, false)
@@ -3065,13 +3067,14 @@ function table_row(vis: *FrameLines, scratch: *TableScratch, cols: *TableColumn,
 				local left: u32 = 0
 				if col.align == 1 then left = pad / 2 elseif col.align == 2 then left = pad end
 				push_spaces(line, left + 1)
-				if header then local _h = push_esc(line, "[1;36m") end
+				if header then local _h = push_esc(line, "[1m") end
 				local _v = buf.buf_push_bytes(line, p, n) and push_esc(line, "[0m")
+				if header then shade.paint(scratch.palette, line, shade.REST) end
 				push_spaces(line, pad - left + 1)
 			else
 				push_spaces(line, col.width + 2)
 			end
-			local _sep = push_esc(line, "[2m│") and push_esc(line, "[0m")
+			local _sep = push_esc(line, "[0;2m│") and push_esc(line, "[0m")
 			j += 1
 		end
 		frame_push_line(vis, line.ptr, line.len)
@@ -3141,6 +3144,7 @@ function render_table(t: *const TuiState, start: u32, limit: u32, max_w: u32, vi
 		j += 1
 	end
 	local scratch: TableScratch
+	scratch.palette = &t.palette
 	local line = &scratch.line
 	local _li = buf.buf_init(line, 0)
 	defer buf.buf_free(line)
@@ -3152,7 +3156,7 @@ function render_table(t: *const TuiState, start: u32, limit: u32, max_w: u32, vi
 			j = 0
 			while j < count do
 				buf.buf_clear(line)
-				local _name = push_esc(line, "[1;36m  ") and buf.buf_push_bytes(line, cells[j].ptr, cells[j].len) and push_esc(line, "[0m")
+				local _name = push_esc(line, "[1m  ") and buf.buf_push_bytes(line, cells[j].ptr, cells[j].len) and push_esc(line, "[0m")
 				if r > 0 then
 					local cell = &cells[r * count + j]
 					local _value = buf.buf_push_cstr(line, ": ") and buf.buf_push_bytes(line, cell.ptr, cell.len)
@@ -5657,9 +5661,8 @@ function render_input_frame(
 		if (placeholder as u64) ~= 0 and text_w > 0 then
 			local plen = buf.cstr_len(placeholder)
 			if plen > 0 then
-				local _d1 = push_esc(&line, "[2m")
+				shade.paint(&t.palette, &line, shade.SECONDARY)
 				local _pw = push_trunc_str(&line, placeholder, plen, text_w)
-				local _d2 = push_esc(&line, "[22m")
 			end
 		end
 	else
@@ -5753,7 +5756,7 @@ function render_input_frame(
 	if rows >= 7 then frame_push_line(&frame, "", 0) end
 	if frame.count < rows then
 		buf.buf_clear(&line)
-		local _h1 = push_esc(&line, "[2m")
+		shade.paint(&t.palette, &line, shade.SECONDARY)
 		local hint = "  Enter confirm  Esc cancel"
 		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
@@ -5946,22 +5949,19 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	if max_w >= 11 then
 		local _sp = buf.buf_push_cstr(&line, "  ")
 		if choice then
-			local _y1 = push_esc(&line, "[1;94m")
-			local _y2 = buf.buf_push_cstr(&line, "[Yes]")
-			local _y3 = push_esc(&line, "[22;97m  ")
-			local _n1 = push_esc(&line, "[2m")
-			local _n2 = buf.buf_push_cstr(&line, "No")
+			shade.paint(&t.palette, &line, shade.FOCUS)
+			local _yes = push_esc(&line, "[1m[Yes]")
+			shade.paint(&t.palette, &line, shade.FLOAT)
+			local _no = buf.buf_push_cstr(&line, "  No")
 		else
-			local _y4 = push_esc(&line, "[2m")
-			local _y5 = buf.buf_push_cstr(&line, "Yes")
-			local _y6 = push_esc(&line, "[22m  ")
-			local _n4 = push_esc(&line, "[1;94m")
-			local _n5 = buf.buf_push_cstr(&line, "[No]")
-			local _n6 = push_esc(&line, "[22;97m")
+			local _yes = buf.buf_push_cstr(&line, "Yes  ")
+			shade.paint(&t.palette, &line, shade.FOCUS)
+			local _no = push_esc(&line, "[1m[No]")
+			shade.paint(&t.palette, &line, shade.FLOAT)
 		end
 		if max_w > 13 then
 			local _hs = buf.buf_push_cstr(&line, "  ")
-			local _hd1 = push_esc(&line, "[2m")
+			shade.paint(&t.palette, &line, shade.SECONDARY)
 			local hint = "(y/n · ←/→ · Enter)"
 			local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w - 13)
 		end
