@@ -3014,23 +3014,220 @@ function handle_cmd_provider(a: *AgentState)
 	end
 end
 
-function model_opt_push(menu: *tui.TuiMenu, pool: *buf.Buf, offs: *buf.Buf, id: *const u8, desc: *const u8)
-	local id_len = buf.cstr_len(id)
-	local off = pool.len as u64
-	local _p1 = buf.buf_push_bytes(pool, id, id_len)
-	local pair: [2]u64
-	pair[0] = off
-	pair[1] = id_len as u64
-	local _p2 = buf.buf_push_bytes(offs, &pair[0] as *const u8, 16)
-	local _m1 = tui.tui_menu_add_cstr(menu, id, desc)
+struct _ModelOption
+	spec_off: usize
+	base_len: usize
+	levels: u32
 end
 
-function model_opt_get(pool: *const buf.Buf, offs: *const buf.Buf, idx: usize): (*const u8, usize)
-	local base = (offs.ptr as u64) + ((idx * 16) as u64)
-	local pair = base as *const u64
-	local off = pair[0] as usize
-	local ln = pair[1] as usize
-	return ((pool.ptr as u64) + (off as u64)) as *const u8, ln
+function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u8
+	return ((pool.ptr as u64) + (o.spec_off as u64)) as *const u8
+end
+
+function _model_provider_is_acp(a: *AgentState, ptr: *const u8, len: usize): bool
+	local alias = buf.bytes_ieq(ptr, len, "acp" as *const u8, 3) or buf.bytes_ieq(ptr, len, "acp-gemini" as *const u8, 10)
+	if a.remote_mode ~= 0 then return alias end
+	local idx = pstore.provider_store_find(&a.prov_store, ptr, len)
+	if idx >= 0 then
+		local p = pstore.provider_store_at(&a.prov_store, idx as usize)
+		return (p as u64) ~= 0 and p.wire == prov.PROV_ACP
+	end
+	return alias
+end
+
+// One record per provider/model. A saved default may precede the other variants
+// by many entries, so collect levels by base name, independent of catalog order.
+function _model_add(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf): bool
+	local sp = spec.ptr as *const u8
+	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
+	local o: _ModelOption
+	o.spec_off = pool.len
+	o.base_len = spec.len
+	o.levels = 0
+	if not prefixed or _model_provider_is_acp(a, sp, slash) then
+		local prefix: usize = 0
+		if prefixed then prefix = slash + 1 end
+		local base, level = acp.acp_split_effort_variant(((sp as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
+		if level > 0 then
+			o.base_len = prefix + base
+			local suffix = ((sp as u64) + ((o.base_len + 1) as u64)) as *const u8
+			o.levels = acp.acp_effort_bit(suffix, level)
+		end
+		local options = recs.ptr as *_ModelOption
+		local i: usize = 0
+		while i < recs.len / sizeof(_ModelOption) do
+			if buf.bytes_eq(_model_spec_ptr(pool, &options[i]), options[i].base_len, sp, o.base_len) then
+				options[i].levels = options[i].levels | o.levels
+				return true
+			end
+			i += 1
+		end
+	end
+	return buf.buf_push_bytes(pool, sp, o.base_len) and buf.buf_push_bytes(recs, &o as *const u8, sizeof(_ModelOption))
+end
+
+function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
+	local mjson: buf.Buf
+	if not buf.buf_init(&mjson, 1024) then return false end
+	defer buf.buf_free(&mjson)
+	local got = false
+	if a.remote_mode ~= 0 then
+		got = client.client_list_models(&a.remote_cli as *const client.RemoteClient, &mjson) and mjson.len > 0
+	else
+		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
+		got = pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0
+	end
+	if not got then return true end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, mjson.ptr as *const u8, mjson.len) or doc.count == 0 then return true end
+	local root = json.json_tok_get(&doc as *const json.JsonDoc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then return true end
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 128) then return false end
+	defer buf.buf_free(&tmp)
+	local ei = json.json_arr_get(&doc, 0, 0)
+	while ei >= 0 do
+		if models_json_parse_entry(&doc, ei, &tmp) and tmp.len > 0 then
+			if not _model_add(a, pool, recs, &tmp) then return false end
+		end
+		ei = doc.toks[ei as usize].next_sib
+	end
+	return true
+end
+
+function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf): i32
+	local pool: buf.Buf
+	local recs: buf.Buf
+	if not buf.buf_init(&pool, 512) then return 0 end
+	if not buf.buf_init(&recs, 256) then
+		buf.buf_free(&pool)
+		return 0
+	end
+	defer buf.buf_free(&pool)
+	defer buf.buf_free(&recs)
+	if not _model_list_load(a, &pool, &recs) then return 0 end
+	local count = recs.len / sizeof(_ModelOption)
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local cur_buf: buf.Buf
+	if not buf.buf_init(&cur_buf, 128) then return 0 end
+	defer buf.buf_free(&cur_buf)
+	local cur_ptr: *const u8 = 0 as *const u8
+	local cur_len: usize = 0
+	if mode == 0 then
+		local _lbl = provider_status_label(a, &cur_buf)
+		cur_ptr = cur_buf.ptr as *const u8
+		cur_len = cur_buf.len
+	else
+		cur_ptr = a.settings.subagents_default_model.ptr as *const u8
+		cur_len = a.settings.subagents_default_model.len
+	end
+	local menu_base = menu.count
+	if mode ~= 0 then
+		local _inh = tui.tui_menu_add_cstr(&menu, "(inherit active)" as *const u8, "use active session model" as *const u8)
+		menu_base = menu.count
+	end
+	local desc: buf.Buf
+	if not buf.buf_init(&desc, 128) then return 0 end
+	defer buf.buf_free(&desc)
+	local options = recs.ptr as *const _ModelOption
+	local init_sel: i32 = 0
+	local current_level: u32 = 0
+	local i: usize = 0
+	while i < count do
+		local opt = &options[i]
+		local label = _model_spec_ptr(&pool, opt)
+		buf.buf_clear(&desc)
+		local rank: u32 = 0
+		while rank < acp.ACP_EFFORT_COUNT do
+			if (opt.levels & ((1 as u32) << rank)) ~= 0 then
+				if desc.len > 0 and not buf.buf_push_cstr(&desc, " · ") then return 0 end
+				if not buf.buf_push_cstr(&desc, acp.acp_effort_name(rank)) then return 0 end
+			end
+			rank += 1
+		end
+		if buf.bytes_eq(cur_ptr, cur_len, label, opt.base_len) then
+			init_sel = menu.count as i32
+			current_level = 0
+		elseif opt.levels ~= 0 and cur_len > opt.base_len + 1 and cur_ptr[opt.base_len] == 45 and buf.bytes_starts_with(cur_ptr, cur_len, label, opt.base_len) then
+			local suffix = ((cur_ptr as u64) + ((opt.base_len + 1) as u64)) as *const u8
+			local bit = acp.acp_effort_bit(suffix, cur_len - opt.base_len - 1)
+			if (opt.levels & bit) ~= 0 then
+				init_sel = menu.count as i32
+				current_level = bit
+			end
+		end
+		if not tui.tui_menu_add(&menu, label, opt.base_len, desc.ptr, desc.len) then return 0 end
+		i += 1
+	end
+	local custom_idx = menu.count as i32
+	if mode == 0 then
+		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom <provider>/<model>..." as *const u8, "enter any provider/model spec manually" as *const u8)
+	else
+		local _mc2 = tui.tui_menu_add_cstr(&menu, "+ Custom..." as *const u8, "enter <provider>/<model> manually" as *const u8)
+	end
+	local choice = tui.tui_select(&a.tui_st, title, &menu as *const tui.TuiMenu, init_sel, true)
+	if choice < 0 then return 0 end
+	if mode ~= 0 and choice == 0 then
+		buf.buf_clear(out_spec)
+		return 2
+	end
+	if choice == custom_idx then
+		local custom_m: buf.Buf
+		if not buf.buf_init(&custom_m, 128) then return 0 end
+		defer buf.buf_free(&custom_m)
+		local ititle: *const u8 = "Provider/model" as *const u8
+		local iplaceholder: *const u8 = "e.g. anthropic/claude-opus-4-6" as *const u8
+		if mode ~= 0 then
+			ititle = "Subagent default model" as *const u8
+			iplaceholder = "e.g. anthropic/claude-sonnet-4-6 (empty = inherit)" as *const u8
+		end
+		if not tui.tui_input(&a.tui_st, ititle, iplaceholder, false, &custom_m) then return 0 end
+		if custom_m.len == 0 then
+			if mode ~= 0 then
+				buf.buf_clear(out_spec)
+				return 2
+			end
+			return 0
+		end
+		buf.buf_clear(out_spec)
+		if not buf.buf_push_bytes(out_spec, custom_m.ptr as *const u8, custom_m.len) or not buf.buf_ensure_nul(out_spec) then
+			buf.buf_clear(out_spec)
+			return 0
+		end
+		return 3
+	end
+	local rel = (choice as usize) - menu_base
+	if rel >= count then return 0 end
+	local sel = &options[rel]
+	buf.buf_clear(out_spec)
+	if not buf.buf_push_bytes(out_spec, _model_spec_ptr(&pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	if sel.levels == 0 then return 1 end
+	local emenu: tui.TuiMenu
+	tui.tui_menu_init(&emenu)
+	defer tui.tui_menu_free(&emenu)
+	local picks: [acp.ACP_EFFORT_COUNT]u32
+	local init_eff: i32 = 0
+	if choice ~= init_sel or current_level == 0 then current_level = acp.acp_effort_bit("high", 4) end
+	local r: u32 = 0
+	while r < acp.ACP_EFFORT_COUNT do
+		local bit = (1 as u32) << r
+		if (sel.levels & bit) ~= 0 then
+			if current_level == bit then init_eff = emenu.count as i32 end
+			picks[emenu.count] = r
+			if not tui.tui_menu_add_cstr(&emenu, acp.acp_effort_name(r), "") then return 0 end
+		end
+		r = r + 1
+	end
+	buf.buf_clear(&desc)
+	if not buf.buf_push_cstr(&desc, "Select effort · ") or not buf.buf_push_bytes(&desc, out_spec.ptr, out_spec.len) or not buf.buf_ensure_nul(&desc) then return 0 end
+	local effort = tui.tui_select(&a.tui_st, desc.ptr, &emenu, init_eff, true)
+	if effort < 0 or (effort as usize) >= emenu.count then return 0 end
+	if not buf.buf_push_byte(out_spec, 45) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[effort as usize])) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	return 1
 end
 
 function models_json_parse_entry(doc: *const json.JsonDoc, idx: i32, out: *buf.Buf): bool
@@ -3150,270 +3347,49 @@ function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): boo
 end
 
 function handle_cmd_model(a: *AgentState)
-	if a.remote_mode == 0 then
-		local _acp_e = pstore.provider_store_ensure_acp(&a.prov_store)
-	end
-	if a.remote_mode == 0 and a.prov_store.count == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "No providers configured yet — run /provider to add one.")
-		handle_cmd_provider(a)
+	local out_spec: buf.Buf
+	if not buf.buf_init(&out_spec, 128) then
 		return
 	end
-
-	local menu: tui.TuiMenu
-	tui.tui_menu_init(&menu)
-	defer tui.tui_menu_free(&menu)
-
-	local pool: buf.Buf
-	local offs: buf.Buf
-	local _pi = buf.buf_init(&pool, 512)
-	local _oi = buf.buf_init(&offs, 256)
-	defer buf.buf_free(&pool)
-	defer buf.buf_free(&offs)
-
-	local label_b: buf.Buf
-	local desc_b: buf.Buf
-	local _li = buf.buf_init(&label_b, 128)
-	local _di = buf.buf_init(&desc_b, 64)
-	defer buf.buf_free(&label_b)
-	defer buf.buf_free(&desc_b)
-
-	local mjson: buf.Buf
-	local _mji = buf.buf_init(&mjson, 1024)
-	defer buf.buf_free(&mjson)
-
-	local got_models = false
+	defer buf.buf_free(&out_spec)
+	local pick = _pick_model_spec(a, "Select Model" as *const u8, 0, &out_spec)
+	if pick == 0 or pick == 2 or out_spec.len == 0 then
+		return
+	end
+	local spec_ptr = out_spec.ptr as *const u8
+	local spec_len = out_spec.len
 	if a.remote_mode ~= 0 then
-		got_models = client.client_list_models(&a.remote_cli as *const client.RemoteClient, &mjson) and mjson.len > 0
+		remote_sync_model(a, spec_ptr, spec_len)
+	elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, spec_ptr, spec_len, a.envp, &a.p_cfg) then
+		a.provider_configured = 1
+		sync_acp_client(a)
+		notify_model_switched(a)
+	elseif pick == 3 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider or model. Use <provider>/<model>.")
 	else
-		got_models = pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0
-	end
-
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	if got_models then
-		if json.json_parse(&doc, mjson.ptr as *const u8, mjson.len) and doc.count > 0 then
-			local root = json.json_tok_get(&doc as *const json.JsonDoc, 0)
-			if (root as u64) ~= 0 and root.kind == json.JSON_ARR then
-				local n: u32 = 0
-				while n < root.size do
-					local eidx = json.json_arr_get(&doc as *const json.JsonDoc, 0, n)
-					if eidx >= 0 then
-						if models_json_parse_entry(&doc as *const json.JsonDoc, eidx, &label_b) and label_b.len > 0 then
-							buf.buf_clear(&desc_b)
-							local slash_i: usize = 0
-							while slash_i < label_b.len and label_b.ptr[slash_i] ~= 47 do
-								slash_i = slash_i + 1
-							end
-							if slash_i > 0 then
-								local _dp1 = buf.buf_push_bytes(&desc_b, label_b.ptr as *const u8, slash_i)
-							else
-								local _dp2 = buf.buf_push_cstr(&desc_b, "provider")
-							end
-							local _lbn = buf.buf_ensure_nul(&label_b)
-							local _dbn = buf.buf_ensure_nul(&desc_b)
-							model_opt_push(&menu, &pool, &offs, label_b.ptr as *const u8, desc_b.ptr as *const u8)
-						end
-					end
-					n = n + 1
-				end
-			end
-		end
-	end
-	json.json_doc_free(&doc)
-
-	local cur_lbl: buf.Buf
-	local _cli = buf.buf_init(&cur_lbl, 128)
-	defer buf.buf_free(&cur_lbl)
-	local _plc = provider_status_label(a, &cur_lbl)
-
-	local init_sel: i32 = 0
-	local listed = false
-	local nopts = offs.len / 16
-	local i: usize = 0
-	while i < nopts do
-		local mp, ml = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, i)
-		if cur_lbl.len > 0 and buf.bytes_eq(mp, ml, cur_lbl.ptr as *const u8, cur_lbl.len) then
-			init_sel = i as i32
-			listed = true
-			break
-		end
-		i = i + 1
-	end
-	if not listed and a.p_cfg.model.len > 0 then
-		local j: usize = 0
-		while j < nopts do
-			local mp2, ml2 = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, j)
-			local sl: usize = 0
-			while sl < ml2 and mp2[sl] ~= 47 do
-				sl = sl + 1
-			end
-			if sl < ml2 and (ml2 - sl - 1) == a.p_cfg.model.len then
-				local suff = ((mp2 as u64) + ((sl + 1) as u64)) as *const u8
-				if buf.bytes_eq(suff, ml2 - sl - 1, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len) then
-					init_sel = j as i32
-					listed = true
-					break
-				end
-			end
-			j = j + 1
-		end
-	end
-
-	local custom_idx: i32 = menu.count as i32
-	local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom <provider>/<model>...", "enter any provider/model spec manually")
-
-	local choice = tui.tui_select(&a.tui_st, "Select Model", &menu as *const tui.TuiMenu, init_sel, true)
-	if choice < 0 then
-		return
-	end
-
-	if choice == custom_idx then
-		local custom_m: buf.Buf
-		if not buf.buf_init(&custom_m, 128) then
-			return
-		end
-		defer buf.buf_free(&custom_m)
-		if not tui.tui_input(&a.tui_st, "Provider/model", "e.g. anthropic/claude-opus-4-6", false, &custom_m) then
-			return
-		end
-		if custom_m.len == 0 then
-			return
-		end
-		if a.remote_mode ~= 0 then
-			remote_sync_model(a, custom_m.ptr as *const u8, custom_m.len)
-		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, custom_m.ptr as *const u8, custom_m.len, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-			sync_acp_client(a)
-			notify_model_switched(a)
-		else
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider or model. Use <provider>/<model>.")
-		end
-	elseif choice >= 0 and (choice as usize) < nopts then
-		local mp_sel, ml_sel = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, choice as usize)
-		if a.remote_mode ~= 0 then
-			remote_sync_model(a, mp_sel, ml_sel)
-		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mp_sel, ml_sel, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-			sync_acp_client(a)
-			notify_model_switched(a)
-		else
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch model.")
-		end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch model.")
 	end
 end
 
 function pick_subagent_default_model(a: *AgentState): bool
-	local menu: tui.TuiMenu
-	tui.tui_menu_init(&menu)
-	defer tui.tui_menu_free(&menu)
-
-	local pool: buf.Buf
-	local offs: buf.Buf
-	local label_b: buf.Buf
-	local desc_b: buf.Buf
-	local mjson: buf.Buf
-	local _pi = buf.buf_init(&pool, 512)
-	local _oi = buf.buf_init(&offs, 256)
-	local _li = buf.buf_init(&label_b, 128)
-	local _di = buf.buf_init(&desc_b, 64)
-	local _mji = buf.buf_init(&mjson, 1024)
-	defer buf.buf_free(&pool)
-	defer buf.buf_free(&offs)
-	defer buf.buf_free(&label_b)
-	defer buf.buf_free(&desc_b)
-	defer buf.buf_free(&mjson)
-
-	local _m0 = tui.tui_menu_add_cstr(&menu, "(inherit active)", "use active session model")
-
-	local got_models = false
-	if a.remote_mode ~= 0 then
-		got_models = client.client_list_models(&a.remote_cli as *const client.RemoteClient, &mjson) and mjson.len > 0
-	else
-		got_models = pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0
-	end
-
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	if got_models then
-		if json.json_parse(&doc, mjson.ptr as *const u8, mjson.len) and doc.count > 0 then
-			local root = json.json_tok_get(&doc as *const json.JsonDoc, 0)
-			if (root as u64) ~= 0 and root.kind == json.JSON_ARR then
-				local n: u32 = 0
-				while n < root.size do
-					local eidx = json.json_arr_get(&doc as *const json.JsonDoc, 0, n)
-					if eidx >= 0 then
-						if models_json_parse_entry(&doc as *const json.JsonDoc, eidx, &label_b) and label_b.len > 0 then
-							buf.buf_clear(&desc_b)
-							local slash_i: usize = 0
-							while slash_i < label_b.len and label_b.ptr[slash_i] ~= 47 do
-								slash_i = slash_i + 1
-							end
-							if slash_i > 0 then
-								local _dp1 = buf.buf_push_bytes(&desc_b, label_b.ptr as *const u8, slash_i)
-							else
-								local _dp2 = buf.buf_push_cstr(&desc_b, "provider")
-							end
-							local _lbn = buf.buf_ensure_nul(&label_b)
-							local _dbn = buf.buf_ensure_nul(&desc_b)
-							model_opt_push(&menu, &pool, &offs, label_b.ptr as *const u8, desc_b.ptr as *const u8)
-						end
-					end
-					n = n + 1
-				end
-			end
-		end
-	end
-	json.json_doc_free(&doc)
-
-	local init_sel: i32 = 0
-	local nopts = offs.len / 16
-	if a.settings.subagents_default_model.len > 0 then
-		local i: usize = 0
-		while i < nopts do
-			local mp, ml = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, i)
-			if buf.bytes_eq(mp, ml, a.settings.subagents_default_model.ptr as *const u8, a.settings.subagents_default_model.len) then
-				init_sel = (1 + i) as i32
-				break
-			end
-			i = i + 1
-		end
-	end
-
-	local custom_idx: i32 = menu.count as i32
-	local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom...", "enter <provider>/<model> manually")
-
-	local choice = tui.tui_select(&a.tui_st, "Subagent Default Model", &menu as *const tui.TuiMenu, init_sel, true)
-	if choice < 0 then
+	local out_spec: buf.Buf
+	if not buf.buf_init(&out_spec, 128) then
 		return false
 	end
-	if choice == 0 then
-		buf.buf_clear(&a.settings.subagents_default_model)
+	defer buf.buf_free(&out_spec)
+	local pick = _pick_model_spec(a, "Subagent Default Model" as *const u8, 1, &out_spec)
+	if pick == 0 then
+		return false
+	end
+	buf.buf_clear(&a.settings.subagents_default_model)
+	if pick == 2 then
 		return true
 	end
-	if choice == custom_idx then
-		local custom_m: buf.Buf
-		if not buf.buf_init(&custom_m, 128) then
-			return false
-		end
-		defer buf.buf_free(&custom_m)
-		if not tui.tui_input(&a.tui_st, "Subagent default model", "e.g. anthropic/claude-sonnet-4-6 (empty = inherit)", false, &custom_m) then
-			return false
-		end
+	if not buf.buf_push_bytes(&a.settings.subagents_default_model, out_spec.ptr as *const u8, out_spec.len) or not buf.buf_ensure_nul(&a.settings.subagents_default_model) then
 		buf.buf_clear(&a.settings.subagents_default_model)
-		if custom_m.len > 0 then
-			local _cm1 = buf.buf_push_bytes(&a.settings.subagents_default_model, custom_m.ptr as *const u8, custom_m.len)
-			local _cm2 = buf.buf_ensure_nul(&a.settings.subagents_default_model)
-		end
-		return true
+		return false
 	end
-	if choice >= 1 and ((choice - 1) as usize) < nopts then
-		local mp_sel, ml_sel = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, (choice - 1) as usize)
-		buf.buf_clear(&a.settings.subagents_default_model)
-		local _sm1 = buf.buf_push_bytes(&a.settings.subagents_default_model, mp_sel, ml_sel)
-		local _sm2 = buf.buf_ensure_nul(&a.settings.subagents_default_model)
-		return true
-	end
-	return false
+	return true
 end
 
 function handle_cmd_settings(a: *AgentState)
@@ -4836,6 +4812,10 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 
 	local srv: server.AbraServer
+	// The remote picker uses /v1/models, including when ACP was selected only via CLI.
+	if a.p_cfg.kind == prov.PROV_ACP then
+		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
+	end
 	local ctx: ServerContext
 	host.mem_zero(&ctx as *u8, sizeof(ServerContext))
 	ctx.a = &a

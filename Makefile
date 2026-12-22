@@ -91,7 +91,7 @@ abra/compact.asm: src/compact.hydro src/buf.hydro src/session.hydro asm/host.asm
 abra/provider.asm: src/provider.hydro src/acp.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/provider.hydro asm/host.asm | abra
+abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/provider.hydro src/acp.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra

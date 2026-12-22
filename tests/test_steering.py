@@ -41,6 +41,38 @@ class Terminal:
         os.close(self.fd)
 
 
+def model_picker(cmd, work):
+    # Put Hydrogen before Neon so its remaining variants are not contiguous.
+    config = work / '.abra' / 'providers.toml'
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('version = 1\nactive = "custom"\n[[provider]]\nname = "custom"\n'
+                      'wire = "acp"\nbase_url = "acp://agy"\ndefault_model = "gemini-4-hydrogen-medium"\n')
+    tty = Terminal([*cmd, '--no-plugins'], work)
+    try:
+        tty.expect(b'custom/gemini-4-hydrogen-medium')
+        tty.send(b'/model\r')
+        tty.expect(b'Select Model')
+        models = tty.expect(b'Esc cancel')
+        assert models.count(b'custom/gemini-4-neon') == 1 and b'neon-high' not in models, models
+        assert 'low · medium · high · xhigh'.encode() in models, models
+        tty.send(b'\r')
+        tty.expect('Select effort · custom/gemini-4-hydrogen'.encode())
+        tty.send(b'\r')
+        tty.expect(b'Switched model -> custom/gemini-4-hydrogen-medium')
+        tty.send(b'/model\rcarbon\r')
+        tty.expect('Select effort · custom/gemini-4-carbon'.encode())
+        assert b'xhigh' not in tty.expect(b'Esc cancel')
+        tty.send(b'\x1b')
+        tty.expect(b'custom/gemini-4-hydrogen-medium')
+        tty.send(b'/model\rneon\rxhigh\r')
+        tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
+        tty.send(b'/model\rorchestrator-neon\r')
+        tty.expect(b'Switched model -> custom/gemini-pro-orchestrator-neon')
+    finally:
+        tty.close()
+        config.unlink()
+
+
 def provider(cmd, work, version=None, scenario='abort'):
     requests = queue.Queue()
     replies = queue.Queue()
@@ -138,6 +170,8 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
+        model_picker(cmd, work)
+        print('PASS model and effort selection', flush=True)
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)

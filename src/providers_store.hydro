@@ -8,6 +8,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "http.hydro" as http
 import "provider.hydro" as prov
+import "acp.hydro" as acp
 import "std/toml.asm" as toml
 
 export struct SavedProvider
@@ -1098,51 +1099,6 @@ function _find_provider_with_alias(s: *const ProviderStore, name: *const u8, nam
 	return -1
 end
 
-function _is_acp_model_spec(ptr: *const u8, len: usize): bool
-	if (ptr as u64) == 0 or len == 0 then
-		return false
-	end
-	if _bytes_istarts_with(ptr, len, "gemini-helium-" as *const u8, 14) then
-		return true
-	end
-	if _bytes_istarts_with(ptr, len, "gemini-pro-orchestrator" as *const u8, 23) then
-		return true
-	end
-	if _bytes_istarts_with(ptr, len, "claude-opus-5-5" as *const u8, 15) then
-		return true
-	end
-	if _bytes_istarts_with(ptr, len, "claude-sonnet-5-5" as *const u8, 17) then
-		return true
-	end
-	if _bytes_istarts_with(ptr, len, "gemini-4-" as *const u8, 9) then
-		if len >= 4 then
-			local tail4 = ((ptr as u64) + ((len - 4) as u64)) as *const u8
-			if buf.bytes_ieq(tail4, 4, "-low" as *const u8, 4) then
-				return true
-			end
-		end
-		if len >= 7 then
-			local tail7 = ((ptr as u64) + ((len - 7) as u64)) as *const u8
-			if buf.bytes_ieq(tail7, 7, "-medium" as *const u8, 7) then
-				return true
-			end
-		end
-		if len >= 5 then
-			local tail5 = ((ptr as u64) + ((len - 5) as u64)) as *const u8
-			if buf.bytes_ieq(tail5, 5, "-high" as *const u8, 5) then
-				return true
-			end
-		end
-		if len >= 6 then
-			local tail6 = ((ptr as u64) + ((len - 6) as u64)) as *const u8
-			if buf.bytes_ieq(tail6, 6, "-xhigh" as *const u8, 6) then
-				return true
-			end
-		end
-	end
-	return false
-end
-
 function _set_cfg_model(cfg: *prov.ProviderCfg, ptr: *const u8, len: usize): bool
 	buf.buf_clear(&cfg.model)
 	if not buf.buf_push_bytes(&cfg.model, ptr, len) then
@@ -1287,7 +1243,7 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 	end
 
 	// Case B.1.5: bare ACP models route to the ACP provider when configured.
-	if _is_acp_model_spec(spec_ptr, spec_len) then
+	if acp.acp_is_known_model(spec_ptr, spec_len) then
 		local aidx: i32 = -1
 		if (s as u64) ~= 0 and s.count > 0 then
 			aidx = _find_provider_with_alias(s, "acp" as *const u8, 3)
@@ -1446,21 +1402,19 @@ function _models_acc_emit_cstr(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u
 end
 
 function _emit_acp_models(acc: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, prov_len: usize): bool
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-high" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-xhigh" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-medium" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-neon-low" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-high" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-xhigh" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-medium" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-hydrogen-low" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-high" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-medium" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-4-carbon-low" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-helium-high" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-helium-xhigh" as *const u8) then return false end
-	if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-pro-orchestrator-neon" as *const u8) then return false end
-	return _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, "gemini-pro-orchestrator" as *const u8)
+	local n = acp.acp_catalog_count()
+	local i: usize = 0
+	while i < n do
+		local m = acp.acp_catalog_model(i)
+		if (m as u64) == 0 then
+			return false
+		end
+		if not _models_acc_emit_cstr(acc, out, prov_ptr, prov_len, m) then
+			return false
+		end
+		i += 1
+	end
+	return true
 end
 
 export function provider_store_models_json(s: *const ProviderStore, out: *buf.Buf): bool

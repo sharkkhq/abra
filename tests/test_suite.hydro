@@ -1358,6 +1358,12 @@ function test_providers_store(envp: *const u64): i64
 	if not has_sub(&bjson, "\"github-copilot/claude-sonnet-4-5\"") then
 		return fail(name, "builtin models_json missing github-copilot/claude-sonnet-4-5")
 	end
+	if not has_sub(&bjson, "\"acp/claude-sonnet-5-5-medium\"") or not has_sub(&bjson, "\"acp/gemini-helium-low\"") then
+		return fail(name, "builtin models_json missing real ACP variants")
+	end
+	if has_sub(&bjson, "\"acp/gemini-4-carbon-xhigh\"") then
+		return fail(name, "builtin models_json invented unsupported ACP effort")
+	end
 
 	// provider_builtin_defaults returns canonical wire kind + base URL
 	local bd_wire: u32 = 0
@@ -2780,6 +2786,55 @@ function test_subagents_settings(envp: *const u64): i64
 	local spec3 = "claude-opus-5-5-high" as *const u8
 	if not pstore.provider_store_resolve_model(&acp_store as *const pstore.ProviderStore, spec3, buf.cstr_len(spec3), envp, &acp_cfg) or acp_cfg.kind ~= prov.PROV_ACP then
 		return fail(name, "bare claude-opus-5-5-high ACP routing failed")
+	end
+	if acp_cfg.model.len ~= buf.cstr_len(spec3) or not buf.bytes_eq(acp_cfg.model.ptr as *const u8, acp_cfg.model.len, spec3, buf.cstr_len(spec3)) then
+		return fail(name, "bare ACP routing did not preserve canonical full spec")
+	end
+	prov.provider_cfg_free(&acp_cfg)
+	prov.provider_cfg_init(&acp_cfg)
+	local spec_canon = "acp/gemini-4-carbon-medium" as *const u8
+	if not pstore.provider_store_resolve_model(&acp_store as *const pstore.ProviderStore, spec_canon, buf.cstr_len(spec_canon), envp, &acp_cfg) or acp_cfg.model.len ~= 22 or not buf.bytes_eq(acp_cfg.model.ptr as *const u8, acp_cfg.model.len, "gemini-4-carbon-medium" as *const u8, 22) then
+		return fail(name, "canonical ACP variant routing did not preserve full spec")
+	end
+	prov.provider_cfg_free(&acp_cfg)
+	prov.provider_cfg_init(&acp_cfg)
+	local spec_bad = "gemini-4-carbon-xhigh" as *const u8
+	if pstore.provider_store_resolve_model(&empty_acp as *const pstore.ProviderStore, spec_bad, buf.cstr_len(spec_bad), envp, &acp_cfg) then
+		return fail(name, "unsupported ACP effort variant routed as ACP")
+	end
+	local spec_base4 = "gemini-4-neon" as *const u8
+	if pstore.provider_store_resolve_model(&empty_acp as *const pstore.ProviderStore, spec_base4, buf.cstr_len(spec_base4), envp, &acp_cfg) then
+		return fail(name, "bare gemini-4 base model wrongly routed as ACP")
+	end
+
+	// ACP effort helper recognizes only real variants and never strips arbitrary suffixes.
+	if acp.acp_catalog_count() ~= 23 or (acp.acp_catalog_model(0) as u64) == 0 or (acp.acp_catalog_model(23) as u64) ~= 0 then
+		return fail(name, "ACP catalog count/entries mismatch")
+	end
+	local mo = "gemini-4-neon-high" as *const u8
+	local mb, me = acp.acp_split_effort_variant(mo, buf.cstr_len(mo))
+	if mb ~= 13 or me ~= 4 or not buf.bytes_eq(mo, mb, "gemini-4-neon" as *const u8, 13) then
+		return fail(name, "ACP split gemini-4-neon-high mismatch")
+	end
+	local mc = "claude-sonnet-5-5-medium" as *const u8
+	local mcb, mce = acp.acp_split_effort_variant(mc, buf.cstr_len(mc))
+	if mcb ~= 17 or mce ~= 6 then
+		return fail(name, "ACP split claude-sonnet-5-5-medium mismatch")
+	end
+	local mb_bad = "gemini-4-carbon-xhigh" as *const u8
+	local mbl, mel = acp.acp_split_effort_variant(mb_bad, buf.cstr_len(mb_bad))
+	if mbl ~= buf.cstr_len(mb_bad) or mel ~= 0 then
+		return fail(name, "ACP split invented carbon xhigh effort")
+	end
+	local mo_o = "gemini-pro-orchestrator-neon" as *const u8
+	local mol, moe = acp.acp_split_effort_variant(mo_o, buf.cstr_len(mo_o))
+	if mol ~= buf.cstr_len(mo_o) or moe ~= 0 then
+		return fail(name, "ACP split stripped orchestrator name")
+	end
+	local mg = "gpt-5-high" as *const u8
+	local mgl, mge = acp.acp_split_effort_variant(mg, buf.cstr_len(mg))
+	if mgl ~= buf.cstr_len(mg) or mge ~= 0 then
+		return fail(name, "ACP split stripped arbitrary non-ACP suffix")
 	end
 	local ac_c: acp.AcpClient
 	acp.acp_client_init(&ac_c, envp)
