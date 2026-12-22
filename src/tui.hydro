@@ -58,6 +58,9 @@ const MOD_ALT: u32 = 2
 const MOD_CTRL: u32 = 4
 
 export struct TuiState
+	update_fd: i64
+	update_ctx: u64
+	on_update: function(u64): bool
 	palette: shade.Palette
 	is_tty: u32
 	raw_active: u32
@@ -2254,11 +2257,11 @@ function read_key_event(t: *TuiState, ev: *KeyEvent)
 end
 
 function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
-	local fds: [1]i64
+	local fds: [2]i64
 	local timeout: i64 = 0
 	if wait then timeout = 50 end
 	fds[0] = host.STDIN_FD
-	local rdy: [1]u32
+	local rdy: [2]u32
 
 	while true do
 		ev.kind = KEY_NONE
@@ -2275,7 +2278,13 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 		end
 
 		rdy[0] = 0
-		local pr = host.poll_fds(&fds[0], 1, timeout, &rdy[0])
+		local count: u64 = 1
+		if wait and t.update_fd > 0 then fds[1] = t.update_fd; count = 2 end
+		local pr = host.poll_fds(&fds[0], count, timeout, &rdy[0])
+		if pr > 0 and count == 2 and rdy[1] ~= 0 and t.on_update(t.update_ctx) then
+			ev.kind = KEY_RESIZE
+			return
+		end
 		if handle_sigcont_if_needed(t) then
 			ev.kind = KEY_RESIZE
 			return

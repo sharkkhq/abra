@@ -37,6 +37,9 @@ export struct ServerSession
 	insecure: bool
 	reverse: bool
 	local_client: bool
+	ephemeral: bool
+	attached: bool
+	owner_turn: bool
 	readonly: bool
 	code_mode: bool
 	subagents: bool
@@ -63,7 +66,7 @@ export struct AbraServer
 	providers: buf.Buf
 	tools: buf.Buf
 	lock_fd: i64
-	idle_since: u64
+	last_heartbeat: u64
 	readonly: bool
 	code_mode: bool
 	subagents: bool
@@ -79,6 +82,8 @@ const PROMPT: u32 = 2
 const STREAM: u32 = 3
 const WORKER: u32 = 4
 const WATCH: u32 = 5
+const FEED: u32 = 6
+const LINK: u32 = 7
 
 struct Peer
 	fd: i64
@@ -237,7 +242,9 @@ function _send_response(fd: *Peer, code: u32, ctype: *const u8, body_ptr: *const
 		return false
 	end
 	fd.state = REPLY
-	return buf.buf_push_bytes(&fd.output, out.ptr, out.len)
+	fd.output = out
+	host.mem_zero(&out as *u8, sizeof(buf.Buf))
+	return true
 end
 
 function _send_json_body(fd: *Peer, code: u32, body: *const buf.Buf): bool
@@ -432,7 +439,9 @@ export function server_free(srv: *AbraServer)
 	end
 	while srv.peers.len > 0 do
 		local peers = srv.peers.ptr as *u64
-		_drop(srv, peers[0] as *Peer)
+		local p = peers[0] as *Peer
+		p.owner = false
+		_drop(srv, p)
 	end
 	if srv.loop.handle >= 0 then local _close = poll.close(&srv.loop) end
 	buf.buf_free(&srv.peers)
@@ -608,6 +617,7 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 	ok = ok and buf.buf_push_cstr(out, ",\"readOnly\":") and _bool(out, s.readonly)
 	ok = ok and buf.buf_push_cstr(out, ",\"codeMode\":") and _bool(out, s.code_mode)
 	ok = ok and buf.buf_push_cstr(out, ",\"subagents\":") and _bool(out, s.subagents)
+	ok = ok and buf.buf_push_cstr(out, ",\"attached\":") and _bool(out, s.attached)
 	ok = ok and buf.buf_push_cstr(out, ",\"msg_count\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, s.msg_count)
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
@@ -685,7 +695,7 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 		not _json_str_field(doc, launch, "key", 3, &s.key, &present) or
 		not _json_str_field(doc, launch, "wire", 4, &s.wire, &present) or
 		not _json_str_field(doc, launch, "system", 6, &s.system, &present) then return false end
-	return _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noContext", &s.no_context) and
+	return _option(doc, "ephemeral", &s.ephemeral) and _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noContext", &s.no_context) and
 		_option(doc, "trust", &s.trust) and _option(doc, "insecure", &s.insecure) and _option(doc, "reverse", &s.reverse)
 end
 
@@ -1090,6 +1100,7 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 		return
 	end
 	local _sr = _send_json_body(fd, 201, &b)
+	_notify(srv, sess, "created", false)
 end
 
 function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_len: usize)
@@ -1204,6 +1215,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		return
 	end
 	local _sr = _send_json_body(fd, 200, &b)
+	_notify(srv, sess, "updated", true)
 end
 
 function _handle_delete_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_len: usize)
@@ -1215,6 +1227,7 @@ function _handle_delete_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, 
 	local s = server_session_at(srv, idx as usize)
 	if s.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
 	_retire(srv, s)
+	_notify(srv, s, "deleted", true)
 	_remove_session(srv, idx as usize)
 	local b: buf.Buf
 	if not buf.buf_init(&b, 32) then
@@ -1272,12 +1285,12 @@ function _handle_prompt(r: *const _PromptReq)
 		local _sm3 = _send_error(fd, 400, "invalid message" as *const u8)
 		return
 	end
-	local sidx = json.json_obj_get(&doc, 0, "stream" as *const u8, 6)
-	if sidx >= 0 then
-		local sv, sok = json.json_as_bool_loose(&doc, sidx)
-		if sok then
-			stream_req = sv
-		end
+	local detached = false
+	local cancel = false
+	local local_turn = false
+	if not _option(&doc, "stream", &stream_req) or not _option(&doc, "async", &detached) or not _option(&doc, "cancelOnDisconnect", &cancel) or
+		not _option(&doc, "includeMessages", &fd.include_messages) or not _option(&doc, "localTurn", &local_turn) then
+		local _bad = _send_error(fd, 400, "invalid prompt options"); return
 	end
 
 	if srv.prompt_cb_fn == 0 then
@@ -1287,16 +1300,15 @@ function _handle_prompt(r: *const _PromptReq)
 
 	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
-	local detached, _d = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "async", 5))
-	local cancel, _c = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "cancelOnDisconnect", 18))
+	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached
 	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
+	_notify(srv, sess, "started", false)
 	if detached then
 		local _accepted = _send_response(fd, 202, "application/json", "{\"ok\":true}", 11)
 		return
 	end
 	fd.state = PROMPT
 	fd.owner = cancel
-	local _include = _option(&doc, "includeMessages", &fd.include_messages)
 	local _id = _buf_assign(&fd.sid, sess.id.ptr, sess.id.len)
 	if stream_req or r.accept_sse ~= 0 then
 		fd.state = STREAM
@@ -1369,6 +1381,11 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	// ---- Route ----
 	local get = buf.bytes_eq(method_ptr, method_len, "GET", 3)
 	local post = buf.bytes_eq(method_ptr, method_len, "POST", 4)
+	if get and buf.bytes_eq(path_ptr, path_len, "/v1/events", 10) then
+		fd.state = FEED
+		local _feed = _send_sse_headers(fd) and buf.buf_push_cstr(&fd.output, ": ready\n\n")
+		return
+	end
 	if srv.managed and post and buf.bytes_eq(path_ptr, path_len, "/v1/shutdown", 12) then
 		local _bye = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
 		srv.stop_flag = 1
@@ -1435,6 +1452,17 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		end
 		local suffix_ptr = ((id_ptr as u64) + ((slash + 1) as u64)) as *const u8
 		local suffix_len = rem - slash - 1
+		if get and srv.managed and buf.bytes_eq(suffix_ptr, suffix_len, "link", 4) then
+			local idx = _find_session(srv, id_ptr, slash)
+			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
+			local s = server_session_at(srv, idx as usize)
+			if not s.local_client or s.attached then local _denied = _send_error(fd, 409, "already attached"); return end
+			if not _buf_assign(&fd.sid, s.id.ptr, s.id.len) then return end
+			s.attached = true
+			fd.state = LINK
+			local _link = _send_sse_headers(fd)
+			return
+		end
 		if post and buf.bytes_eq(suffix_ptr, suffix_len, "steer", 5) then
 			local idx = _find_session(srv, id_ptr, slash)
 			if idx < 0 then local _not_found = _send_error(fd, 404, "not found"); return end
@@ -1524,6 +1552,24 @@ function _arm(srv: *AbraServer, p: *Peer)
 	if poll.modify(&srv.loop, p.fd, flags, p as u64) < 0 then p.closing = true end
 end
 
+// The global feed contains metadata only. Subscribe before listing sessions;
+// consumers can refresh one ID or follow that turn's replayable event stream.
+function _notify(srv: *AbraServer, s: *const ServerSession, kind: *const u8, local_change: bool)
+	local peers = srv.peers.ptr as *const u64
+	local i: usize = 0
+	while i < srv.peers.len / 8 do
+		local p = peers[i] as *Peer
+		i += 1
+		if p.state ~= FEED and not (p.state == LINK and local_change and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len)) then continue end
+		local out = &p.output
+		local ok = buf.buf_push_cstr(out, "event: session\ndata: {\"type\":\"") and buf.buf_push_cstr(out, kind) and buf.buf_push_cstr(out, "\",\"id\":")
+		ok = ok and buf.buf_push_json_str(out, s.id.ptr, s.id.len) and buf.buf_push_cstr(out, ",\"busy\":") and _bool(out, s.busy ~= 0)
+		ok = ok and buf.buf_push_cstr(out, ",\"updatedMs\":") and buf.buf_push_u64(out, s.updated_ms) and buf.buf_push_cstr(out, "}\n\n")
+		if not ok then p.closing = true end
+		_arm(srv, p)
+	end
+end
+
 function _cancel(s: *ServerSession)
 	if s.busy == 0 or s.worker == 0 then return end
 	local w = s.worker as *Peer
@@ -1533,6 +1579,10 @@ function _cancel(s: *ServerSession)
 end
 
 function _drop(srv: *AbraServer, p: *Peer)
+	if p.state == LINK then
+		local s = _session(srv, p)
+		if (s as u64) ~= 0 then s.attached = false end
+	end
 	if p.owner then
 		local s = _session(srv, p)
 		if (s as u64) ~= 0 then _cancel(s) end
@@ -1716,6 +1766,9 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 		end
 		i += 1
 	end
+	if ok then _notify(srv, s, "completed", not s.owner_turn)
+	elseif s.cancelling then _notify(srv, s, "cancelled", not s.owner_turn)
+	else _notify(srv, s, "failed", false) end
 	s.cancelling = false
 end
 
@@ -1838,11 +1891,17 @@ end
 function _maintenance(srv: *AbraServer)
 	local now = host.time_mono_ns()
 	srv.last_sweep = now
+	local heartbeat = now - srv.last_heartbeat >= 15000000000
+	if heartbeat then srv.last_heartbeat = now end
 	if srv.managed and host.fs_exists(srv.state_path) == 0 then srv.stop_flag = 1 end
 	local peers = srv.peers.ptr as *const u64
 	local i: usize = 0
 	while i < srv.peers.len / 8 do
 		local p = peers[i] as *Peer
+		if heartbeat and p.state == FEED and p.output.len == 0 then
+			local _ping = buf.buf_push_cstr(&p.output, ": ping\n\n")
+			_arm(srv, p)
+		end
 		if p.closing or (p.deadline > 0 and p.deadline <= now) then _disconnect(srv, p)
 		else i += 1 end
 	end
@@ -1853,6 +1912,19 @@ function _maintenance(srv: *AbraServer)
 			srv.children.len -= 8
 			children[i] = children[srv.children.len / 8]
 		else i += 1 end
+	end
+	if srv.managed then
+		i = srv.session_count
+		while i > 0 do
+			i -= 1
+			local s = server_session_at(srv, i)
+			if s.local_client and not s.attached and s.busy == 0 and (s.ephemeral or s.msg_count == 0) and
+				host.time_real_ns() / 1000000 > s.updated_ms + 5000 then
+				_retire(srv, s)
+				_notify(srv, s, "deleted", false)
+				_remove_session(srv, i)
+			end
+		end
 	end
 end
 

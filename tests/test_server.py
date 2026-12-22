@@ -82,7 +82,7 @@ def shared_clients(cmd, root, provider):
         assert request('health')['pid'] == info['pid']
         sessions = request('sessions')
         assert len(sessions) == 12 and len({s['id'] for s in sessions}) == 12, len(sessions)
-        assert all(s['cwd'] == str(root) and s['readOnly'] for s in sessions)
+        assert all(s['cwd'] == str(root) and s['readOnly'] and s['attached'] for s in sessions)
         assert 'fake-local-only' not in json.dumps(sessions)
         for i, tty in enumerate(clients):
             tty.send(f'client-{i:02}\r'.encode())
@@ -93,6 +93,25 @@ def shared_clients(cmd, root, provider):
         assert {m['messages'][-1]['content'] for m in saved} == {f'reply client-{i:02}' for i in range(12)}
         assert all(m['msg_count'] == 2 for m in saved)
         assert 'fake-local-only' not in json.dumps(saved)
+        first = next(m for m in saved if m['messages'][-1]['content'] == 'reply client-00')
+        path = 'sessions/' + first['id']
+        clients[0].send(b'draft')
+        clients[0].expect(b'draft')
+        assert request(path + '/prompt', {'message': 'from-web'})['text'] == 'reply from-web'
+        clients[0].expect(b'reply from-web')
+        clients[0].send(b'-intact\r')
+        clients[0].expect(b'reply draft-intact')
+        clients[0].expect(b'Follow up')
+        assert request(path)['msg_count'] == 6
+        # Simulate an unexpected exit leaving the previous descriptor in place.
+        os.kill(info['pid'], 9)
+        clients[0].expect(b'Session disconnected')
+        clients[0].send(b'recover\r')
+        clients[0].expect(b'reply recover')
+        clients[0].expect(b'Follow up')
+        info = json.loads(state.read_text())
+        url = manage('status').stdout.strip()
+        assert request('sessions')[0]['msg_count'] == 8
     finally:
         for tty in clients:
             tty.close()
@@ -122,7 +141,13 @@ def exercise(cmd, root, provider):
             assert 'mock-value' not in json.dumps(request('providers'))
             request('sessions', {'readOnly': False}, status=400)
             request('sessions', {'cwd': '/does-not-exist'}, status=400)
-            first = request('sessions', {'title': 'slow'}, status=201)['id']
+            headers = {'Authorization': 'Bearer test-only'}
+            with urllib.request.urlopen(urllib.request.Request(url + '/v1/events', headers=headers), timeout=3) as feed:
+                assert feed.readline() == b': ready\n' and feed.readline() == b'\n'
+                first = request('sessions', {'title': 'slow'}, status=201)['id']
+                assert feed.readline() == b'event: session\n'
+                change = json.loads(feed.readline().removeprefix(b'data: '))
+                assert change['type'] == 'created' and change['id'] == first
             second = request('sessions', {'title': 'fast'}, status=201)['id']
             a, b = 'sessions/' + first, 'sessions/' + second
             with socket.create_connection(('127.0.0.1', actual)) as slow, concurrent.futures.ThreadPoolExecutor(24) as pool:
@@ -143,6 +168,14 @@ def exercise(cmd, root, provider):
                 assert watcher.result() == events == request(a + '/events', stream=True)
             assert request(a)['messages'][-1]['content'] == 'reply hold'
             assert request(b)['messages'][-1]['content'] == 'reply fast'
+            request(b + '/prompt', {'message': 'bad', 'async': 'no'}, status=400)
+            main = 'sessions/' + request('sessions')[0]['id']
+            request(main + '/prompt', {'message': 'before-connect'})
+            remote = Terminal([*cmd, '--connect', url, '--token', 'test-only'], root)
+            try:
+                remote.expect(b'reply before-connect')
+            finally:
+                remote.close()
             request(b + '/prompt', {'message': 'cancel', 'async': True}, status=202)
             assert provider.cancelling.wait(3)
             request(b + '/abort', {})
