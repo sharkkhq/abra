@@ -15,6 +15,7 @@ import "abra/tools.asm" as tools
 import "abra/session.asm" as sess
 import "abra/journal.asm" as journal
 import "abra/recall.asm" as recall
+import "abra/storage.asm" as storage
 import "abra/context.asm" as context
 import "abra/http.asm" as http
 import "abra/config.asm" as cfgmod
@@ -70,6 +71,7 @@ emit_once tools.text
 emit_once sess.text
 emit_once journal.text
 emit_once recall.text
+emit_once storage.text
 emit_once context.text
 emit_once http.text
 emit_once cfgmod.text
@@ -99,6 +101,7 @@ emit_once tools.rodata
 emit_once sess.rodata
 emit_once journal.rodata
 emit_once recall.rodata
+emit_once storage.rodata
 emit_once context.rodata
 emit_once http.rodata
 emit_once cfgmod.rodata

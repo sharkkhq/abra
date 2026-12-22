@@ -7,6 +7,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "bundled.hydro" as bundled
 import "progress.hydro" as progress
+import "session.hydro" as sess
 import "std/parse/code_scan.asm" as code_scan
 
 export struct ToolOut
@@ -292,27 +293,9 @@ function skill_path(path: *const u8): bool
 	return (path as u64) ~= 0 and path[0] == 115 and buf.bytes_starts_with(path, buf.cstr_len(path), "skill:", 6)
 end
 
-function _sync_parent(path_cstr: *const u8): bool
-	local slash = buf.cstr_len(path_cstr)
-	while slash > 0 and path_cstr[slash - 1] ~= 47 do slash -= 1 end
-	local parent: buf.Buf
-	if not buf.buf_init(&parent, 0) then return false end
-	defer buf.buf_free(&parent)
-	local ok = true
-	if slash <= 1 then ok = buf.buf_push_cstr(&parent, "/" as *const u8)
-	else ok = buf.buf_push_bytes(&parent, path_cstr, slash - 1)
-	end
-	if not ok or not buf.buf_ensure_nul(&parent) then return false end
-	local fd = host.fs_open_ro(parent.ptr)
-	if fd < 0 then return false end
-	local rc = host.fs_fsync(fd)
-	local _close = host.fs_close(fd)
-	return rc == 0
-end
-
 // Atomic write: exclusive random temp file in same directory + fsync + rename. Creates parent dirs.
 function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
-	if skill_path(path_cstr) or not _mkdir_parents(path_cstr) then
+	if skill_path(path_cstr) or buf.bytes_starts_with(path_cstr, buf.cstr_len(path_cstr), "session:", 8) or not _mkdir_parents(path_cstr) then
 		return false
 	end
 	local rnd: [8]u8
@@ -365,6 +348,7 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 		off = off + (w as usize)
 	end
 	local fsr = host.fs_fsync(fd)
+	while fsr == -4 do fsr = host.fs_fsync(fd) end
 	local cr = host.fs_close(fd)
 	if fsr < 0 or cr < 0 then
 		local _d24 = host.fs_unlink(tmp_path)
@@ -377,7 +361,7 @@ function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
 		buf.buf_free(&tb)
 		return false
 	end
-	local synced = _sync_parent(path_cstr)
+	local synced = sess.sync_parent(path_cstr)
 	buf.buf_free(&tb)
 	return synced
 end
@@ -1285,7 +1269,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 			spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
 			if spill_ok and not _write_spill_manifest(&out.spill_path, total_len) then
 				local _rm_unowned = host.fs_unlink(out.spill_path.ptr)
-				local _sync_unowned = _sync_parent(out.spill_path.ptr)
+				local _sync_unowned = sess.sync_parent(out.spill_path.ptr)
 				spill_ok = false
 			end
 		end

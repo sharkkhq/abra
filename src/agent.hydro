@@ -11,6 +11,7 @@ import "tools.hydro" as tools
 import "session.hydro" as sess
 import "journal.hydro" as journal
 import "recall.hydro" as recall
+import "storage.hydro" as storage
 import "context.hydro" as context
 import "config.hydro" as cfgmod
 import "provider.hydro" as prov
@@ -52,6 +53,7 @@ export struct SessionTab
 	cached_tokens: u64
 	leaf_id:    u32
 	boundary: u64
+	coarse: bool
 	used: u64
 	window: u64
 	literal_draft: bool
@@ -120,7 +122,6 @@ export struct AgentState
 	sys_prompt:       buf.Buf
 	sys_override:     buf.Buf
 	messages:         buf.Buf // comma-separated JSON objects (no outer [])
-	user_end: usize
 	journal_failed: bool
 	view: context.State
 	window: u64
@@ -555,6 +556,7 @@ function open_history(a: *AgentState, path: *const u8): bool
 	a.msg_count = count
 	context.free(&a.view)
 	a.view.boundary = stats.boundary
+	a.view.coarse = stats.coarse
 	a.journal_failed = false
 	a.turn_count = stats.turns
 	a.total_in_tok = stats.input
@@ -709,9 +711,13 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 	if not ensure_history(a) or not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
 	// The control loop may acknowledge a detached request only after sync.
 	if a.sse_out_fd >= 0 and a.has_session ~= 0 and host.fd_write_all(a.sse_out_fd, "!\n\n", 3) ~= 3 then return false end
-	if not agent_append_msg_raw(a, obj.ptr, obj.len) then return false end
-	a.user_end = a.messages.len
-	return true
+	if not content_ok and eff_ptr as u64 == text_ptr as u64 then return agent_append_msg_raw(a, obj.ptr, obj.len) end
+	local original: buf.Buf
+	if not buf.buf_init(&original, 0) then return false end
+	defer buf.buf_free(&original)
+	if not buf.buf_push_cstr(&original, "{\"role\":\"user\",\"content\":") or not buf.buf_push_json_str(&original, text_ptr, text_len) or
+		not buf.buf_push_byte(&original, 125) or not agent_append_msg_raw(a, original.ptr, original.len) then return false end
+	return context.overlay(&a.view, a.messages.len - original.len, a.messages.len, &obj)
 end
 
 function ensure_history(a: *AgentState): bool
@@ -729,6 +735,7 @@ end
 
 function agent_append_assistant_msg(a: *AgentState, reply: *const prov.LlmReply): bool
 	local tc_cnt = prov.llm_reply_tc_count(reply)
+	if tc_cnt == 0 and reply.text.len == 0 then return true end
 	local obj: buf.Buf
 	if not buf.buf_init(&obj, reply.text.len + reply.tc_pool.len + 256) then
 		return false
@@ -2376,6 +2383,8 @@ end
 
 function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 	local prior = a.view.boundary
+	local revision = a.view.revision
+	local coarse = a.view.coarse
 	if not context.render(&a.view, &a.messages, fixed_context(a), window_size(a), force, out) then
 		local msg = "Context cannot fit protected instructions and tool exchanges. Check --context-window or pivot."
 		if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, msg)
@@ -2385,15 +2394,17 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 		else print_stderr(msg); print_stderr("\n") end
 		return false
 	end
-	if a.view.boundary ~= prior then
+	if a.view.boundary ~= prior or a.view.coarse ~= coarse then
 		if a.has_session ~= 0 then
 			local marker: buf.Buf
 			local _init = buf.buf_init(&marker, 0)
 			defer buf.buf_free(&marker)
-			if not buf.buf_push_u64(&marker, a.view.boundary) or not save_record(a, sess.REC_CONTEXT_EDIT, 0, marker.ptr, marker.len) then return false end
+			local flags: u16 = 0
+			if a.view.coarse then flags = 4 end
+			if not buf.buf_push_u64(&marker, a.view.boundary) or not save_record(a, sess.REC_CONTEXT_EDIT, flags, marker.ptr, marker.len) then return false end
 		end
-		if a.acp_cli.session_active ~= 0 then agent_reset_acp_session(a); return sync_acp_client(a) end
 	end
+	if a.acp_cli.session_active ~= 0 and a.view.revision ~= revision then agent_reset_acp_session(a); return sync_acp_client(a) end
 	return true
 end
 
@@ -2408,7 +2419,9 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		local preview: context.State
 		host.mem_zero(&preview as *u8, sizeof(context.State))
 		defer context.free(&preview)
-		preview.boundary = a.view.boundary; preview.rate = a.view.rate; preview.cached = a.view.cached
+		preview.boundary = a.view.boundary; preview.rate = a.view.rate; preview.cached = a.view.cached; preview.coarse = a.view.coarse
+		preview.inputs = a.view.inputs; preview.extra = a.view.extra
+		defer do host.mem_zero(&preview.inputs as *u8, sizeof(buf.Buf)) end
 		local _fits = context.render(&preview, &a.messages, fixed_context(a), window_size(a), false, &projected)
 		a.view.original = preview.original; a.view.used = preview.used; a.view.window = preview.window; a.view.folded = preview.folded
 		if not _fits then a.view.used = preview.original end
@@ -2542,7 +2555,13 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		if warm then
 			local start = previous_len + 1
 			buf.buf_clear(&msg_arr)
-			if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ((a.messages.ptr as u64) + (start as u64)) as *const u8, a.messages.len - start) or not buf.buf_push_byte(&msg_arr, 93) then return -1 end
+			local ptr = ((a.messages.ptr as u64) + (start as u64)) as *const u8
+			local len = a.messages.len - start
+			if a.view.inputs.len > 0 then
+				local wire, size = context.latest(&a.view, start)
+				if size > 0 then ptr = wire; len = size end
+			end
+			if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ptr, len) or not buf.buf_push_byte(&msg_arr, 93) then return -1 end
 		end
 		local t0 = host.time_mono_ns()
 		local reply: prov.LlmReply
@@ -2951,6 +2970,7 @@ function print_help()
 	print_stdout("  abra mcp [--readonly] [--subagents]     Serve Abra tools over MCP stdio\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
 	print_stdout("  abra server start|status|stop          Manage the shared per-user server\n")
+	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
@@ -5163,6 +5183,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	local _sm = tab_buf_copy(&t.messages, a.messages.ptr as *const u8, a.messages.len)
 	t.msg_count = a.msg_count
 	t.boundary = a.view.boundary; t.used = a.view.used; t.window = a.view.window
+	t.coarse = a.view.coarse
 	t.literal_draft = a.tui_st.literal_draft
 	if a.has_session ~= 0 then t.leaf_id = a.session.hdr.leaf_id end
 	tui.tui_transcript_export(&a.tui_st as *const tui.TuiState, &t.tx_pool, &t.tx_offs, &t.tx_count)
@@ -5199,6 +5220,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	a.msg_count = t.msg_count
 	context.free(&a.view)
 	a.view.boundary = t.boundary; a.view.used = t.used; a.view.window = t.window
+	a.view.coarse = t.coarse
 	a.tui_st.literal_draft = t.literal_draft
 	a.turn_count = t.turns
 	a.total_in_tok = t.in_tokens
@@ -5744,8 +5766,8 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		a.total_out_tok = s.out_tokens
 		a.total_cached_tok = s.cached
 		ctx.initialized = true
-		if s.window > 0 then a.window = s.window end
-		a.view.boundary = s.boundary
+		if s.configured_window > 0 then a.window = s.configured_window end
+		a.view.boundary = s.boundary; a.view.coarse = s.coarse
 	end
 	local expanded: buf.Buf
 	local _init = buf.buf_init(&expanded, 0)
@@ -5754,6 +5776,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if s.operation == server.CONTEXT or s.operation == server.COMPACT then
 			if not context_report(a, s.operation == server.COMPACT, out_text) then return -1 end
 			s.used = a.view.used; s.window = a.view.window; s.boundary = a.view.boundary; s.folded = a.view.folded
+			s.coarse = a.view.coarse
 			return 0
 		end
 		local direct = a.has_session ~= 0 and (s.operation == server.TOOL or s.operation == server.COMMAND)
@@ -5781,23 +5804,16 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	a.p_cfg.progress = 0 as *progress.Progress
 	a.sse_out_fd = -1
 
-	if rc == -2 or (rc ~= 0 and not a.ui_progress.cancelled and a.p_cfg.aborted == 0) or a.messages.len < old then return -1 end
-	// Keep plugin expansion and the repo map in the inference worker only.
-	// The parent, reconnecting clients and disk all see the original request.
+	if rc == -2 or a.messages.len < old then return -1 end
 	s.messages = a.messages
-	if a.user_end > old and a.user_end <= a.messages.len then
-		local delta = &s.delta
-		buf.buf_clear(delta)
-		if old > 0 and not buf.buf_push_byte(delta, 44) then return -1 end
-		if not buf.buf_push_cstr(delta, "{\"role\":\"user\",\"content\":") or not buf.buf_push_json_str(delta, text_ptr, text_len) or
-			not buf.buf_push_byte(delta, 125) or not buf.buf_push_bytes(delta, ((a.messages.ptr as u64) + (a.user_end as u64)) as *const u8, a.messages.len - a.user_end) then return -1 end
-	end
 	s.msg_count = a.msg_count
 	s.turns = a.turn_count
 	s.in_tokens = a.total_in_tok
 	s.out_tokens = a.total_out_tok
 	s.cached = a.total_cached_tok; s.used = a.view.used; s.window = a.view.window
 	s.folded = a.view.folded; s.boundary = a.view.boundary; s.cache_read = a.view.cached
+	s.coarse = a.view.coarse
+	if rc ~= 0 and not a.ui_progress.cancelled and a.p_cfg.aborted == 0 then return 1 end
 	return 0
 end
 
@@ -6685,6 +6701,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer agent_free(&a)
 	resolve_self_exe(&a, argv)
 
+	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "storage", 7) then
+		local rc = storage.run(&a.home, argc, argv)
+		if rc == 64 then print_stderr("Usage: abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n") end
+		return rc
+	end
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "server", 6) then
 		local action: *const u8 = "status"
 		if argc > 2 then action = argv[2] as *const u8 end

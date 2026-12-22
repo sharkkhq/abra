@@ -12,10 +12,20 @@ export struct State
 	window: u64
 	original: u64
 	boundary: u64   // one-based ordinal of the last folded source message
+	coarse: bool
+	revision: u64
 	rate: u64       // input tokens per KiB, including cached input
 	cached: u64
 	consumed: usize
 	prefix: buf.Buf
+	inputs: buf.Buf
+	extra: usize
+end
+
+struct Input
+	start: usize
+	stop: usize
+	wire: buf.Buf
 end
 
 region text
@@ -29,8 +39,48 @@ export function default_window(model: *const buf.Buf): u64
 end
 
 export function free(st: *State)
+	local inputs = st.inputs.ptr as *Input
+	while st.inputs.len > 0 do
+		st.inputs.len -= sizeof(Input)
+		buf.buf_free(&inputs[st.inputs.len / sizeof(Input)].wire)
+	end
+	buf.buf_free(&st.inputs)
 	buf.buf_free(&st.prefix)
 	host.mem_zero(st as *u8, sizeof(State))
+end
+
+// Retain only transformed input (the workspace prelude and plugin changes).
+// Canonical messages, recall and disk keep the user's original request.
+export function overlay(st: *State, start: usize, stop: usize, wire: *buf.Buf): bool
+	local input: Input
+	input.start = start; input.stop = stop; input.wire = wire[0]
+	if not buf.buf_push_bytes(&st.inputs, &input as *const u8, sizeof(Input)) then return false end
+	if wire.len > stop - start then st.extra += wire.len - (stop - start) end
+	host.mem_zero(wire as *u8, sizeof(buf.Buf))
+	return true
+end
+
+function tail_extra(st: *const State, offset: usize): usize
+	if offset == 0 then return st.extra end
+	local edits = st.inputs.ptr as *const Input
+	local i = st.inputs.len / sizeof(Input)
+	local extra: usize = 0
+	while i > 0 do
+		i -= 1
+		local e = &edits[i]
+		if e.start < offset then break end
+		if e.wire.len > e.stop - e.start then extra += e.wire.len - (e.stop - e.start) end
+	end
+	return extra
+end
+
+export function latest(st: *const State, offset: usize): (*const u8, usize)
+	if st.inputs.len > 0 then
+		local entries = st.inputs.ptr as *const Input
+		local e = &entries[st.inputs.len / sizeof(Input) - 1]
+		if e.start == offset then return e.wire.ptr, e.wire.len end
+	end
+	return 0 as *const u8, 0
 end
 
 function estimate(st: *const State, bytes: usize): u64
@@ -44,7 +94,7 @@ export function pressure(st: *const State, length: usize, fixed: usize, window: 
 	if st.consumed > length or (st.boundary > 0 and st.consumed == 0) then return true end
 	local trigger = window - window / 8
 	if st.cached == 0 then trigger -= window / 6 end
-	return estimate(st, fixed + st.prefix.len + length - st.consumed + 2) > trigger
+	return estimate(st, fixed + tail_extra(st, st.consumed) + st.prefix.len + length - st.consumed + 2) > trigger
 end
 
 export function observe(st: *State, bytes: usize, prompt: u64, cached: u64)
@@ -104,7 +154,36 @@ end
 
 // Only rewrite content strings. All ids, tool arguments and protocol fields
 // survive byte-for-byte. A reference that would cost more is never emitted.
-function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *buf.Buf): bool
+function protected_result(p: *const u8, n: usize): bool
+	return buf.bytes_starts_with(p, n, "Outcome unknown", 15) or buf.bytes_starts_with(p, n, "Interrupted", 11) or
+		buf.bytes_starts_with(p, n, "Skipped:", 8) or buf.bytes_starts_with(p, n, "[aborted]", 9)
+end
+
+// A long sequence of tiny observations can exhaust a window on the protocol
+// envelopes alone. Replace only complete older, read-only exchanges; keep
+// mutations, diagnostics and the current exchange in their original roles.
+function observation(doc: *const json.JsonDoc, obj: i32, remaining: u64): (i32, u64)
+	local calls = json.json_obj_get(doc, obj, "tool_calls", 10)
+	if calls < 0 or doc.toks[calls as usize].kind ~= json.JSON_ARR then return -1, 0 end
+	local count = doc.toks[calls as usize].size as u64
+	if count == 0 or count >= remaining then return -1, 0 end
+	local content = json.json_obj_get(doc, obj, "content", 7)
+	if content >= 0 and doc.toks[content as usize].kind == json.JSON_STR and doc.toks[content as usize].start ~= doc.toks[content as usize].end_off then return -1, 0 end
+	local call = json.json_arr_get(doc, calls, 0)
+	local result = doc.toks[obj as usize].next_sib
+	while call >= 0 do
+		local fn = json.json_obj_get(doc, call, "function", 8)
+		local name, len = json.json_raw_slice(doc, json.json_obj_get(doc, fn, "name", 4))
+		if not (buf.bytes_eq(name, len, "read", 4) or buf.bytes_eq(name, len, "grep", 4)) or result < 0 or not role(doc, result, "tool", 4) then return -1, 0 end
+		local p, n = json.json_raw_slice(doc, json.json_obj_get(doc, result, "content", 7))
+		if protected_result(p, n) or buf.bytes_starts_with(p, n, "Error:", 6) then return -1, 0 end
+		call = doc.toks[call as usize].next_sib
+		result = doc.toks[result as usize].next_sib
+	end
+	return result, count
+end
+
+function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *buf.Buf, st: *const State, reuse: bool): bool
 	local text: buf.Buf
 	local note: buf.Buf
 	local _a = buf.buf_init(&text, 0)
@@ -114,15 +193,38 @@ function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *bu
 	buf.buf_clear(out)
 	local i: u64 = 0
 	local obj = json.json_arr_get(doc, 0, 0)
+	if reuse and st.consumed > 0 and through >= st.boundary then
+		if not buf.buf_push_bytes(out, st.prefix.ptr, st.prefix.len) then return false end
+		i = st.boundary
+		obj = json.json_arr_get(doc, 0, i as u32)
+	end
+	local edits = st.inputs.ptr as *const Input
+	local edit: usize = 0
 	while i < through and obj >= 0 do
 		i += 1
 		local p, n = json.json_raw_slice(doc, obj)
 		if out.len > 0 and not buf.buf_push_byte(out, 44) then return false end
 		local before = out.len
+		local start = (doc.toks[obj as usize].start as usize) - 1
+		while edit < st.inputs.len / sizeof(Input) and edits[edit].start < start do edit += 1 end
+		if edit < st.inputs.len / sizeof(Input) and edits[edit].start == start then
+			if not buf.buf_push_bytes(out, edits[edit].wire.ptr, edits[edit].wire.len) then return false end
+			obj = doc.toks[obj as usize].next_sib
+			continue
+		end
+		if st.coarse and role(doc, obj, "assistant", 9) then
+			local after, results = observation(doc, obj, through - i + 1)
+			if results > 0 and after >= 0 then
+				if not buf.buf_push_cstr(out, "{\"role\":\"assistant\",\"content\":\"[read session:") or not buf.buf_push_u64(out, i) or
+					not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, i + results) or not buf.buf_push_cstr(out, "]\"}") then return false end
+				i += results; obj = after
+				continue
+			end
+		end
 		local c = json.json_obj_get(doc, obj, "content", 7)
 		if c >= 0 and doc.toks[c as usize].kind == json.JSON_STR and (role(doc, obj, "tool", 4) or role(doc, obj, "assistant", 9)) then
 			local raw, size = json.json_raw_slice(doc, c)
-			if size > 32 then
+			if size > 32 and not protected_result(raw, size) then
 				buf.buf_clear(&text); buf.buf_clear(&note)
 				if not json.json_unescape(doc, c, &text) or not buf.buf_push_cstr(&note, "[read session:") or
 					not buf.buf_push_u64(&note, i) or not buf.buf_push_byte(&note, 93) then return false end
@@ -144,9 +246,20 @@ end
 
 function deliver(st: *State, src: *const buf.Buf, fixed: usize, out: *buf.Buf): bool
 	buf.buf_clear(out)
-	local tail = src.len - st.consumed
-	if not buf.buf_push_byte(out, 91) or not buf.buf_push_bytes(out, st.prefix.ptr, st.prefix.len) or
-		not buf.buf_push_bytes(out, ((src.ptr as u64) + (st.consumed as u64)) as *const u8, tail) or not buf.buf_push_byte(out, 93) then return false end
+	if not buf.buf_push_byte(out, 91) or not buf.buf_push_bytes(out, st.prefix.ptr, st.prefix.len) then return false end
+	local pos = st.consumed
+	local i: usize = 0
+	local edits = st.inputs.ptr as *const Input
+	while i < st.inputs.len / sizeof(Input) do
+		local e = &edits[i]
+		if e.start >= pos then
+			if e.stop > src.len or not buf.buf_push_bytes(out, ((src.ptr as u64) + (pos as u64)) as *const u8, e.start - pos) or
+				not buf.buf_push_bytes(out, e.wire.ptr, e.wire.len) then return false end
+			pos = e.stop
+		end
+		i += 1
+	end
+	if not buf.buf_push_bytes(out, ((src.ptr as u64) + (pos as u64)) as *const u8, src.len - pos) or not buf.buf_push_byte(out, 93) then return false end
 	st.used = estimate(st, fixed + out.len)
 	st.folded = 0
 	if st.original > st.used then st.folded = st.original - st.used end
@@ -157,9 +270,9 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	buf.buf_clear(out)
 	if st.consumed > messages.len then free(st) end
 	st.window = window
-	st.original = estimate(st, system_len + messages.len + 2)
+	st.original = estimate(st, system_len + st.extra + messages.len + 2)
 	local limit = window - window / 8
-	local projected = estimate(st, system_len + st.prefix.len + messages.len - st.consumed + 2)
+	local projected = estimate(st, system_len + tail_extra(st, st.consumed) + st.prefix.len + messages.len - st.consumed + 2)
 	// Cached prefixes are worth keeping longer. On ordinary turns this is
 	// just a size check and two copies, independent of folded history size.
 	local rebuild = st.boundary > 0 and st.consumed == 0
@@ -198,23 +311,32 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	local rate = st.rate
 	if rate == 0 then rate = 342 end
 	local room = limit - estimate(st, system_len + 2)
+	local reuse = st.consumed > 0
+	local old_mode = st.coarse
+	local committed = false
+	defer do if not committed then st.coarse = old_mode end end
+	local lean = false
 	while cut > 0 or projected > limit do
 		// If the newest exchange alone would overflow, shrink its observations
 		// too. User instructions and pairing are still non-negotiable.
 		if cut == 0 then cut = count; off = messages.len end
 		if cut == 0 then return false end
 		local budget = (room / cut / rate * 256 + ((room / cut) % rate) * 256 / rate) as usize
-		if not project(&doc, cut, budget, &next) then return false end
-		local used = estimate(st, system_len + next.len + messages.len - off + 2)
+		if lean then budget = 0 end
+		if not project(&doc, cut, budget, &next, st, reuse) then return false end
+		local used = estimate(st, system_len + tail_extra(st, off) + next.len + messages.len - off + 2)
 		if used <= limit then
-			if next.len < off and used < projected and cut >= st.boundary then
+			if next.len < off + st.extra and used < projected and cut >= st.boundary then
 				local tmp = st.prefix; st.prefix = next; next = tmp
-				st.boundary = cut; st.consumed = off
+				st.boundary = cut; st.consumed = off; st.revision += 1; committed = true
 			end
 			break
 		end
-		if cut == count then return false end
-		cut = count; off = messages.len
+		if cut < count then cut = count; off = messages.len
+		elseif reuse then reuse = false
+		elseif not st.coarse then st.coarse = true
+		elseif not lean then lean = true
+		else return false end
 	end
 	if not deliver(st, messages, system_len, out) or st.used > limit then buf.buf_clear(out); return false end
 	return true

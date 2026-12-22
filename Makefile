@@ -22,6 +22,7 @@ HYDRO_MODS := \
 	abra/session.asm \
 	abra/journal.asm \
 	abra/recall.asm \
+	abra/storage.asm \
 	abra/context.asm \
 	abra/http.asm \
 	abra/config.asm \
@@ -83,7 +84,11 @@ abra/journal.asm: src/journal.hydro src/session.hydro src/buf.hydro src/json.hyd
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/agent.asm abra/server.asm: src/journal.hydro src/session.hydro src/context.hydro
-abra/agent.asm: src/recall.hydro
+abra/agent.asm: src/recall.hydro src/storage.hydro
+abra/tools.asm: src/session.hydro
+
+abra/storage.asm: src/storage.hydro src/buf.hydro src/session.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/recall.asm: src/recall.hydro src/buf.hydro src/json.hydro src/tools.hydro | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -186,7 +191,11 @@ test-steering: cli
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
-.PHONY: test-durable test-context
+.PHONY: test-durable test-context test-storage
+test-storage: cli
+	python3 tests/test_storage.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_storage.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
 test-context: cli
 	$(HYDRO) compile $(HYDRO_FLAGS) tests/context_test.hydro -o abra/context_test.asm
 	$(SAPPHIRE) build --target sysv_x64 -o $(BUILD_DIR)/context_x64 tests/context_test.asm

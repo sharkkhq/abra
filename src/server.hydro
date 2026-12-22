@@ -33,6 +33,8 @@ export struct ServerSession
 	uncertain: bool
 	rebind: bool
 	boundary: u64
+	coarse: bool
+	configured_window: u64
 	cached: u64
 	window: u64
 	used: u64
@@ -42,7 +44,6 @@ export struct ServerSession
 	cwd:        buf.Buf
 	model:      buf.Buf
 	messages:   buf.Buf
-	delta: buf.Buf
 	msg_count:  u64
 	turns:      u64
 	in_tokens:  u64
@@ -387,7 +388,6 @@ function _session_free_fields(s: *ServerSession)
 	buf.buf_free(&s.cwd)
 	buf.buf_free(&s.model)
 	buf.buf_free(&s.messages)
-	buf.buf_free(&s.delta)
 	buf.buf_free(&s.events)
 	buf.buf_free(&s.agent)
 	buf.buf_free(&s.endpoint)
@@ -722,6 +722,7 @@ function _configure(srv: *const AbraServer, s: *ServerSession, doc: *const json.
 		local n = number(doc, 0, "contextWindow")
 		if n == 0 then return false end
 		s.window = n
+		s.configured_window = n
 	end
 	local ro = s.readonly
 	local code = s.code_mode
@@ -793,7 +794,8 @@ function catalog_save(srv: *AbraServer, exclude: *const ServerSession): bool
 		if data.len > 1 and not buf.buf_push_byte(&data, 44) then return false end
 		if not _session_json_append(s, &data, false) then return false end
 		data.len -= 1
-		if not buf.buf_push_cstr(&data, ",\"file\":") or not buf.buf_push_json_str(&data, s.file.ptr, s.file.len) or
+		if not buf.buf_push_cstr(&data, ",\"configuredWindow\":") or not buf.buf_push_u64(&data, s.configured_window) or
+			not buf.buf_push_cstr(&data, ",\"file\":") or not buf.buf_push_json_str(&data, s.file.ptr, s.file.len) or
 			not buf.buf_push_cstr(&data, ",\"local\":") or not _bool(&data, s.local_client) or
 			not buf.buf_push_cstr(&data, ",\"privateConfig\":") or not _bool(&data, s.rebind or s.endpoint.len > 0 or s.system.len > 0) or
 			not buf.buf_push_cstr(&data, ",\"noPlugins\":") or not _bool(&data, s.no_plugins) or
@@ -871,7 +873,7 @@ export function catalog_open(srv: *AbraServer, home: *const buf.Buf, managed: bo
 		s.code_mode = not s.readonly and (managed or srv.code_mode) and flag(&doc, obj, "codeMode")
 		s.subagents = not s.readonly and (managed or srv.subagents) and flag(&doc, obj, "subagents")
 		s.updated_ms = number(&doc, obj, "updatedMs")
-		s.window = number(&doc, obj, "contextWindow")
+		s.configured_window = number(&doc, obj, "configuredWindow"); s.window = s.configured_window
 		s.msg_count = number(&doc, obj, "msg_count")
 		obj = doc.toks[obj as usize].next_sib
 	end
@@ -893,6 +895,7 @@ function hydrate(s: *ServerSession): bool
 	if not journal.restore(&file, &s.messages, &s.msg_count, &stats) then return false end
 	s.turns = stats.turns; s.in_tokens = stats.input; s.out_tokens = stats.output; s.cached = stats.cached
 	s.interrupted = stats.interrupted; s.uncertain = stats.uncertain; s.boundary = stats.boundary
+	s.coarse = stats.coarse
 	s.updated_ms = file.hdr.updated_ms
 	s.lease = file.fd; file.fd = -1
 	s.cold = false
@@ -1461,7 +1464,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	end
 	if pt ~= 0 then next.title = title_b end
 	if pc ~= 0 then next.cwd = cwd_b end
-	if pm ~= 0 then next.model = model_b end
+	if pm ~= 0 then next.model = model_b; next.window = next.configured_window; next.used = 0; next.cache_read = 0 end
 	next.updated_ms = host.time_real_ns() / 1000000
 	local previous = sess[0]
 	sess[0] = next
@@ -1483,7 +1486,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 				defer session.session_close(&file)
 				if not session.session_set_leaf(&file, 0) then local _io = _send_error(fd, 500, "reset failed"); return end
 			end
-			sess.interrupted = false; sess.uncertain = false; sess.boundary = 0; sess.cached = 0
+			sess.interrupted = false; sess.uncertain = false; sess.boundary = 0; sess.coarse = false; sess.cached = 0
 			sess.used = 0; sess.folded = 0; sess.cache_read = 0
 			buf.buf_clear(&sess.messages)
 			buf.buf_clear(&sess.events)
@@ -2043,6 +2046,7 @@ struct Commit
 	folded: u64
 	boundary: u64
 	cache_read: u64
+	coarse: u64
 end
 
 function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
@@ -2077,14 +2081,12 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		buf.buf_clear(&answer)
 		if not _recv_exact(fd, &s.operation, 1) or not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
-		buf.buf_clear(&s.delta)
 		local c: Commit
 		c.marker = 0
 		c.status = cb(srv.host_ctx, s, msg.ptr, len, fd, &answer) as i64
 		if s.messages.len < old then return end
 		c.appended = s.messages.len - old
 		local added = ((s.messages.ptr as u64) + (old as u64)) as *const u8
-		if s.delta.len > 0 then c.appended = s.delta.len; added = s.delta.ptr end
 		c.answer = answer.len
 		c.count = s.msg_count
 		c.turns = s.turns
@@ -2092,6 +2094,8 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		c.out_tokens = s.out_tokens
 		c.cached = s.cached; c.used = s.used; c.window = s.window
 		c.folded = s.folded; c.boundary = s.boundary; c.cache_read = s.cache_read
+		c.coarse = 0
+		if s.coarse then c.coarse = 1 end
 		if host.fd_write_all(fd, &c as *const u8, sizeof(Commit)) < 0 then return end
 		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
@@ -2236,7 +2240,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			local ok = c.status == 0 and not s.cancelling
 			// On a cooperative abort, retain completed calls and skipped tool
 			// records so the next prompt observes actions already taken.
-			if c.status == 0 then
+			if c.status == 0 or c.status == 1 then
 				if not buf.buf_push_bytes(&s.messages, delta, c.appended) then return false end
 				if c.appended > 0 then
 					local skip: usize = 0
@@ -2254,9 +2258,10 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				s.in_tokens = c.in_tokens; s.out_tokens = c.out_tokens
 				s.cached = c.cached; s.used = c.used; s.window = c.window
 				s.folded = c.folded; s.boundary = c.boundary; s.cache_read = c.cache_read
+				s.coarse = c.coarse ~= 0
 			end
 			if not ok then text.len = 0 end
-			if c.status ~= 0 and s.file.len > 0 then
+			if c.status < 0 and s.file.len > 0 then
 				unlock(s)
 				s.cold = true
 			end

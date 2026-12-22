@@ -71,7 +71,7 @@ def exercise(cmd, root, mock):
             policy.append((sum(mock.sizes), mock.sizes[-1], info['journalBytes']))
             if window == 32000 and rounds >= 16:
                 assert info['folded'] and info['boundary'] > 0
-                assert any('[read session:3]' in (m.get('content') or '') for m in mock.messages)
+                assert any(any(ref in (m.get('content') or '') for ref in ('[read session:3]', '[read session:2-3]')) for m in mock.messages)
                 calls = [c['id'] for m in mock.messages for c in m.get('tool_calls', [])]
                 assert calls == [m['tool_call_id'] for m in mock.messages if m['role'] == 'tool']
                 assert policy[1][0] < policy[0][0] and info['journalBytes'] < sum(len(m.get('content') or '') for m in canonical) // 4
