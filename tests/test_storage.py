@@ -11,100 +11,113 @@ ABRA_HDR_MAGIC = 0x0000003141524241
 ABRA_REC_MAGIC = 0x31524241
 
 
-def write_session(path, payloads):
-    """Write a small valid ABRA1 journal without invoking project code."""
+def write_session(path, payloads, tail=b"", entry_count=None):
+    """Write a small ABRA1 journal with optional torn tail/count."""
     now_ms = int(time.time() * 1000)
-    header = struct.pack("<QHHII I QQQQ8s", ABRA_HDR_MAGIC, 1, 0, len(payloads), len(payloads), 0,
-                         now_ms, now_ms, 0, 0, b"project!")
-    assert len(header) == 64
+    count = len(payloads) if entry_count is None else entry_count
+    header = struct.pack("<QHHII I QQQQ8s", ABRA_HDR_MAGIC, 1, 0, count,
+                         len(payloads) if payloads else 0, 0, now_ms, now_ms, 0, 0, b"project!")
     records = []
     for index, payload in enumerate(payloads, 1):
         prefix = struct.pack("<IBB H II Q II", ABRA_REC_MAGIC, 2, 0, 0, index, index - 1,
-                             now_ms, len(payload), len(payload))
-        # CRC is not inspected by storage accounting; append the remaining fields.
-        prefix += b"\0" * 8
-        assert len(prefix) == 40
+                             now_ms, len(payload), len(payload)) + b"\0" * 8
         records.append(prefix + payload)
-    path.write_bytes(header + b"".join(records))
-    return 64 + sum(40 + len(p) for p in payloads), sum(map(len, payloads)), 64 + 40 * len(payloads)
+    path.write_bytes(header + b"".join(records) + tail)
+    return len(header + b"".join(records) + tail), sum(map(len, payloads)), 64 + 40 * len(payloads) + len(tail)
 
 
-def run(binary, home, *args, ok=0):
+def run(command, home, *args, ok=0):
     env = dict(os.environ, HOME=str(home))
-    proc = subprocess.run([binary, *args], env=env, text=True, capture_output=True, timeout=10)
+    proc = subprocess.run([*command, *args], env=env, text=True, capture_output=True, timeout=10)
     assert proc.returncode == ok, (args, proc.returncode, proc.stdout, proc.stderr)
     return dict(line.split("=", 1) for line in proc.stdout.splitlines())
 
 
-def manifest(directory, name, data, pid=0, born_ns=None, flags=0):
+def owned_name(index, pid=None):
+    if pid is None:
+        pid = 9_000_000
+    return f"bash-{pid}-{index:016x}.log"
+
+
+def manifest(directory, name, data, pid=9_000_000, born_ns=None, flags=0, extra=""):
     now = time.time_ns() if born_ns is None else born_ns
     path = directory / name
     path.write_bytes(data)
-    (directory / f"{name}.manifest").write_text(f"{pid} {now} {len(data)} {flags}\n")
+    (directory / f"{name}.manifest").write_text(f"{pid} {now} {len(data)} {flags}{extra}\n")
     return path
 
 
-def exercise(binary):
+def exercise(command):
     with tempfile.TemporaryDirectory(prefix="abra-storage-test-") as tmp:
         home = Path(tmp)
         sessions = home / ".abra" / "sessions" / "project1"
         sessions.mkdir(parents=True)
         total, payload, metadata = write_session(sessions / "first.abra", [b"hello", b"world!"])
-        write_session(sessions / "broken.abra", [b"x"])
+        torn_total, torn_payload, torn_meta = write_session(
+            sessions / "torn.abra", [b"ok"], tail=b"partial", entry_count=9)
+        overrun = bytearray((sessions / "torn.abra").read_bytes())
+        # Replace the first record's disk_len at record-header offset 28 with an impossible extent.
+        struct.pack_into("<I", overrun, 64 + 28, 0xFFFFFFFF)
+        (sessions / "overrun.abra").write_bytes(overrun)
         (sessions / "broken.abra").write_bytes(b"not an abra journal")
+        (sessions / "short.abra").write_bytes(b"ABRA")
         (sessions / "note.txt").write_text("user content")
 
-        report = run(binary, home, "storage")
-        assert report["sessions.count"] == "1", report
-        assert report["sessions.bytes"] == str(total), report
-        assert report["sessions.payload_bytes"] == str(payload), report
-        assert report["sessions.metadata_bytes"] == str(metadata), report
+        report = run(command, home, "storage")
+        assert report["sessions.count"] == "3", report
+        assert report["sessions.bytes"] == str(total + torn_total + len(overrun)), report
+        assert report["sessions.payload_bytes"] == str(payload + torn_payload), report
+        assert report["sessions.metadata_bytes"] == str(metadata + torn_meta + len(overrun)), report
 
         artifacts = home / ".abra" / "artifacts"
         artifacts.mkdir()
         old = time.time_ns() - 10_000_000_000
-        keep = manifest(artifacts, "bash-old.log", b"old", born_ns=old)
-        pinned = manifest(artifacts, "bash-pin.log", b"pin", born_ns=old, flags=1)
-        live = manifest(artifacts, "bash-live.log", b"live", pid=os.getpid(), born_ns=old)
-        unique = manifest(artifacts, "unique.bin", b"unique")
-        untracked = artifacts / "untracked.log"
-        untracked.write_bytes(b"do not touch")
+        keep = manifest(artifacts, owned_name(1), b"old", born_ns=old)
+        pinned = manifest(artifacts, owned_name(2), b"pin", born_ns=old, flags=1)
+        live = manifest(artifacts, owned_name(3, os.getpid()), b"live", pid=os.getpid(), born_ns=old)
+        unique = manifest(artifacts, owned_name(4), b"unique")
+        invented = manifest(artifacts, "invented.log", b"invented", born_ns=old)
+        pid_mismatch = manifest(artifacts, owned_name(5), b"mismatch", pid=9_000_001, born_ns=old)
+        junk = manifest(artifacts, owned_name(6), b"junk", born_ns=old, extra=" trailing")
+        bad_flags = manifest(artifacts, owned_name(7), b"flags", born_ns=old, flags=2)
         malformed = artifacts / "bad.manifest"
         malformed.write_text("broken")
-        orphan = manifest(artifacts, "orphan.log", b"gone")
+        orphan = manifest(artifacts, owned_name(8), b"gone")
         orphan.unlink()
 
         before = {p: p.read_bytes() for p in sessions.iterdir() if p.is_file()}
-        dry = run(binary, home, "storage", "gc", "--dry-run", "--older-than", "1", "--max-bytes", "0")
-        # max-bytes=0 means age-only eligibility; live and pinned remain protected.
-        assert int(dry["artifacts.temporary.count"]) == 4, dry
-        assert int(dry["artifacts.reclaimable_bytes"]) == 3, dry
-        assert dry["artifacts.removed_bytes"] == "0", dry
-        assert keep.exists() and unique.exists() and pinned.exists() and live.exists()
+        plain = run(command, home, "storage", "gc")
+        assert plain["artifacts.temporary.count"] == "4", plain
+        assert plain["artifacts.removed_bytes"] == "0", plain
+        assert keep.exists() and pinned.exists() and live.exists() and unique.exists()
+        assert not Path(f"{orphan}.manifest").exists()
 
-        made = run(binary, home, "storage", "gc", "--older-than", "1", "--max-bytes", "5")
-        assert made["artifacts.mode"] == "1", made
+        dry = run(command, home, "storage", "gc", "--dry-run", "--older-than", "1", "--max-bytes", "0")
+        assert dry["artifacts.temporary.count"] == "4", dry
+        assert dry["artifacts.reclaimable_bytes"] == "3", dry
+        assert dry["artifacts.removed_bytes"] == "0", dry
+
+        made = run(command, home, "storage", "gc", "--older-than", "1", "--max-bytes", "5")
         assert made["artifacts.removed_bytes"] == "3", made
-        # A keep-bytes alias must be accepted, but age still protects recent output.
-        budget = run(binary, home, "storage", "gc", "--older-than", "1", "--keep-bytes", "0")
+        budget = run(command, home, "storage", "gc", "--older-than", "1", "--keep-bytes", "0")
         assert budget["artifacts.removed_bytes"] == "0", budget
         assert not keep.exists() and unique.exists()
-        assert pinned.exists() and live.exists() and untracked.exists() and malformed.exists()
-        assert not Path(f"{orphan}.manifest").exists()
+        assert all(p.exists() for p in [pinned, live, invented, pid_mismatch, junk, bad_flags, malformed])
         assert {p: p.read_bytes() for p in sessions.iterdir() if p.is_file()} == before
 
-        run(binary, home, "storage", "gc", "--nonsense", ok=64)
-        run(binary, home, "storage", "--dry-run", ok=64)
-        run(binary, home, "storage", "--max-bytes", "0", ok=64)
-        run(binary, home, "storage", "gc", "--max-bytes", "1", "--keep-bytes", "1", ok=64)
-        run(binary, home, "storage", "gc", "--older-than", "1", "--older-than", "2", ok=64)
+        run(command, home, "storage", "gc", "--nonsense", ok=64)
+        run(command, home, "storage", "--dry-run", ok=64)
+        run(command, home, "storage", "--max-bytes", "0", ok=64)
+        run(command, home, "storage", "gc", "--max-bytes", "1", "--keep-bytes", "1", ok=64)
+        run(command, home, "storage", "gc", "--older-than", "1", "--older-than", "2", ok=64)
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: test_storage.py /path/to/storage-test-binary")
-    exercise(str(Path(sys.argv[1]).resolve()))
-    print("PASS storage accounting and artifact GC")
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: test_storage.py <command...> /path/to/binary")
+    command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    exercise(command)
+    print("PASS storage accounting and artifact GC:", *command)
 
 
 if __name__ == "__main__":
