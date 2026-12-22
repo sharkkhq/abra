@@ -63,6 +63,17 @@ function pwrite_exact(fd: i64, src: *const u8, len: usize, off: u64): bool
 	return true
 end
 
+function fsync_retry(fd: i64): bool
+	while true do
+		local rc = host.fs_fsync(fd)
+		if rc == -4 then
+			continue
+		end
+		return rc >= 0
+	end
+	return false
+end
+
 function is_valid_cut_kind(kind: u8): bool
 	if kind == sess.REC_USER then
 		return true
@@ -365,6 +376,14 @@ export function session_relocate_file(path_cstr: *const u8, new_project_id8: *co
 		return false
 	end
 
+	// Relocation rewrites the advisory header in place; it must honor the
+	// same exclusive writer lock as session_open and never race an active
+	// writer or a shared readonly inspector.
+	if host.fs_flock(fd, 6) < 0 then
+		local _lc = host.fs_close(fd)
+		return false
+	end
+
 	local fsz = host.fs_handle_size(fd)
 	if fsz < (ABRA_HDR_SZ as i64) then
 		local _c0 = host.fs_close(fd)
@@ -377,20 +396,22 @@ export function session_relocate_file(path_cstr: *const u8, new_project_id8: *co
 		return false
 	end
 
-	if hdr.magic ~= sess.ABRA_HDR_MAGIC or hdr.version ~= sess.ABRA_VERSION then
+	if hdr.magic ~= sess.ABRA_HDR_MAGIC or hdr.version ~= sess.ABRA_VERSION or
+		not sess.session_header_checksum_valid(&hdr) then
 		local _c2 = host.fs_close(fd)
 		return false
 	end
 
 	host.mem_copy(&hdr.project_id[0], new_project_id8, 8)
 	hdr.updated_ms = host.time_real_ns() / 1000000
+	sess.session_header_seal(&hdr)
 
 	if not pwrite_exact(fd, &hdr as *const u8, ABRA_HDR_SZ, 0) then
 		local _c3 = host.fs_close(fd)
 		return false
 	end
 
-	if host.fs_fsync(fd) < 0 then
+	if not fsync_retry(fd) then
 		local _c4 = host.fs_close(fd)
 		return false
 	end
@@ -437,7 +458,7 @@ export function session_search_file(path_cstr: *const u8, query_ptr: *const u8, 
 	end
 
 	local s: sess.Session
-	if not sess.session_open(&s, path_cstr) then
+	if not sess.session_open_readonly(&s, path_cstr) then
 		buf.buf_free(&terms_buf)
 		return 0
 	end
