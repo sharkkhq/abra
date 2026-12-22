@@ -127,7 +127,7 @@ export struct AgentState
 	explicit_subagents: u32
 	readonly_mode:      u32
 	in_serve:           u32
-	_pad3:              u32
+	acp_reverse:        u32
 	acp_cli:            acp.AcpClient
 end
 
@@ -368,6 +368,7 @@ function sync_acp_client(a: *AgentState): bool
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.subagents = subagents
 		a.acp_cli.trust_project = a.trust_project
+		a.acp_cli.reverse_tools = a.acp_reverse
 		a.acp_cli.on_update = acp_update
 		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
@@ -1634,7 +1635,10 @@ function dispatch_tool(
 end
 
 function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size: usize, out: *tools.ToolOut): bool
-	dispatch_tool(ctx as *AgentState, name, n, args, size, out)
+	// MCP requests have no turn boundary; the caller owns loop detection.
+	local a = ctx as *AgentState
+	a.repeat_count = 0
+	dispatch_tool(a, name, n, args, size, out)
 	return true
 end
 
@@ -2383,6 +2387,7 @@ function print_help()
 	print_stdout("  --subagents               Enable subagent tool in -p mode (on by default in TUI/serve)\n")
 	print_stdout("  --no-subagents            Disable subagent tool\n")
 	print_stdout("  --readonly                Read-only mode (only read & grep tools enabled)\n")
+	print_stdout("  --acp-reverse             Also allow direct ACP filesystem and terminal requests\n")
 	print_stdout("  --trust                   Trust project-local .abra/ overrides\n")
 	print_stdout("  --insecure                Skip TLS verification (local dev only)\n")
 	print_stdout("  --verbose                 Print tool cards & telemetry meter in -p mode\n")
@@ -4711,6 +4716,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(arg, alen, "--no-subagents", 14) then
 			a.no_subagents = 1
 			a.explicit_subagents = 0
+		elseif buf.bytes_eq(arg, alen, "--acp-reverse", 13) then
+			a.acp_reverse = 1
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
 		elseif buf.bytes_eq(arg, alen, "--no-context-files", 18) then
@@ -5080,6 +5087,7 @@ end
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local _sp = host.proc_sigpipe_set(1)
 	local mcp_mode = false
+	local first_arg: i64 = 1
 
 	if argc >= 2 then
 		local a1 = argv[1] as *const u8
@@ -5098,10 +5106,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			return run_subcmd_serve(argc, argv, envp)
 		elseif buf.bytes_eq(a1, l1, "mcp", 3) then
 			mcp_mode = true
+			first_arg = 2
 			if argc >= 3 and buf.bytes_eq(argv[2] as *const u8, buf.cstr_len(argv[2] as *const u8), "--cwd", 5) then
 				if argc < 4 or host.fs_chdir(argv[3] as *const u8) ~= 0 then return 2 end
-				argv = ((argv as u64) + 16) as *const u64
-				argc -= 2
+				first_arg = 4
 			end
 		end
 	end
@@ -5134,11 +5142,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer buf.buf_free(&cli_model)
 	defer buf.buf_free(&connect_tok)
 
-	local i: i64 = 1
-	if mcp_mode then
-		i = 2
-		a.mode = MODE_PRINT
-	end
+	local i = first_arg
 	while i < argc do
 		local arg = argv[i as usize] as *const u8
 		local alen = buf.cstr_len(arg)
@@ -5238,6 +5242,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(arg, alen, "--no-subagents", 14) then
 			a.no_subagents = 1
 			a.explicit_subagents = 0
+		elseif buf.bytes_eq(arg, alen, "--acp-reverse", 13) then
+			a.acp_reverse = 1
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
 		elseif buf.bytes_eq(arg, alen, "--no-session", 12) then

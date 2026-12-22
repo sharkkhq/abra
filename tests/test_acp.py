@@ -62,6 +62,7 @@ def peer():
         method, params = req['method'], req['params']
         result = {}
         if method == 'initialize':
+            reverse = bool(params['clientCapabilities'].get('fs'))
             result = {'protocolVersion': 1, 'agentCapabilities': {}}
         elif method == 'session/new':
             server, = params['mcpServers']
@@ -77,8 +78,15 @@ def peer():
             permission(sid, 'bash', False, server='other')
             permission(sid, 'read', False, name='run_command')
             permission(sid, 'unknown', False)
+            if not reverse:
+                send(id=101, method='terminal/create', params=dict(sessionId=sid, command='true'))
+                assert 'error' in json.loads(sys.stdin.readline())
             if text.endswith('terminals'):
+                assert reverse
                 terminals(sid, readonly)
+            if text.endswith('truncated'):
+                send(id=req['id'], result=dict(stopReason='max_tokens'))
+                continue
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -100,15 +108,19 @@ def peer():
 
 def native_tools(cmd, work, env):
     (work / 'sample.txt').write_text('example\n')
+    (work / 'binary').write_bytes(b'\xff')
     for flags in [[], ['--readonly'], ['--subagents', '--code-mode', 'hybrid']]:
         calls = [('initialize', {'protocolVersion': '2025-06-18'}), ('tools/list', {}),
                  ('tools/call', dict(name='read', arguments=dict(path='sample.txt'))),
                  ('tools/call', dict(name='write', arguments=dict(path='output', content='done')))]
+        calls += [('tools/call', dict(name='read', arguments=dict(path='binary')))] + [calls[2]] * 5
         wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
                        for i, (m, p) in enumerate(calls))
         result = subprocess.run([*cmd, 'mcp', *flags], cwd=work, env=env, input=wire,
                                 text=True, capture_output=True, timeout=10, check=True)
-        init, listing, read, write = map(json.loads, result.stdout.splitlines())
+        init, listing, read, write, binary, *repeated = map(json.loads, result.stdout.splitlines())
+        assert binary['result']['isError'] and len(repeated) == 5
+        assert all(not r['result']['isError'] for r in repeated)
         assert init['id'] == '0' and init['result']['protocolVersion'] == '2025-06-18'
         names = {t['name'] for t in listing['result']['tools'] if 'inputSchema' in t}
         assert '1: example' in read['result']['content'][0]['text']
@@ -165,8 +177,11 @@ def main():
         events = {e['type']: e for e in map(json.loads, stream.stdout.splitlines())}
         assert events['tool_call']['tool'] == 'read' and events['tool_result']['output'] == 'result'
         assert 'usage_update' in events and events['assistant_message']['text'] == 'ack'
+        short = subprocess.run([*cmd, '--provider', 'acp', '-p', 'truncated'], cwd=work,
+                               env=env, timeout=10, capture_output=True, text=True)
+        assert short.returncode and 'max_tokens' in short.stderr
         for flags in [[], ['--readonly']]:
-            proc = subprocess.run([*cmd, *flags, '--provider', 'acp', '-p', 'terminals'], cwd=work,
+            proc = subprocess.run([*cmd, *flags, '--acp-reverse', '--provider', 'acp', '-p', 'terminals'], cwd=work,
                                   env=env, timeout=10, capture_output=True, text=True)
             assert proc.returncode == 0 and proc.stdout.strip() == 'ack', proc.stderr
     print('ACP protocol passed:', *cmd)

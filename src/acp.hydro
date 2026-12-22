@@ -52,6 +52,7 @@ export struct AcpClient
 	chai_enabled:    u32
 	subagents:       u32
 	trust_project:   u32
+	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
 	update_ctx:      u64
 	next_terminal:   u64
@@ -423,7 +424,7 @@ function _term_init_cwd(c: *AcpClient, params: i32, doc: *const json.JsonDoc, ou
 			return false
 		end
 	end
-	return buf.buf_ensure_nul(out) and buf.cstr_len(out.ptr) == out.len
+	return out.len > 0 and out.ptr[0] == 47 and buf.buf_ensure_nul(out) and buf.cstr_len(out.ptr) == out.len and host.fs_is_dir(out.ptr) > 0
 end
 
 const TERM_READY: u32 = 0
@@ -502,6 +503,9 @@ function _terminal_reap(term: *AcpTerminal)
 		return
 	end
 	term.exit_code = ec
+	// Descendants can outlive the group leader and retain the output pipe.
+	// End the group immediately; never retain a reaped PID for a later kill.
+	local _group = host.proc_kill(0 - term.pid, 9)
 	term.pid = -1
 	if ec == -1 then
 		term.exit_code = 1
@@ -511,6 +515,7 @@ end
 
 function _exit_status(b: *buf.Buf, code: i64): bool
 	if code < -1000 then
+		if code == -1009 then return buf.buf_push_cstr(b, "{\"signal\":\"SIGKILL\"}") end
 		return buf.buf_push_cstr(b, "{\"signal\":\"") and buf.buf_push_i64(b, -1000 - code) and buf.buf_push_cstr(b, "\"}")
 	end
 	return buf.buf_push_cstr(b, "{\"exitCode\":") and buf.buf_push_i64(b, code) and buf.buf_push_byte(b, 125)
@@ -782,9 +787,13 @@ function _handle_terminal_create(c: *AcpClient, id_ptr: *const u8, id_len: usize
 	if pid <= 0 or fds[1] < 0 or host.net_set_nonblock(fds[1], 1) < 0 or
 		host.proc_fcntl(fds[1] as i32, 2, 1) < 0 or poll.add(&c.poller, fds[1], 1, 1) < 0 then
 		if fds[1] >= 0 then local _cf = host.fs_close(fds[1]) end
-		if pid > 0 then local _kp = host.proc_kill(pid, 9); local _w = host.proc_wait(pid, 0) end
+		if pid > 0 then
+			local _kg = host.proc_kill(0 - pid, 9)
+			local _kp = host.proc_kill(pid, 9)
+			local _w = host.proc_wait(pid, 0)
+		end
 		_terminal_release(term)
-		return _make_error(c, id_ptr, id_len, "failed to spawn terminal" as *const u8, 23)
+		return _make_error(c, id_ptr, id_len, "failed to spawn terminal", 24)
 	end
 	term.pid = pid
 	term.out_fd = fds[1]
@@ -793,13 +802,20 @@ function _handle_terminal_create(c: *AcpClient, id_ptr: *const u8, id_len: usize
 	term.output_limit = limit
 	term.truncated = 0
 	local bres: buf.Buf
-	if not buf.buf_init(&bres, 80 + term.id.len + id_len) then return false end
+	if not buf.buf_init(&bres, 80 + term.id.len + id_len) then
+		_terminal_release(term)
+		return false
+	end
 	defer buf.buf_free(&bres)
 	local ok = _make_result_prefix(&bres, id_ptr, id_len)
 	ok = ok and buf.buf_push_cstr(&bres, "{\"terminalId\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&bres, term.id.ptr as *const u8, term.id.len)
 	ok = ok and buf.buf_push_byte(&bres, 125) and buf.buf_push_byte(&bres, 125)
-	return ok and _send(c, bres.ptr as *const u8, bres.len)
+	if not ok or not _send(c, bres.ptr, bres.len) then
+		_terminal_release(term)
+		return false
+	end
+	return true
 end
 
 function _terminal_from_params(c: *AcpClient, params: i32, doc: *const json.JsonDoc, id_out: *buf.Buf): *AcpTerminal
@@ -829,16 +845,19 @@ function _handle_terminal_output(c: *AcpClient, id_ptr: *const u8, id_len: usize
 	ok = ok and buf.buf_push_cstr(&b, "{\"output\":" as *const u8)
 	local off: usize = 0
 	if term.output.len > term.output_limit then off = term.output.len - term.output_limit end
-	while off < term.output.len and (term.output.ptr[off] & 192) == 128 do off += 1 end
+	if term.truncated ~= 0 then
+		while off < term.output.len and (term.output.ptr[off] & 192) == 128 do off += 1 end
+	end
 	local ptr = ((term.output.ptr as u64) + (off as u64)) as *const u8
 	local size = term.output.len - off
 	// A live pipe may end mid-codepoint. Preserve the partial bytes for the next snapshot.
-	if size > 0 and not codec.utf8_validate(ptr, size) then
-		local valid = size
-		while valid > 0 and size - valid < 3 and not codec.utf8_validate(ptr, valid) do valid -= 1 end
-		if not codec.utf8_validate(ptr, valid) then return _make_error(c, id_ptr, id_len, "non-UTF-8 output", 16) end
-		size = valid
+	if size > 0 and term.state == TERM_RUNNING then
+		local tail = size - 1
+		while tail > 0 and size - tail < 4 and (ptr[tail] & 192) == 128 do tail -= 1 end
+		local lead = ptr[tail]
+		if lead >= 194 and lead <= 244 and (size - tail < 2 or (lead >= 224 and size - tail < 3) or (lead >= 240 and size - tail < 4)) then size = tail end
 	end
+	if not codec.utf8_validate(ptr, size) then return _make_error(c, id_ptr, id_len, "non-UTF-8 output", 16) end
 	ok = ok and buf.buf_push_json_str(&b, ptr, size)
 	if term.truncated == 0 then
 		ok = ok and buf.buf_push_cstr(&b, ",\"truncated\":false" as *const u8)
@@ -911,11 +930,12 @@ function _acp_handle_reverse(c: *AcpClient, doc: *const json.JsonDoc): bool
 	if c.session_active == 0 or not _str_eq_tok(doc, _get(doc, params, "sessionId"), c.session_id.ptr, c.session_id.len) then
 		return _make_error(c, id_ptr, id_len, "unknown session", 15)
 	end
-	if params < 0 then
-		params = 0
-	end
 	local handled = false
-	if _str_eq_tok(doc, method, "fs/read_text_file" as *const u8, 17) then
+	if _str_eq_tok(doc, method, "session/request_permission", 26) then
+		handled = _handle_permission(c, id_ptr, id_len, params, doc)
+	elseif c.reverse_tools == 0 then
+		handled = _make_error(c, id_ptr, id_len, "use Abra MCP tools", 18)
+	elseif _str_eq_tok(doc, method, "fs/read_text_file" as *const u8, 17) then
 		handled = _handle_read(c, id_ptr, id_len, params, doc)
 	elseif _str_eq_tok(doc, method, "fs/write_text_file" as *const u8, 18) then
 		handled = _handle_write(c, id_ptr, id_len, params, doc)
@@ -929,8 +949,6 @@ function _acp_handle_reverse(c: *AcpClient, doc: *const json.JsonDoc): bool
 		handled = _handle_terminal_release(c, id_ptr, id_len, params, doc)
 	elseif _str_eq_tok(doc, method, "terminal/kill" as *const u8, 13) then
 		handled = _handle_terminal_kill(c, id_ptr, id_len, params, doc)
-	elseif _str_eq_tok(doc, method, "session/request_permission" as *const u8, 26) then
-		handled = _handle_permission(c, id_ptr, id_len, params, doc)
 	else
 		handled = _make_error(c, id_ptr, id_len, "method not found" as *const u8, 16)
 	end
@@ -1026,6 +1044,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 			end
 			continue
 		end
+		if event.user_data ~= 0 then continue end
 		local nread = host.fd_read(c.rd_fd, &chunk[0], 8192)
 		if nread == -4 or nread == -11 or nread == -35 then
 			continue
@@ -1289,7 +1308,9 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	defer buf.buf_free(&params)
 	defer buf.buf_free(&result)
 	local ok = false
-	if readonly_mode == 0 then
+	if c.reverse_tools == 0 then
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}")
+	elseif readonly_mode == 0 then
 		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8)
 	else
 		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8)
@@ -1511,8 +1532,9 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
 				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
 				return -1
-			elseif stop < 0 then
-				_set_error_cstr(c, "ACP prompt missing stopReason")
+			elseif not _str_eq_tok(&doc, stop, "end_turn", 8) then
+				_set_error_cstr(c, "ACP turn incomplete: ")
+				if not json.json_unescape(&doc, stop, &c.err_msg) then _set_error_cstr(c, "ACP prompt missing stopReason") end
 				return -1
 			end
 			return 1

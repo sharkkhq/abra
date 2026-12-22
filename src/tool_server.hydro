@@ -12,12 +12,14 @@ import "buf.hydro" as buf
 import "json.hydro" as json
 import "rpc.hydro" as rpc
 import "tools.hydro" as tools
+import "std/enc/codec.asm" as codec
 
 struct Server
 	ctx: u64
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 	schema: json.JsonDoc
 	resp: buf.Buf
+	initialized: bool
 end
 
 region text
@@ -312,39 +314,19 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		if not params_obj_or_absent(&doc, p_i) then
 			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
 		end
-		local ver_ptr: *const u8 = 0 as *const u8
-		local ver_len: usize = 0
-		if p_i >= 0 then
-			local ptok = json.json_tok_get(&doc, p_i)
-			if (ptok as u64) ~= 0 and ptok.kind == json.JSON_OBJ then
-				local vi = json.json_obj_get(&doc, p_i, "protocolVersion" as *const u8, 15)
-				if vi >= 0 then
-					local vtok = json.json_tok_get(&doc, vi)
-					if (vtok as u64) ~= 0 and vtok.kind == json.JSON_STR then
-						local vp, vl = json.json_raw_slice(&doc, vi)
-						if vl > 0 then
-							ver_ptr = vp
-							ver_len = vl
-						end
-					end
-				end
-			end
-		end
+		local vi = json.json_obj_get(&doc, p_i, "protocolVersion", 15)
+		local version: *const u8 = "2025-11-25"
+		if tok_str_eq(&doc, vi, "2025-06-18", 10) then version = "2025-06-18"
+		elseif tok_str_eq(&doc, vi, "2025-03-26", 10) then version = "2025-03-26"
+		elseif tok_str_eq(&doc, vi, "2024-11-05", 10) then version = "2024-11-05" end
 		if not result_begin(s, &doc, id_i) then
 			return false
 		end
 		if not buf.buf_push_cstr(&s.resp, "{\"protocolVersion\":" as *const u8) then
 			return false
 		end
-		if ver_len > 0 then
-			if not append_quoted_raw(&s.resp, ver_ptr, ver_len) then
-				return false
-			end
-		else
-			if not buf.buf_push_cstr(&s.resp, "\"2025-11-25\"" as *const u8) then
-				return false
-			end
-		end
+		if not append_quoted_raw(&s.resp, version, 10) then return false end
+		s.initialized = true
 		if not buf.buf_push_cstr(&s.resp, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8) then
 			return false
 		end
@@ -364,6 +346,9 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		return finish_result(s)
 	end
 
+	if not s.initialized and (tok_str_eq(&doc, m_i, "tools/list", 10) or tok_str_eq(&doc, m_i, "tools/call", 10)) then
+		return send_error(s, &doc, id_i, -32600, "Initialize MCP first")
+	end
 	if tok_str_eq(&doc, m_i, "tools/list" as *const u8, 10) then
 		if not params_obj_or_absent(&doc, p_i) then
 			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
@@ -442,6 +427,11 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		if not ok then
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
 		end
+		if tout.text.len > 0 and not codec.utf8_validate(tout.text.ptr, tout.text.len) then
+			buf.buf_clear(&tout.text)
+			tout.is_error = 1
+			if not buf.buf_push_cstr(&tout.text, "Tool output is not valid UTF-8") then return false end
+		end
 
 		if not result_begin(s, &doc, id_i) then
 			return false
@@ -485,6 +475,7 @@ export function tool_server_run(
 	end
 
 	local s: Server
+	s.initialized = false
 	s.ctx = ctx
 	s.cb = cb
 	json.json_doc_init(&s.schema)
