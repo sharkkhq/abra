@@ -1915,17 +1915,13 @@ function sync_tui_status(a: *AgentState)
 		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 	end
 	tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len)
+	tui.tui_set_agent(&a.tui_st, &a.active_agent_name)
 	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.total_in_tok, a.total_cached_tok)
 end
 
 function append_tui_banner(a: *AgentState)
-	local lbl: buf.Buf
-	if buf.buf_init(&lbl, 128) then
-		local _pl = provider_status_label(a, &lbl)
-		tui.tui_append_banner(&a.tui_st, lbl.ptr as *const u8, lbl.len, a.p_cfg.enable_chai ~= 0)
-		buf.buf_free(&lbl)
-	else
-		tui.tui_append_banner(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, a.p_cfg.enable_chai ~= 0)
+	if a.tui_st.raw_active == 0 then
+		tui.tui_print_banner(a.tui_st.model_label.ptr, a.tui_st.model_label.len, a.p_cfg.enable_chai ~= 0)
 	end
 end
 
@@ -1952,6 +1948,8 @@ end
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	a.ui_progress.cancelled = false
 	local settled = false
+	local started_ns: u64 = 0
+	if a.mode == MODE_TUI then started_ns = host.time_mono_ns() end
 	defer do
 		if a.mode == MODE_TUI and not settled and tui.tui_queue_count(&a.tui_st) > 0 then
 			tui.tui_queue_restore(&a.tui_st)
@@ -2097,6 +2095,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 
 		if tc_cnt == 0 then
 			settled = a.p_cfg.aborted == 0
+			if settled and a.mode == MODE_TUI and reply.text.len > 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
 			buf.buf_clear(out_final)
 			if reply.text.len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
@@ -5279,6 +5278,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	t.flags = t.flags | 1 // busy
 	tabs_sync_tui(a)
 
+	local started_ns = host.time_mono_ns()
 	tui.tui_stream_begin(&a.tui_st)
 	tui.tui_spinner_tick(&a.tui_st, "remote", 6, 0)
 	local rctx: _RemoteSseCtx
@@ -5311,6 +5311,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		end
 		return -1
 	end
+	if rctx.saw_delta ~= 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
 	return 0
 end
 
@@ -5666,6 +5667,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	tabs_sync_tui(&a)
 	append_tui_banner(&a)
 	if prompt_arg.len > 0 then
+		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &prompt_arg) end
 		if a.remote_mode ~= 0 then
 			local _r0r = remote_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
 		else
@@ -5963,6 +5965,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			handle_cmd_skills(&a, &final)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/skill ", 7) then
+			if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &line) end
 			handle_cmd_skill(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7, &final)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/agent", 6) then
@@ -5985,6 +5988,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			continue
 		end
+		// A slash-prefixed prompt that no command handled is still user text.
+		if line.ptr[0] == 47 and a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &line) end
 		if a.remote_mode ~= 0 then
 			local _rrp = remote_run_prompt(&a, line.ptr as *const u8, line.len, &final)
 		else

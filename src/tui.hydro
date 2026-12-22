@@ -83,7 +83,7 @@ export struct TuiState
 	hist_offs: buf.Buf
 	model_label: buf.Buf
 	cwd_label: buf.Buf
-	status_extra: buf.Buf
+	agent_label: buf.Buf
 	last_tool_out: buf.Buf
 	kill_buf: buf.Buf
 	prev_pool: buf.Buf
@@ -148,12 +148,14 @@ struct KeyEvent
 	kind: u32
 	cp: u32
 	mod_mask: u32
+	mouse_col: u32
 end
 
 struct FrameLines
 	pool: buf.Buf
 	offs: buf.Buf
 	count: u32
+	indent: u32
 end
 
 struct TableColumn
@@ -176,8 +178,7 @@ struct RenderCtx
 	scroll_off: u32
 	max_vis: u32
 	popup_dismissed: u32
-	cur_row: u32
-	cur_col: u32
+	popup_top: u32
 end
 
 export struct TuiMenu
@@ -776,7 +777,7 @@ export function tui_init(t: *TuiState)
 	local _b = buf.buf_init(&t.hist_offs, 0)
 	local _c = buf.buf_init(&t.model_label, 0)
 	local _d = buf.buf_init(&t.cwd_label, 0)
-	local _e = buf.buf_init(&t.status_extra, 0)
+	local _e = buf.buf_init(&t.agent_label, 0)
 	local _f = buf.buf_init(&t.last_tool_out, 0)
 	local _g = buf.buf_init(&t.kill_buf, 0)
 	local _h = buf.buf_init(&t.prev_pool, 0)
@@ -880,7 +881,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.hist_offs)
 	buf.buf_free(&t.model_label)
 	buf.buf_free(&t.cwd_label)
-	buf.buf_free(&t.status_extra)
+	buf.buf_free(&t.agent_label)
 	buf.buf_free(&t.last_tool_out)
 	buf.buf_free(&t.kill_buf)
 	buf.buf_free(&t.prev_pool)
@@ -1103,8 +1104,14 @@ end
 export function tui_set_model(t: *TuiState, model_ptr: *const u8, model_len: usize)
 	buf.buf_clear(&t.model_label)
 	if (model_ptr as u64) ~= 0 and model_len > 0 then
-		local _m = buf.buf_push_bytes(&t.model_label, model_ptr, model_len)
+		local _m = tui_sanitize_into(&t.model_label, model_ptr, model_len, false)
 	end
+end
+
+export function tui_set_agent(t: *TuiState, name: *const buf.Buf)
+	buf.buf_clear(&t.agent_label)
+	if name.len > 0 then local _a = tui_sanitize_into(&t.agent_label, name.ptr, name.len, false) end
+	if t.agent_label.len == 0 then local _d = buf.buf_push_cstr(&t.agent_label, "Abra") end
 end
 
 export function tui_set_status(
@@ -2018,10 +2025,10 @@ function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *Ke
 			if (btn & 227) == 64 then ev.kind = KEY_WHEEL_UP end
 			if (btn & 227) == 65 then ev.kind = KEY_WHEEL_DOWN end
 			if btn == 35 or btn == 0 then
-				local _col, sep = parse_u32_at(pbuf, plen, pos + 1)
+				local col, sep = parse_u32_at(pbuf, plen, pos + 1)
 				if sep < plen and pbuf[sep] == 59 then
 					local row, stop = parse_u32_at(pbuf, plen, sep + 1)
-					if row > 0 and stop == plen then ev.kind = KEY_HOVER; ev.cp = row end
+					if row > 0 and stop == plen then ev.kind = KEY_HOVER; ev.cp = row; ev.mouse_col = col end
 				end
 			end
 		end
@@ -2501,6 +2508,7 @@ end
 
 function frame_init(f: *FrameLines): bool
 	f.count = 0
+	f.indent = 0
 	if not buf.buf_init(&f.pool, 2048) then
 		return false
 	end
@@ -2520,13 +2528,15 @@ end
 function frame_push_line(f: *FrameLines, ptr: *const u8, len: usize)
 	local off = f.pool.len as u64
 	if len > 0 then
+		push_spaces(&f.pool, f.indent)
 		if not buf.buf_push_bytes(&f.pool, ptr, len) then
+			f.pool.len = off as usize
 			return
 		end
 	end
 	local pair: [2]u64
 	pair[0] = off
-	pair[1] = len as u64
+	pair[1] = (f.pool.len as u64) - off
 	if not buf.buf_push_bytes(&f.offs, &pair[0] as *const u8, 16) then
 		f.pool.len = off as usize
 		return
@@ -2607,6 +2617,27 @@ function push_short_cwd(out: *buf.Buf, src: *const u8, len: usize)
 	local _s = tui_sanitize_into(out, p, end_i - start_i, false)
 end
 
+function home_screen(t: *const TuiState): bool
+	return t.tx_count == 0 and t.tx_cur_line.len == 0 and t.spinner_active == 0
+end
+
+function tab_height(t: *const TuiState, rows: u32): u32
+	if rows >= 6 and (t.tab_count > 1 or (t.tab_count == 1 and not home_screen(t))) then return 1 end
+	return 0
+end
+
+function panel_width(cols: u32, home: bool): u32
+	if home and cols >= 79 then return 75 end
+	if cols >= 32 then return cols - 4 end
+	if cols > 1 then return cols - 1 end
+	return 1
+end
+
+function editor_width(width: u32): u32
+	if width >= 6 then return width - 4 end
+	return width
+end
+
 function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	buf.buf_clear(line)
 
@@ -2627,83 +2658,90 @@ function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	end
 	if t.cwd_label.len > 0 then
 		push_short_cwd(&left_plain, t.cwd_label.ptr as *const u8, t.cwd_label.len)
-		local _d1 = buf.buf_push_cstr(&left_plain, " · ")
 	end
-	if t.model_label.len > 0 then
-		local _m1 = tui_sanitize_into(&left_plain, t.model_label.ptr as *const u8, t.model_label.len, false)
-	else
-		local _m2 = buf.buf_push_cstr(&left_plain, "model")
-	end
-
-	local _r3 = buf.buf_push_cstr(&right_plain, "ctx ")
-	push_tok_compact(&right_plain, t.in_tokens)
-	local pct: u64 = 0
 	if t.in_tokens > 0 then
-		pct = (t.cached_tokens * 100) / t.in_tokens
-		if pct > 100 then
-			pct = 100
-		end
+		local _ctx = buf.buf_push_cstr(&right_plain, "ctx ")
+		push_tok_compact(&right_plain, t.in_tokens)
+		local pct = (t.cached_tokens * 100) / t.in_tokens
+		if pct > 100 then pct = 100 end
+		local _cache = buf.buf_push_cstr(&right_plain, " (") and buf.buf_push_u64(&right_plain, pct) and buf.buf_push_cstr(&right_plain, "% cached)  ")
+	elseif home_screen(t) then
+		local _tab = buf.buf_push_cstr(&right_plain, "ctrl+t new tab  ")
 	end
-	local _r4 = buf.buf_push_cstr(&right_plain, " (")
-	local _r5 = buf.buf_push_u64(&right_plain, pct)
-	local _r6 = buf.buf_push_cstr(&right_plain, "% cached)")
+	local hint: u32 = 0
+	if max_w >= 28 then hint = 10 end
+	local right_w = str_display_width(right_plain.ptr, right_plain.len)
+	if right_w + hint + 14 > max_w then right_w = 0 end
+	local _dim = push_esc(line, "[2m")
+	local budget = max_w - right_w - hint
+	if hint > 0 then budget -= 2 end
+	local used = push_trunc_str(line, left_plain.ptr, left_plain.len, budget)
+	if hint > 0 then
+		push_spaces(line, max_w - used - right_w - hint)
+		if right_w > 0 then local _info = buf.buf_push_bytes(line, right_plain.ptr, right_plain.len) end
+		local _cmd = push_esc(line, "[0m/ ") and push_esc(line, "[2mcommands")
+	end
+	local _reset = push_esc(line, "[0m")
+end
 
-	// " · ● chai" is 9 display columns
-	local chai_w: u32 = 9
-	local left_base_w = str_display_width(left_plain.ptr as *const u8, left_plain.len)
-	local left_total_w = left_base_w + chai_w
-	local right_w = str_display_width(right_plain.ptr as *const u8, right_plain.len)
-
-	if left_total_w + 2 + right_w <= max_w then
-		local _s1 = push_esc(line, "[2m")
-		local _s2 = buf.buf_push_bytes(line, left_plain.ptr as *const u8, left_plain.len)
-		local _s3 = buf.buf_push_cstr(line, " · ")
-		local _s4 = push_esc(line, "[0m")
-		if t.chai_on ~= 0 then
-			local _c1 = push_esc(line, "[36m")
-			// '●' (E2 97 8F)
-			local _b1 = buf.buf_push_byte(line, 226)
-			local _b2 = buf.buf_push_byte(line, 151)
-			local _b3 = buf.buf_push_byte(line, 143)
-			local _c2 = buf.buf_push_cstr(line, " chai")
-			local _c3 = push_esc(line, "[0m")
-		else
-			local _c1 = push_esc(line, "[2m")
-			// '○' (E2 97 8B)
-			local _b1 = buf.buf_push_byte(line, 226)
-			local _b2 = buf.buf_push_byte(line, 151)
-			local _b3 = buf.buf_push_byte(line, 139)
-			local _c2 = buf.buf_push_cstr(line, " chai")
-			local _c3 = push_esc(line, "[0m")
-		end
-		push_spaces(line, max_w - left_total_w - right_w)
-		local _s5 = push_esc(line, "[2m")
-		local _s6 = buf.buf_push_bytes(line, right_plain.ptr as *const u8, right_plain.len)
-		local _s7 = push_esc(line, "[0m")
-	else
-		// Narrow terminal: show left truncated cleanly
-		local _s1 = push_esc(line, "[2m")
-		local _em = push_trunc_str(line, left_plain.ptr as *const u8, left_plain.len, max_w)
-		local _s2 = push_esc(line, "[0m")
+function panel_start(line: *buf.Buf, width: u32)
+	buf.buf_clear(line)
+	if width >= 6 then
+		local _edge = push_esc(line, "[94m┃") and push_esc(line, "[40;97m  ")
 	end
 end
 
-// Pad with actual cells to keep the background intact when the terminal clears to EOL.
-function box_row(line: *buf.Buf, width: u32, ptr: *const u8, len: usize, editing: bool): u32
-	buf.buf_clear(line)
-	if editing then
-		local _edge = push_esc(line, "[40;96m▏")
-	else
-		local _edge = push_esc(line, "[40;94m▏")
+function panel_end(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
+	if width >= 6 then push_spaces(line, width - 3 - used) end
+	local _reset = push_esc(line, "[0m")
+	frame_push_line(frame, line.ptr, line.len)
+end
+
+function panel_row(frame: *FrameLines, line: *buf.Buf, width: u32, ptr: *const u8, len: usize)
+	panel_start(line, width)
+	local used = push_trunc_str(line, ptr, len, editor_width(width))
+	panel_end(frame, line, width, used)
+end
+
+function model_offset(t: *const TuiState): usize
+	local split, found = buf.bytes_find(t.model_label.ptr, t.model_label.len, "/", 1, 0)
+	if found then return split + 1 end
+	return 0
+end
+
+function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
+	panel_start(line, width)
+	local budget = editor_width(width)
+	local _blue = push_esc(line, "[94m")
+	local used = push_trunc_str(line, t.agent_label.ptr, t.agent_label.len, budget)
+	if used + 3 < budget then
+		local _sep = push_esc(line, "[2;97m · ") and push_esc(line, "[22m")
+		used += 3
+		local off = model_offset(t)
+		used += push_trunc_str(line, ((t.model_label.ptr as u64) + (off as u64)) as *const u8, t.model_label.len - off, budget - used)
+		if off > 0 and used + 1 < budget then
+			local _dim = push_esc(line, "[2m ")
+			used += 1
+			used += push_trunc_str(line, t.model_label.ptr, off - 1, budget - used)
+		end
+		if t.chai_on ~= 0 and used + 8 <= budget then
+			local _chai = push_esc(line, "[22;36m  ● chai")
+			used += 8
+		end
 	end
-	local used: u32 = 0
-	if width >= 2 then
-		local _fg = push_esc(line, "[97m ")
-		used = push_trunc_str(line, ptr, len, width - 2)
-		push_spaces(line, width - 2 - used)
+	panel_end(frame, line, width, used)
+end
+
+function panel_bottom(frame: *FrameLines, line: *buf.Buf, width: u32)
+	buf.buf_clear(line)
+	local _edge = push_esc(line, "[94m╹") and push_esc(line, "[30m")
+	local i: u32 = 1
+	while i < width do
+		local _bar = buf.buf_push_cstr(line, "▀")
+		i += 1
 	end
 	local _reset = push_esc(line, "[0m")
-	return used
+	frame_push_line(frame, line.ptr, line.len)
 end
 
 // ============================================================================
@@ -2810,31 +2848,38 @@ function measure_ansi(src: *const u8, len: usize, first_word: bool): (u32, u32)
 	return width, longest
 end
 
-function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: *FrameLines)
-	// A private marker on sanitized user lines lets the box reflow on resize.
-	if len > 0 and src[0] == 1 then
+// Consecutive marked transcript lines form one prompt, including pasted lines.
+function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLines): u32
+	local wrapped: buf.Buf
+	local row: buf.Buf
+	local _wi = buf.buf_init(&wrapped, 0)
+	local _ri = buf.buf_init(&row, 0)
+	defer buf.buf_free(&wrapped)
+	defer buf.buf_free(&row)
+	local padded = t.rows >= 16 and width >= 28
+	if padded then panel_row(vis, &row, width, "", 0) end
+	local i = start
+	while i < t.tx_count do
+		local src, len = tx_get_line(t, i)
+		if len == 0 or src[0] ~= 1 then break end
 		local draft: buf.Buf
 		draft.ptr = ((src as u64) + 1) as *u8
 		draft.len = len - 1
 		draft.cap = draft.len
-		local wrapped: buf.Buf
-		local row: buf.Buf
-		local _wi = buf.buf_init(&wrapped, 0)
-		local _ri = buf.buf_init(&row, 0)
-		defer buf.buf_free(&wrapped)
-		defer buf.buf_free(&row)
-		local width: u32 = 1
-		if max_w > 2 then width = max_w - 2 end
-		local n = compute_wrap_lines(&draft, width, &wrapped)
+		local n = compute_wrap_lines(&draft, editor_width(width), &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			local _r = box_row(&row, max_w, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, false)
-			frame_push_line(vis, row.ptr, row.len)
+			panel_row(vis, &row, width, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s)
 			j += 1
 		end
-		return
+		i += 1
 	end
+	if padded then panel_row(vis, &row, width, "", 0) end
+	return i
+end
+
+function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: *FrameLines)
 	if len == 0 then
 		frame_push_line(vis, "" as *const u8, 0)
 		return
@@ -3188,18 +3233,22 @@ function tab_flag_at(t: *const TuiState, idx: u32): u8
 	return 0
 end
 
-function tab_format_plain(t: *const TuiState, idx: u32, is_active: bool, out: *buf.Buf)
+function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf)
 	buf.buf_clear(out)
-	if is_active then
-		local _a0 = buf.buf_push_cstr(out, "[ ")
-	else
-		local _i0 = buf.buf_push_byte(out, 32)
+	local _pad = buf.buf_push_cstr(out, "   ")
+	if t.tab_count > 1 then
+		local _num = buf.buf_push_u64(out, (idx + 1) as u64) and buf.buf_push_cstr(out, "  ")
 	end
-	local _n0 = buf.buf_push_u64(out, (idx + 1) as u64)
-	local _c0 = buf.buf_push_cstr(out, ": ")
 	local tp, tl = tab_title_at(t, idx)
+	if t.tab_count == 1 and t.tx_count > 0 and buf.bytes_eq(tp, tl, "main", 4) then
+		local first, n = tx_get_line(t, 0)
+		if n > 1 and first[0] == 1 then
+			tp = ((first as u64) + 1) as *const u8
+			tl = n - 1
+		end
+	end
 	if tl > 0 then
-		local _ts = tui_sanitize_into(out, tp, tl, false)
+		local _ts = push_trunc_str(out, tp, tl, 26)
 	else
 		local _td = buf.buf_push_cstr(out, "tab")
 	end
@@ -3214,11 +3263,7 @@ function tab_format_plain(t: *const TuiState, idx: u32, is_active: bool, out: *b
 	if (fl & 2) ~= 0 then
 		local _ur = buf.buf_push_cstr(out, " *")
 	end
-	if is_active then
-		local _a1 = buf.buf_push_cstr(out, " ]")
-	else
-		local _i1 = buf.buf_push_byte(out, 32)
-	end
+	local _end = buf.buf_push_cstr(out, "   ")
 end
 
 function tab_width_at(widths: *const buf.Buf, idx: u32): u32
@@ -3256,7 +3301,7 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	local all_w: u64 = 0
 	local i: u32 = 0
 	while i < count do
-		tab_format_plain(t, i, i == active, &pill)
+		tab_format_plain(t, i, &pill)
 		local w = str_display_width(pill.ptr as *const u8, pill.len)
 		local wv: [1]u32
 		wv[0] = w
@@ -3272,7 +3317,7 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	local win_end: u32 = count
 	local show_hint = false
 	local max_w64 = max_w as u64
-	if all_w + 10 <= max_w64 then
+	if all_w + 3 <= max_w64 then
 		show_hint = true
 	elseif all_w > max_w64 then
 		win_start = active
@@ -3351,9 +3396,9 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 		if avail == 0 then
 			break
 		end
-		tab_format_plain(t, idx, idx == active, &pill)
+		tab_format_plain(t, idx, &pill)
 		if idx == active then
-			local _a1 = push_esc(line, "[1;96m")
+			local _a1 = push_esc(line, "[1;40;97m")
 			local em1 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
 			local _a2 = push_esc(line, "[0m")
 			used = used + em1
@@ -3374,11 +3419,8 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 		local _r4 = buf.buf_push_byte(line, 128)
 		local _r5 = buf.buf_push_byte(line, 186)
 		local _r6 = push_esc(line, "[0m")
-	elseif show_hint and used + 10 <= max_w then
-		push_spaces(line, max_w - used - 10)
-		local _h1 = push_esc(line, "[2m")
-		local _h2 = buf.buf_push_cstr(line, " + Ctrl+T ")
-		local _h3 = push_esc(line, "[0m")
+	elseif show_hint and used + 3 <= max_w then
+		local _hint = push_esc(line, "[2m + ") and push_esc(line, "[0m")
 	end
 end
 
@@ -3402,10 +3444,7 @@ function compose_and_flush_screen(
 		max_w = cols - 1
 	end
 
-	local top_bar_h: u32 = 0
-	if t.tab_count > 0 and rows >= 6 then
-		top_bar_h = 1
-	end
+	local top_bar_h = tab_height(t, rows)
 	local avail_rows = rows - top_bar_h
 	local dock_h = dock.count
 	if dock_h > avail_rows then
@@ -3420,6 +3459,8 @@ function compose_and_flush_screen(
 	defer frame_free(&vis)
 
 	if pane_h > 0 then
+		local width = panel_width(cols, false)
+		local margin = (cols - width) / 2
 		local need_logical = (pane_h + t.tx_scroll) * 4 + 32
 		local start_idx: u32 = 0
 		if t.tx_count > need_logical then
@@ -3435,13 +3476,28 @@ function compose_and_flush_screen(
 			start_idx -= 1
 		end
 		local li = start_idx
+		if li == 0 and limit > 0 and rows >= 12 then frame_push_line(&vis, "", 0) end
 		while li < limit do
 			local lp, ll = transcript_line(t, li)
+			vis.indent = margin
+			if li < t.tx_count and ll > 0 and lp[0] == 1 then
+				li = render_prompt(t, li, width, &vis)
+				continue
+			end
+			local body_w = width
+			if margin > 0 then vis.indent += 1; body_w -= 1 end
 			if li + 1 < limit and md.has_cells(lp, ll) then
-				local next = render_table(t, li, limit, max_w, &vis)
+				local next = render_table(t, li, limit, body_w, &vis)
 				if next > li then li = next; continue end
 			end
-			wrap_ansi_line_into_frame(lp, ll, max_w, &vis)
+			// Keep continuation rows aligned with the first line of Markdown.
+			if body_w > 4 and ll >= 2 and lp[0] == 32 and lp[1] == 32 then
+				vis.indent += 2
+				lp = ((lp as u64) + 2) as *const u8
+				ll -= 2
+				body_w -= 2
+			end
+			wrap_ansi_line_into_frame(lp, ll, body_w, &vis)
 			li = li + 1
 		end
 
@@ -3620,51 +3676,24 @@ export function tui_clear_transcript(t: *TuiState)
 	end
 end
 
-export function tui_append_banner(t: *TuiState, model_ptr: *const u8, model_len: usize, chai_on: bool)
-	if t.raw_active == 0 then
-		tui_print_banner(model_ptr, model_len, chai_on)
-		return
-	end
+export function tui_response_meta(t: *TuiState, started_ns: u64)
+	if t.raw_active == 0 then return end
 	local line: buf.Buf
-	if not buf.buf_init(&line, model_len + 160) then
-		return
-	end
+	if not buf.buf_init(&line, t.model_label.len + 80) then return end
 	defer buf.buf_free(&line)
-
-	// Line 0: "  [1;96m◣ abra[0m  [2m<model> · chai:on|off[0m"
-	local _l0a = buf.buf_push_cstr(&line, "  ")
-	local _l0b = push_esc(&line, "[1;96m")
-	local _f1 = buf.buf_push_byte(&line, 226)
-	local _f2 = buf.buf_push_byte(&line, 151)
-	local _f3 = buf.buf_push_byte(&line, 163)
-	local _l0c = buf.buf_push_cstr(&line, " abra")
-	local _l0d = push_esc(&line, "[0m  ")
-	local _l0e = push_esc(&line, "[2m")
-	if (model_ptr as u64) ~= 0 and model_len > 0 then
-		local _m1 = tui_sanitize_into(&line, model_ptr, model_len, false)
+	local _agent = buf.buf_push_cstr(&line, "  ") and push_esc(&line, "[94m") and buf.buf_push_bytes(&line, t.agent_label.ptr, t.agent_label.len)
+	local _sep = push_esc(&line, "[0;2m · ")
+	local off = model_offset(t)
+	local _name = buf.buf_push_bytes(&line, ((t.model_label.ptr as u64) + (off as u64)) as *const u8, t.model_label.len - off) and buf.buf_push_cstr(&line, " · ")
+	local ms = (host.time_mono_ns() - started_ns) / 1000000
+	if ms < 1000 then
+		local _ms = buf.buf_push_u64(&line, ms) and buf.buf_push_cstr(&line, "ms")
 	else
-		local _m2 = buf.buf_push_cstr(&line, "model")
+		push_duration_s(&line, ms)
 	end
-	if chai_on then
-		local _ch = buf.buf_push_cstr(&line, " · chai:on")
-	else
-		local _ch = buf.buf_push_cstr(&line, " · chai:off")
-	end
-	local _l0f = push_esc(&line, "[0m")
-	tx_push_line(t, line.ptr as *const u8, line.len)
-
-	// Line 1: "  [2m/provider · /model · /help · PgUp/PgDn scroll · shift+enter newline[0m"
-	buf.buf_clear(&line)
-	local _l1a = buf.buf_push_cstr(&line, "  ")
-	local _l1b = push_esc(&line, "[2m")
-	local _l1c = buf.buf_push_cstr(&line, "/provider · /model · /help · PgUp/PgDn scroll · shift+enter newline")
-	local _l1d = push_esc(&line, "[0m")
-	tx_push_line(t, line.ptr as *const u8, line.len)
-
-	// Line 2: blank line for breathing room
-	tx_push_line(t, "" as *const u8, 0)
-	t.tx_scroll = 0
-	render_busy_screen(t, false)
+	local _end = push_esc(&line, "[0m")
+	tx_ensure_blank(t)
+	tx_push_line(t, line.ptr, line.len)
 end
 
 export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
@@ -3868,6 +3897,52 @@ export function tui_append_blank(t: *TuiState)
 	render_busy_screen(t, false)
 end
 
+function home_logo(frame: *FrameLines, line: *buf.Buf, cols: u32)
+	frame.indent = (cols - 19 + 1) / 2
+	local i: u32 = 0
+	while i < 4 do
+		local left: *const u8 = "     ▄   "
+		local right: *const u8 = ""
+		if i == 1 then left = "▀▀▀█ █▀▀▄"; right = "█▀▀▄ ▀▀▀█"
+		elseif i == 2 then left = "█▀▀█ █  █"; right = "█    █▀▀█"
+		elseif i == 3 then left = "▀▀▀▀ ▀▀▀▀"; right = "▀    ▀▀▀▀" end
+		buf.buf_clear(line)
+		local _ab = push_esc(line, "[90m") and buf.buf_push_cstr(line, left)
+		local _ra = push_esc(line, "[0;1m ") and buf.buf_push_cstr(line, right) and push_esc(line, "[0m")
+		frame_push_line(frame, line.ptr, line.len)
+		i += 1
+	end
+	frame_push_line(frame, "", 0)
+	frame_push_line(frame, "", 0)
+end
+
+function suggestions(frame: *FrameLines, line: *buf.Buf, width: u32, cl: *const CompList, rc: *const RenderCtx)
+	local k = rc.popup_first
+	local last = k + (rc.popup_rows as usize)
+	while k < last do
+		buf.buf_clear(line)
+		if k == cl.selected then
+			local _sel = push_esc(line, "[94m┃") and push_esc(line, "[44;97m ")
+		else
+			local _bg = push_esc(line, "[90m┃") and push_esc(line, "[40;97m ")
+		end
+		local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
+		local used = 2 + push_trunc_str(line, ip, cl.lens[k], width - 4)
+		if cl.descs[k] ~= 4294967295 and used + 4 < width then
+			local next = used + 2
+			if next < 16 and width > 24 then next = 16 end
+			push_spaces(line, next - used)
+			if k ~= cl.selected then local _dim = push_esc(line, "[2m") end
+			local desc = slash_desc_at(cl.descs[k])
+			used = next + push_trunc_str(line, desc, buf.cstr_len(desc), width - next - 2)
+		end
+		push_spaces(line, width - 1 - used)
+		local _end = push_esc(line, "[0;90m┃") and push_esc(line, "[0m")
+		frame_push_line(frame, line.ptr, line.len)
+		k += 1
+	end
+end
+
 function render_composer_frame(
 	t: *TuiState,
 	out: *const buf.Buf,
@@ -3884,33 +3959,25 @@ function render_composer_frame(
 	if rows == 0 then
 		rows = 24
 	end
-	local max_w: u32 = 1
-	if cols > 1 then
-		max_w = cols - 1
-	end
-	local text_w: u32 = 1
-	if cols > 3 then
-		text_w = cols - 3
-	end
-
-	local top_h: u32 = 0
-	if t.tab_count > 0 and rows >= 6 then
-		top_h = 1
-	end
+	local home = home_screen(t)
+	local width = panel_width(cols, home)
+	local margin = (cols - width + 1) / 2
+	if width + margin >= cols then margin = 0 end
+	local text_w = editor_width(width)
+	local top_h = tab_height(t, rows)
 	local eff_rows = rows - top_h
 	local show_activity = (cl as u64) == 0 and (t.spinner_active ~= 0 or tui_queue_count(t) > 0) and eff_rows >= 3
 	if show_activity then eff_rows -= 1 end
-
+	// Collapse decorative rows first on short terminals.
+	local padded = eff_rows >= 14 and width >= 28
+	local metadata = eff_rows >= 6 and width >= 10
+	local chrome: u32 = 0
+	if eff_rows > 2 then chrome += 1 end
+	if metadata then chrome += 1 end
+	if padded then chrome += 4 end
 	local max_vis = (eff_rows * 30) / 100
-	if max_vis < 5 then
-		max_vis = 5
-	end
-	// Grow from a single editor row, leaving one row for the footer.
-	if eff_rows <= 2 then
-		max_vis = 1
-	elseif max_vis > eff_rows - 1 then
-		max_vis = eff_rows - 1
-	end
+	if max_vis < 3 then max_vis = 3 end
+	if max_vis > eff_rows - chrome then max_vis = eff_rows - chrome end
 	rc.max_vis = max_vis
 
 	local frame: FrameLines
@@ -3925,10 +3992,6 @@ function render_composer_frame(
 	end
 	defer buf.buf_free(&line)
 
-	if show_activity then
-		busy_status(t, &line, max_w, rc.streaming)
-		frame_push_line(&frame, line.ptr, line.len)
-	end
 	local nlines = wlines.len / 24
 	if (cl as u64) ~= 0 or t.busy_wrap_width ~= text_w or nlines == 0 then
 		nlines = compute_wrap_lines(out, text_w, wlines)
@@ -3944,78 +4007,75 @@ function render_composer_frame(
 		soff = (nlines as u32) - max_vis
 	end
 	rc.scroll_off = soff
+	local visible = (nlines as u32) - soff
+	if visible > max_vis then visible = max_vis end
+	local above = eff_rows - chrome - visible
+	local below: u32 = 0
+	if home and eff_rows >= 14 and above > 6 then
+		// Anchor the prompt near the middle. Completions replace the logo
+		// without moving the input or the insertion point.
+		below = (above - 6) / 2
+		above -= below
+	end
+	rc.popup_rows = 0
+	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 and width >= 6 and above > 0 then
+		local show = above as usize
+		if show > 10 then show = 10 end
+		if show > cl.count then show = cl.count end
+		if rc.popup_first + show > cl.count then rc.popup_first = cl.count - show end
+		if cl.selected < rc.popup_first then rc.popup_first = cl.selected end
+		if cl.selected >= rc.popup_first + show then rc.popup_first = cl.selected + 1 - show end
+		rc.popup_rows = show as u32
+		rc.popup_top = top_h + above - rc.popup_rows + 1
+	elseif home and above >= 6 and cols >= 21 then
+		home_logo(&frame, &line, cols)
+	end
+	frame.indent = margin
+	if rc.popup_rows > 0 then suggestions(&frame, &line, width, cl, rc) end
+	if show_activity then
+		busy_status(t, &line, width, rc.streaming)
+		frame_push_line(&frame, line.ptr, line.len)
+	end
+	if padded then panel_row(&frame, &line, width, "", 0) end
 	local cur_row = frame.count + cur_vline - soff
-	local cur_col = 2 + cur_vcol
+	local cur_col = margin + cur_vcol
+	if width >= 6 then cur_col += 3 end
 	local vi = soff
 	while vi < soff + max_vis and (vi as usize) < nlines do
 		local ls, le = wrap_line_get(wlines, vi as usize)
 		local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
-		local _box = box_row(&line, max_w, seg, le - ls, true)
-		frame_push_line(&frame, line.ptr, line.len)
+		if home and out.len == 0 then
+			panel_start(&line, width)
+			local _dim = push_esc(&line, "[2m")
+			local hint = "Ask anything… \"What is the tech stack of this project?\""
+			if text_w < 54 then hint = "Ask anything…" end
+			local shown = push_trunc_str(&line, hint, buf.cstr_len(hint), text_w)
+			panel_end(&frame, &line, width, shown)
+		else
+			panel_row(&frame, &line, width, seg, le - ls)
+		end
 		vi += 1
 	end
 
-	// Suggestions occupy the remaining space between the editor and footer.
-	rc.popup_rows = 0
-	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 then
-		local max_pop: usize = 0
-		if eff_rows > frame.count + 1 then
-			max_pop = (eff_rows - frame.count - 1) as usize
-		end
-		local show_pop = cl.count
-		if max_pop > 6 then max_pop = 6 end
-		if show_pop > max_pop then
-			show_pop = max_pop
-		end
-		if rc.popup_first + show_pop > cl.count then rc.popup_first = cl.count - show_pop end
-		if cl.selected < rc.popup_first then rc.popup_first = cl.selected end
-		if cl.selected >= rc.popup_first + show_pop then rc.popup_first = cl.selected + 1 - show_pop end
-		rc.popup_rows = show_pop as u32
-		local k = rc.popup_first
-		local last = k + show_pop
-		while k < last do
-			buf.buf_clear(&line)
-			local used: u32 = 2
-			if k == cl.selected then
-				local _g1 = push_esc(&line, "[1;96m")
-				// '▸ ' (E2 96 B8)
-				local _g2 = buf.buf_push_byte(&line, 226)
-				local _g3 = buf.buf_push_byte(&line, 150)
-				local _g4 = buf.buf_push_byte(&line, 184)
-				local _g5 = buf.buf_push_byte(&line, 32)
-			else
-				local _g6 = buf.buf_push_cstr(&line, "  ")
-			end
-			local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
-			local avail_c: u32 = 4
-			if max_w > used then
-				avail_c = max_w - used
-			end
-			local item_w = push_trunc_str(&line, ip, cl.lens[k], avail_c)
-			used = used + item_w
-			if k == cl.selected then
-				local _gr = push_esc(&line, "[0m")
-			end
-			local didx = cl.descs[k]
-			if didx ~= 4294967295 and used + 4 < max_w then
-				local _ds1 = buf.buf_push_cstr(&line, "  ")
-				local _ds2 = push_esc(&line, "[2m")
-				local dstr = slash_desc_at(didx)
-				local dlen = buf.cstr_len(dstr)
-				local _dw = push_trunc_str(&line, dstr, dlen, max_w - used - 2)
-				local _ds3 = push_esc(&line, "[0m")
-			end
-			frame_push_line(&frame, line.ptr as *const u8, line.len)
-			k = k + 1
-		end
+	if padded then panel_row(&frame, &line, width, "", 0) end
+	if metadata then model_row(t, &frame, &line, width) end
+	if padded then panel_bottom(&frame, &line, width) end
+	if eff_rows > 2 then
+		build_status_footer(t, &line, width)
+		frame_push_line(&frame, line.ptr, line.len)
 	end
-
-	// Status footer
-	build_status_footer(t as *const TuiState, &line, max_w)
-	frame_push_line(&frame, line.ptr as *const u8, line.len)
-
-	rc.cur_row = cur_row
-	rc.cur_col = cur_col
+	while below > 0 do
+		if below == 1 and cols > 8 then
+			frame.indent = cols - 7
+			buf.buf_clear(&line)
+			local _version = push_esc(&line, "[2m0.1.0") and push_esc(&line, "[0m")
+			frame_push_line(&frame, line.ptr, line.len)
+		else
+			frame_push_line(&frame, "", 0)
+		end
+		below -= 1
+	end
+	if padded then frame_push_line(&frame, "", 0) end
 	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, true)
 end
 
@@ -4087,8 +4147,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 		local wc: buf.Buf
 		local _wi = buf.buf_init(&wc, 0)
 		defer buf.buf_free(&wc)
-		local width: u32 = 1
-		if t.cols > 3 then width = t.cols - 3 end
+		local width = editor_width(panel_width(t.cols, home_screen(t)))
 		local n = compute_wrap_lines(&t.busy_draft, width, &wc)
 		local vl, vc = cursor_to_visual(&t.busy_draft, &wc, n, t.busy_cursor)
 		if ev.kind == KEY_UP and vl > 0 then
@@ -4172,7 +4231,7 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 	local _reset = push_esc(line, "[0m")
 end
 
-function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
+export function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
 	if out.len == 0 then
 		return
 	end
@@ -4324,8 +4383,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 	rc.scroll_off = 0
 	rc.max_vis = 5
 	rc.popup_dismissed = 0
-	rc.cur_row = 0
-	rc.cur_col = 0
+	rc.popup_top = 0
 
 	local hc = hist_count(t as *const TuiState)
 	local hist_pos = hc
@@ -4351,8 +4409,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		elseif ev.kind == KEY_EOF then
 			return TUI_ACT_QUIT
 		elseif ev.kind == KEY_HOVER then
-			if hover and ev.cp < t.rows and t.rows - ev.cp <= rc.popup_rows then
-				cl.selected = rc.popup_first + ((rc.popup_rows - (t.rows - ev.cp)) as usize)
+			local width = panel_width(t.cols, home_screen(t))
+			local margin = (t.cols - width + 1) / 2
+			if width + margin >= t.cols then margin = 0 end
+			if hover and ev.cp >= rc.popup_top and ev.cp < rc.popup_top + rc.popup_rows and ev.mouse_col > margin and ev.mouse_col <= margin + width then
+				cl.selected = rc.popup_first + ((ev.cp - rc.popup_top) as usize)
 			end
 			continue
 		elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
@@ -4397,7 +4458,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			t.tx_scroll = 0
 			if out.len > 0 then
-				commit_prompt_to_transcript(t, out as *const buf.Buf)
+				if out.ptr[0] ~= 47 or t.literal_draft then commit_prompt_to_transcript(t, out) end
 				hist_push(t, out.ptr as *const u8, out.len)
 				render_busy_screen(t, false)
 			end

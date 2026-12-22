@@ -33,9 +33,10 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 
 ## Interactive controls
 
-- **Commands:** type `/`, then hover or use ↑/↓ to highlight a command. Enter runs it or fills in a trailing space for commands that take parameters. Tab completes without submitting.
+- **Home:** start in the centered composer. Your first prompt opens a full-width conversation with the composer at the bottom. Ctrl+T opens a new tab. `/clear` returns to the start screen without discarding the model's context.
+- **Commands:** type `/`, then hover or use ↑/↓ to highlight a command above the input. Enter runs it or fills in a trailing space for commands that take parameters. Tab completes without submitting.
 - **Scroll:** the mouse wheel, PgUp/PgDn and Shift+↑/↓ move through the conversation. Plain ↑/↓ still navigate the composer, suggestions and history. Hold Shift for native text selection in terminals that reserve mouse events for the application.
-- **Composer:** the input starts at one row and grows as you type, wrap or paste multiple lines. The slim left border, message background, and status dots use your terminal's ANSI palette.
+- **Composer:** the input starts at one row and grows as you type, wrap or paste multiple lines. The agent, model and provider appear inside the panel. Completed replies show the agent, model and elapsed time. Colors follow your terminal's ANSI palette.
 - **Transcript:** responses wrap at word boundaries. Markdown tables align their columns and reflow on resize. When the columns cannot fit side by side, each row becomes a list of labeled values. The TUI also renders headings, emphasis, lists, quotes, inline code, fenced code and diffs. Markdown web and file links use OSC 8. Relative paths resolve against the workspace; opening a link and jumping to a line depend on the terminal and file handler. Print and JSON modes keep the original text.
 - **Pick a model:** `/model` lists each ACP model once. Select a model to choose its effort level. Only available levels appear; Esc cancels without changing the current model. `/settings` uses the same picker for the subagent default. Scripts can still pass a full ID such as `--model acp/gemini-4-neon-high`.
 - **Steer a turn:** type while Abra is working, then press Enter to queue a message. The activity line shows the count and a preview. Shift+Enter or Alt+Enter inserts a newline. Messages run in order as prompt text, including text beginning with `!` or `/`.

@@ -83,7 +83,7 @@ def test(cmd, work):
     assert (work / 'login').read_text() == 'login'
     tty = Terminal([*cmd, '--no-plugins'], work, path=path)
     try:
-        tty.expect(b'github-copilot/auto')
+        tty.expect(b'github-copilot')
         tty.send(b'/copilot\r')
         tty.expect(b'Use existing sign-in')
         tty.send(b'\r')

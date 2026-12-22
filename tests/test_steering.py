@@ -43,13 +43,13 @@ class Terminal:
         self.proc.wait(timeout=5)
         os.close(self.fd)
 
-    def redraw(self, width):
-        termios.tcsetwinsize(self.fd, (32, width))
+    def redraw(self, width, height=32):
+        termios.tcsetwinsize(self.fd, (height, width))
         os.kill(self.proc.pid, signal.SIGWINCH)
         self.send(b'\x0c')  # force a full redraw, including unchanged rows
         self.expect(b'\x1b[2J')
         self.expect(b'\x1b[1;1H')
-        frame = self.expect(b'\x1b[?25h')
+        frame = b'\x1b[1;1H' + self.expect(b'\x1b[?25h')
         assert b'\x1f' not in frame
         assert not re.search(rb'\x1b\[(?:38|48);(?:2|5);', frame)
         plain = re.sub(rb'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;]*m', b'', frame)
@@ -59,20 +59,31 @@ class Terminal:
 def composer(cmd, work):
     tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
     try:
-        initial = tty.expect(b'ctx 0')
-        assert b'\x1b[?1006h' in initial and initial.count('▏'.encode()) == 1 and b'turn 0' not in initial
-        assert b'\x1b[31;1H\x1b[40;96m' in initial and b'\x1b[48;' not in initial
+        initial = tty.expect(b'\x1b[?25h')
+        assert b'\x1b[?1006h' in initial and b'\x1b[18;21H' in initial
+        assert b'\x1b[48;' not in initial and b'ctx 0' not in initial and b'turn 0' not in initial
+        home = tty.redraw(108)
+        assert '█▀▀▄' in home[11] and not home[0], home
+        assert home[17].startswith(' ' * 17 + '┃  Ask anything…') and len(home[17]) == 92, home
+        assert 'Abra · gemini-4-neon-high acp' in home[19] and '╹▀' in home[20]
+        assert home[21].endswith('ctrl+t new tab  / commands') and home[30].endswith('0.1.0')
         tty.send(b'first\x0asecond')
-        enlarged = tty.expect(b'second')
-        assert b'\x1b[30;1H\x1b[40;96m' in enlarged
+        tty.expect(b'second')
+        enlarged = tty.redraw(108)
+        assert '┃  first' in enlarged[16] and '┃  second' in enlarged[17], enlarged
+        small = tty.redraw(24, 8)
+        assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
+        assert tty.redraw(108) == enlarged
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         tty.expect(b'Select Model')
         tty.send(b'\x1b')
-        tty.expect(b'ctx 0')
+        tty.expect(b'Ask anything')
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
-        tty.send(b'\x1b[<35;6;29M\r')  # fourth row, /code-mode
+        menu = tty.redraw(108)
+        assert '/help' in menu[6] and '/code-mode' in menu[9] and '┃  /' in menu[17], menu
+        tty.send(b'\x1b[<35;22;10M\x1b[<35;6;7M\r')  # fourth row, then outside the menu
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
         tty.expect(b'Chai Code Mode OFF')
@@ -83,7 +94,10 @@ def composer(cmd, work):
         tty.expect(b'3 lines')
         tty.send(b'\x1b[<65;13;4M!')
         tty.expect(b'draft!')
-        tty.send(b'\x15/quit\r')
+        tty.send(b'\x15/clear\r')
+        tty.expect(b'Ask anything')
+        assert tty.redraw(108) == home
+        tty.send(b'/quit\r')
         tty.expect(b'\x1b[?1006l')
     finally:
         tty.close()
@@ -105,7 +119,7 @@ def model_picker(cmd, work, remote=False):
         args += ['--connect', url, '--token', 'local-test']
     tty = Terminal(args, work)
     try:
-        tty.expect(b'custom/gemini-4-hydrogen-medium')
+        tty.expect(b'gemini-4-hydrogen-medium')
         tty.send(b'/model\r')
         tty.expect(b'Select Model')
         models = tty.expect(b'Esc cancel')
@@ -119,7 +133,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · custom/gemini-4-carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'custom/gemini-4-hydrogen-medium')
+        tty.expect(b'gemini-4-hydrogen-medium')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
         tty.send(b'/model\rorchestrator-neon\r')
@@ -333,6 +347,22 @@ def provider(cmd, work, version=None, scenario='abort'):
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
+        elif scenario == 'layout':
+            replies.put(dict(content='A short response.'))
+            tty.expect(b'A short response.')
+            tty.expect(' · gpt-5 · '.encode())
+            chat = tty.redraw(108)
+            assert chat[0].strip() == 'original    +' and chat[3].strip() == '┃  original', chat
+            assert chat[6] == '     A short response.' and 'Abra · gpt-5 · ' in chat[8], chat
+            assert chat[26].startswith('  ┃') and len(chat[26]) == 106 and '╹▀' in chat[29], chat
+            assert not any('Ask anything' in row for row in chat)
+            tty.send(b'keep draft\x14')  # Ctrl+T
+            tty.expect(b'Ask anything')
+            tabs = tty.redraw(108)
+            assert 'main' in tabs[0] and 'tab 2' in tabs[0] and not any('keep draft' in row for row in tabs), tabs
+            tty.send(b'\x1b1')
+            tty.expect(b'keep draft')
+            assert 'A short response.' in tty.redraw(108)[6]
     finally:
         replies.put(None)
         tty.close()
@@ -358,6 +388,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['layout', 'markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)
