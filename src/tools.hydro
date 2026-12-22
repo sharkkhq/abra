@@ -1212,7 +1212,46 @@ end
 // Tool 4 — bash
 // ============================================================================
 
-function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
+function _spill_private_dir(path: *buf.Buf, envp: *const u64): bool
+	buf.buf_clear(path)
+	local p = (envp as *const u64)
+	local home: *const u8 = 0 as *const u8
+	while (p as u64) ~= 0 and p[0] ~= 0 do
+		local s = p[0] as *const u8
+		if s[0] == 72 and s[1] == 79 and s[2] == 77 and s[3] == 69 and s[4] == 61 then
+			home = ((s as u64) + 5) as *const u8
+			break
+		end
+		p = ((p as u64) + 8) as *const u64
+	end
+	if (home as u64) == 0 or home[0] == 0 or home[0] ~= 47 then return false end
+	if not buf.buf_push_cstr(path, home) or not buf.buf_push_cstr(path, "/.abra") then return false end
+	if not buf.buf_ensure_nul(path) then return false end
+	local rc1 = host.fs_mkdir(path.ptr, 448)
+	if rc1 ~= 0 and rc1 ~= -17 then return false end
+	buf.buf_clear(path)
+	if not buf.buf_push_cstr(path, home) or not buf.buf_push_cstr(path, "/.abra/artifacts") then return false end
+	if not buf.buf_ensure_nul(path) then return false end
+	local rc2 = host.fs_mkdir(path.ptr, 448)
+	if rc2 ~= 0 and rc2 ~= -17 then return false end
+	return buf.buf_push_byte(path, 47)
+end
+
+function _write_spill_manifest(spill: *const buf.Buf, bytes: usize): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, spill.len + 10) then return false end
+	defer buf.buf_free(&path)
+	if not buf.buf_push_bytes(&path, spill.ptr, spill.len) or not buf.buf_push_cstr(&path, ".manifest") or not buf.buf_ensure_nul(&path) then return false end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	local ok = buf.buf_push_i64(&data, host.proc_getpid()) and buf.buf_push_byte(&data, 32) and
+		buf.buf_push_u64(&data, host.time_real_ns()) and buf.buf_push_byte(&data, 32) and
+		buf.buf_push_u64(&data, bytes as u64) and buf.buf_push_cstr(&data, " 0\n")
+	return ok and _write_atomic(path.ptr, data.ptr as *const u8, data.len)
+end
+
+function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	local total_len = cap.len
 	local lines = _line_count(cap.ptr, total_len)
 	if total_len <= 16384 and lines <= 250 then
@@ -1222,17 +1261,23 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 		return
 	end
 
-	// Spill full output to /tmp/opencode/abra-bash-<pid>-<rand>.log
+	// Spill full output into the private, manifest-owned artifact directory.
 	local spill_ok = false
-	local srnd: [6]u8
-	local _srf = host.rand_fill(&srnd[0], 6)
-	_p_str(&out.spill_path, "/tmp/opencode/abra-bash-" as *const u8)
-	_p_i64(&out.spill_path, host.proc_getpid())
-	_p_ch(&out.spill_path, 45)
-	local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 6)
-	_p_str(&out.spill_path, ".log" as *const u8)
-	if buf.buf_ensure_nul(&out.spill_path) and out.spill_path.ptr ~= (0 as *u8) then
-		spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+	local srnd: [8]u8
+	local _srf = host.rand_fill(&srnd[0], 8)
+	if _spill_private_dir(&out.spill_path, envp) then
+		_p_str(&out.spill_path, "bash-" as *const u8)
+		_p_i64(&out.spill_path, host.proc_getpid())
+		_p_ch(&out.spill_path, 45)
+		local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 8)
+		_p_str(&out.spill_path, ".log" as *const u8)
+		if buf.buf_ensure_nul(&out.spill_path) and out.spill_path.ptr ~= (0 as *u8) then
+			spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+			if spill_ok and not _write_spill_manifest(&out.spill_path, total_len) then
+				local _rm_unowned = host.fs_unlink(out.spill_path.ptr)
+				spill_ok = false
+			end
+		end
 	end
 	if not spill_ok then
 		buf.buf_clear(&out.spill_path)
@@ -1280,13 +1325,13 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf)
 	out.truncated = 1
 end
 
-function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64): bool
+function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64, envp: *const u64): bool
 	local _group = host.proc_kill(0 - pid, 9)
 	local _child = host.proc_kill(pid, 9)
 	local _close = host.fs_close(fd)
 	local _wait = host.proc_wait(pid, 0)
 	_p_str(cap, "\n[aborted]\n")
-	_emit_captured(out, cap)
+	_emit_captured(out, cap, envp)
 	buf.buf_free(cap)
 	out.is_error = 1
 	out.exit_code = 130
@@ -1421,7 +1466,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 
 	while true do
 		preview(out.progress, pid, &live, &cap, false)
-		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns, envp) end
 		local now = host.time_mono_ns()
 		local elapsed = now - start_ns
 		if elapsed >= timeout_ns then
@@ -1476,7 +1521,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	while not timed_out do
 		ec = host.proc_wait(pid, 1)
 		if ec ~= -2 then break end
-		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns, envp) end
 		if host.time_mono_ns() - start_ns >= timeout_ns then
 			timed_out = true
 		else
@@ -1499,7 +1544,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		_p_str(&cap, "s]\n" as *const u8)
 		out.exit_code = 124
 		out.is_error = 1
-		_emit_captured(out, &cap)
+		_emit_captured(out, &cap, envp)
 		buf.buf_free(&cap)
 		_finish_wall(out, start_ns)
 		return false
@@ -1512,7 +1557,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	else
 		out.is_error = 0
 	end
-	_emit_captured(out, &cap)
+	_emit_captured(out, &cap, envp)
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)
 	return true
@@ -1992,12 +2037,12 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 			local _t2 = buf.buf_push_cstr(&sf.cap, "[timed out after " as *const u8)
 			local _t3 = buf.buf_push_u64(&sf.cap, sf.tmo_sec)
 			local _t4 = buf.buf_push_cstr(&sf.cap, "s]\n" as *const u8)
-			_emit_captured(out, &sf.cap)
+			_emit_captured(out, &sf.cap, envp)
 			any_fail = true
 		else
 			out.is_error = sf.is_error
 			out.exit_code = sf.exit_code
-			_emit_captured(out, &sf.cap)
+			_emit_captured(out, &sf.cap, envp)
 		end
 		buf.buf_free(&sf.cap)
 		jf += 1
@@ -2211,7 +2256,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	local io_err = false
 
 	while true do
-		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns, req.envp) end
 		local now = host.time_mono_ns()
 		local elapsed = now - start_ns
 		if elapsed >= timeout_ns then
@@ -2289,7 +2334,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 		_p_str(&cap, "[timed out after 30s]\n" as *const u8)
 		out.exit_code = 124
 		out.is_error = 1
-		_emit_captured(out, &cap)
+		_emit_captured(out, &cap, req.envp)
 		buf.buf_free(&cap)
 		_finish_wall(out, start_ns)
 		return false
@@ -2300,7 +2345,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	out.exit_code = ec as i32
 	if ec == 0 then
 		out.is_error = 0
-		_emit_captured(out, &cap)
+		_emit_captured(out, &cap, req.envp)
 		buf.buf_free(&cap)
 		_finish_wall(out, start_ns)
 		return true
@@ -2314,7 +2359,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	end
 	out.is_error = 1
 	if cap.len > 0 then
-		_emit_captured(out, &cap)
+		_emit_captured(out, &cap, req.envp)
 	else
 		_p_str(&out.text, "Error: rg failed\n" as *const u8)
 	end
@@ -2591,7 +2636,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 		else
 			out.is_error = 0
 			out.exit_code = 0
-			_emit_captured(out, &cap)
+			_emit_captured(out, &cap, req.envp)
 		end
 		buf.buf_free(&cap)
 		_finish_wall(out, start_ns)
@@ -2736,7 +2781,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	else
 		out.is_error = 0
 		out.exit_code = 0
-		_emit_captured(out, &cap)
+		_emit_captured(out, &cap, req.envp)
 	end
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)
