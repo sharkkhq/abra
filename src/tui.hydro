@@ -146,6 +146,8 @@ struct ToolGroup
 	visible: bool
 end
 
+const COMMAND_ROWS: usize = 8
+
 struct Completion
 	off: usize
 	len: usize
@@ -4143,6 +4145,20 @@ function choice_end(t: *const TuiState, line: *buf.Buf, used: u32, width: u32)
 	end
 end
 
+function more_commands(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, count: usize, above: bool)
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.SURFACE)
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local label: buf.Buf
+	if not buf.buf_init(&label, 48) then return end
+	defer buf.buf_free(&label)
+	local _count = buf.buf_push_cstr(&label, "   … ") and buf.buf_push_u64(&label, count as u64)
+	if above then local _a = buf.buf_push_cstr(&label, " more above")
+	else local _b = buf.buf_push_cstr(&label, " more below") end
+	local used = push_trunc_str(line, label.ptr, label.len, width)
+	surface_row(frame, line, width, used)
+end
+
 function suggestions(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, cl: *const CompList, rc: *const RenderCtx)
 	local entries = cl.entries.ptr as *const Completion
 	local k = rc.popup_first
@@ -4194,7 +4210,6 @@ function render_composer_frame(
 	// Collapse decorative rows first on short terminals.
 	local padded = rows - top_h >= 14 and width >= 28
 	local commands = (cl as u64) ~= 0 and cl.mode == 1 and rc.popup_dismissed == 0 and cl.count > 0
-	if commands and cl.count + 7 > (eff_rows as usize) then padded = false end
 	local metadata = eff_rows >= 3 and width >= 10
 	local chrome: u32 = 0
 	if metadata then chrome += 1 end
@@ -4247,22 +4262,29 @@ function render_composer_frame(
 	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 and width >= 6 and above > 0 then
 		local gap: u32 = 0
 		if padded and above > 1 then gap = 1 end
-		// Use the empty space below the home composer before scrolling.
-		if cl.count > ((above - gap) as usize) then
-			local extra = cl.count - ((above - gap) as usize)
-			if extra > (below as usize) then extra = below as usize end
-			above += extra as u32
-			below -= extra as u32
-		end
-		local show = (above - gap) as usize
-		if show > cl.count then show = cl.count end
+		// Keep the cursor and hit testing tied to choices, never the hints.
+		local room = (above + below - gap) as usize
+		local show = cl.count
+		if commands and show > COMMAND_ROWS then show = COMMAND_ROWS end
+		if show > room then show = room end
+		local hints = commands and cl.count > show and room >= 3
+		if hints and show + 2 > room then show = room - 2 end
 		if rc.popup_first + show > cl.count then rc.popup_first = cl.count - show end
 		if cl.selected < rc.popup_first then rc.popup_first = cl.selected end
 		if cl.selected >= rc.popup_first + show then rc.popup_first = cl.selected + 1 - show end
+		local remaining = cl.count - rc.popup_first - show
+		local before: u32 = 0
+		local after: u32 = 0
+		if hints and rc.popup_first > 0 then before = 1 end
+		if hints and remaining > 0 then after = 1 end
 		rc.popup_rows = show as u32
-		rc.popup_top = top_h + above - rc.popup_rows - gap + 1
+		local needed = rc.popup_rows + gap + before + after
+		if needed > above then below -= needed - above; above = needed end
+		rc.popup_top = top_h + above - rc.popup_rows - gap - after + 1
 		frame.indent = margin
+		if before > 0 then more_commands(t, &frame, &line, width, rc.popup_first, true) end
 		suggestions(t, &frame, &line, width, cl, rc)
+		if after > 0 then more_commands(t, &frame, &line, width, remaining, false) end
 		if gap > 0 then frame_push_line(&frame, "", 0) end
 	elseif art then
 		wordmark(t, &frame, &line, cols)
@@ -4305,18 +4327,7 @@ function render_composer_frame(
 		editor_pad(t, &frame, &line, width)
 		frame_push_line(&frame, "", 0)
 	end
-	if metadata then
-		if commands and (rc.popup_rows as usize) < cl.count then
-			buf.buf_clear(&line)
-			shade.paint(&t.palette, &line, shade.SECONDARY)
-			local _pos = buf.buf_push_u64(&line, (cl.selected + 1) as u64) and buf.buf_push_byte(&line, 47) and buf.buf_push_u64(&line, cl.count as u64)
-			if width >= 32 then local _hint = buf.buf_push_cstr(&line, "   ↑↓ move   PgUp/PgDn page") end
-			local _end = push_esc(&line, "[0m")
-			frame_push_line(&frame, line.ptr, line.len)
-		else
-			model_row(t, &frame, &line, width)
-		end
-	end
+	if metadata then model_row(t, &frame, &line, width) end
 	while below > 0 do
 		frame_push_line(&frame, "", 0)
 		below -= 1

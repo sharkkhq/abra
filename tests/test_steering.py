@@ -133,8 +133,20 @@ def composer(cmd, work):
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
-        commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if row.strip().removeprefix('› ').startswith('/')]
-        assert len(commands) == 29 and {'/help', '/effort', '/resume', '/quit', '/exit', '/tab close'} <= set(commands), menu
+        commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
+        assert len(commands) == 8 and commands[0] == '/help', menu
+        assert any('… 21 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        tty.send(b'\x1b[6~')
+        middle = tty.redraw(108)
+        assert any('more above' in row for row in middle) and any('more below' in row for row in middle), middle
+        tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
+        last = tty.redraw(108)
+        assert any('… 21 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert any('/tab close' in row for row in last) and any('/resume' in row for row in last), last
+        tty.send(b'\x1b[B')  # wrap to the first command
+        compact = tty.redraw(36, 8)
+        assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
+        assert tty.redraw(108) == menu
         y = next(i + 1 for i, row in enumerate(menu) if '/code-mode' in row)
         tty.send(f'\x1b[<35;22;{y}M\x1b[<35;6;1M\r'.encode())
         tty.expect(b'/code-mode ')
@@ -165,10 +177,13 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'1/69')
-        tty.send(b'\x1b[6~')
+        tty.expect(b'61 more below')
+        tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
-        tty.send(b'\x1b[5~probe39\r')
+        tty.send(b'\x15/probe39')
+        filtered = tty.redraw(108)
+        assert any('› /probe39' in row for row in filtered) and not any('more below' in row or 'more above' in row for row in filtered)
+        tty.send(b'\r')
         tty.expect(b'ran /probe39')
         plugin.unlink()
         tty.send(b'/reload\r')
