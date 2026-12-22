@@ -137,6 +137,7 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 	local pending: i32 = -1
 	local position: usize = 0
 	local sent: u64 = 0
+	local direct: u64 = 0
 	local i: usize = 0
 	while i <= ids.len / 4 do
 		local eof = i == ids.len / 4
@@ -153,8 +154,8 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 					local n, ok = buf.parse_u64(pay.ptr, pay.len)
 					if not ok or n < sent then return false end
 					sent = n
-				elseif flags == DIRECT_START then stats.uncertain = true
-				elseif flags == DIRECT_END then stats.uncertain = false end
+				elseif flags == DIRECT_START then direct += 1
+				elseif flags == DIRECT_END and direct > 0 then direct -= 1 end
 				continue
 			elseif kind == sess.REC_CONTEXT_EDIT then
 				local n, ok = buf.parse_u64(pay.ptr, pay.len)
@@ -215,6 +216,7 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 		end
 		count[0] += 1
 	end
+	if direct > 0 then stats.uncertain = true; stats.interrupted = true end
 	return true
 end
 

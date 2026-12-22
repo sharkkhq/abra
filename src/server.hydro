@@ -781,7 +781,11 @@ function catalog_save(srv: *AbraServer, exclude: *const ServerSession): bool
 			not buf.buf_push_cstr(&data, ",\"noContext\":") or not _bool(&data, s.no_context) or not buf.buf_push_byte(&data, 125) then return false end
 	end
 	if not buf.buf_push_byte(&data, 93) or not pstore.save_private(srv.manifest.ptr, &data) then return false end
-	return session.sync_parent(srv.manifest.ptr)
+	if session.sync_parent(srv.manifest.ptr) then return true end
+	// Rename succeeded but durability is unknown. Do not delete the journal
+	// the new manifest may point at or publish further changes on stale state.
+	srv.stop_flag = 1
+	return false
 end
 
 function flag(doc: *const json.JsonDoc, obj: i32, key: *const u8): bool
@@ -883,7 +887,7 @@ function register(srv: *AbraServer, s: *ServerSession): bool
 		not session.session_create_new(&file, s.file.ptr, &project[0]) then buf.buf_clear(&s.file); return false end
 	defer session.session_close(&file)
 	if not journal.seed(&file, &s.messages) or not catalog_save(srv, 0 as *const ServerSession) then
-		local _remove = host.fs_unlink(s.file.ptr)
+		if srv.stop_flag == 0 then local _remove = host.fs_unlink(s.file.ptr) end
 		buf.buf_clear(&s.file)
 		return false
 	end
@@ -1288,6 +1292,7 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 			local _bad = _send_error(fd, 409, "history unavailable"); return
 		end
 		if given ~= 0 then
+			local replace = 0 as *ServerSession
 			local i: usize = 0
 			while i < (idx as usize) do
 				local prev = server_session_at(srv, i)
@@ -1296,15 +1301,24 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 						_remove_session(srv, idx as usize)
 						local _busy = _send_error(fd, 409, "history in use"); return
 					end
-					local _reuse = _buf_assign(&sess.id, prev.id.ptr, prev.id.len)
-					local old = prev[0]; prev[0] = sess[0]; sess[0] = old
-					_remove_session(srv, idx as usize)
-					sess = prev
+					if not _buf_assign(&sess.id, prev.id.ptr, prev.id.len) then
+						_remove_session(srv, idx as usize)
+						local _oom = _send_error(fd, 500, "oom"); return
+					end
+					replace = prev
 					break
 				end
 				i += 1
 			end
-			if not catalog_save(srv, 0 as *const ServerSession) then local _io = _send_error(fd, 500, "cannot save session binding"); return end
+			if not catalog_save(srv, replace) then
+				_remove_session(srv, idx as usize)
+				local _io = _send_error(fd, 500, "cannot save session binding"); return
+			end
+			if (replace as u64) ~= 0 then
+				local old = replace[0]; replace[0] = sess[0]; sess[0] = old
+				_remove_session(srv, idx as usize)
+				sess = replace
+			end
 		end
 	elseif not sess.local_client then
 		if not register(srv, sess) then
@@ -1401,28 +1415,46 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		local _se3 = _send_error(fd, 404, "not found" as *const u8)
 		return
 	end
-	local ok = true
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
 	local reset_session = false
 	local reload = false
+	if pc ~= 0 and sess.file.len > 0 then
+		local before: [8]u8
+		local after: [8]u8
+		if not _directory(&cwd_b) or not session.project_id(&sess.cwd, &before[0]) or not session.project_id(&cwd_b, &after[0]) or not buf.bytes_eq(&before[0], 8, &after[0], 8) then
+			local _project = _send_error(fd, 400, "create a new session to change projects"); return
+		end
+	end
 	if not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
 	defer do if not sess.attached and sess.worker == 0 then unlock(sess) end end
-	if (pc ~= 0 and not _directory(&cwd_b)) or not _option(&doc, "reload", &reload) or not _option(&doc, "reset", &reset_session) or not _configure(srv, sess, &doc) then
+	local next = sess[0]
+	local agent: buf.Buf
+	local _init = buf.buf_init(&agent, 0)
+	defer buf.buf_free(&agent)
+	if not _buf_assign(&agent, sess.agent.ptr, sess.agent.len) then local _oom = _send_error(fd, 500, "oom"); return end
+	next.agent = agent
+	local valid = _configure(srv, &next, &doc)
+	agent = next.agent
+	if (pc ~= 0 and not _directory(&cwd_b)) or not _option(&doc, "reload", &reload) or not _option(&doc, "reset", &reset_session) or not valid then
 		local _bad = _send_error(fd, 400, "invalid or disallowed session options"); return
 	end
+	if pt ~= 0 then next.title = title_b end
+	if pc ~= 0 then next.cwd = cwd_b end
+	if pm ~= 0 then next.model = model_b end
+	next.updated_ms = host.time_real_ns() / 1000000
+	local previous = sess[0]
+	sess[0] = next
+	if sess.file.len > 0 and not catalog_save(srv, 0 as *const ServerSession) then
+		sess[0] = previous
+		local _io = _send_error(fd, 500, "session metadata write failed"); return
+	end
+	agent = previous.agent
+	if pt ~= 0 then title_b = previous.title end
+	if pc ~= 0 then cwd_b = previous.cwd end
+	if pm ~= 0 then model_b = previous.model end
 	if pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
 		json.json_obj_get(&doc, 0, "codeMode", 8) >= 0 or json.json_obj_get(&doc, 0, "subagents", 9) >= 0 then _retire(srv, sess) end
-	sess.updated_ms = host.time_real_ns() / 1000000
-	if pt ~= 0 then
-		ok = ok and _buf_assign(&sess.title, title_b.ptr as *const u8, title_b.len)
-	end
-	if pc ~= 0 then
-		ok = ok and _buf_assign(&sess.cwd, cwd_b.ptr as *const u8, cwd_b.len)
-	end
-	if pm ~= 0 then
-		ok = ok and _buf_assign(&sess.model, model_b.ptr as *const u8, model_b.len)
-	end
-	if ok and reset_session then
+	if reset_session then
 			if sess.lease >= 0 then
 				local file: session.Session
 				local copy = host.proc_fcntl(sess.lease as i32, 1030, 3)
@@ -1438,11 +1470,6 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 			sess.in_tokens = 0
 			sess.out_tokens = 0
 	end
-	if not ok then
-		local _se4 = _send_error(fd, 500, "oom" as *const u8)
-		return
-	end
-
 	local b: buf.Buf
 	if not buf.buf_init(&b, 512) then
 		local _se5 = _send_error(fd, 500, "oom" as *const u8)
@@ -1453,7 +1480,6 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		local _se6 = _send_error(fd, 500, "oom" as *const u8)
 		return
 	end
-	if sess.file.len > 0 and not catalog_save(srv, 0 as *const ServerSession) then local _io = _send_error(fd, 500, "session metadata write failed"); return end
 	local _sr = _send_json_body(fd, 200, &b)
 	_notify(srv, sess, "updated", true)
 end
@@ -1901,6 +1927,10 @@ function _subscribe(s: *ServerSession, p: *Peer)
 end
 
 function _drop(srv: *AbraServer, p: *Peer)
+	if p.state == WORKER then
+		local s = _session(srv, p)
+		if (s as u64) ~= 0 and s.worker == (p as u64) then s.worker = 0 end
+	end
 	if p.state == ACCEPT then
 		local s = _session(srv, p)
 		if (s as u64) ~= 0 then s.accept_peer = 0 end
@@ -2197,7 +2227,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			_finish(srv, s, &text, ok)
 			buf.buf_clear(&p.input)
 			p.deadline = host.time_mono_ns() + 60000000000
-			return ok
+			return ok and not (s.local_client and not s.attached)
 		end
 		local end_pos, found = buf.bytes_find(data, n, "\n\n", 2, p.head)
 		if not found then
