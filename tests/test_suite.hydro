@@ -743,6 +743,9 @@ function test_journal_recovery(test_dir: *const u8, test_dir_len: usize): i64
 	local ids_buf: buf.Buf
 	if not buf.buf_init(&ids_buf, 64) then return fail(name, "ids init") end
 	defer buf.buf_free(&ids_buf)
+	local lrb: buf.Buf
+	if not buf.buf_init(&lrb, 64) then return fail(name, "legacy read buf init") end
+	defer buf.buf_free(&lrb)
 
 	local pid_a: [8]u8
 	sess.session_compute_project_id("projJ", 5, &pid_a[0])
@@ -845,6 +848,57 @@ function test_journal_recovery(test_dir: *const u8, test_dir_len: usize): i64
 		return fail(name, "writer repair after corrupt header mismatch")
 	end
 	sess.session_close(&s3)
+
+	// --- Legacy ABRA1 header (flags=0, no checksum) remains readable and upgrades ---
+	local p_leg: buf.Buf
+	if not buf.buf_init(&p_leg, 256) then return fail(name, "legacy path init") end
+	defer buf.buf_free(&p_leg)
+	if not join_path(test_dir, test_dir_len, "j_legacy.abra", &p_leg) then return fail(name, "join legacy") end
+	local sl: sess.Session
+	if not sess.session_create(&sl, p_leg.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create legacy session")
+	end
+	local lu = "legacy user"
+	local la = "legacy assistant"
+	local lid1 = sess.session_append(&sl, sess.REC_USER, 0, 0, lu, buf.cstr_len(lu))
+	local lid2 = sess.session_append(&sl, sess.REC_ASSISTANT, 0, lid1, la, buf.cstr_len(la))
+	sess.session_close(&sl)
+	if lid2 ~= 2 then return fail(name, "legacy setup ids") end
+	if not raw_read_all(p_leg.ptr as *const u8, &raw) then return fail(name, "read legacy raw") end
+	host.mem_copy(&h as *u8, raw.ptr as *const u8, sizeof(sess.AbraHdr))
+	h.flags = 0
+	h._pad0 = 0
+	host.mem_copy(raw.ptr, &h as *const u8, sizeof(sess.AbraHdr))
+	local leg_size = raw.len
+	if not file_put_all(p_leg.ptr as *const u8, &raw) then return fail(name, "write legacy header") end
+
+	local rleg: sess.Session
+	if not sess.session_open_readonly(&rleg, p_leg.ptr as *const u8) then
+		return fail(name, "readonly open legacy header failed")
+	end
+	if rleg.node_count ~= 2 or rleg.hdr.entry_count ~= 2 or rleg.hdr.leaf_id ~= 2 then
+		sess.session_close(&rleg)
+		return fail(name, "legacy header recovery wrong")
+	end
+	buf.buf_clear(&lrb)
+	if not sess.session_read_payload(&rleg, lid2, &lrb) or not buf.bytes_eq(lrb.ptr as *const u8, lrb.len, la as *const u8, buf.cstr_len(la)) then
+		sess.session_close(&rleg)
+		return fail(name, "legacy payload read mismatch")
+	end
+	sess.session_close(&rleg)
+	if host.fs_file_size(p_leg.ptr as *const u8) ~= (leg_size as i64) then
+		return fail(name, "readonly legacy open changed size")
+	end
+	local wleg: sess.Session
+	if not sess.session_open(&wleg, p_leg.ptr as *const u8) then
+		return fail(name, "writer open legacy header failed")
+	end
+	sess.session_close(&wleg)
+	if not raw_read_all(p_leg.ptr as *const u8, &raw) then return fail(name, "reread legacy raw") end
+	host.mem_copy(&h as *u8, raw.ptr as *const u8, sizeof(sess.AbraHdr))
+	if (h.flags & sess.ABRA_HDR_FLAG_CHECKSUM) == 0 or not sess.session_header_checksum_valid(&h) then
+		return fail(name, "legacy header was not upgraded/checksummed")
+	end
 
 	// --- Write/sync fault propagation ---
 	local p_fault: buf.Buf
@@ -1172,7 +1226,7 @@ function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
 
 	local rep: usize = 0
 	while rep < 120 do
-		local _pp = buf.buf_push_cstr(&content, "ZxQUniqueToken abcdefghijklmnopqrstuvwxyz0123456789 ")
+		local _pp = buf.buf_push_cstr(&content, "ZxQUniqueToken \"quoted\" \\ slash\n日本語 abcdefghijklmnopqrstuvwxyz0123456789 ")
 		rep = rep + 1
 	end
 	if not build_tool_json(&pA, "call_A", 6, content.ptr as *const u8, content.len) or
