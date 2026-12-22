@@ -21,6 +21,23 @@ For a new Rebellion build, pass `--rebellion-dir /path/to/linux-cli` to both the
 
 Use `--only` to select a different set, for example `--only abra-core pi`. The original eight-configuration run can still be requested with `--only abra-hybrid abra-core pi opencode claude-code codex aider rebellion`. A completed run is skipped when invoked again. If a turn fails validation, inspect the private logs and workspace before retrying. A worker failure can leave a completed model call or an edit without a final turn record. Do not blindly resubmit it. Use a new run name for a fresh attempt. Rebellion uses a live terminal and can resume a single unambiguous saved benchmark session.
 
+## Short comparisons
+
+Use a separate run name per build and group. Each group starts a fresh ledger and keeps one conversation for three tickets, four prompts per ticket: implement, write regression tests, review, verify. This skips the briefs, examples and recall questions. The prompts name the contract directly and ask the model to leave unrelated pre-existing failures alone.
+
+```sh
+python3 bench/long_bench.py trial-money --short money --only abra-core abra-hybrid
+python3 bench/long_report.py trial-money
+```
+
+| Group | Tickets | Targeted hidden checks |
+| --- | --- | ---: |
+| `money` | 1–3: currency conversion, multi-file display and export, fees | 5 |
+| `ledger` | 4, 6, 9: atomic batches, reconciliation, allocation | 5 |
+| `report` | 8, 10, 13: currency totals, running balances, monthly summaries | 3 |
+
+Compare `money` and `ledger` first and reserve `report` for a separate check. Compare extra calls beyond the 12 initial requests, output tokens, cost and time. Inspect both hidden and generated tests and protected files before accepting a speedup. The original 12-test suite is diagnostic: some features it exercises were deliberately left unassigned. These runs omit long-history effects and cannot establish recall or compaction performance.
+
 ## Comparability and interpretation
 
 - The **Model round trips** table counts generation requests beyond the first per user prompt, including retries and auxiliary requests. Compare the hands-on subset to avoid diluting the result with the 192 short prompts. Several calls in a single response or several paths in a single read can both save round trips. Check correctness and recall alongside request counts.

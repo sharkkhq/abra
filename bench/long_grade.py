@@ -10,6 +10,15 @@ from pathlib import Path
 
 from long_bench import HERE, IMAGE
 
+# Only score requested features in a short run. The starting repository
+# deliberately has other failing tests; keep those results as diagnostics.
+SHORT_CHECKS = {
+    1: ('money_roundtrip','money_invalid','money_ties'), 2: ('displays',), 3: ('fee_extremes',),
+    4: ('batch_partial_failure',), 6: ('reconcile_priority','negative_window'),
+    9: ('allocation_exact','allocation_errors'), 8: ('currency_totals',),
+    10: ('running_balances',), 13: ('monthly',),
+}
+
 
 def tree(path):
     return {p.relative_to(path).as_posix():p.read_bytes() for p in path.rglob('*')
@@ -56,7 +65,9 @@ def run_tests(folder, kind, args, expected):
     cmd += [IMAGE,'-k','2','90','python3','-B','-m','unittest',*args,'-v']
     p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120)
     text = p.stderr
-    passed = re.findall(r'^(test\S+) .*? \.\.\. ok$',text,re.M)
+    # unittest -v puts a test's short docstring on a second line, moving
+    # the status there as well. Count successful cases in either format.
+    passed = re.findall(r'^(test\S+) \([^\n]*\)(?:\n[^\n]*)? \.\.\. ok$',text,re.M)
     failed = re.findall(r'^(?:FAIL|ERROR): (\S+)',text,re.M)
     count = re.search(r'^Ran (\d+) tests?',text,re.M)
     n = int(count[1]) if count else 0
@@ -65,7 +76,7 @@ def run_tests(folder, kind, args, expected):
                 details=text if p.returncode else '')
 
 
-def grade(repo, dst):
+def grade(repo, dst, tickets=()):
     source = tree(HERE/'battle_repo')
     files = tree(repo)
     changed = sorted(k for k in source.keys()|files.keys() if source.get(k)!=files.get(k))
@@ -91,18 +102,26 @@ def grade(repo, dst):
                 path = folder/name
                 path.parent.mkdir(parents=True,exist_ok=True)
                 path.write_bytes(raw)
-        for kind,args,expected in [('visible',['discover','-s','tests'],12), ('battle_hidden_tests',['battle_hidden_tests'],4),
-                                   ('long_hidden',['long_hidden'],20), ('own',['discover','-s','.','-p','check_*.py'],None)]:
-            suites[kind] = run_tests(folder,kind,args,expected)
-        timed = subprocess.run(['podman','run','--rm','--network=none','--tmpfs','/bench','--userns=keep-id:uid=1001,gid=1001',
-                                '-v',f'{folder}:/grade:ro','--workdir','/grade','-e','PYTHONPATH=/grade',
-                                '-v',f'{HERE}/long_scale.py:/opt/scale.py:ro','--entrypoint','timeout',IMAGE,
-                                '-k','2','90','python3','-B','/opt/scale.py'],capture_output=True,text=True,timeout=120)
-        scale = json.loads(timed.stdout.splitlines()[-1]) if timed.returncode==0 else {}
+        suites['visible'] = run_tests(folder,'visible',['discover','-s','tests'],None if tickets else 12)
+        if tickets:
+            checks = ['long_hidden.Release.test_'+name for i in tickets for name in SHORT_CHECKS[i]]
+            suites['long_hidden'] = run_tests(folder,'long_hidden',checks,len(checks))
+            own = [f'check_{i:02d}.py' for i in tickets]
+            scale = {}
+        else:
+            suites['battle_hidden_tests'] = run_tests(folder,'battle_hidden_tests',['battle_hidden_tests'],4)
+            suites['long_hidden'] = run_tests(folder,'long_hidden',['long_hidden'],20)
+            own = ['discover','-s','.','-p','check_*.py']
+            timed = subprocess.run(['podman','run','--rm','--network=none','--tmpfs','/bench','--userns=keep-id:uid=1001,gid=1001',
+                                    '-v',f'{folder}:/grade:ro','--workdir','/grade','-e','PYTHONPATH=/grade',
+                                    '-v',f'{HERE}/long_scale.py:/opt/scale.py:ro','--entrypoint','timeout',IMAGE,
+                                    '-k','2','90','python3','-B','/opt/scale.py'],capture_output=True,text=True,timeout=120)
+            scale = json.loads(timed.stdout.splitlines()[-1]) if timed.returncode==0 else {}
+        suites['own'] = run_tests(folder,'own',own,None)
         # Check whether candidate tests distinguish the starting implementation.
         shutil.rmtree(folder/'ledger',ignore_errors=True)
         shutil.copytree(HERE/'battle_repo/ledger',folder/'ledger',ignore=shutil.ignore_patterns('__pycache__'))
-        suites['baseline'] = run_tests(folder,'baseline',['discover','-s','.','-p','check_*.py'],None)
+        suites['baseline'] = run_tests(folder,'baseline',own,None)
     stats = code_stats(files)
     stats.update(added_lines=sum(x.startswith('+') and not x.startswith('+++') for x in diff),
                  deleted_lines=sum(x.startswith('-') and not x.startswith('---') for x in diff),

@@ -57,6 +57,25 @@ def example(n, j):
     return f'Bank {a} minor {code}, ledger {b} minor {code}, exact reference same day. Signed discrepancy bank minus ledger?', a-b
 
 
+SHORT_GROUPS = {'money': (1, 2, 3), 'ledger': (4, 6, 9), 'report': (8, 10, 13)}
+
+
+def short_tasks(group):
+    """Three tickets per fresh conversation, keeping all four coding phases."""
+    tasks = tasks_for_run()
+    rows = []
+    for ticket in SHORT_GROUPS[group]:
+        for task in tasks[(ticket-1)*16:ticket*16]:
+            if task['kind'] not in ('implement', 'test', 'review', 'verify'):
+                continue
+            prompt = task['prompt'].replace('Implement now.', 'Implement this ticket.')
+            prompt = prompt.replace('from the brief and examples', 'in the implementation request')
+            prompt = prompt.replace('Fix regressions in completed tickets only.',
+                                    'Ignore unrelated baseline failures. Fix regressions in completed tickets only.')
+            rows.append(dict(task, ticket=ticket, prompt=prompt))
+    return rows
+
+
 def tasks_for_run():
     rows = []
     tags = [sha256(f'ledger-release-{i}'.encode()).hexdigest()[:8] for i in range(len(TICKETS))]

@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from long_wire import Wire, key_file, model_catalog
+from long_tasks import SHORT_GROUPS, short_tasks, tasks_for_run
 from run_bench import harness_definitions
 
 HERE = Path(__file__).resolve().parent
@@ -134,7 +135,9 @@ def main():
     parser.add_argument('name')
     parser.add_argument('--only',nargs='+',choices=HARNESSES,default=DEFAULT_HARNESSES,
                         help='Configurations to run (default: '+ ' '.join(DEFAULT_HARNESSES)+')')
-    parser.add_argument('--smoke',action='store_true')
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument('--smoke',action='store_true')
+    suite.add_argument('--short',choices=SHORT_GROUPS,help='Run 12 coding prompts in one fresh ledger session')
     parser.add_argument('--rebellion-dir',type=Path,help='Read-only Linux CLI distribution to use instead of the image copy')
     args = parser.parse_args()
     if args.rebellion_dir:
@@ -147,8 +150,9 @@ def main():
     if args.smoke:
         tasks = [dict(kind='seed',prompt='Remember case code JADE-714 in this conversation only. Do not use tools. Reply only OK.',answer='OK'),
                  dict(kind='recall',prompt='Reply only with the case code from my last message. No tools.',answer='JADE-714')]
+    elif args.short:
+        tasks = short_tasks(args.short)
     else:
-        from long_tasks import tasks_for_run
         tasks = tasks_for_run()
     manifest = root/'tasks.json'
     if manifest.exists() and json.loads(manifest.read_text()) != tasks:

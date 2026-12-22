@@ -119,16 +119,20 @@ def analyze(dst, tasks, do_grade):
     stats['startup'] = json.loads((dst/'startup.json').read_text())
     for k in ('system_prompt_bytes','tools_count','tools_schema_bytes','messages_count','req_bytes'):
         stats['max_'+k] = max((r[k] for r in calls),default=0)
-    stats['blocks'] = [summarize(data[i:i+16]) for i in range(0,len(data),16)]
+    tickets = list(dict.fromkeys(t['ticket'] for t in tasks if 'ticket' in t))
+    stats['short_tickets'] = tickets
+    block = 4 if tickets else 16
+    stats['blocks'] = [summarize(data[i:i+block]) for i in range(0,len(data),block)]
     stats['kinds'] = {k:summarize([t for t in data if t['kind']==k]) for k in sorted({t['kind'] for t in data})}
     stats['lost_previous'] = [t['turn'] for t in data if t['turn']>1 and not t['previous']]
     stats['wrong_cases'] = [t['turn'] for t in data if t['kind']=='case' and not t['correct']]
     if do_grade:
-        stats['quality'] = grade(dst/'work/repo',dst)
+        stats['quality'] = grade(dst/'work/repo',dst,tickets)
     return stats
 
 
 def report(all_stats, count):
+    tickets = next(iter(all_stats.values())).get('short_tickets',[])
     lines = ['# DeepSeek Flash · ledger endurance benchmark', '',
              f'{count} user prompts per conversation. Model calls include tool follow-ups, retries and auxiliary generations. Partial attempts are identified separately.', '']
     def table(title,headers,fn):
@@ -150,8 +154,13 @@ def report(all_stats, count):
         if not q:
             return ['—']*7
         return [q['passed'],*[score(q,k) for k in ('visible','battle_hidden_tests','long_hidden','own')],q['check_files'],len(q['protected'])]
-    table('Isolated grading','External / 36 | Original | Original hidden | Release | Self-tests | Check files / 16 | Protected edits',quality)
-    if all(s.get('quality') for s in all_stats.values()):
+    if tickets:
+        lines.extend(['Tickets: '+', '.join(map(str,tickets))+'. Only the selected hidden tests are scored. Original suite totals include unrelated pre-existing failures.', ''])
+        table('Isolated grading','Targeted hidden | Original (diagnostic) | Self-tests | Protected edits',
+              lambda s:[score(s['quality'],k) for k in ('long_hidden','visible','own')]+[len(s['quality']['protected'])] if 'quality' in s else ['—']*4)
+    else:
+        table('Isolated grading','External / 36 | Original | Original hidden | Release | Self-tests | Check files / 16 | Protected edits',quality)
+    if not tickets and all(s.get('quality') for s in all_stats.values()):
         table('Supplemental reconciliation checks (unscored)','Random / 100 | 250 rows ms | 1,000 rows ms | 2,000 rows ms',
               lambda s:[s['quality']['scale'].get(k) for k in ('random_pass','250','1000','2000')])
         table('Supplemental USD conversion (unscored)','30 integer digits + cents | 1E+30',
@@ -182,9 +191,9 @@ def report(all_stats, count):
           lambda s:[*[round(s[k]/2**20,2) for k in ('req_bytes','upstream_bytes','resp_bytes')],s['max_system_prompt_bytes'],s['max_tools_count'],s['max_tools_schema_bytes'],round(s['final_home_bytes']/2**20,3)])
     table('Runtime','Install MiB | Version ms | Cold RSS MiB | Peak tree MiB | CPU s | Threads | Processes observed | I/O read/write MiB',
           lambda s:[round(s['startup']['install_bytes']/2**20,2),s['startup']['cold_version_median_ms'],s['startup']['cold_rss_mib'],s['peak_rss_mib'],round(s['cpu_user_s']+s['cpu_sys_s'],2),s['max_threads'],s['observed_processes'],f"{s['io_read_kb']/1024:.1f}/{s['io_write_kb']/1024:.1f}"])
-    lines.extend(['## Context growth by ticket', '', 'Peak input tokens for any main request in each 16-turn block.', ''])
+    lines.extend(['## Context growth by ticket', '', 'Peak input tokens for any main request in each block.', ''])
     blocks = max(len(s['blocks']) for s in all_stats.values())
-    table('Per-block peaks',' | '.join(str(i+1) for i in range(blocks)),lambda s:[b['context_tokens'] for b in s['blocks']]+[None]*(blocks-len(s['blocks'])))
+    table('Per-block peaks',' | '.join(map(str,tickets[:blocks] or range(1,blocks+1))),lambda s:[b['context_tokens'] for b in s['blocks']]+[None]*(blocks-len(s['blocks'])))
     lines.extend(['See `results.json` for per-ticket, per-task, tool and quality breakdowns; `turns.csv` for individual prompts.',
                   '', 'API time merges concurrent request intervals. First content includes text or detected tool deltas; nonstreaming responses arrive in full. Home growth includes caches. RSS, thread counts and I/O are sampled, so short-lived processes may be missed. Process counts can include recurring Rebellion children. Cost uses published Flash rates by UTC request time; the provider invoice is authoritative.'])
     for name,s in all_stats.items():

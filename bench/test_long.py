@@ -10,12 +10,31 @@ from pathlib import Path
 
 from long_bench import DEFAULT_HARNESSES, HARNESSES, reconcile, rows
 from long_report import cost, interval_union, percentile, turn_metrics
-from long_tasks import tasks_for_run
+from long_tasks import SHORT_GROUPS, short_tasks, tasks_for_run
+from long_grade import SHORT_CHECKS, run_tests
 from long_wire import metrics, event, delta, model_catalog, MODEL
 import long_worker
 
 
 class Endurance(unittest.TestCase):
+    def test_grade_docstrings(self):
+        with patch('long_grade.subprocess.run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stderr = ('test_one (example.Tests.test_one)\nSome explanation. ... ok\n'
+                                       'test_two (example.Tests.test_two) ... ok\nRan 2 tests in 0.002s\nOK\n')
+            self.assertTrue(run_tests(Path('.'),'own',[],2)['ok'])
+
+    def test_short_workloads(self):
+        seen = set()
+        for group, ids in SHORT_GROUPS.items():
+            tasks = short_tasks(group)
+            self.assertEqual([t['kind'] for t in tasks], ['implement','test','review','verify']*3)
+            self.assertEqual([t['ticket'] for t in tasks[::4]], list(ids))
+            self.assertTrue(seen.isdisjoint(ids))
+            seen.update(ids)
+            self.assertFalse(any('brief and examples' in t['prompt'] for t in tasks))
+        self.assertEqual(seen, set(SHORT_CHECKS))
+
     def test_endurance_roster(self):
         self.assertEqual(DEFAULT_HARNESSES, ('abra-core','abra-hybrid','pi','claude-code'))
         self.assertTrue(set(DEFAULT_HARNESSES).issubset(HARNESSES))
