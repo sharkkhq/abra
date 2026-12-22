@@ -1,0 +1,335 @@
+// src/recall.hydro — Read-only recall of the current branch's in-memory messages.
+
+module_version 1, 0, 0
+
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "tools.hydro" as tools
+
+region text
+
+function push(out: *buf.Buf, s: *const u8)
+	local ok = buf.buf_push_cstr(out, s)
+end
+
+function reset(out: *tools.ToolOut)
+	buf.buf_clear(&out.text)
+	buf.buf_clear(&out.spill_path)
+	out.exit_code = 0
+	out.is_error = 0
+	out.wall_ms = 0
+	out.truncated = 0
+end
+
+function error(out: *tools.ToolOut, s: *const u8): bool
+	out.is_error = 1
+	out.exit_code = 2
+	push(&out.text, s)
+	return false
+end
+
+function parse_path(path: *const u8, first: *u64, last: *u64): bool
+	local n = buf.cstr_len(path)
+	if n <= 8 or not buf.bytes_starts_with(path, n, "session:", 8) then return false end
+	local a = n - 8
+	local dash: usize = 0
+	local dash_count: usize = 0
+	local i: usize = 0
+	while i < a do
+		if path[8 + i] == 45 then
+			dash = i
+			dash_count += 1
+		elseif path[8 + i] < 48 or path[8 + i] > 57 then
+			return false
+		end
+		i += 1
+	end
+	if dash_count > 1 or (dash_count == 1 and (dash == 0 or dash == a - 1)) then return false end
+	local digits = ((path as u64) + 8) as *const u8
+	if dash_count == 0 then
+		local only, only_ok = buf.parse_u64(digits, a)
+		if not only_ok or only == 0 then return false end
+		first[0] = only
+		last[0] = only
+		return true
+	end
+	local lo, lok = buf.parse_u64(digits, dash)
+	local high_digits = ((digits as u64) + (dash as u64) + 1) as *const u8
+	local hi, hok = buf.parse_u64(high_digits, a - dash - 1)
+	if not lok or not hok or lo == 0 or hi < lo then return false end
+	first[0] = lo
+	last[0] = hi
+	return true
+end
+
+function parse_history(messages: *const buf.Buf, wrapped: *buf.Buf, doc: *json.JsonDoc): bool
+	if (messages as u64) == 0 or messages.len == 0 then return false end
+	if messages.len > ((0 as usize) - 1) - 2 then return false end
+	if not buf.buf_push_byte(wrapped, 91) or not buf.buf_push_bytes(wrapped, messages.ptr, messages.len) or
+		not buf.buf_push_byte(wrapped, 93) then return false end
+	if not json.json_parse(doc, wrapped.ptr, wrapped.len) or doc.count == 0 then return false end
+	local root = json.json_tok_get(doc, 0)
+	return (root as u64) ~= 0 and root.kind == json.JSON_ARR
+end
+
+function extract_message(doc: *const json.JsonDoc, idx: i32, role: *buf.Buf, content: *buf.Buf): bool
+	buf.buf_clear(role)
+	buf.buf_clear(content)
+	local role_idx = json.json_obj_get(doc, idx, "role", 4)
+	if role_idx >= 0 and json.json_unescape(doc, role_idx, role) and role.len > 0 then
+		// role is ready
+	else
+		local _ = buf.buf_push_cstr(role, "unknown")
+	end
+	local cidx = json.json_obj_get(doc, idx, "content", 7)
+	if cidx < 0 then return buf.buf_push_cstr(content, "[no content]") end
+	local tok = json.json_tok_get(doc, cidx)
+	if (tok as u64) ~= 0 and tok.kind == json.JSON_STR then
+		return json.json_unescape(doc, cidx, content)
+	end
+	local raw, n = json.json_raw_slice(doc, cidx)
+	return n > 0 and buf.buf_push_bytes(content, raw, n)
+end
+
+function utf8_take(ptr: *const u8, len: usize, avail: usize): usize
+	if len <= avail then return len end
+	local take = avail
+	while take > 0 and ((ptr[take] & 0xC0) == 0x80) do take -= 1 end
+	return take
+end
+
+function append_message(out: *tools.ToolOut, id: u64, role: *const buf.Buf, content: *const buf.Buf,
+	maxb: usize): bool
+	local old_len = out.text.len
+	local _ = buf.buf_push_u64(&out.text, id)
+	local _1 = buf.buf_push_cstr(&out.text, ": [")
+	local _2 = buf.buf_push_bytes(&out.text, role.ptr, role.len)
+	local _3 = buf.buf_push_cstr(&out.text, "] ")
+	local avail = maxb
+	if out.text.len < maxb then avail = maxb - out.text.len else avail = 0 end
+	local take = utf8_take(content.ptr, content.len, avail)
+	if not buf.buf_push_bytes(&out.text, content.ptr, take) then
+		out.text.len = old_len
+		return false
+	end
+	if take < content.len then
+		out.text.len = old_len
+		out.truncated = 1
+		return false
+	end
+	if not buf.buf_push_byte(&out.text, 10) then
+		out.text.len = old_len
+		return false
+	end
+	return true
+end
+
+export function read(messages: *const buf.Buf, path: *const u8, off: u64, limit: u64,
+	bytes: usize, out: *tools.ToolOut): bool
+	local owned = (path as u64) ~= 0 and buf.bytes_starts_with(path, buf.cstr_len(path), "session:", 8)
+	if not owned then return false end
+	reset(out)
+	local first: u64
+	local last: u64
+	if not parse_path(path, &first, &last) then
+		return error(out, "Error: invalid session history range; use session:<id> or session:<first>-<last>\n")
+	end
+	if off == 0 then off = 1 end
+	if limit == 0 then limit = 2000 end
+	local maxb = bytes
+	if maxb == 0 then maxb = 65536 end
+	local wrapped: buf.Buf
+	local doc: json.JsonDoc
+	local role: buf.Buf
+	local content: buf.Buf
+	local iw = buf.buf_init(&wrapped, messages.len + 2)
+	json.json_doc_init(&doc)
+	local ir = buf.buf_init(&role, 0)
+	local ic = buf.buf_init(&content, 0)
+	defer buf.buf_free(&wrapped)
+	defer json.json_doc_free(&doc)
+	defer buf.buf_free(&role)
+	defer buf.buf_free(&content)
+	if not iw or not ir or not ic then return error(out, "Error: out of memory reading session history\n") end
+	if not parse_history(messages, &wrapped, &doc) then return error(out, "Error: session history is empty or invalid\n") end
+	local root = json.json_tok_get(&doc, 0)
+	local count = root.size as u64
+	if first > count or first > last then
+		return error(out, "Error: session message range does not exist\n")
+	end
+	if last > count then last = count end
+	local total = last - first + 1
+	if off > total then
+		push(&out.text, "[showing messages 0-0 of 0]\n")
+		return true
+	end
+	local selected = total - off + 1
+	if selected > limit then selected = limit end
+	local target = first + off - 1
+	local shown: u64 = 0
+	local id: u64 = 1
+	local cur: i32 = 1
+	while cur >= 0 and (cur as u32) < doc.count and shown < selected do
+		if id >= target and id <= last then
+			if not extract_message(&doc, cur, &role, &content) then return error(out, "Error: invalid session message\n") end
+			if not append_message(out, id, &role, &content, maxb) then break end
+			shown += 1
+		end
+		local tok = json.json_tok_get(&doc, cur)
+		cur = tok.next_sib
+		id += 1
+	end
+	if shown < selected then out.truncated = 1 end
+	push(&out.text, "[showing messages ")
+	if shown == 0 then
+		local _0 = buf.buf_push_u64(&out.text, 0)
+		push(&out.text, "-0 of 0]\n")
+	else
+		local _a = buf.buf_push_u64(&out.text, target)
+		push(&out.text, "-")
+		local _b = buf.buf_push_u64(&out.text, target + shown - 1)
+		push(&out.text, " of ")
+		local _t = buf.buf_push_u64(&out.text, total)
+		push(&out.text, "]\n")
+	end
+	return true
+end
+
+function ifind(hay: *const u8, hlen: usize, nd: *const u8, nlen: usize, insensitive: bool): (usize, bool)
+	if nlen == 0 then return 0, true end
+	if nlen > hlen then return 0, false end
+	local last = hlen - nlen
+	local i: usize = 0
+	while i <= last do
+		local same = true
+		local j: usize = 0
+		while j < nlen do
+			local a = hay[i + j]
+			local b = nd[j]
+			if insensitive then
+				if a >= 65 and a <= 90 then a += 32 end
+				if b >= 65 and b <= 90 then b += 32 end
+			end
+			if a ~= b then same = false; break end
+			j += 1
+		end
+		if same then return i, true end
+		i += 1
+	end
+	return 0, false
+end
+
+function append_snippet(out: *tools.ToolOut, id: u64, role: *const buf.Buf,
+	content: *const buf.Buf, match_at: usize, maxb: usize): bool
+	if out.text.len >= maxb then out.truncated = 1; return false end
+	local old_len = out.text.len
+	local _ = buf.buf_push_u64(&out.text, id)
+	local _1 = buf.buf_push_cstr(&out.text, ": [")
+	local _2 = buf.buf_push_bytes(&out.text, role.ptr, role.len)
+	local _3 = buf.buf_push_cstr(&out.text, "] ")
+	local start: usize = match_at
+	while start > 0 and content.ptr[start - 1] ~= 10 and match_at - start < 120 do start -= 1 end
+	local end_pos: usize = match_at
+	while end_pos < content.len and content.ptr[end_pos] ~= 10 and end_pos - start < 240 do end_pos += 1 end
+	local avail = 0 as usize
+	if out.text.len < maxb then avail = maxb - out.text.len end
+	local n = utf8_take(((content.ptr as u64) + (start as u64)) as *const u8, end_pos - start, avail)
+	local seg = ((content.ptr as u64) + (start as u64)) as *const u8
+	if n < end_pos - start then
+		out.text.len = old_len
+		out.truncated = 1
+		return false
+	end
+	local _4 = buf.buf_push_bytes(&out.text, seg, n)
+	if out.text.len >= maxb then
+		out.text.len = old_len
+		out.truncated = 1
+		return false
+	end
+	local _5 = buf.buf_push_byte(&out.text, 10)
+	return true
+end
+
+function grep_history(messages: *const buf.Buf, pattern: *const u8, plen: usize,
+	insensitive: bool, out: *tools.ToolOut): bool
+	local wrapped: buf.Buf
+	local doc: json.JsonDoc
+	local role: buf.Buf
+	local content: buf.Buf
+	local iw = buf.buf_init(&wrapped, messages.len + 2)
+	json.json_doc_init(&doc)
+	local ir = buf.buf_init(&role, 0)
+	local ic = buf.buf_init(&content, 0)
+	defer buf.buf_free(&wrapped)
+	defer json.json_doc_free(&doc)
+	defer buf.buf_free(&role)
+	defer buf.buf_free(&content)
+	if not iw or not ir or not ic then return error(out, "Error: out of memory searching session history\n") end
+	if not parse_history(messages, &wrapped, &doc) then return error(out, "Error: session history is empty or invalid\n") end
+	local maxb: usize = 65536
+	local cur: i32 = 1
+	local id: u64 = 1
+	local matches: u64 = 0
+	while cur >= 0 and (cur as u32) < doc.count do
+		if not extract_message(&doc, cur, &role, &content) then return error(out, "Error: invalid session message\n") end
+		local match_at, matched = ifind(content.ptr, content.len, pattern, plen, insensitive)
+		if matched then
+			if not append_snippet(out, id, &role, &content, match_at, maxb) then break end
+			matches += 1
+		end
+		local tok = json.json_tok_get(&doc, cur)
+		cur = tok.next_sib
+		id += 1
+	end
+	if matches == 0 then
+		out.exit_code = 1
+		push(&out.text, "No matches found in session history.\n")
+	end
+	return true
+end
+
+function str_arg(doc: *const json.JsonDoc, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local idx = json.json_obj_get(doc, 0, key, key_len)
+	return idx >= 0 and json.json_unescape(doc, idx, out)
+end
+
+export function dispatch(messages: *const buf.Buf, name: *const u8, n: usize,
+	doc: *const json.JsonDoc, out: *tools.ToolOut): bool
+	if buf.bytes_ieq(name, n, "read", 4) then
+		local path: buf.Buf
+		local ip = buf.buf_init(&path, 0)
+		defer buf.buf_free(&path)
+		if not ip or not str_arg(doc, "path", 4, &path) or not buf.buf_ensure_nul(&path) then return false end
+		local off: u64 = 1
+		local limit: u64 = 2000
+		local oi = json.json_obj_get(doc, 0, "offset", 6)
+		if oi >= 0 then local v, ok = json.json_as_i64_loose(doc, oi); if ok and v > 0 then off = v as u64 end end
+		local li = json.json_obj_get(doc, 0, "limit", 5)
+		if li >= 0 then local v, ok = json.json_as_i64_loose(doc, li); if ok and v > 0 then limit = v as u64 end end
+		return read(messages, path.ptr, off, limit, 65536, out)
+	end
+	if buf.bytes_ieq(name, n, "grep", 4) then
+		local path: buf.Buf
+		local pattern: buf.Buf
+		local ip = buf.buf_init(&path, 0)
+		local iq = buf.buf_init(&pattern, 0)
+		defer buf.buf_free(&path)
+		defer buf.buf_free(&pattern)
+		if not ip or not iq or not str_arg(doc, "path", 4, &path) then return false end
+		if not buf.buf_ensure_nul(&path) or not buf.bytes_eq(path.ptr, path.len, "session:", 8) then return false end
+		reset(out)
+		if not str_arg(doc, "pattern", 7, &pattern) or pattern.len == 0 then
+			local _ = error(out, "Error: grep requires valid non-empty 'pattern'\n")
+			return true
+		end
+		local insensitive = false
+		local ci = json.json_obj_get(doc, 0, "case_insensitive", 16)
+		if ci >= 0 then local v, ok = json.json_as_bool_loose(doc, ci); if ok and v then insensitive = true end end
+		local _ = grep_history(messages, pattern.ptr, pattern.len, insensitive, out)
+		return true
+	end
+	return false
+end
+
+end
