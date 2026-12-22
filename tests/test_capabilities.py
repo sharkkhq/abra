@@ -95,6 +95,9 @@ def run(cmd, root, mock):
         assert prompt.startswith('You are Abra,') and 'warm, friendly and concise' in prompt
         assert 'independent' in prompt and 'one read(paths=' in prompt and 'Wait for prerequisite results' in prompt
         assert 'tradeoffs and invariants' in prompt and 'focused tests' in prompt
+        assert 'known change' in prompt and 'already in context' in prompt
+        tools = {t['function']['name']:t['function']['description'] for t in first['tools']}
+        assert 'chai' not in tools and 'preconditions' in tools['bash'] and 'exit status' in tools['bash']
         assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
         assert (root/'made').read_text()=='ok'
         results = follow['messages'][-3:]
@@ -162,6 +165,8 @@ def run(cmd, root, mock):
     body = mock.requests[-1]
     prompt = body['messages'][0]['content']
     assert prompt.count('tradeoffs and invariants')==1 and 'Delegate only substantial' in prompt
+    assert 'Batch edits' in prompt and 'known change' not in prompt and 'already in context' in prompt
+    assert 'one tool call per response' in prompt and 'concurrently' not in prompt
     assert 'When delegating:' in prompt and 'cross-review' in prompt and 'Gemini 4 Hydrogen' in prompt
     expanded = body['messages'][-1]['content']
     assert 'cross-review' in expanded and 'adversarial review' in expanded

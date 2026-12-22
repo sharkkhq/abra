@@ -525,7 +525,7 @@ function _last_emitted_tool(enable_chai: bool, tool_flags: u32): u32
 	return last
 end
 
-function _emit_tool_meta(out: *buf.Buf, which: u32): bool
+function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 	if which == 0 then
 		return buf.buf_push_cstr(out, "\"name\":\"read\",\"description\":\"Read a file or directory (path) or several files (paths).\"")
 	elseif which == 1 then
@@ -533,7 +533,10 @@ function _emit_tool_meta(out: *buf.Buf, which: u32): bool
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "\"name\":\"write\",\"description\":\"Create or overwrite one file.\"" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run commands and tests via /bin/sh. Prefer read and grep for inspection. Preserve exit status when filtering.\"")
+		if enable_chai then
+			return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run /bin/sh commands or scripts. Preserve exit status when filtering.\"")
+		end
+		return buf.buf_push_cstr(out, "\"name\":\"bash\",\"description\":\"Run /bin/sh commands or scripts. Check preconditions before edits and preserve exit status.\"")
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Ripgrep code search.\"" as *const u8)
 	elseif which == 5 then
@@ -598,7 +601,7 @@ function _emit_tools_openai(out: *buf.Buf, enable_chai: bool, tool_flags: u32): 
 			if not buf.buf_push_cstr(out, "{\"type\":\"function\",\"function\":{" as *const u8) then
 				return false
 			end
-			if not _emit_tool_meta(out, i) then
+			if not _emit_tool_meta(out, i, enable_chai) then
 				return false
 			end
 			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
@@ -647,7 +650,7 @@ function _emit_input_schemas(out: *buf.Buf, enable_chai: bool, tool_flags: u32, 
 			if not buf.buf_push_byte(out, 123) then
 				return false
 			end
-			if not _emit_tool_meta(out, i) then
+			if not _emit_tool_meta(out, i, enable_chai) then
 				return false
 			end
 			if not buf.buf_push_cstr(out, field) then
@@ -687,7 +690,7 @@ function _emit_tools_responses(out: *buf.Buf, enable_chai: bool, tool_flags: u32
 			if not buf.buf_push_cstr(out, "{\"type\":\"function\"," as *const u8) then
 				return false
 			end
-			if not _emit_tool_meta(out, i) then
+			if not _emit_tool_meta(out, i, enable_chai) then
 				return false
 			end
 			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
@@ -722,7 +725,7 @@ function _emit_tools_gemini(out: *buf.Buf, enable_chai: bool, tool_flags: u32): 
 			if not buf.buf_push_byte(out, 123) then
 				return false
 			end
-			if not _emit_tool_meta(out, i) then
+			if not _emit_tool_meta(out, i, enable_chai) then
 				return false
 			end
 			if not buf.buf_push_cstr(out, ",\"parameters\":" as *const u8) then
