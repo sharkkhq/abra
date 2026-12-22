@@ -3170,9 +3170,9 @@ function test_extensions(envp: *const u64): i64
 	if not plugins.plugins_run_system_prompt(&rt, &sys_out) then
 		return fail(name, "plugins_run_system_prompt failed")
 	end
-	if not has_sub(&sys_out, "Proportionality") or not has_sub(&sys_out, "Gemini 4 Neon")
-		or not has_sub(&sys_out, "DeepSeek V4.1 Flash 1214") or not has_sub(&sys_out, "Gemini 4 Hydrogen") then
-		return fail(name, "allonsy invariants missing expected roles")
+	local roles = "Use Gemini 4 Neon and DeepSeek V4.1 Flash 1214 for parallel implementation and cross-review. Use Gemini 4 Hydrogen for adversarial review. Reserve Gemini 4 Carbon for exceptional problems."
+	if not has_sub(&sys_out, "When delegating: ") or not has_sub(&sys_out, roles) or has_sub(&sys_out, "Commit") or has_sub(&sys_out, "Push") then
+		return fail(name, "allonsy should add only the configured delegation roles")
 	end
 
 	local user_in = "Fix parser. allons-y!"
@@ -3184,9 +3184,7 @@ function test_extensions(envp: *const u64): i64
 	if not plugins.plugins_run_user_prompt(&rt, user_in, buf.cstr_len(user_in), &user_out) then
 		return fail(name, "allonsy user prompt did not expand trigger")
 	end
-	local user_exp = "Fix parser. Swarm implementation and cross-review each other with Gemini 4 Neon and DeepSeek V4.1 Flash 1214. Use Gemini 4 Hydrogen as primary adversarial reviewer (Gemini 4 Carbon only in exceptional cases). Commit small and often. Push every milestone."
-	if not has_sub(&user_out, "Fix parser. ") or not has_sub(&user_out, "Swarm implementation")
-		or not buf_eq_cstr(&user_out, user_exp) then
+	if not buf.bytes_starts_with(user_out.ptr, user_out.len, "Fix parser. ", 12) or not has_sub(&user_out, roles) or user_out.len ~= 12 + buf.cstr_len(roles) then
 		return fail(name, "allonsy user prompt expansion mismatch")
 	end
 

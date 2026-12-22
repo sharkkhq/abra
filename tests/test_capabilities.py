@@ -91,7 +91,10 @@ def run(cmd, root, mock):
         assert mock.lookups==['/v1/models'] and len(mock.requests)==2, mock.lookups
         first, follow = mock.requests
         assert first['parallel_tool_calls'] is True and first['messages'][0]==follow['messages'][0]
-        assert 'independent' in first['messages'][0]['content']
+        prompt = first['messages'][0]['content']
+        assert 'independent' in prompt and 'one read(paths=' in prompt and 'Wait for prerequisite results' in prompt
+        assert 'tradeoffs and invariants' in prompt and 'focused tests' in prompt
+        assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
         assert (root/'made').read_text()=='ok'
         results = follow['messages'][-3:]
         assert [r['tool_call_id'] for r in results]==['job-0','job-1','job-2']
@@ -110,7 +113,9 @@ def run(cmd, root, mock):
             os.kill(int(old),signal.SIGCONT)
         assert info['contextWindow']==4096 and info['parallelToolCalls'] is False, info
         req(path+'/prompt',{'message':'two shells'})
-        assert 'one tool call per response' in mock.requests[-1]['messages'][0]['content']
+        prompt = mock.requests[-1]['messages'][0]['content']
+        assert 'one tool call per response' in prompt and 'one read(paths=' in prompt
+        assert 'Group independent tool calls' not in prompt and 'concurrently' not in prompt
         assert 'parallel_tool_calls' not in mock.requests[-1]
         assert (root/'effect-0').exists() and not (root/'effect-1').exists()
         assert 'Skipped:' in mock.requests[-1]['messages'][-1]['content']
@@ -119,7 +124,8 @@ def run(cmd, root, mock):
         assert info['contextWindow']==128000 and info['parallelToolCalls'] is None
         req(path+'/prompt',{'message':'brief'})
         assert {t['function']['name'] for t in mock.requests[-1]['tools']}=={'read','grep'}
-        assert 'edit(' not in mock.requests[-1]['messages'][0]['content']
+        prompt = mock.requests[-1]['messages'][0]['content']
+        assert 'Read-only:' in prompt and all(s not in prompt for s in ('edit(', 'bash', 'commit', 'Delegate'))
         assert 'parallel_tool_calls' not in mock.requests[-1]
         assert switch('deepseek-flash')['contextWindow']==512000
         mock.catalog = None
@@ -144,6 +150,33 @@ def run(cmd, root, mock):
     (root/'system').write_text('Custom only')
     subprocess.run([*cmd,'--no-session','--no-plugins','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     assert mock.requests[-1]['messages'][0]['content']=='Custom only'
+
+    # Model assignments come from Allonsy. Generic guidance appears once.
+    plugin = root/'.abra/plugins/allonsy/plugin.py'
+    plugin.parent.mkdir(parents=True)
+    plugin.symlink_to(Path(__file__).resolve().parents[1]/'plugins/allonsy/plugin.py')
+    subprocess.run([*cmd,'--no-session','--subagents','--code-mode','hybrid','-p','Fix it. carte blanche!'],
+                   cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    body = mock.requests[-1]
+    prompt = body['messages'][0]['content']
+    assert prompt.count('tradeoffs and invariants')==1 and 'Delegate only substantial' in prompt
+    assert 'When delegating:' in prompt and 'cross-review' in prompt and 'Gemini 4 Hydrogen' in prompt
+    expanded = body['messages'][-1]['content']
+    assert 'cross-review' in expanded and 'adversarial review' in expanded
+    assert all(s not in (prompt+expanded).lower() for s in ('commit','push','skill:abradelegate'))
+    tools = {tool['function']['name']:tool['function']['description'] for tool in body['tools']}
+    assert 'api()' in tools['chai'] and 'exit status' in tools['bash'] and 'non-overlapping' in tools['edit']
+    prefs = root/'.abra/plugin-data/allonsy.json'
+    prefs.parent.mkdir(exist_ok=True)
+    prefs.write_text(json.dumps({'roles': {'implementer':['custom-model'],'reviewer':[],'problemSolver':[]}}))
+    subprocess.run([*cmd,'--no-session','--subagents','-p','small edit'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    prompt = mock.requests[-1]['messages'][0]['content']
+    assert 'custom-model' in prompt and 'review' not in prompt and 'Gemini 4' not in prompt
+    prefs.write_text(json.dumps({'invariants_enabled':False,'triggers':{'veritas!':'custom instruction'}}))
+    subprocess.run([*cmd,'--no-session','--subagents','-p','veritas! laconic!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    body = mock.requests[-1]
+    assert 'When delegating:' not in body['messages'][0]['content']
+    assert body['messages'][-1]['content'].endswith('custom instruction laconic!')
     (root/'made').unlink()
     config.write_text(settings)
     for prompt in ('duplicate ids','truncated batch'):

@@ -24,30 +24,33 @@ const SETTINGS_MAX_LOAD_BYTES: usize = 1048576
 
 region text
 
-export function append_subagent_hint(out: *buf.Buf): bool
-	if (out as u64) == 0 then
-		return false
-	end
-	return buf.buf_push_cstr(out, "- subagent: Spawn isolated child agents in parallel via tasks[] (optional model '<provider>/<model>', agent persona, readonly: true for explorers/reviewers).\n" as *const u8)
-end
-
 function append_default_system_prompt(out: *buf.Buf, flags: u32): bool
-	if not buf.buf_push_cstr(out, "You are an expert coding assistant. Match project conventions.\n") then
-		return false
-	end
-	if not buf.buf_push_cstr(out, "Use read(paths=[\"a\",\"b\"]) for multiple files and grep for searches.\n") then return false end
-	if (flags & 16) ~= 0 then
-		if not buf.buf_push_cstr(out, "Use one tool call per response. Wait for results before dependent steps.\n") then return false end
-	elseif not buf.buf_push_cstr(out, "Only call tools with known arguments. For independent tasks, return multiple tool calls in one response. For conditional or dependent steps, return only the first call and wait for its result. Never invent a path or file content.\n") then
-		return false
-	end
-	if (flags & 8) ~= 0 then
-		if not buf.buf_push_cstr(out, "Read-only: inspect and report without changes.\n") then return false end
+	local readonly = (flags & 8) ~= 0
+	local single = (flags & 16) ~= 0
+	local ok = buf.buf_push_cstr(out, "You are an expert coding assistant. ")
+	if readonly then
+		ok = ok and buf.buf_push_cstr(out, "Read-only: inspect and answer without changes. Check assumptions, edge cases and performance.\n")
 	else
-		if not buf.buf_push_cstr(out, "Use edit(edits=[...]) for replacements in one file, edit(files=[...]) for independent files. Adjacent bash calls run concurrently. Verify after changes; avoid repeating successful checks.\n") then return false end
-		if (flags & 1) ~= 0 and not buf.buf_push_cstr(out, "Use chai (Python 3.12, tools.*, api) for loops or filtering large outputs.\n") then return false end
+		ok = ok and buf.buf_push_cstr(out, "Handle questions and small edits directly. For substantial changes, outline the design, tradeoffs and invariants before editing.\n")
+		ok = ok and buf.buf_push_cstr(out, "Follow project conventions. Keep designs simple and diffs focused. Remove dead code and avoid artificial limits.\n")
 	end
-	return buf.buf_push_cstr(out, "Answer concisely and cite exact paths.\n")
+	ok = ok and buf.buf_push_cstr(out, "Locate code with grep. Read known files together in one read(paths=[\"a\",\"b\"]). Use outline or line ranges for large files.\n")
+	if single then
+		ok = ok and buf.buf_push_cstr(out, "Use one tool call per response. ")
+	else
+		ok = ok and buf.buf_push_cstr(out, "Group independent tool calls in one response. ")
+	end
+	ok = ok and buf.buf_push_cstr(out, "Wait for prerequisite results. Never guess arguments.\n")
+	if not readonly then
+		ok = ok and buf.buf_push_cstr(out, "Batch replacements with edit(path, edits) and independent files with edit(files). ")
+		if not single then ok = ok and buf.buf_push_cstr(out, "Adjacent bash calls run concurrently. ") end
+		ok = ok and buf.buf_push_cstr(out, "Keep logs short.\n")
+		ok = ok and buf.buf_push_cstr(out, "Check assumptions, edge cases and performance. Verify changes with focused tests or real runs. Reuse passing results while relevant code is unchanged. Fix failures and finish cleanup.\n")
+		if (flags & 1) ~= 0 then
+			ok = ok and buf.buf_push_cstr(out, "Delegate only substantial independent work. Assign distinct files or use readonly for exploration. Never delegate recursively.\n")
+		end
+	end
+	return ok and buf.buf_push_cstr(out, "Report results and blockers concisely with exact paths.\n")
 end
 
 function join_path(base: *const u8, base_len: usize, name: *const u8, out: *buf.Buf): bool
@@ -190,7 +193,7 @@ export function build_system_prompt(
 	home_len: usize,
 	cwd_ptr: *const u8,
 	cwd_len: usize,
-	flags: u32, // chai, trust_project, no_context_files, readonly, single call
+	flags: u32, // subagents, trust_project, no_context_files, readonly, single call
 	out: *buf.Buf
 ): bool
 	local path_buf: buf.Buf

@@ -1,6 +1,5 @@
 # plugins/allonsy/plugin.py - Abra Allonsy Plugin
-# Faithful port of allonsy roles, Tier-1 invariants, Tier-2 trigger expansion,
-# and interactive role configuration menu (Chai Python 3.12, no external deps).
+# Model assignments for delegated work (Chai Python 3.12, no external deps).
 
 import json
 
@@ -186,118 +185,39 @@ def format_role_summary(models):
 
 
 # ============================================================================
-# Tier 1 invariants & Tier 2 triggers
+# Role guidance and shortcuts
 # ============================================================================
 
-def build_invariants(roles=None):
-    if roles is None:
-        roles = DEFAULT_ROLE_MODELS
-    implementers = format_role_model_list(roles["implementer"])
-    reviewers = format_role_model_list(roles["reviewer"])
-    problem_solvers = format_role_model_list(roles["problemSolver"])
-
-    if implementers:
-        if len(roles["implementer"]) > 1:
-            impl_clause = "parallel implementation & mutual review (" + implementers + ")"
-        else:
-            impl_clause = "swarming (" + implementers + ")"
-    else:
-        impl_clause = "swarming"
-
-    if reviewers and problem_solvers:
-        review_clause = "adversarial review (" + reviewers + " primarily; " + problem_solvers + " only in exceptional cases)"
-    elif reviewers:
-        review_clause = "adversarial review (" + reviewers + ")"
-    elif problem_solvers:
-        review_clause = "hardcore adversarial review (" + problem_solvers + " only in exceptional cases)"
-    else:
-        review_clause = "adversarial review"
-
-    line1 = "- **Proportionality**: handle questions and small edits directly\u2014no planning preambles, extra turns, or subagents. Reserve plans, " + impl_clause + ", and " + review_clause + " for substantial, risky, or clearly parallel work; never delegate recursively from subagents."
-    line2 = "- **Minimal & uncapped**: simplest clean design, tight diffs, delete dead code; no artificial limits or caps."
-    line3 = "- **Verify & finish**: watch edge cases, perf, and correctness as you write; prove changes with real targeted tests/runs and fix failures before stopping."
-    return "# Invariants\n\n" + line1 + "\n" + line2 + "\n" + line3
-
-
-def build_default_triggers(roles=None):
-    if roles is None:
-        roles = DEFAULT_ROLE_MODELS
-    implementers = format_role_model_list(roles["implementer"])
-    reviewers = format_role_model_list(roles["reviewer"])
-    problem_solvers = format_role_model_list(roles["problemSolver"])
-
-    if implementers:
-        if len(roles["implementer"]) > 1:
-            impl_sentence = "Swarm implementation and cross-review each other with " + implementers + "."
-        else:
-            impl_sentence = "Swarm implementation with " + implementers + "."
-    else:
-        impl_sentence = "Swarm implementation."
-
-    if reviewers and problem_solvers:
-        allonsy_review = "Use " + reviewers + " as primary adversarial reviewer (" + problem_solvers + " only in exceptional cases)."
-        jaccuse_lead = "Review adversarially with " + reviewers + " as primary reviewer (" + problem_solvers + " only in exceptional cases)."
-    elif reviewers:
-        allonsy_review = "Use " + reviewers + " as primary adversarial reviewer."
-        jaccuse_lead = "Review adversarially with " + reviewers + "."
-    elif problem_solvers:
-        allonsy_review = "Escalate hardcore adversarial review to " + problem_solvers + " only in exceptional cases."
-        jaccuse_lead = "Review adversarially (escalate to " + problem_solvers + " only in exceptional cases)."
-    else:
-        allonsy_review = "Review adversarially."
-        jaccuse_lead = "Review adversarially."
-
-    return {
-        "allons-y!": impl_sentence + " " + allonsy_review + " Commit small and often. Push every milestone.",
-        "nonpareil!": "No artificial limits or caps. Audit performance and correctness.",
-        "veritas!": "Prove every change with real tests and execution. Verify edge cases; never assume.",
-        "laconic!": "Keep it minimal. Simplest clean design, tight diff, remove dead code, no bloat.",
-        "maquette!": "Design before editing. Outline the plan, tradeoffs, and invariants first.",
-        "bravura!": "Finish end-to-end without stopping early. Resolve every failure and cleanup item until everything passes.",
-        "j'accuse!": jaccuse_lead + " Try to break it\u2014hunt for bugs, race conditions, security flaws, and weak assumptions.",
-    }
-
-
-def resolve_triggers(overrides=None, all_trigger=None, base_triggers=None):
-    if base_triggers is None:
-        base_triggers = build_default_triggers(DEFAULT_ROLE_MODELS)
-    if all_trigger is None:
-        all_trigger = DEFAULT_ALL_TRIGGER
-
-    merged = {}
-    for key in base_triggers.keys():
-        merged[key] = base_triggers[key]
-
-    if isinstance(overrides, dict):
-        for key in overrides.keys():
-            value = overrides[key]
-            if not isinstance(key, str) or key == "":
-                continue
-            if not isinstance(value, str):
-                continue
-            merged[key] = value
-
-    all_key = all_trigger.lower() if isinstance(all_trigger, str) else ""
+def role_guidance(roles, review_only=False):
     parts = []
-    for key in merged.keys():
-        value = merged[key]
-        if not isinstance(value, str):
-            continue
-        if all_key != "" and key.lower() == all_key:
-            continue
-        if len(value) > 0:
-            parts.append(value)
-    combined = " ".join(parts)
+    implementers = format_role_model_list(roles["implementer"])
+    reviewers = format_role_model_list(roles["reviewer"])
+    problem_solvers = format_role_model_list(roles["problemSolver"])
+    if implementers and not review_only:
+        if len(roles["implementer"]) > 1:
+            parts.append("Use " + implementers + " for parallel implementation and cross-review.")
+        else:
+            parts.append("Use " + implementers + " for implementation.")
+    if reviewers:
+        parts.append("Use " + reviewers + " for adversarial review.")
+    if problem_solvers:
+        parts.append("Reserve " + problem_solvers + " for exceptional problems.")
+    return " ".join(parts)
 
-    if isinstance(all_trigger, str) and all_trigger != "":
-        already_set = False
-        for key in merged.keys():
-            if key.lower() == all_key:
-                already_set = True
-                break
-        if not already_set and len(combined) > 0:
-            merged[all_trigger] = combined
 
+def role_triggers(cfg):
+    # Old saved trigger overrides remain usable. Never expand an empty role
+    # assignment into an instruction to delegate to unspecified models.
+    merged = {}
+    team = role_guidance(cfg["roles"])
+    review = role_guidance(cfg["roles"], True)
+    if team:
+        merged["allons-y!"] = team
+        merged[DEFAULT_ALL_TRIGGER] = team
+    if review:
+        merged["j'accuse!"] = review
+    for key in cfg["triggers"].keys():
+        merged[key.lower()] = cfg["triggers"][key]
     return merged
 
 
@@ -360,13 +280,15 @@ def expand_text(text, triggers):
     return "".join(out)
 
 
-def active_invariants(cfg):
+def active_guidance(cfg):
+    # Keep the existing preference keys so installed profiles retain their settings.
     if not cfg.get("invariants_enabled", True):
         return ""
     custom = cfg.get("invariants_custom", "")
     if isinstance(custom, str) and len(custom.strip()) > 0:
         return custom
-    return build_invariants(cfg["roles"])
+    guidance = role_guidance(cfg["roles"])
+    return "When delegating: " + guidance if guidance else ""
 
 
 # ============================================================================
@@ -475,23 +397,16 @@ def wrap_line(line, width):
 
 def preview_lines(cfg):
     roles = cfg["roles"]
-    triggers = resolve_triggers(cfg["triggers"], DEFAULT_ALL_TRIGGER, build_default_triggers(roles))
+    triggers = role_triggers(cfg)
     raw_lines = []
     raw_lines.append("Core roles:")
     raw_lines.append("\u2022 Implementer: " + format_role_summary(roles["implementer"]))
     raw_lines.append("\u2022 Reviewer: " + format_role_summary(roles["reviewer"]))
     raw_lines.append("\u2022 Problem-Solver: " + format_role_summary(roles["problemSolver"]))
     raw_lines.append("")
-    raw_lines.append("Tier 1 invariants:")
+    raw_lines.append("Model guidance:")
 
-    if cfg["invariants_enabled"]:
-        custom = cfg["invariants_custom"]
-        if isinstance(custom, str) and len(custom.strip()) > 0:
-            inv_text = custom
-        else:
-            inv_text = build_invariants(roles)
-    else:
-        inv_text = "(disabled)"
+    inv_text = active_guidance(cfg) if cfg["invariants_enabled"] else "(disabled)"
 
     if len(inv_text) == 0:
         raw_lines.append("(empty)")
@@ -500,7 +415,7 @@ def preview_lines(cfg):
             raw_lines.append(part)
 
     raw_lines.append("")
-    raw_lines.append("Tier 2 triggers:")
+    raw_lines.append("Role shortcuts:")
     for key in triggers.keys():
         raw_lines.append(key + ":")
         value = triggers[key]
@@ -613,15 +528,15 @@ def open_menu():
         opts.append({
             "group": "Prompts",
             "label": "Preview prompts",
-            "desc": "Invariants and triggers",
+            "desc": "Model guidance and shortcuts",
         })
 
         inv_state = "on" if cfg["invariants_enabled"] else "off"
         custom_inv = cfg.get("invariants_custom", "")
-        inv_kind = "custom text" if isinstance(custom_inv, str) and len(custom_inv.strip()) > 0 else "dynamic from roles"
+        inv_kind = "custom text" if isinstance(custom_inv, str) and len(custom_inv.strip()) > 0 else "from assigned roles"
         opts.append({
             "group": "Prompts",
-            "label": "Invariants: " + inv_state,
+            "label": "Model guidance: " + inv_state,
             "desc": inv_kind,
         })
 
@@ -648,9 +563,9 @@ def open_menu():
             cfg["invariants_enabled"] = not cfg["invariants_enabled"]
             save_config(cfg)
             if cfg["invariants_enabled"]:
-                notify("info", "Tier 1 invariants enabled.")
+                notify("info", "Model guidance enabled.")
             else:
-                notify("info", "Tier 1 invariants disabled.")
+                notify("info", "Model guidance disabled.")
         elif choice == len(ROLE_KEYS) + 2:
             if abra.ui.confirm("Reset all Allonsy settings?", False):
                 cfg = default_config()
@@ -666,17 +581,12 @@ def open_menu():
 
 def on_system_prompt(ctx=None):
     cfg = load_config()
-    return active_invariants(cfg)
+    return active_guidance(cfg)
 
 
 def on_user_prompt(text, ctx=None):
     cfg = load_config()
-    triggers = resolve_triggers(
-        cfg["triggers"],
-        DEFAULT_ALL_TRIGGER,
-        build_default_triggers(cfg["roles"]),
-    )
-    return expand_text(text, triggers)
+    return expand_text(text, role_triggers(cfg))
 
 
 def on_command(cmd, args, ctx=None):
