@@ -184,6 +184,15 @@ alias fs_is_dir = osfs.is_dir
 alias fs_mkdir = osfs.mkdir
 // hydro: function fs_unlink(path: *const u8): i64
 alias fs_unlink = osfs.unlink
+// hydro: function fs_unlinkat(dir: i32, path: *const u8, flags: i32): i32
+alias fs_unlinkat = osfs.unlinkat
+// hydro: function fs_owned_mode(fd: i32): i32
+contract fs_owned_mode
+	inputs    abi.arg0
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function fs_rename(old_path: *const u8, new_path: *const u8): i64
 alias fs_rename = osfs.rename
 // hydro: function fs_getcwd(buf: *u8, size: usize): isize
@@ -632,6 +641,34 @@ mem_zero:
 	end
 
 align 16
+fs_owned_mode:
+	if_abi linux
+	do
+		let dst @ abi.arg1, res @ abi.ret0, uid @ abi.t0
+		frame save abi.lr, locals(st: sys.LinuxStat), align 16
+			addr_stack @dst, frame.st
+			sys_trap sys.SYS_FSTAT
+			if res == 0 then
+				invoke osproc.geteuid
+				uid = mem32[stack + frame.st + sys.LinuxStat.st_uid]
+				if uid == res then
+					res = mem32[stack + frame.st + sys.LinuxStat.st_mode]
+				else
+					res = -1
+				end
+			end
+		end
+		ret
+	end
+	else
+	do
+		let res @ abi.ret0
+		res = -38
+		ret
+	end
+	end
+
+align 16
 fs_open_existing:
 	if_abi linux
 	do
@@ -639,9 +676,9 @@ fs_open_existing:
 		if kind == 1 then
 			movi @kind, sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC
 		elseif kind == 2 then
-			movi @kind, sys.O_RDWR | sys.O_NOFOLLOW | sys.O_CLOEXEC
+			movi @kind, sys.O_RDWR | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK
 		else
-			movi @kind, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC
+			movi @kind, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK
 		end
 		mode = 0
 		tail_invoke osfs.openat

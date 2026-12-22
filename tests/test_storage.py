@@ -71,7 +71,7 @@ def exercise(command):
         assert report["sessions.metadata_bytes"] == str(metadata + torn_meta + len(overrun)), report
 
         artifacts = home / ".abra" / "artifacts"
-        artifacts.mkdir()
+        artifacts.mkdir(mode=0o700)
         old = time.time_ns() - 10_000_000_000
         keep = manifest(artifacts, owned_name(1), b"old", born_ns=old)
         pinned = manifest(artifacts, owned_name(2), b"pin", born_ns=old, flags=1)
@@ -85,6 +85,16 @@ def exercise(command):
         malformed.write_text("broken")
         orphan = manifest(artifacts, owned_name(8), b"gone")
         orphan.unlink()
+        partial = manifest(artifacts, owned_name(9), b'short')
+        Path(f'{partial}.manifest').write_text('9000000 1 5 ')
+        unowned = artifacts / owned_name(10)
+        unowned.write_text('abc')
+        link = manifest(artifacts, owned_name(11), b'abc')
+        link.unlink()
+        link.symlink_to(unowned)
+        artifacts.chmod(0o755)
+        run(command, home, 'storage', 'gc', '--max-bytes', '0', ok=1)
+        artifacts.chmod(0o700)
 
         before = {p: p.read_bytes() for p in sessions.iterdir() if p.is_file()}
         plain = run(command, home, "storage", "gc")
@@ -111,6 +121,7 @@ def exercise(command):
         run(command, home, 'storage', 'pin', '../' + pinned.name, ok=64)
         assert run(command, home, 'storage', 'gc', '--max-bytes', '0')['artifacts.removed_bytes'] == '6'
         assert not unique.exists() and pinned.exists()
+        assert partial.read_bytes() == b'short' and link.is_symlink() and link.read_text() == 'abc'
 
         run(command, home, "storage", "gc", "--nonsense", ok=64)
         run(command, home, "storage", "--dry-run", ok=64)

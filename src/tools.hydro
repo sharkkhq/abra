@@ -1226,6 +1226,8 @@ function _spill_private_dir(path: *buf.Buf, envp: *const u64): bool
 	local base = host.fs_open_existing(-100, path.ptr, 1)
 	if base < 0 then return false end
 	defer do local _close = host.fs_close(base as i64) end
+	local mode = host.fs_owned_mode(base)
+	if mode < 0 or (mode & 18) ~= 0 then return false end // group/other writable
 	buf.buf_clear(path)
 	if not buf.buf_push_bytes(path, home, home_len) or not buf.buf_push_cstr(path, "/.abra/artifacts") then return false end
 	if not buf.buf_ensure_nul(path) then return false end
@@ -1233,7 +1235,9 @@ function _spill_private_dir(path: *buf.Buf, envp: *const u64): bool
 	if rc2 ~= 0 and rc2 ~= -17 then return false end
 	local dir = host.fs_open_existing(base, "artifacts", 1)
 	if dir < 0 then return false end
+	local private_mode = host.fs_owned_mode(dir)
 	local _dir = host.fs_close(dir as i64)
+	if private_mode < 0 or (private_mode & 63) ~= 0 then return false end
 	if rc2 == 0 and host.fs_fsync(base as i64) < 0 then return false end
 	return buf.buf_push_byte(path, 47)
 end

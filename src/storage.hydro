@@ -127,24 +127,6 @@ function account_sessions(home: *const buf.Buf, out_count: *u64, out_total: *u64
 	end
 end
 
-function artifact_path(home: *const buf.Buf, name: *const u8, name_len: usize, path: *buf.Buf): bool
-	return push_path(path, home, "/.abra/artifacts/") and buf.buf_push_bytes(path, name, name_len) and buf.buf_ensure_nul(path)
-end
-
-function sync_artifacts(home: *const buf.Buf): bool
-	local path: buf.Buf
-	if not buf.buf_init(&path, 0) or not push_path(&path, home, "/.abra/artifacts") or not buf.buf_ensure_nul(&path) then
-		buf.buf_free(&path); return false
-	end
-	defer buf.buf_free(&path)
-	local fd = host.fs_open_ro(path.ptr)
-	if fd == -2 then return true end
-	if fd < 0 then return false end
-	local rc = host.fs_fsync(fd)
-	local _close = host.fs_close(fd)
-	return rc == 0
-end
-
 function valid_artifact_name(name: *const u8, name_len: usize, out_pid: *u64): bool
 	if name_len < 27 or not buf.bytes_starts_with(name, name_len, "bash-", 5) or
 		not buf.bytes_eq(((name as u64) + ((name_len - 4) as u64)) as *const u8, 4, ".log", 4) then return false end
@@ -167,6 +149,28 @@ function process_alive(pid: i64): bool
 	return host.proc_kill(pid, 0) ~= ESRCH
 end
 
+function read_manifest(fd: i64, pid: u64, vals: *u64): i64
+	if (host.fs_owned_mode(fd as i32) & 0xF000) ~= 0x8000 then return -1 end
+	// Three decimal u64s, separators, one flag and a newline.
+	local data: [65]u8
+	local size = host.fs_handle_size(fd)
+	if size < 8 or size > 65 or host.fs_pread(fd, &data[0], size as usize, 0) ~= (size as isize) then return -1 end
+	local pos: usize = 0
+	local field: usize = 0
+	while field < 3 do
+		local start = pos
+		while pos < (size as usize) and data[pos] >= 48 and data[pos] <= 57 do pos += 1 end
+		if pos >= (size as usize) or data[pos] ~= 32 then return -1 end
+		local num, valid = buf.parse_u64(&data[start], pos - start)
+		if not valid or (field == 0 and num ~= pid) then return -1 end
+		vals[field] = num
+		pos += 1; field += 1
+	end
+	if pos + 2 ~= (size as usize) or (data[pos] ~= 48 and data[pos] ~= 49) or data[pos + 1] ~= 10 then return -1 end
+	vals[3] = (data[pos] - 48) as u64
+	return pos as i64
+end
+
 function set_pin(dir: i32, name: *const u8, value: bool): i64
 	local pid: u64 = 0
 	if not valid_artifact_name(name, buf.cstr_len(name), &pid) then return 64 end
@@ -177,43 +181,24 @@ function set_pin(dir: i32, name: *const u8, value: bool): i64
 	local fd = host.fs_open_existing(dir, path.ptr, 2) as i64
 	if fd < 0 then return 1 end
 	defer do local _close = host.fs_close(fd) end
-	// Three decimal u64s, separators, one flag and a newline.
-	local data: [65]u8
-	local size = host.fs_handle_size(fd)
-	if size < 8 or size > 65 or host.fs_pread(fd, &data[0], size as usize, 0) ~= (size as isize) then return 1 end
-	local pos: usize = 0
-	local field: usize = 0
-	while field < 3 do
-		local start = pos
-		while pos < (size as usize) and data[pos] >= 48 and data[pos] <= 57 do pos += 1 end
-		if pos >= (size as usize) or data[pos] ~= 32 then return 1 end
-		local num, valid = buf.parse_u64(&data[start], pos - start)
-		if not valid or (field == 0 and num ~= pid) then return 1 end
-		pos += 1; field += 1
-	end
-	if pos + 2 ~= (size as usize) or (data[pos] ~= 48 and data[pos] ~= 49) or data[pos + 1] ~= 10 then return 1 end
-	data[pos] = 48
-	if value then data[pos] = 49 end
-	if host.fs_pwrite(fd, &data[pos], 1, pos as u64) ~= 1 or host.fs_fsync(fd) < 0 then return 1 end
+	local vals: [4]u64
+	local pos = read_manifest(fd, pid, &vals[0])
+	local flag: u8 = 48
+	if value then flag = 49 end
+	if pos < 0 or host.fs_pwrite(fd, &flag, 1, pos as u64) ~= 1 or host.fs_fsync(fd) < 0 then return 1 end
 	return 0
 end
 
 // Manifest format: pid born_ns bytes flags. Flags 0 is ordinary; 1 is pinned.
 // Only exact generated basenames and exact four-field manifests are owned.
-function account_artifacts(home: *const buf.Buf, older_ns: u64, dry: bool, authorized: bool, limit_active: bool, reclaim_limit: u64,
+function account_artifacts(dir: i32, older_ns: u64, dry: bool, authorized: bool, limit_active: bool, reclaim_limit: u64,
 													out_count: *u64, out_bytes: *u64, out_reclaim: *u64, out_removed: *u64): bool
-	local dir_path: buf.Buf
-	if not buf.buf_init(&dir_path, 0) or not push_path(&dir_path, home, "/.abra/artifacts") or not buf.buf_ensure_nul(&dir_path) then
-		buf.buf_free(&dir_path); return false
-	end
-	defer buf.buf_free(&dir_path)
-	local fd = host.fs_open_ro(dir_path.ptr)
-	if fd < 0 then return fd == -2 end
-	defer do local _close = host.fs_close(fd) end
+	if dir < 0 then return dir == -2 end
+	if host.fs_seek(dir as i64, 0, host.SEEK_SET) < 0 then return false end
 	local block: [8192]u8
 	local now = host.time_real_ns()
 	while true do
-		local nr = host.fs_getdents64(fd as i32, &block[0], 8192)
+		local nr = host.fs_getdents64(dir, &block[0], 8192)
 		if nr == -4 then continue end
 		if nr <= 0 then return nr == 0 end
 		local pos: usize = 0
@@ -230,64 +215,35 @@ function account_artifacts(home: *const buf.Buf, older_ns: u64, dry: bool, autho
 			local stem_len = (n - 19) - 9
 			local name_pid: u64 = 0
 			if not valid_artifact_name(((ent as u64) + 19) as *const u8, stem_len, &name_pid) then continue end
-			local man: buf.Buf
-			if not buf.buf_init(&man, 0) then return false end
-			local mpath: buf.Buf
-			if not buf.buf_init(&mpath, 0) then buf.buf_free(&man); return false end
-			local mok = artifact_path(home, ((ent as u64) + 19) as *const u8, n - 19, &mpath) and buf.read_file_all(mpath.ptr, &man)
-			if mok then
-				local parse = 0 as usize
-				local pid: u64 = 0; local born: u64 = 0; local bytes: u64 = 0; local flags: u64 = 0
-				local valid = true
-				local vals: [4]u64
-				local field: usize = 0
-				while field < 4 and valid do
-					local endp = parse
-					while endp < man.len and man.ptr[endp] >= 48 and man.ptr[endp] <= 57 do endp += 1 end
-					local digit_ptr = ((man.ptr as u64) + (parse as u64)) as *const u8
-					local v, ok = buf.parse_u64(digit_ptr, endp - parse)
-					if not ok then valid = false else vals[field] = v end
-					parse = endp
-					if field < 3 then
-						if parse >= man.len or man.ptr[parse] ~= 32 then valid = false else parse += 1 end
-					else
-						if parse >= man.len or man.ptr[parse] ~= 10 then valid = false else parse += 1 end
-					end
-					field += 1
-				end
-				if parse == man.len and valid and field == 4 then
-					pid = vals[0]; born = vals[1]; bytes = vals[2]; flags = vals[3]
-					if pid ~= name_pid or flags > 1 or pid == 0 or pid > PID_MAX then valid = false end
-				end
-				if valid and field == 4 and parse == man.len then
-					local file_path: buf.Buf
-					if buf.buf_init(&file_path, 0) and artifact_path(home, ((ent as u64) + 19) as *const u8, stem_len, &file_path) then
-						local actual = host.fs_file_size(file_path.ptr)
-						local exists = actual >= 0
-						if not exists and not dry and flags == 0 and not process_alive(pid as i64) then
-							if host.fs_unlink(mpath.ptr) ~= 0 then buf.buf_free(&file_path); buf.buf_free(&mpath); buf.buf_free(&man); return false end
-						end
-						if exists and (actual as u64) == bytes then
-							out_count[0] += 1; out_bytes[0] += bytes
-							local pinned = flags == 1
-							local in_use = process_alive(pid as i64)
-							local old_enough = born <= now and now - born >= older_ns
-							local eligible = authorized and not pinned and not in_use and old_enough
-							if limit_active and out_reclaim[0] >= reclaim_limit then eligible = false end
-							if eligible then
-								out_reclaim[0] += bytes
-								if not dry then
-									if host.fs_unlink(file_path.ptr) ~= 0 then buf.buf_free(&file_path); buf.buf_free(&mpath); buf.buf_free(&man); return false end
-									if host.fs_unlink(mpath.ptr) ~= 0 then return false end
-									out_removed[0] += bytes
-								end
-							end
-						end
-					end
-					buf.buf_free(&file_path)
-				end
+			local name = ((ent as u64) + 19) as *u8
+			local meta = host.fs_open_existing(dir, name, 0)
+			if meta < 0 then continue end
+			local vals: [4]u64
+			local flag_pos = read_manifest(meta as i64, name_pid, &vals[0])
+			local _meta = host.fs_close(meta as i64)
+			if flag_pos < 0 then continue end
+			// The directory buffer belongs to this scan. Temporarily strip
+			// .manifest to operate on the log through the same locked dirfd.
+			name[stem_len] = 0
+			local log = host.fs_open_existing(dir, name, 0)
+			if log < 0 then
+				name[stem_len] = 46
+				if log == -2 and not dry and vals[3] == 0 and not process_alive(name_pid as i64) and host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+				continue
 			end
-			buf.buf_free(&mpath); buf.buf_free(&man)
+			local regular = (host.fs_owned_mode(log) & 0xF000) == 0x8000
+			local actual = host.fs_handle_size(log as i64)
+			local _log = host.fs_close(log as i64)
+			if not regular or actual < 0 or (actual as u64) ~= vals[2] then continue end
+			out_count[0] += 1; out_bytes[0] += vals[2]
+			if not authorized or vals[3] ~= 0 or vals[1] > now or now - vals[1] < older_ns or
+				(limit_active and out_reclaim[0] >= reclaim_limit) or process_alive(name_pid as i64) then continue end
+			out_reclaim[0] += vals[2]
+			if dry then continue end
+			if host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+			name[stem_len] = 46
+			if host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+			out_removed[0] += vals[2]
 		end
 	end
 end
@@ -313,7 +269,11 @@ export function run(home: *const buf.Buf, argc: i64, argv: *const u64): i64
 	if parent >= 0 then dir = host.fs_open_existing(parent, "artifacts", 1) end
 	if dir < 0 and dir ~= -2 then return 1 end
 	defer do if dir >= 0 then local _d = host.fs_close(dir as i64) end end
-	if dir >= 0 and host.fs_flock(dir as i64, 2) < 0 then return 1 end
+	if dir >= 0 then
+		local parent_mode = host.fs_owned_mode(parent)
+		local mode = host.fs_owned_mode(dir)
+		if parent_mode < 0 or (parent_mode & 18) ~= 0 or mode < 0 or (mode & 63) ~= 0 or host.fs_flock(dir as i64, 2) < 0 then return 1 end
+	end
 	if argc == 4 and (arg_eq(argv, 2, "pin") or arg_eq(argv, 2, "unpin")) then
 		if dir < 0 then return 1 end
 		return set_pin(dir, argv[3] as *const u8, arg_eq(argv, 2, "pin"))
@@ -349,13 +309,13 @@ export function run(home: *const buf.Buf, argc: i64, argv: *const u64): i64
 	local sc: u64 = 0; local sb: u64 = 0; local sp: u64 = 0; local sm: u64 = 0
 	if not account_sessions(home, &sc, &sb, &sp, &sm) then return 1 end
 	local ac: u64 = 0; local ab: u64 = 0; local ar: u64 = 0; local rm: u64 = 0
-	if not account_artifacts(home, older_ns, true, false, false, 0, &ac, &ab, &ar, &rm) then return 1 end
+	if not account_artifacts(dir, older_ns, true, false, false, 0, &ac, &ab, &ar, &rm) then return 1 end
 	local excess: u64 = 0
 	if budget_set and ab > max_bytes then excess = ab - max_bytes end
 	if gc then
 		local dc: u64 = 0; local db: u64 = 0; local selected: u64 = 0; local removed: u64 = 0
-		if not account_artifacts(home, older_ns, dry, age_set or budget_set, budget_set, excess, &dc, &db, &selected, &removed) then return 1 end
-		if not dry and not sync_artifacts(home) then return 1 end
+		if not account_artifacts(dir, older_ns, dry, age_set or budget_set, budget_set, excess, &dc, &db, &selected, &removed) then return 1 end
+		if not dry and dir >= 0 and host.fs_fsync(dir as i64) ~= 0 then return 1 end
 		ar = selected
 		rm = removed
 	end
