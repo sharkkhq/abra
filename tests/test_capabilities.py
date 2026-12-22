@@ -31,20 +31,25 @@ class Provider(http.server.BaseHTTPRequestHandler):
         obj = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append(obj)
         last = obj['messages'][-1]
-        if last['role']=='user' and last['content'].endswith('batch please'):
+        reason = 'tool_calls'
+        if last['role']=='user' and last['content'].endswith(('batch please','duplicate ids','truncated batch')):
             def call(index, name, **args):
                 return dict(index=index,id=f'job-{index}',type='function',
                             function=dict(name=name,arguments=json.dumps(args)))
             # Out-of-order stream indexes, including a packed read and a failed lookup.
             calls = [call(2,'read',path='missing'),call(0,'read',paths=['a.txt','b.txt']),
                      call(1,'write',path='made',content='ok')]
+            if last['content'].endswith('duplicate ids'):
+                calls[0]['id'] = calls[2]['id']
+            if last['content'].endswith('truncated batch'):
+                reason = 'length'
             delta = dict(tool_calls=calls)
         elif last['role']=='user' and last['content'].endswith('two shells'):
             delta = dict(tool_calls=[dict(index=i,id=f'sh-{i}',type='function',
                          function=dict(name='bash',arguments=json.dumps({'command':f'touch effect-{i}'}))) for i in (0,1)])
         else:
             delta = dict(content='done')
-        chunk = dict(choices=[dict(delta=delta,finish_reason='tool_calls' if 'tool_calls' in delta else 'stop')])
+        chunk = dict(choices=[dict(delta=delta,finish_reason=reason if 'tool_calls' in delta else 'stop')])
         data = ('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode()
         self.send_response(200)
         self.send_header('Content-Type','text/event-stream')
@@ -139,6 +144,11 @@ def run(cmd, root, mock):
     (root/'system').write_text('Custom only')
     subprocess.run([*cmd,'--no-session','--no-plugins','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     assert mock.requests[-1]['messages'][0]['content']=='Custom only'
+    (root/'made').unlink()
+    config.write_text(settings)
+    for prompt in ('duplicate ids','truncated batch'):
+        failed = subprocess.run([*cmd,'--no-session','--no-plugins','-p',prompt],cwd=root,env=env,capture_output=True,timeout=8)
+        assert failed.returncode and not (root/'made').exists(), (prompt,failed.stderr)
 
 
 if __name__=='__main__':

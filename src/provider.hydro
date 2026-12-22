@@ -444,6 +444,16 @@ function _collect_content_text(doc: *const json.JsonDoc, msg_idx: i32, out: *buf
 end
 
 function _push_tool_call(out: *LlmReply, p: *const TcParts): bool
+	// Pairing is scoped to this assistant message. Reject ambiguous batches
+	// before the dispatcher sees any of their effects.
+	if p.name_len == 0 or p.id_len == 0 then return false end
+	local i: usize = 0
+	while i < llm_reply_tc_count(out) do
+		local prev = llm_reply_tc_get(out, i)
+		local id = ((out.tc_pool.ptr as u64) + (prev.id_off as u64)) as *const u8
+		if buf.bytes_eq(id, prev.id_len, p.id_ptr, p.id_len) then return false end
+		i += 1
+	end
 	local item: ToolCallItem
 	item.id_off = out.tc_pool.len
 	item.id_len = p.id_len
@@ -3253,6 +3263,16 @@ function _fail_reply(out: *LlmReply, msg: *const u8): bool
 	return false
 end
 
+function _check_batch(out: *LlmReply): bool
+	local reason = &out.stop_reason
+	if out.tc_items.len > 0 and (buf.bytes_eq(reason.ptr, reason.len, "length", 6) or
+		buf.bytes_ieq(reason.ptr, reason.len, "max_tokens", 10) or buf.bytes_eq(reason.ptr, reason.len, "max_output_tokens", 17) or
+		buf.bytes_eq(reason.ptr, reason.len, "incomplete", 10)) then
+		return _fail_reply(out, "Truncated tool response; no tools executed. Request a smaller batch.")
+	end
+	return true
+end
+
 function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply, mode: u32): bool
 	local state: SseStream
 	if not _sse_state_init(&state, cfg, out, mode) then
@@ -3401,7 +3421,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		return false
 	end
 	out.is_error = 0
-	return true
+	return _check_batch(out)
 end
 
 function _complete_openai_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
@@ -3780,7 +3800,7 @@ export function provider_complete(
 		end
 	end
 	out.is_error = 0
-	return true
+	return _check_batch(out)
 end
 
 export function provider_complete_stream(
