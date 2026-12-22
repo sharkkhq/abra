@@ -1,19 +1,19 @@
-// The terminal owns the canvas and foreground. Each raised surface moves a
-// little farther from the canvas, reversing direction on a light background.
+// One surface over the terminal canvas. Focus changes hue, not elevation.
 module_version 1, 0, 0
 
 import "buf.hydro" as buf
 
-export const REST: u32 = 0
-export const PANEL: u32 = 1
-export const FLOAT: u32 = 2
-export const FOCUS: u32 = 3
-export const SECONDARY: u32 = 4
-export const BACKDROP: u32 = 5
+export const SURFACE: u32 = 0
+export const FOCUS: u32 = 1
+export const SCRIM: u32 = 2
+export const SECONDARY: u32 = 3
+export const BACKDROP: u32 = 4
+export const ACCENT: u32 = 5
+export const LEAF: u32 = 6
 
 export struct Palette
 	mode: u32
-	colors: [6]u32
+	colors: [7]u32
 	light: bool
 end
 
@@ -38,14 +38,18 @@ end
 function derive(p: *Palette, base: u32)
 	p.light = tone(base) >= 128
 	local ink: u32 = 0xF5F6F8
-	local aqua: u32 = 0x64BAFF
-	if p.light then ink = 0x1E1F22; aqua = 0x3689E6 end
-	p.colors[REST] = mix(base, ink, 5)
-	p.colors[PANEL] = mix(base, ink, 10)
-	p.colors[FLOAT] = mix(base, ink, 15)
-	p.colors[FOCUS] = mix(p.colors[FLOAT], aqua, 24)
-	p.colors[SECONDARY] = mix(base, ink, 72)
-	p.colors[BACKDROP] = mix(base, ink, 32)
+	p.colors[ACCENT] = 0x83D9A3
+	p.colors[LEAF] = 0x54B986
+	if p.light then
+		ink = 0x171D1B
+		p.colors[ACCENT] = 0x15734B
+		p.colors[LEAF] = 0x238761
+	end
+	p.colors[SURFACE] = mix(base, ink, 7)
+	p.colors[FOCUS] = mix(p.colors[SURFACE], p.colors[ACCENT], 19)
+	p.colors[SECONDARY] = mix(base, ink, 65)
+	p.colors[SCRIM] = mix(base, 0x080B0A, 72)
+	p.colors[BACKDROP] = mix(p.colors[SCRIM], ink, 30)
 end
 
 export function init(p: *Palette, envp: *const u64)
@@ -113,16 +117,22 @@ export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 		if gray < 8 then gray = 8 elseif gray > 238 then gray = 238 end
 		local index = 232 + (gray - 3) / 10
 		if level == FOCUS then
-			if p.light then index = 153 else index = 24 end
+			if p.light then index = 151 else index = 22 end
+		elseif level == ACCENT then
+			if p.light then index = 22 else index = 115 end
+		elseif level == LEAF then
+			if p.light then index = 29 else index = 72 end
 		end
 		local code: *const u8 = "[0;48;5;"
 		if text then code = "[22;38;5;" end
 		local _bg = buf.buf_push_cstr(line, code) and buf.buf_push_u64(line, index as u64) and buf.buf_push_byte(line, 109)
 	else
-		local code: *const u8 = "[0;40;97m"
-		if text then code = "[22;2m"
+		local code: *const u8 = "[0;100;97m"
+		if level == SCRIM then code = "[0;40m"
+		elseif level == BACKDROP then code = "[90m"
+		elseif level == ACCENT or level == LEAF then code = "[32m"
+		elseif text then code = "[22;2m"
 		elseif level == FOCUS then code = "[0;7m"
-		elseif level == FLOAT then code = "[0;100;97m"
 		elseif p.light then code = "[0;47;30m" end
 		local _bg = buf.buf_push_cstr(line, code)
 	end

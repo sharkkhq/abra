@@ -73,7 +73,8 @@ def palette(cmd, work):
             tty.send(b'\x15/')
             output += tty.expect(b'\x1b[?1003h')
             levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
-            assert len(levels) == 4, levels  # message, editor, menu, selection
+            assert len(levels) == 2, levels  # one shared surface and the green selection
+            assert any(g > r and g > b for r, g, b in levels), levels
             assert all(sign * (sum(c) - sum(base)) > 0 for c in levels), levels
             tty.send(b'\x15draft')
             tty.expect(b'draft')
@@ -95,38 +96,41 @@ def composer(cmd, work):
     tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
     try:
         initial = tty.expect(b'\x1b[?25h')
-        assert b'\x1b[?1006h' in initial and b'\x1b[16;22H' in initial
-        assert len(set(re.findall(rb'48;5;(\d+)m', initial))) == 2 and b'ctx 0' not in initial and b'turn 0' not in initial
+        assert b'\x1b[?1006h' in initial and b'\x1b[20;21H' in initial
+        assert len(set(re.findall(rb'48;5;(\d+)m', initial))) == 1 and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
-        assert '◈  Abra' in home[12] and work.name in home[12] and not home[0], home
-        assert home[15].startswith(' ' * 19 + '› What would you like') and len(home[15]) == 92, home
-        assert 'gemini-4-neon-high · acp' in home[17] and home[17].strip().endswith('/model')
-        assert home[19].endswith('ctrl+t new tab') and '/ commands' in home[19]
+        assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
+        assert home[19].startswith(' ' * 18 + '› What would you like') and len(home[19]) == 92, home
+        assert 'gemini-4-neon-high · acp' in home[22] and home[22].endswith('/ commands   @ files')
         tty.send(b'first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '› first' in enlarged[14] and enlarged[15].strip() == 'second', enlarged
+        assert '› first' in enlarged[18] and enlarged[19].strip() == 'second', enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         title = tty.expect(b'Select Model')
-        assert b'\x1b[10;1H' in title and b' ' * 24 + b'\x1b[0;48;5;' in title, title[-160:]
-        picker = tty.expect(b'\x1b[11;27H\x1b[?25h')
-        assert 'Search…'.encode() in picker and b'48;5;24m' in picker
+        assert b'\x1b[9;1H' in title and b' ' * 20 + b'\x1b[0;48;5;' in title, title[-160:]
+        picker = tty.expect(b'\x1b[11;25H\x1b[?25h')
+        assert 'Search…'.encode() in picker and b'48;5;22m' in picker and b'48;5;233m' in picker
+        tty.send(b'neon')
+        tty.expect(b'\x1b[11;29H\x1b[?25h')  # filtering does not move the search row
+        tty.send(b'\x7f' * 4)
+        tty.expect(b'\x1b[11;25H\x1b[?25h')
         termios.tcsetwinsize(tty.fd, (10, 40))
         os.kill(tty.proc.pid, signal.SIGWINCH)
         tty.expect(b'Select Model')
-        tty.expect(b'\x1b[2;5H\x1b[?25h')
+        tty.expect(b'\x1b[2;7H\x1b[?25h')
         tty.send(b'\x1b')
         tty.expect(b'Message')
         assert tty.redraw(108) == home
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
-        assert '/help' in menu[4] and '/code-mode' in menu[7] and '› /' in menu[15], menu
-        tty.send(b'\x1b[<35;22;8M\x1b[<35;6;5M\r')  # fourth row, then outside the menu
+        assert '/help' in menu[7] and '/code-mode' in menu[10] and '› /' in menu[19], menu
+        tty.send(b'\x1b[<35;22;11M\x1b[<35;6;8M\r')  # fourth row, then outside the menu
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
         tty.expect(b'Chai Code Mode OFF')
@@ -176,7 +180,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · custom/gemini-4-carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'\x1b[27;8H\x1b[?25h')
+        tty.expect(b'\x1b[28;7H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
         tty.send(b'/model\rorchestrator-neon\r')
@@ -194,12 +198,12 @@ def model_picker(cmd, work, remote=False):
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
             tty.send(b'\x1b')  # leave settings
-            tty.expect(b'\x1b[27;8H\x1b[?25h')
+            tty.expect(b'\x1b[28;7H\x1b[?25h')
             tty.send(b'/provider\rremove saved\r\r')
             tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
             tty.expect(b'[No]')
             tty.send(b'\r')
-            tty.expect(b'\x1b[27;8H\x1b[?25h')
+            tty.expect(b'\x1b[28;7H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
             tty.send(b'/provider\radd custom\rexample\r\rhttp://localhost\rtest\r')
             tty.expect(b'API key (masked')
@@ -207,7 +211,7 @@ def model_picker(cmd, work, remote=False):
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[27;8H\x1b[?25h')
+            tty.expect(b'\x1b[28;7H\x1b[?25h')
             assert 'name = "example"' not in config.read_text()
     finally:
         tty.close()
@@ -333,7 +337,7 @@ def provider(cmd, work, version=None, scenario='abort'):
         assert first[-1]['content'].endswith('original')
         if scenario == 'queue':
             # No response headers or text yet. Animation must be clock-driven.
-            for color in ('2;33', '33', '93'):
+            for color in ('2;32', '32', '92'):
                 tty.expect(f'\x1b[{color}m●'.encode())
             tty.send(b'wrong\x7ff\r\x1b[200~second\r')
             tty.expect(b'queued 1')
@@ -413,7 +417,7 @@ def provider(cmd, work, version=None, scenario='abort'):
                 assert word in output, word
             assert b'\x1b[1mTitle' in output and b'\x1b[1mbold' in output
             assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
-            assert b'\x1b[4;94msrc/app.py:12' in output
+            assert b'\x1b[4;32msrc/app.py:12' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
@@ -448,9 +452,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'A short response.')
             tty.expect(' · gpt-5 · '.encode())
             chat = tty.redraw(108)
-            assert '◈  Abra' in chat[0] and chat[2].strip() == 'You  original', chat
+            assert chat[0].strip().startswith('Abra') and chat[2].strip() == 'You  original', chat
             assert chat[4] == '     A short response.' and 'Abra · gpt-5 · ' in chat[6], chat
-            assert chat[26].strip() == '› Follow up…' and len(chat[26]) == 106, chat
+            assert chat[27].strip() == '› Follow up…' and len(chat[27]) == 106, chat
             assert not any('What would you like' in row for row in chat)
             tty.send(b'keep draft\x14')  # Ctrl+T
             tty.expect(b'What would you like')
