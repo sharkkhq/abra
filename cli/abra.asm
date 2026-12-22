@@ -14,6 +14,8 @@ import "abra/json.asm" as json
 import "abra/tools.asm" as tools
 import "abra/session.asm" as sess
 import "abra/journal.asm" as journal
+import "abra/recall.asm" as recall
+import "abra/context.asm" as context
 import "abra/http.asm" as http
 import "abra/config.asm" as cfgmod
 import "abra/prompts.asm" as prompts
@@ -67,6 +69,8 @@ emit_once json.text
 emit_once tools.text
 emit_once sess.text
 emit_once journal.text
+emit_once recall.text
+emit_once context.text
 emit_once http.text
 emit_once cfgmod.text
 emit_once prompts.text
@@ -94,6 +98,8 @@ emit_once mcp_std.rodata
 emit_once tools.rodata
 emit_once sess.rodata
 emit_once journal.rodata
+emit_once recall.rodata
+emit_once context.rodata
 emit_once http.rodata
 emit_once cfgmod.rodata
 emit_once prompts.rodata

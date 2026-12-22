@@ -17,7 +17,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = body["messages"]
-        self.server.requests.append(messages)
+        Provider.requests.append(messages)
         non_system = [m for m in messages if m.get("role") != "system"]
         last = non_system[-1]
         user_messages = [m for m in messages if m.get("role") == "user"]
@@ -35,14 +35,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 ("read", {"path": "session:2-1"}),
                 ("read", {"path": "session:184"}),
                 ("read", {"path": "session:not-a-range"}),
-                ("grep", {"pattern": "[", "path": "session:"}),
+                ("grep", {"pattern": "[", "path": "session:1"}),
                 ("grep", {"pattern": "NEEDLE", "path": ""}),
             ],
         }.get(prompt, [])
         current_start = max(i for i, m in enumerate(non_system)
                             if m.get("role") == "user" and m.get("content") == prompt)
         tool_index = len([m for m in non_system[current_start + 1:] if m.get("role") == "tool"])
-        if prompt.startswith("contains NEEDLE") and last["role"] == "user":
+        if "contains NEEDLE" in prompt and last["role"] == "user":
             call = ("read", {"path": "huge.txt"})
             delta = dict(tool_calls=[dict(index=0, id="seed-huge", type="function",
                          function=dict(name=call[0], arguments=json.dumps(call[1])))])
@@ -118,7 +118,7 @@ def exercise(cmd, root):
 
     Provider.requests.clear()
     run(cmd, home, project, "--continue", "-p", "probe-errors")
-    errors = [m["content"] for req in Provider.requests for m in tool_results(req)]
+    errors = [m["content"] for m in tool_results(Provider.requests[-1]) if m['tool_call_id'].startswith('recall-3-')]
     assert sum("Error: invalid session history range" in text for text in errors) >= 3, errors
     assert sum("Error: session message range does not exist" in text for text in errors) >= 1, errors
     assert any("No matches found in session history" in text for text in errors), errors

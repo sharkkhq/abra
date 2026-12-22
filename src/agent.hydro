@@ -10,6 +10,8 @@ import "json.hydro" as json
 import "tools.hydro" as tools
 import "session.hydro" as sess
 import "journal.hydro" as journal
+import "recall.hydro" as recall
+import "context.hydro" as context
 import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
@@ -1445,14 +1447,11 @@ function dispatch_tool(
 					if not extract_path_at(&doc, cur, &s1) then
 						local _ie = buf.buf_push_cstr(&out.text, "=== (invalid path) ===\nError: read 'paths' entries must be non-empty path strings\n")
 					else
-						if outline_mode then
-							local _rr1 = tools.tool_read_outline(s1.ptr as *const u8, &sub_out)
-						else
-							local rem = max_total_bytes - out.text.len
-							if rem > 65536 then
-								rem = 65536
-							end
-							local _rr2 = tools.tool_read(s1.ptr as *const u8, offset, limit, rem, &sub_out)
+						local rem = max_total_bytes - out.text.len
+						if rem > 65536 then rem = 65536 end
+						if not recall.read(&a.messages, s1.ptr, offset, limit, rem, &sub_out) then
+							if outline_mode then local _rr1 = tools.tool_read_outline(s1.ptr, &sub_out)
+							else local _rr2 = tools.tool_read(s1.ptr, offset, limit, rem, &sub_out) end
 						end
 						out.wall_ms += sub_out.wall_ms
 						if sub_out.truncated ~= 0 then
@@ -1500,6 +1499,7 @@ function dispatch_tool(
 			local _e = buf.buf_push_cstr(&out.text, "Error: read requires valid 'path'")
 			return
 		end
+		if recall.read(&a.messages, s1.ptr, offset, limit, 65536, out) then return end
 		if outline_mode then
 			local _rou = tools.tool_read_outline(s1.ptr as *const u8, out)
 		else
@@ -1609,6 +1609,7 @@ function dispatch_tool(
 		local _f5 = buf.buf_push_byte(&out.text, 93)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "grep", 4) then
+		if recall.dispatch(&a.messages, name_ptr, name_len, &doc, out) then return end
 		if not extract_str_arg(&doc, 0, "pattern", 7, &s1) or s1.len == 0 then
 			out.is_error = 1
 			local _ge = buf.buf_push_cstr(&out.text, "Error: grep requires valid non-empty 'pattern'")
