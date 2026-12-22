@@ -27,6 +27,6 @@ test-vapor-py: vapor-harness
 	$(VAPOR_RUN) --skip-prod
 
 test-vapor-prod: cli vapor-harness
-	$(VAPOR_RUN) --abra $(BUILD_DIR)/abra_x64 --require-prod
+	$(VAPOR_RUN) --abra $(BUILD_DIR)/abra_x64 --abra-a64 $(BUILD_DIR)/abra_a64 --require-prod
 
 test-vapor: vapor-check test-vapor-prod test-durable test-context test-storage test-acp

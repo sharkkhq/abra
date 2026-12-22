@@ -2761,25 +2761,22 @@ function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: 
 	// Short final record: truncated inside its header.
 	if not file_truncate(spath, final_off + 12) then cap_flag_error(st, INV_HELPER_IO); return end
 	local short_sz = host.fs_file_size(spath)
-	if short_sz ~= ((final_off + 12) as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if short_sz ~= ((final_off + 12) as i64) then cap_flag_error(st, INV_HELPER_IO); return end
 	if not cap_open_fails_both(spath, short_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
-	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
 	st.opens_fail = st.opens_fail + 1
 	// Malformed final record: lost its record magic.
 	if not file_write_full(spath, sealed_base.ptr as *const u8, sealed_base.len) then cap_flag_error(st, INV_HELPER_IO); return end
 	if not file_flip_byte(spath, final_off, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
 	local bad_sz = host.fs_file_size(spath)
-	if bad_sz ~= (sealed_base.len as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if bad_sz ~= (sealed_base.len as i64) then cap_flag_error(st, INV_HELPER_IO); return end
 	if not cap_open_fails_both(spath, bad_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
-	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
 	st.opens_fail = st.opens_fail + 1
 	// Missing final record: truncated exactly at the prior committed boundary.
 	if not file_write_full(spath, sealed_base.ptr as *const u8, sealed_base.len) then cap_flag_error(st, INV_HELPER_IO); return end
 	if not file_truncate(spath, final_off) then cap_flag_error(st, INV_HELPER_IO); return end
 	local miss_sz = host.fs_file_size(spath)
-	if miss_sz ~= (final_off as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if miss_sz ~= (final_off as i64) then cap_flag_error(st, INV_HELPER_IO); return end
 	if not cap_open_fails_both(spath, miss_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
-	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
 	st.opens_fail = st.opens_fail + 1
 	cap_note(st, 0x5345414C, 3, sealed_base.len as u64)
 	local _u3 = host.fs_unlink(spath)
@@ -3181,17 +3178,25 @@ function cap_reopen_for_fault(st: *AbraCapState): bool
 end
 
 function cap_open_fails_both(path: *const u8, expected_size: i64): bool
+	local before: buf.Buf
+	local after: buf.Buf
+	if not buf.buf_init(&before, 0) then return false end
+	defer buf.buf_free(&before)
+	if not buf.buf_init(&after, 0) then return false end
+	defer buf.buf_free(&after)
+	if not buf.read_file_all(path, &before) or (before.len as i64) ~= expected_size then return false end
 	local s2: sess.Session
 	if sess.session_open(&s2, path) then
 		sess.session_close(&s2)
 		return false
 	end
+	if not buf.read_file_all(path, &after) or not buf.bytes_eq(before.ptr, before.len, after.ptr, after.len) then return false end
+	buf.buf_clear(&after)
 	if sess.session_open_readonly(&s2, path) then
 		sess.session_close(&s2)
 		return false
 	end
-	if host.fs_file_size(path) ~= expected_size then return false end
-	return true
+	return buf.read_file_all(path, &after) and buf.bytes_eq(before.ptr, before.len, after.ptr, after.len)
 end
 
 function cap_mark_disable(st: *AbraCapState, mode: u32)

@@ -9,7 +9,7 @@
    provider: real session files, --continue history, tool records, torn-tail
    garbage, mid-record torn write recovery, and live-writer lock contention.
 
-Standard library only; the harness binary itself has zero runtime dependencies.
+The production sync-failure check uses Linux libseccomp in a child only.
 """
 import argparse
 import fcntl
@@ -252,7 +252,20 @@ def parse_records(path):
     return recs
 
 
-def exercise_production(abra, require):
+def exec_sync_failure(cmd):
+    """Return EIO on fsync only in this disposable CLI process, including QEMU."""
+    import ctypes as c
+    import errno
+    lib = c.CDLL('libseccomp.so.2')
+    lib.seccomp_init.restype = c.c_void_p
+    ctx = c.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
+    sync = lib.seccomp_syscall_resolve_name(b'fsync')
+    if not ctx or sync < 0 or lib.seccomp_rule_add(ctx, 0x50000 | errno.EIO, sync, 0) or lib.seccomp_load(ctx):
+        raise RuntimeError('failed to apply test fsync policy')
+    os.execvp(cmd[0], cmd)
+
+
+def exercise_production(abra, require, runner=()):
     abra = Path(abra).resolve()
     if not abra.is_file():
         if require:
@@ -281,7 +294,7 @@ def exercise_production(abra, require):
                 f"base_url = \"http://127.0.0.1:{server.server_port}/v1\"\n"
             )
             env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-            base = [str(abra), "--no-plugins"]
+            base = [*runner, str(abra), "--no-plugins"]
 
             def cli(*args, cwd=work, expect=0):
                 proc = run(base + list(args), cwd=cwd, env=env, timeout=20)
@@ -313,6 +326,15 @@ def exercise_production(abra, require):
             recs = parse_records(session)
             assert any(r[1] == 4 for r in recs) and any(r[1] == 5 for r in recs), recs
 
+            # Fail the append sync after both writes. The model must never be
+            # reached and the same file must reopen at its exact old boundary.
+            saved, sent = session.read_bytes(), len(server.turns)
+            failed = run([sys.executable, str(Path(__file__).resolve()), '--fail-sync',
+                          *base, '--continue', '-p', 'must not reach model'], cwd=work, env=env)
+            assert failed.returncode and 'could not write session history' in failed.stderr, failed.stderr
+            assert session.read_bytes() == saved and len(server.turns) == sent
+            assert_source_only()
+
             # Turn 2: continuation preserves context.
             cli("--continue", "-p", "second turn")
             assert_source_only()
@@ -323,7 +345,6 @@ def exercise_production(abra, require):
 
             # Tail garbage after a valid record must be truncated without data loss.
             recs = parse_records(session)
-            end_before = recs[-1][0] + recs[-1][4]
             with session.open("ab") as fh:
                 fh.write(b"TORN_TAIL_GARBAGE_0123456789")
             cli("--continue", "-p", "after tail garbage")
@@ -362,7 +383,7 @@ def exercise_production(abra, require):
             assert_source_only()
             assert any("after unlock" in str(m.get("content", "")) for m in server.turns[-1])
             print(
-                f"[PASS] production CLI scenarios: tool records, tail garbage, torn write, "
+                f"[PASS] {abra.name} production CLI scenarios: fsync EIO, tool records, tail garbage, torn write, "
                 f"lock retry ({len(files())} session files)"
             )
         finally:
@@ -382,6 +403,7 @@ def main():
     ap.add_argument("--deep-steps", default="128,256")
     ap.add_argument("--deep-seed-count", type=int, default=1)
     ap.add_argument("--abra", default=str(REPO / "build/abra_x64"))
+    ap.add_argument("--abra-a64")
     ap.add_argument("--require-prod", action="store_true")
     ap.add_argument("--skip-prod", action="store_true")
     args = ap.parse_args()
@@ -413,8 +435,12 @@ def main():
     check_shrink_replay(args.x64, args.a64, args.qemu)
     if not args.skip_prod:
         exercise_production(args.abra, args.require_prod)
+        if args.abra_a64:
+            exercise_production(args.abra_a64, args.require_prod, [args.qemu])
     print("PASS vapor_prod.py")
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ['--fail-sync']:
+        exec_sync_failure(sys.argv[2:])
     main()

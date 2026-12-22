@@ -31,11 +31,11 @@ Requires the sibling [VAPOR](https://github.com/sharkkhq/vapor) project at `../v
 * **Production compact + journal APIs**: cut selection, summary serialization
   (including >2000-byte tool result truncation), LCA, search, and
   `journal.seed`/`journal.restore` canonical replay with dedup refs, torn-tail
-  readonly preservation and durable head-marker branch replay. Context checks vary the token window, project original and recovered messages, verify both parallel results remain addressable, then calibrate usage and verify stable prefix reuse.
+  readonly preservation and durable head-marker branch replay. A partial batch verifies completed, dispatched-but-unknown and never-started calls separately. Context checks vary the token window, project original and recovered messages, verify both parallel results remain addressable, then calibrate usage and verify stable prefix reuse.
 * **VAPOR mapping**: `WillOWisp` schedules 10 append-boundary crash/partial-write
   modes (torn header/payload, CRC bit-flip, record-header corruption, trailing
-  garbage, old header/adopt or drop, corrupt header counts/leaf, bad magic,
-  short file, missing file) with retry on the recovered prefix; `Disable`
+  garbage, stale header, corrupt header counts/leaf, bad magic,
+  short file, missing file). Each mode has an exact expected head before retry. Complete valid appends behind a stale header must survive; a sealed count claiming missing records must fail without changing any bytes. `Disable`
   schedules 13 real error/lock/readonly/interior/dedup/bad-fd modes; `Whirlpool`
   holds a real external `flock`; `ThunderWave` stalls; `Toxic` escalates
   pressure; `Spikes`/`DoubleTeam`/`ConfuseRay`/`Smokescreen`/`Sandstorm` perturb
@@ -61,7 +61,7 @@ Timestamps, paths and PIDs are never mixed into deterministic digests.
 
 ## Integration
 
-`make test-vapor` also runs the independent real process-kill, ephemeral client, context, recall, and storage tests. New production modules: add their `.asm` to `VAPOR_MODULES`,
+`make test-vapor` also runs the independent server and worker process-kill, ephemeral client, context, recall, ACP/MCP and storage tests. New production modules: add their `.asm` to `VAPOR_MODULES`,
 `emit_once` text/rodata in `tests/vapor_host.asm`, then add operations/campaign
 entries in `vapor_cap.hydro` / `vapor_harness.hydro`. `tests/vapor_prod.py`
 drives the real CLI/session files and asserts only the original session file
@@ -69,8 +69,7 @@ survives (same inode, no sidecars) and fixture dirs are removed.
 
 ## Limitations
 
-Faults use real file mutation + production reopen/error paths rather than
-syscall interception, so raw `fsync()` errno injection is not forced directly.
+The CLI tests require Linux `libseccomp.so.2`. A disposable child returns `EIO` on `fsync` during continuation on both architectures, including rollback sync. The test checks the previous journal bytes, absence of a provider request and successful subsequent continuation. This tests process-visible I/O errors; it cannot establish physical disk behavior during a power loss.
 Wall-clock timestamps/`TrickRoom` timestamps are excluded from deterministic
 digests; built-in `CAP_CLOCK` still runs. Hydro file faults are single-process,
 with lock contention represented by an external `flock` owner; CLI production
