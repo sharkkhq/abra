@@ -17,6 +17,7 @@ SHORT_CHECKS = {
     4: ('batch_partial_failure',), 6: ('reconcile_priority','negative_window'),
     9: ('allocation_exact','allocation_errors'), 8: ('currency_totals',),
     10: ('running_balances',), 13: ('monthly',),
+    5: ('bom_csv','bad_statement'), 11: ('bank_roundtrip',), 12: ('reverse',),
 }
 
 

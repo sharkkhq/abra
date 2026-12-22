@@ -35,8 +35,9 @@ python3 bench/long_report.py trial-money
 | `money` | 1–3: currency conversion, multi-file display and export, fees | 5 |
 | `ledger` | 4, 6, 9: atomic batches, reconciliation, allocation | 5 |
 | `report` | 8, 10, 13: currency totals, running balances, monthly summaries | 3 |
+| `bank` | 5, 11, 12: CSV import and export (including currency helpers), entry reversal | 4 |
 
-Compare `money` and `ledger` first and reserve `report` for a separate check. Compare extra calls beyond the 12 initial requests, output tokens, cost and time. Inspect both hidden and generated tests and protected files before accepting a speedup. The original 12-test suite is diagnostic: some features it exercises were deliberately left unassigned. These runs omit long-history effects and cannot establish recall or compaction performance.
+Compare `money` and `ledger` first and reserve `report` and `bank` for separate checks. Compare extra calls beyond the 12 initial requests, output tokens, cost and time. Inspect both hidden and generated tests and protected files before accepting a speedup. The original 12-test suite is diagnostic: some features it exercises were deliberately left unassigned. These runs omit long-history effects and cannot establish recall or compaction performance.
 
 ## Comparability and interpretation
 

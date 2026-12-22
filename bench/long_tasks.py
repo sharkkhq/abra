@@ -57,7 +57,7 @@ def example(n, j):
     return f'Bank {a} minor {code}, ledger {b} minor {code}, exact reference same day. Signed discrepancy bank minus ledger?', a-b
 
 
-SHORT_GROUPS = {'money': (1, 2, 3), 'ledger': (4, 6, 9), 'report': (8, 10, 13)}
+SHORT_GROUPS = {'money': (1, 2, 3), 'ledger': (4, 6, 9), 'report': (8, 10, 13), 'bank': (5, 11, 12)}
 
 
 def short_tasks(group):
@@ -69,6 +69,9 @@ def short_tasks(group):
             if task['kind'] not in ('implement', 'test', 'review', 'verify'):
                 continue
             prompt = task['prompt'].replace('Implement now.', 'Implement this ticket.')
+            # The full schedule fixes the currency helpers before bank import/export.
+            if ticket in (5, 11) and task['kind'] == 'implement':
+                prompt += ' Fix the relevant ledger/money.py helper as needed for each currency exponent, including BHD and JPY.'
             prompt = prompt.replace('from the brief and examples', 'in the implementation request')
             prompt = prompt.replace('Fix regressions in completed tickets only.',
                                     'Ignore unrelated baseline failures. Fix regressions in completed tickets only.')
