@@ -3,69 +3,113 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "abra/buf.asm" as buf
 import "abra/context.asm" as context
+import "abra/json.asm" as json
 
 region text
 
-function eq(out: *buf.Buf, expected: *const u8): bool
-	return buf.bytes_eq(out.ptr as *const u8, out.len, expected, buf.cstr_len(expected))
+function check(ok: bool, msg: *const u8)
+	if not ok then
+		local _1 = host.fd_write_all(host.STDERR_FD, "ASSERT: ", 8)
+		local _2 = host.fd_write_all(host.STDERR_FD, msg, buf.cstr_len(msg))
+		local _3 = host.fd_write_all(host.STDERR_FD, "\n", 1)
+		host.proc_exit(91)
+	end
 end
 
-function has(out: *buf.Buf, needle: *const u8): bool
-	local _, ok = buf.bytes_find(out.ptr as *const u8, out.len, needle, buf.cstr_len(needle), 0)
+function valid_array(b: *const buf.Buf): bool
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	local ok = json.json_parse(&doc, b.ptr as *const u8, b.len)
+	json.json_doc_free(&doc)
 	return ok
 end
 
-function fail(msg: *const u8): i64
-	local _1 = host.fd_write_all(host.STDOUT_FD, "FAIL ", 5)
-	local _2 = host.fd_write_all(host.STDOUT_FD, msg, buf.cstr_len(msg))
-	local _3 = host.fd_write_all(host.STDOUT_FD, "\n", 1)
-	return 1
+function has(b: *const buf.Buf, s: *const u8): bool
+	local _, ok = buf.bytes_find(b.ptr as *const u8, b.len, s, buf.cstr_len(s), 0)
+	return ok
 end
 
-export function main(): i64
-	local st: context.State
+function zero_state(st: *context.State)
 	st.used = 0
 	st.folded = 0
 	st.window = 0
 	st.original = 0
 	st.boundary = 0
-	st._prefix_ptr = 0 as *u8
-	st._prefix_len = 0
-	st._prefix_cap = 0
+	st._estimate = 0
+	st._observed = 0
+	st._cached = 0
+	st._source_len = 0
+	st._source_off = 0
+	st.prefix.ptr = 0 as *u8
+	st.prefix.len = 0
+	st.prefix.cap = 0
+end
+
+export function main(): i64
+	local st: context.State
+	zero_state(&st)
 	local msgs: buf.Buf
 	local out: buf.Buf
-	if not buf.buf_init(&msgs, 0) or not buf.buf_init(&out, 0) then return fail("init") end
-	local input = "{\"role\":\"user\",\"content\":\"You must preserve café\"},{\"role\":\"assistant\",\"content\":\"old duplicate observation old duplicate observation\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"x\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"error: failed test\"},{\"role\":\"user\",\"content\":\"correction: do B instead\"},{\"role\":\"assistant\",\"content\":\"verified action completed\"}"
-	if not buf.buf_push_cstr(&msgs, input) then return fail("input") end
-	if not context.render(&st, &msgs, 100, 100000, false, &out) then return fail("passthrough") end
-	if not has(&out, "café") or st.folded ~= 0 or out.ptr[0] ~= 91 or out.ptr[out.len - 1] ~= 93 then return fail("passthrough-content") end
+	check(buf.buf_init(&msgs, 0), "input init")
+	check(buf.buf_init(&out, 0), "output init")
 
-	if not context.render(&st, &msgs, 100, 100000, true, &out) then return fail("force") end
-	if st.boundary == 0 or not has(&out, "Deterministic historical summary") then return fail("force-metrics") end
-	if not has(&out, "session:1=") or not has(&out, "caf") or not has(&out, "correction") or not has(&out, "tool_call_id") or not has(&out, "tool_calls") then return fail("preservation") end
-	local first_len = out.len
-	local first_hash: u64 = 0
-	local i: usize = 0
-	while i < out.len do first_hash = first_hash * 33 + (out.ptr[i] as u64); i = i + 1 end
-	if not context.render(&st, &msgs, 100, 100000, true, &out) or out.len ~= first_len then return fail("repeat-length") end
-	local second_hash: u64 = 0
-	i = 0
-	while i < out.len do second_hash = second_hash * 33 + (out.ptr[i] as u64); i = i + 1 end
-	if first_hash ~= second_hash then return fail("determinism") end
+	local prefix1 = "{\"role\":\"user\",\"content\":\"must preserve exact UTF8 café and correction\"},{\"role\":\"assistant\",\"content\":\"first old statement\\\\n"
+	local filler = "repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated"
+	local prefix2 = "\\\\nlast old statement\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/a.hydro\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call1\",\"content\":\"HEAD\\\\n"
+	local toolfill = "repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output repeated output"
+	local suffix = "\\\\nread path src/a.hydro\\\\nerror: expected bool\\\\nexit=1\\\\nFOOTER bytes=9000\"},{\"role\":\"user\",\"content\":\"correction: do B instead\"},{\"role\":\"assistant\",\"content\":\"newest answer\"}"
+	check(buf.buf_push_cstr(&msgs, prefix1), "input prefix1")
+	check(buf.buf_push_cstr(&msgs, filler), "input filler")
+	check(buf.buf_push_cstr(&msgs, prefix2), "input prefix2")
+	check(buf.buf_push_cstr(&msgs, toolfill), "input toolfill")
+	check(buf.buf_push_cstr(&msgs, suffix), "input suffix")
 
-	context.observe(&st, 1000, 200, 100)
-	if not context.render(&st, &msgs, 0, 100000, false, &out) then return fail("calibrated-render") end
-	context.observe(&st, 1000, 200, 0)
+	check(context.render(&st, &msgs, 80, 100000, false, &out), "pass through")
+	local inner = ((out.ptr as u64) + 1) as *const u8
+	check(out.len == msgs.len + 2 and buf.bytes_eq(inner, msgs.len, msgs.ptr as *const u8, msgs.len), "exact pass through")
+
+	check(context.render(&st, &msgs, 80, 3000, true, &out), "forced sweep")
+	check(st.boundary > 0 and st.prefix.len > 0, "cache created")
+	check(valid_array(&out), "sweep valid array")
+	check(has(&out, "must preserve exact UTF8 café and correction"), "user retained")
+	check(has(&out, "correction: do B instead"), "correction retained")
+	check(not has(&out, "[context] Deterministic historical summary"), "no synthetic user summary")
+	check(has(&out, "tool_calls") and has(&out, "tool_call_id"), "tool pair retained")
+	check(has(&out, "[session:4]"), "tool source ordinal")
+	check(has(&out, "src/a.hydro") and has(&out, "error: expected bool") and has(&out, "exit=1") and has(&out, "FOOTER bytes=9000"), "diagnostic retained")
+	check(has(&out, "[session:2]"), "assistant source ordinal")
+	local user0 = "{\"role\":\"user\",\"content\":\"must preserve exact UTF8 café and correction\"}"
+	local user4 = "{\"role\":\"user\",\"content\":\"correction: do B instead\"}"
+	check(has(&out, user0) and has(&out, user4), "user byte exact")
+
+	local prefix_ptr = st.prefix.ptr
+	local prefix_len = st.prefix.len
+	local source_off = st._source_off
+	local boundary = st.boundary
+	local old_len = msgs.len
+	check(buf.buf_push_cstr(&msgs, ",\"not-json-in-cache-hot-path\""), "append hot path input")
+	msgs.len = old_len
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"appended user\"}"), "append message")
+	check(context.render(&st, &msgs, 80, 3000, false, &out), "append reuse")
+	check(st.prefix.ptr == prefix_ptr and st.prefix.len == prefix_len and st.boundary == boundary and st._source_off == source_off, "prefix reused")
+	check(valid_array(&out), "append valid array")
+	check(has(&out, "appended user") and has(&out, "must preserve exact UTF8 café"), "append preserves history")
+	local saved_source_len = st._source_len
+	buf.buf_clear(&st.prefix)
+	check(context.render(&st, &msgs, 80, 3000, true, &out), "restored boundary rebuild")
+	check(st.boundary == boundary and st.prefix.len == prefix_len and st._source_len == msgs.len, "boundary restored")
+	check(st.prefix.ptr as *const u8 == prefix_ptr as *const u8, "cache allocation reused")
+
+	context.observe(&st, 4000, 1000, 900)
+	check(st._estimate == 4, "calibrate full prompt")
+	check(st._cached == 900, "cache scheduling metric")
 
 	buf.buf_clear(&msgs)
-	if not buf.buf_push_cstr(&msgs, "{broken}") then return fail("malformed-input") end
-	if context.render(&st, &msgs, 0, 100000, false, &out) then return fail("malformed-accepted") end
-	if out.len ~= 0 then return fail("malformed-clears") end
-
-	buf.buf_clear(&msgs)
-	if not buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"irreducible data that is newer\"}") then return fail("tight-input") end
-	if context.render(&st, &msgs, 1000, 300, true, &out) then return fail("tight-accepted") end
-	if out.len ~= 0 or st.used == 0 then return fail("tight-state") end
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"irreducible newest instruction\"}"), "tight input")
+	context.free(&st)
+	zero_state(&st)
+	check(not context.render(&st, &msgs, 2000, 300, true, &out), "irreducible false")
+	check(out.len == 0, "irreducible output clear")
 
 	context.free(&st)
 	buf.buf_free(&msgs)
