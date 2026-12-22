@@ -350,27 +350,48 @@ export function client_list_sessions(c: *const RemoteClient, out_json: *buf.Buf)
 	return _copy_resp_body(&resp, out_json)
 end
 
-export function client_create_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
-	if (c as u64) == 0 or (out_id as u64) == 0 then
-		return false
-	end
+function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, ephemeral: bool): bool
 	if title_len > 0 and (title_ptr as u64) == 0 then
 		return false
 	end
 	if model_len > 0 and (model_ptr as u64) == 0 then
 		return false
 	end
+	local ok = buf.buf_push_cstr(body, "{\"title\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(body, title_ptr, title_len)
+	ok = ok and buf.buf_push_cstr(body, ",\"model\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(body, model_ptr, model_len)
+	if ephemeral then
+		ok = ok and buf.buf_push_cstr(body, ",\"ephemeral\":true" as *const u8)
+	end
+	return ok and buf.buf_push_byte(body, 125)
+end
+
+export function client_create_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
+	if (c as u64) == 0 or (out_id as u64) == 0 then
+		return false
+	end
 	local body: buf.Buf
-	if not buf.buf_init(&body, title_len + model_len + 96) then
+	if not buf.buf_init(&body, title_len + model_len + 112) then
 		return false
 	end
 	defer buf.buf_free(&body)
-	local ok = buf.buf_push_cstr(&body, "{\"title\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(&body, title_ptr, title_len)
-	ok = ok and buf.buf_push_cstr(&body, ",\"model\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(&body, model_ptr, model_len)
-	ok = ok and buf.buf_push_byte(&body, 125)
-	if not ok then
+	if not _build_session_body(&body, title_ptr, title_len, model_ptr, model_len, false) then
+		return false
+	end
+	return create_json(c, &body, out_id)
+end
+
+export function client_create_ephemeral_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
+	if (c as u64) == 0 or (out_id as u64) == 0 then
+		return false
+	end
+	local body: buf.Buf
+	if not buf.buf_init(&body, title_len + model_len + 112) then
+		return false
+	end
+	defer buf.buf_free(&body)
+	if not _build_session_body(&body, title_ptr, title_len, model_ptr, model_len, true) then
 		return false
 	end
 	return create_json(c, &body, out_id)
