@@ -426,7 +426,7 @@ function sync_tool_flags(a: *AgentState)
 end
 
 function agent_reset_acp_session(a: *AgentState)
-	if a.acp_cli.connected ~= 0 or a.acp_cli.session_active ~= 0 then
+	if a.acp_cli.connected ~= 0 or a.acp_cli.session_active ~= 0 or a.acp_cli.recall_fd >= 0 then
 		acp.acp_client_free(&a.acp_cli)
 		acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
 	end
@@ -457,7 +457,10 @@ function sync_acp_client(a: *AgentState): bool
 		a.acp_cli.on_update = acp_update
 		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
-		return acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
+		if not acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len) then
+			return false
+		end
+		return acp.acp_client_set_recall(&a.acp_cli, &a.messages, a.view.boundary)
 	end
 	a.p_cfg.acp_cli = 0 as *u8
 	agent_reset_acp_session(a)
@@ -2404,7 +2407,10 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 			if not buf.buf_push_u64(&marker, a.view.boundary) or not save_record(a, sess.REC_CONTEXT_EDIT, flags, marker.ptr, marker.len) then return false end
 		end
 	end
-	if a.acp_cli.session_active ~= 0 and a.view.revision ~= revision then agent_reset_acp_session(a); return sync_acp_client(a) end
+	if a.view.revision ~= revision then
+		if a.acp_cli.session_active ~= 0 then agent_reset_acp_session(a) end
+		return sync_acp_client(a)
+	end
 	return true
 end
 
@@ -6865,6 +6871,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.acp_reverse = 1
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
+		elseif mcp_mode and buf.bytes_eq(arg, alen, "--recall", 8) and i + 1 < argc then
+			i = i + 1
+			buf.buf_clear(&a.messages)
+			if not buf.read_file_all(argv[i as usize] as *const u8, &a.messages) then
+				buf.buf_clear(&a.messages)
+			end
 		elseif buf.bytes_eq(arg, alen, "--no-session", 12) then
 			a.no_session = 1
 		elseif buf.bytes_eq(arg, alen, "--no-context-files", 18) or buf.bytes_eq(arg, alen, "-nc", 3) then

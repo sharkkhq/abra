@@ -74,6 +74,9 @@ export struct AcpClient
 	terms:           buf.Buf
 	terms_count:     usize
 	poller:          poll.Poller
+	recall_fd:       i64
+	recall_boundary: u64
+	recall_path:     buf.Buf
 end
 
 region text
@@ -1101,11 +1104,92 @@ function _request_simple(c: *AcpClient, method: *const u8, params: *buf.Buf, wan
 	return true
 end
 
+// Snapshot only the folded source prefix. The memfd stays open in this process
+// and is reached by the MCP child through /proc/<pid>/fd/<fd>; no argv content.
+function _recall_prefix_len(messages: *const buf.Buf, boundary: u64): (usize, bool)
+	if (messages as u64) == 0 or messages.len == 0 or boundary == 0 then return 0, false end
+	local wrapped: buf.Buf
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not buf.buf_init(&wrapped, messages.len + 2) then return 0, false end
+	defer buf.buf_free(&wrapped)
+	if not buf.buf_push_byte(&wrapped, 91) or not buf.buf_push_bytes(&wrapped, messages.ptr as *const u8, messages.len) or
+		not buf.buf_push_byte(&wrapped, 93) then return 0, false end
+	if not json.json_parse(&doc, wrapped.ptr as *const u8, wrapped.len) or doc.count == 0 then return 0, false end
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then return 0, false end
+	local count = root.size as u64
+	if boundary > count then return 0, false end
+	if boundary == count then return messages.len, true end
+	local obj = json.json_arr_get(&doc, 0, (boundary - 1) as u32)
+	if obj < 0 then return 0, false end
+	local p, n = json.json_raw_slice(&doc, obj)
+	if (p as u64) == 0 or n == 0 then return 0, false end
+	local end_pos = ((p as u64) - (wrapped.ptr as u64)) + (n as u64) - 1
+	if end_pos == 0 or end_pos > (messages.len as u64) then return 0, false end
+	return end_pos as usize, true
+end
+
+export function acp_client_clear_recall(c: *AcpClient)
+	if (c as u64) == 0 then return end
+	if c.recall_fd >= 0 then
+		local _cr = host.fs_close(c.recall_fd)
+		c.recall_fd = -1
+	end
+	buf.buf_clear(&c.recall_path)
+	c.recall_boundary = 0
+end
+
+export function acp_client_set_recall(c: *AcpClient, messages: *const buf.Buf, boundary: u64): bool
+	if (c as u64) == 0 then return false end
+	if boundary == 0 then
+		acp_client_clear_recall(c)
+		return true
+	end
+	if c.recall_fd >= 0 and c.recall_boundary == boundary then
+		return true
+	end
+	acp_client_clear_recall(c)
+	local prefix_len, valid = _recall_prefix_len(messages, boundary)
+	if not valid then return false end
+	local fd = host.fs_memfd("abra-recall" as *const u8, 3)
+	if fd < 0 then return false end
+	local off: usize = 0
+	while off < prefix_len do
+		local src = ((messages.ptr as u64) + (off as u64)) as *const u8
+		local w = host.fd_write(fd, src, prefix_len - off)
+		if w == -4 then
+			continue
+		end
+		if w <= 0 then
+			local _cf = host.fs_close(fd)
+			return false
+		end
+		off += w as usize
+	end
+	local _sealed = host.proc_fcntl(fd as i32, 1033, 15)
+	local ok = buf.buf_push_cstr(&c.recall_path, "/proc/" as *const u8)
+	ok = ok and buf.buf_push_i64(&c.recall_path, host.proc_getpid())
+	ok = ok and buf.buf_push_cstr(&c.recall_path, "/fd/" as *const u8)
+	ok = ok and buf.buf_push_i64(&c.recall_path, fd)
+	ok = ok and buf.buf_ensure_nul(&c.recall_path)
+	if not ok then
+		local _cf2 = host.fs_close(fd)
+		buf.buf_clear(&c.recall_path)
+		return false
+	end
+	c.recall_fd = fd
+	c.recall_boundary = boundary
+	return true
+end
+
 export function acp_client_init(c: *AcpClient, envp: *const u64)
 	host.mem_zero(c as *u8, sizeof(AcpClient))
 	c.child_pid = -1
 	c.wr_fd = -1
 	c.rd_fd = -1
+	c.recall_fd = -1
 	c.next_id = 3
 	c.envp = envp
 	local ok = buf.buf_init(&c.cwd, 0)
@@ -1116,6 +1200,7 @@ export function acp_client_init(c: *AcpClient, envp: *const u64)
 	ok = buf.buf_init(&c.err_msg, 256) and ok
 	ok = buf.buf_init(&c.exe_override, 0) and ok
 	ok = buf.buf_init(&c.terms, 0) and ok
+	ok = buf.buf_init(&c.recall_path, 0) and ok
 	c.terms_count = 0
 	if not ok then
 		acp_client_free(c)
@@ -1165,6 +1250,8 @@ end
 
 export function acp_client_free(c: *AcpClient)
 	_terminate_child(c)
+	acp_client_clear_recall(c)
+	buf.buf_free(&c.recall_path)
 	buf.buf_free(&c.cwd)
 	buf.buf_free(&c.sys_prompt)
 	buf.buf_free(&c.session_id)
@@ -1494,6 +1581,10 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr, c.cwd.len)
+	if c.recall_path.len > 0 then
+		ok = ok and buf.buf_push_cstr(&params, ",\"--recall\",")
+		ok = ok and buf.buf_push_json_str(&params, c.recall_path.ptr as *const u8, c.recall_path.len)
+	end
 	if readonly_mode ~= 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--readonly\"")
 	else

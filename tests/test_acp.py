@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import sys
@@ -62,10 +63,30 @@ def terminals(sid, readonly):
         assert replies['wait_for_exit']['signal'] and replies[op] == {}, replies
 
 
+def recall_mcp(server, text):
+    refs = sorted({int(x) for x in re.findall(r'\[read session:(\d+)\]', text)})
+    if not refs:
+        return
+    runner = json.loads(os.environ.get('ABRA_TEST_MCP_RUNNER', '[]'))
+    abra = os.environ.get('ABRA_TEST_ABRA')
+    base = [*runner, abra] if runner and abra else [server['command']]
+    calls = [('initialize', {'protocolVersion': '2025-06-18'})]
+    calls += [('tools/call', {'name': 'read', 'arguments': {'path': f'session:{ref}'}}) for ref in refs]
+    wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
+                   for i, (m, p) in enumerate(calls))
+    proc = subprocess.run([*base, *server['args']], env=os.environ.copy(), input=wire, text=True,
+                          capture_output=True, timeout=10, check=True)
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    results = {str(ref): replies[i + 1]['result'] for i, ref in enumerate(refs)}
+    with open(os.environ['ABRA_TEST_MCP_RESULTS'], 'a') as f:
+        print(json.dumps({'refs': refs, 'results': results}), file=f)
+
+
 def peer():
     assert '--dangerously-skip-permissions' not in sys.argv
     assert '--include-default-customizations=false' in sys.argv
     sid = str(os.getpid())
+    mcp_server = None
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req['method'], req['params']
@@ -75,16 +96,24 @@ def peer():
             result = {'protocolVersion': 1, 'agentCapabilities': {}}
         elif method == 'session/new':
             server, = params['mcpServers']
+            mcp_server = server
             assert server['name'] == 'abra' and server['args'][0] == 'mcp'
             assert server['args'][1:3] == ['--cwd', params['cwd']]
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
+            if os.environ.get('ABRA_TEST_MCP_LOG'):
+                recall = server['args'][server['args'].index('--recall') + 1] if '--recall' in server['args'] else None
+                target = os.readlink(recall) if recall and os.path.exists(recall) else None
+                with open(os.environ['ABRA_TEST_MCP_LOG'], 'a') as f:
+                    print(json.dumps({'args': server['args'], 'command': server['command'], 'target': target}), file=f)
             if '--subagents' in server['args']:
                 with open('inherited', 'a') as f:
                     print(server['args'][server['args'].index('--model') + 1], file=f)
             result = {'sessionId': sid}
         elif method == 'session/prompt':
             text = params['prompt'][-1]['text']
+            if os.environ.get('ABRA_TEST_RECALL') and mcp_server is not None:
+                recall_mcp(mcp_server, text)
             permission(sid, 'read', True)
             permission(sid, 'write', not readonly)
             permission(sid, 'bash', False, server='other')
@@ -128,7 +157,12 @@ def peer():
                 update('tool_call_update', toolCallId='r', status='completed', rawOutput='result')
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
-            answer = 'SECOND_ANSWER' if text == 'queued correction' else 'ack'
+            recall_turn = re.search(r'recall-([A-Za-z0-9_]+)-(\d+)\s*$', text)
+            if recall_turn:
+                tag, num = recall_turn.group(1), int(recall_turn.group(2))
+                answer = (f'summary {tag} {num}\nFOLDED_SOURCE_{tag}_{num}\n' + ('detail line\n' * 180))
+            else:
+                answer = 'SECOND_ANSWER' if text == 'queued correction' else 'ack'
             send(method='session/update', params=dict(sessionId=sid, update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text=answer))))
             result = {'stopReason': 'end_turn'}
@@ -215,6 +249,115 @@ def history(cmd, work, env):
         proc.wait(timeout=5)
 
 
+def recall_acp(cmd, work, env):
+    """Folded ACP views read their source through the real native MCP process."""
+    root = work / 'recall'
+    root.mkdir()
+    (root / '.git').mkdir()
+    renv = dict(env, ABRA_TEST_RECALL='1',
+                ABRA_TEST_MCP_LOG=str(root / 'mcp_configs'),
+                ABRA_TEST_MCP_RESULTS=str(root / 'mcp_results'),
+                ABRA_TEST_MCP_RUNNER=json.dumps(cmd[:-1]),
+                ABRA_TEST_ABRA=cmd[-1])
+    proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'recall-test',
+                             '--provider', 'acp', '--no-plugins'], cwd=root, env=renv,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        base = proc.stderr.readline().strip().split()[-1] + '/v1/sessions'
+        headers = {'Authorization': 'Bearer recall-test', 'Content-Type': 'application/json'}
+
+        def call(suffix='', method='POST', **fields):
+            data = None if method == 'GET' else json.dumps(fields).encode()
+            req = urllib.request.Request(base + suffix, data, headers, method=method)
+            with urllib.request.urlopen(req, timeout=20) as response:
+                return json.load(response)
+
+        def entries(path):
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+        def check_recall(rows, tag):
+            matched = False
+            for row in rows:
+                for ref, result in row['results'].items():
+                    assert not result['isError'], (tag, ref, result)
+                    text = result['content'][0]['text']
+                    ordinal = int(ref)
+                    if ordinal % 2 == 0:
+                        assert '[assistant]' in text and f'FOLDED_SOURCE_{tag}_{ordinal // 2}' in text, (tag, ref, text[:200])
+                        matched = True
+            assert matched, (tag, rows)
+
+        def send_turn(sid, tag, n):
+            reply = call(f'/{sid}/prompt', message=f'recall-{tag}-{n}')
+            assert reply['text'].startswith(f'summary {tag} {n}'), reply['text'][:120]
+            return call(f'/{sid}/context', method='GET')
+
+        def drive_to_fold(sid, tag, start=1, until=None):
+            for n in range(start, start + 16):
+                ctx = send_turn(sid, tag, n)
+                if until is None:
+                    if ctx['boundary'] > 0:
+                        return ctx, n
+                elif until(ctx):
+                    return ctx, n
+            raise AssertionError(('fold did not begin', tag))
+
+        configs = root / 'mcp_configs'
+        results = root / 'mcp_results'
+
+        # Durable session: first fold creates recall, a further fold advances it.
+        c0, r0 = len(entries(configs)), len(entries(results))
+        durable = call('', contextWindow=6000)['id']
+        ctx, last = drive_to_fold(durable, 'dur')
+        first_boundary = ctx['boundary']
+        durable_configs = entries(configs)[c0:]
+        assert durable_configs and '--recall' not in durable_configs[0]['args'], durable_configs[0]
+        folded_configs = [c for c in durable_configs if '--recall' in c['args']]
+        assert folded_configs
+        old_path = None
+        for cfg in folded_configs:
+            path = cfg['args'][cfg['args'].index('--recall') + 1]
+            assert re.fullmatch(r'/proc/\d+/fd/\d+', path), path
+            assert cfg['target'] and 'memfd' in cfg['target'], cfg
+            assert 'FOLDED_SOURCE' not in json.dumps(cfg['args'])
+            old_path = path
+        check_recall(entries(results)[r0:], 'dur')
+
+        r1 = len(entries(results))
+        further_ctx, last = drive_to_fold(durable, 'dur', last + 1, lambda c: c['boundary'] > first_boundary)
+        further_results = entries(results)[r1:]
+        check_recall(further_results, 'dur')
+        assert any(int(ref) > first_boundary for row in further_results for ref in row['results'])
+
+        # Replacement/reset drops the old snapshot and folds only the new branch.
+        c1, r2 = len(entries(configs)), len(entries(results))
+        call(f'/{durable}', method='PATCH', reset=True)
+        dead_end = time.monotonic() + 5
+        while old_path and os.path.exists(old_path) and time.monotonic() < dead_end:
+            time.sleep(0.05)
+        assert old_path and not os.path.exists(old_path), old_path
+        drive_to_fold(durable, 'new')
+        replacement_results = entries(results)[r2:]
+        check_recall(replacement_results, 'new')
+        assert 'FOLDED_SOURCE_dur_' not in json.dumps(replacement_results)
+        assert any('--recall' in c['args'] for c in entries(configs)[c1:])
+
+        # Ephemeral session uses the same in-memory source with no journal.
+        c2, r3 = len(entries(configs)), len(entries(results))
+        ephemeral = call('', contextWindow=6000, ephemeral=True)['id']
+        drive_to_fold(ephemeral, 'eph')
+        eph_configs = entries(configs)[c2:]
+        assert eph_configs and '--recall' not in eph_configs[0]['args']
+        assert any('--recall' in c['args'] for c in eph_configs)
+        check_recall(entries(results)[r3:], 'eph')
+        journals = root / '.abra' / 'sessions'
+        if journals.exists():
+            assert all(b'FOLDED_SOURCE_eph_' not in f.read_bytes() for f in journals.rglob('*.abra'))
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
 def interactive(cmd, work, env):
     """Exercise Esc without text deltas, then pivot a saved conversation and reopen it."""
     args = [*cmd, '--provider', 'acp', '--session', 'saved.abra']
@@ -276,6 +419,7 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
         history(cmd, work, env)
+        recall_acp(cmd, work, env)
         interactive(cmd, work, env)
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
                                 env=env, timeout=10, check=True, capture_output=True, text=True)

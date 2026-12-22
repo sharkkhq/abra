@@ -142,6 +142,13 @@ alias fs_open_rw_create = osfs.open_rw_create
 alias fs_open_write_trunc = osfs.open_write_trunc
 // hydro: function fs_open_excl_temp(path: *const u8): i64
 alias fs_open_excl_temp = osfs.open_excl_temp
+// hydro: function fs_memfd(name: *const u8, flags: u64): i64
+contract fs_memfd
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function fs_flock(fd: i64, op: u32): i64
 alias fs_flock = osfs.flock
 // hydro: function fs_close(fd: i64): i64
@@ -613,6 +620,21 @@ mem_zero:
 			i += 1
 		end
 		ret
+	end
+
+align 16
+fs_memfd:
+	if_abi linux
+	do
+		sys_trap sys.SYS_MEMFD_CREATE
+		ret
+	end
+	else
+	do
+		let r0 @ abi.ret0
+		r0 = -38
+		ret
+	end
 	end
 
 align 16
