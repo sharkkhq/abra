@@ -30,8 +30,10 @@ export const REC_LABEL: u8 = 11
 export const REC_SESSION_INFO: u8 = 12
 export const REC_USAGE: u8 = 13
 export const FLAG_MESSAGE_JSON: u16 = 1
-// A tool-result record whose payload is a validated backward reference to an
-// earlier inline tool-result record (same JSON content literal, exact bytes).
+// Reserved/internal compatibility marker. New reference records keep their
+// public record flags byte-identical to FLAG_MESSAGE_JSON (so existing readers
+// still see REC_TOOL_RESULT structured messages) and mark references with the
+// payload ContentRef magic plus the record-header _pad marker below.
 export const FLAG_DEDUP_REF: u16 = 2
 // Header _pad0 holds a CRC32C over the 64-byte header (with _pad0 zeroed).
 // Legacy ABRA1 headers have flags=0 and are accepted as advisory metadata.
@@ -44,6 +46,7 @@ const ABRA_REC_CRC_PREFIX_SZ: usize = 32
 const ENTRY_NODE_SZ: usize = 32
 const COMPRESS_MIN_LEN: usize = 256
 const CONTENT_REF_MAGIC: u32 = 0x31435441 // "ATC1" LE
+const CONTENT_REF_REC_PAD: u32 = 0x31444544 // "DED1" LE in AbraRecHdr._pad
 const CONTENT_REF_SZ: usize = 56
 
 // ---- On-Disk & In-Memory Structures (layout=c) ----
@@ -286,17 +289,6 @@ function rec_header_sane(rec: *const AbraRecHdr, expected_id: u32, fsz: u64, pay
 	end
 	if (rec.disk_len as u64) > fsz - payload_off then
 		return false
-	end
-	if (rec.flags & FLAG_DEDUP_REF) ~= 0 then
-		if rec.kind ~= REC_TOOL_RESULT or (rec.flags & FLAG_MESSAGE_JSON) == 0 then
-			return false
-		end
-		if rec.codec ~= CODEC_RAW then
-			return false
-		end
-		if (rec.raw_len as usize) < CONTENT_REF_SZ then
-			return false
-		end
 	end
 	return true
 end
@@ -709,7 +701,7 @@ function validate_content_ref_struct(fd: i64, rec: *const AbraRecHdr, payload_of
 	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 then
 		return 0
 	end
-	if (target.flags & FLAG_DEDUP_REF) ~= 0 then
+	if target._pad ~= 0 or (target.flags & FLAG_DEDUP_REF) ~= 0 then
 		return 0 // no chains
 	end
 	out_logical[0] = ref.logical_len
@@ -892,7 +884,7 @@ function dedup_ensure_index(s: *Session): bool
 	local ok = true
 	while i < s.node_count and ok do
 		local n = &s.nodes[i as usize]
-		if n.kind == REC_TOOL_RESULT and (n.flags & FLAG_MESSAGE_JSON) ~= 0 and (n.flags & FLAG_DEDUP_REF) == 0 then
+		if n.kind == REC_TOOL_RESULT and (n.flags & FLAG_MESSAGE_JSON) ~= 0 and n._pad == 0 and (n.flags & FLAG_DEDUP_REF) == 0 then
 			buf.buf_clear(&pay)
 			if read_payload(s.fd, n.file_off + (ABRA_REC_HDR_SZ as u64), n.codec, n.raw_len as usize, n.disk_len as usize, &pay) then
 				local coff: usize = 0
@@ -1282,7 +1274,23 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 			return 0
 		end
 		local node_raw_len = rec.raw_len
-		if (rec.flags & FLAG_DEDUP_REF) ~= 0 then
+		local node_is_ref: u32 = 0
+		local maybe_ref = rec._pad == CONTENT_REF_REC_PAD or (rec.flags & FLAG_DEDUP_REF) ~= 0
+		if not maybe_ref and rec.kind == REC_TOOL_RESULT and (rec.flags & FLAG_MESSAGE_JSON) ~= 0 and
+			rec.codec == CODEC_RAW and rec.raw_len == rec.disk_len and (rec.disk_len as usize) >= CONTENT_REF_SZ then
+			local m: u32 = 0
+			local mrc = pread_exact_rc(fd, &m as *u8, 4, payload_off)
+			if mrc < 0 then
+				return -1
+			end
+			if mrc == 1 and m == CONTENT_REF_MAGIC then
+				maybe_ref = true
+			end
+		end
+		if maybe_ref then
+			if rec.kind ~= REC_TOOL_RESULT or (rec.flags & FLAG_MESSAGE_JSON) == 0 or rec.codec ~= CODEC_RAW then
+				return -2
+			end
 			local logical: u32 = 0
 			local vv = validate_content_ref_struct(fd, &rec, payload_off, s, &logical)
 			if vv < 0 then
@@ -1292,6 +1300,7 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 				return -2
 			end
 			node_raw_len = logical
+			node_is_ref = 1
 		end
 		if not session_ensure_node_cap(s, expected_id) then
 			return -3
@@ -1305,7 +1314,7 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		nodes[idx].flags = rec.flags
 		nodes[idx].raw_len = node_raw_len
 		nodes[idx].disk_len = rec.disk_len
-		nodes[idx]._pad = 0
+		nodes[idx]._pad = node_is_ref
 		nodes[idx].file_off = off
 		s.node_count = expected_id
 		expected_id = expected_id + 1
@@ -1530,7 +1539,6 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 						buf.buf_push_bytes(&ref_buf, payload, coff) and
 						buf.buf_push_bytes(&ref_buf, ((payload as u64) + ((coff + clen) as u64)) as *const u8, suffix_len) then
 						use_diff = true
-						rec_flags = flags | FLAG_DEDUP_REF
 						codec = CODEC_RAW
 						disk_ptr = ref_buf.ptr as *const u8
 						disk_len = ref_buf.len
@@ -1576,6 +1584,9 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	end
 	rec.disk_len = disk_len as u32
 	rec._pad = 0
+	if use_diff then
+		rec._pad = CONTENT_REF_REC_PAD
+	end
 	rec.crc32c = rec_crc32c(&rec, disk_ptr, disk_len)
 
 	// Write the complete checksummed record, then the advisory header, then
@@ -1618,6 +1629,9 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	nodes[idx].raw_len = node_raw_len as u32
 	nodes[idx].disk_len = disk_len as u32
 	nodes[idx]._pad = 0
+	if use_diff then
+		nodes[idx]._pad = 1
+	end
 	nodes[idx].file_off = rec_off
 
 	s.node_count = new_id
@@ -1670,7 +1684,7 @@ function read_content_ref_payload(s: *const Session, node_id: u32, node: *const 
 	if target.kind ~= REC_TOOL_RESULT or (target.flags & FLAG_MESSAGE_JSON) == 0 then
 		return false
 	end
-	if (target.flags & FLAG_DEDUP_REF) ~= 0 then
+	if target._pad ~= 0 or (target.flags & FLAG_DEDUP_REF) ~= 0 then
 		return false // no chains
 	end
 	local target_pay: buf.Buf
@@ -1720,7 +1734,7 @@ export function session_read_payload(s: *const Session, node_id: u32, out: *buf.
 	end
 
 	local node = &s.nodes[(node_id - 1) as usize]
-	if (node.flags & FLAG_DEDUP_REF) ~= 0 then
+	if node._pad ~= 0 or (node.flags & FLAG_DEDUP_REF) ~= 0 then
 		return read_content_ref_payload(s, node_id, node, out)
 	end
 	return read_payload(s.fd, node.file_off + (ABRA_REC_HDR_SZ as u64), node.codec, node.raw_len as usize, node.disk_len as usize, out)

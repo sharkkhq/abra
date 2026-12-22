@@ -1199,11 +1199,10 @@ function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
 		sess.session_close(&s)
 		return fail(name, "dedup record ids mismatch")
 	end
-	if (s.nodes[2].flags & sess.FLAG_DEDUP_REF) ~= 0 or
-		(s.nodes[3].flags & sess.FLAG_DEDUP_REF) == 0 or
-		(s.nodes[4].flags & sess.FLAG_DEDUP_REF) == 0 then
+	if s.nodes[2]._pad ~= 0 or s.nodes[3]._pad == 0 or s.nodes[4]._pad == 0 or
+		s.nodes[3].flags ~= sess.FLAG_MESSAGE_JSON or s.nodes[4].flags ~= sess.FLAG_MESSAGE_JSON then
 		sess.session_close(&s)
-		return fail(name, "dedup flags wrong")
+		return fail(name, "dedup flags/marker wrong")
 	end
 	if s.nodes[3].raw_len ~= (pB.len as u32) or s.nodes[3].disk_len >= (pB.len as u32) / 4 or
 		s.nodes[4].disk_len >= (pC.len as u32) / 4 then
@@ -1248,7 +1247,7 @@ function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
 		return fail(name, "reopen dedup node_count wrong")
 	end
 	local id6 = sess.session_append(&s2, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id5, pD.ptr as *const u8, pD.len)
-	if id6 ~= 6 or (s2.nodes[5].flags & sess.FLAG_DEDUP_REF) == 0 then
+	if id6 ~= 6 or s2.nodes[5]._pad == 0 or s2.nodes[5].flags ~= sess.FLAG_MESSAGE_JSON then
 		sess.session_close(&s2)
 		return fail(name, "lazy dedup index did not dedup after reopen")
 	end
@@ -1258,7 +1257,7 @@ function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
 	end
 	local id7 = sess.session_append(&s2, sess.REC_ASSISTANT, 0, id2, "branch B reply", 14)
 	local id8 = sess.session_append(&s2, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id7, pE.ptr as *const u8, pE.len)
-	if id7 ~= 7 or id8 ~= 8 or (s2.nodes[7].flags & sess.FLAG_DEDUP_REF) == 0 then
+	if id7 ~= 7 or id8 ~= 8 or s2.nodes[7]._pad == 0 or s2.nodes[7].flags ~= sess.FLAG_MESSAGE_JSON then
 		sess.session_close(&s2)
 		return fail(name, "cross-branch dedup append failed")
 	end
@@ -1335,7 +1334,7 @@ function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
 	if not sess.session_create(&ss, ps.ptr as *const u8, &pid_a[0] as *const u8) then return fail(name, "create small session") end
 	local sid1 = sess.session_append(&ss, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, 0, sm1.ptr as *const u8, sm1.len)
 	local sid2 = sess.session_append(&ss, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, sid1, sm2.ptr as *const u8, sm2.len)
-	if sid2 ~= 2 or (ss.nodes[1].flags & sess.FLAG_DEDUP_REF) ~= 0 then
+	if sid2 ~= 2 or ss.nodes[1]._pad ~= 0 then
 		sess.session_close(&ss)
 		return fail(name, "small repeated tool content was deduped")
 	end
