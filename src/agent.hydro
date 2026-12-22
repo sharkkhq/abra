@@ -9,6 +9,7 @@ import "progress.hydro" as progress
 import "json.hydro" as json
 import "tools.hydro" as tools
 import "session.hydro" as sess
+import "journal.hydro" as journal
 import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
@@ -493,84 +494,14 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	return ok
 end
 
-function append_message(messages: *buf.Buf, obj_ptr: *const u8, obj_len: usize): bool
-	local prev_len = messages.len
-	if prev_len > 0 and not buf.buf_push_byte(messages, 44) then return false end
-	if not buf.buf_push_bytes(messages, obj_ptr, obj_len) then
-		messages.len = prev_len
-		return false
-	end
-	return true
-end
-
 function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
-	if not append_message(&a.messages, obj_ptr, obj_len) then return false end
+	if not journal.append(&a.messages, obj_ptr, obj_len) then return false end
 	a.msg_count = a.msg_count + 1
 	return true
 end
 
 // Build the replacement history off to the side. Failed reads leave the
 // active conversation, its ACP connection and its writer untouched.
-function restore_messages(s: *const sess.Session, messages: *buf.Buf, count: *u64): bool
-	count[0] = 0
-	if s.hdr.leaf_id == 0 then return true end
-	local ids_buf: buf.Buf
-	local pay: buf.Buf
-	local obj: buf.Buf
-	if not buf.buf_init(&ids_buf, 256) then return false end
-	defer buf.buf_free(&ids_buf)
-	if not buf.buf_init(&pay, 0) then return false end
-	defer buf.buf_free(&pay)
-	if not buf.buf_init(&obj, 0) then return false end
-	defer buf.buf_free(&obj)
-	if not sess.session_branch_path(s, s.hdr.leaf_id, &ids_buf) then return false end
-	local cnt = ids_buf.len / 4
-	local ids = ids_buf.ptr as *const u32
-	local pending: u32 = 0
-	local old_len: usize = 0
-	local old_count: u64 = 0
-	local i: usize = 0
-	while i < cnt do
-		local nid = ids[i]
-		i += 1
-		local node = &s.nodes[(nid - 1) as usize]
-		local k = node.kind
-		// Never send a partial tool exchange after an interrupted write.
-		if pending > 0 and k ~= sess.REC_TOOL_RESULT then
-			messages.len = old_len; count[0] = old_count; pending = 0
-		end
-		local structured = node.flags == sess.FLAG_MESSAGE_JSON and (k == sess.REC_TOOL_CALL or (k == sess.REC_TOOL_RESULT and pending > 0))
-		if not structured and k ~= sess.REC_USER and k ~= sess.REC_ASSISTANT and k ~= sess.REC_COMPACTION then continue end
-		buf.buf_clear(&pay)
-		if not sess.session_read_payload(s, nid, &pay) then return false end
-		if structured then
-			local doc: json.JsonDoc
-			json.json_doc_init(&doc)
-			defer json.json_doc_free(&doc)
-			if not json.json_parse(&doc, pay.ptr, pay.len) then return false end
-			local role, n = json.json_raw_slice(&doc, json.json_obj_get(&doc, 0, "role", 4))
-			if k == sess.REC_TOOL_CALL then
-				local calls = json.json_tok_get(&doc, json.json_obj_get(&doc, 0, "tool_calls", 10))
-				if not buf.bytes_eq(role, n, "assistant", 9) or (calls as u64) == 0 or calls.kind ~= json.JSON_ARR or calls.size == 0 then return false end
-				pending = calls.size; old_len = messages.len; old_count = count[0]
-			else
-				if not buf.bytes_eq(role, n, "tool", 4) then return false end
-				pending -= 1
-			end
-			if not append_message(messages, pay.ptr, pay.len) then return false end
-		else
-			buf.buf_clear(&obj)
-			local prefix: *const u8 = "{\"role\":\"user\",\"content\":"
-			if k == sess.REC_ASSISTANT then prefix = "{\"role\":\"assistant\",\"content\":" end
-			if not buf.buf_push_cstr(&obj, prefix) or not buf.buf_push_json_str(&obj, pay.ptr, pay.len) or
-				not buf.buf_push_byte(&obj, 125) or not append_message(messages, obj.ptr, obj.len) then return false end
-		end
-		count[0] += 1
-	end
-	if pending > 0 then messages.len = old_len; count[0] = old_count end
-	return true
-end
-
 function open_history(a: *AgentState, path: *const u8): bool
 	local next: sess.Session
 	if not sess.session_open(&next, path) then return false end
@@ -584,7 +515,8 @@ function open_history(a: *AgentState, path: *const u8): bool
 	if not buf.buf_init(&messages, 0) then return false end
 	defer buf.buf_free(&messages)
 	local count: u64 = 0
-	if not restore_messages(&next, &messages, &count) or (a.automatic and count == 0) then return false end
+	local stats: journal.Stats
+	if not journal.restore(&next, &messages, &count, &stats) or (a.automatic and count == 0) then return false end
 	if a.automatic and (not tab_buf_copy(&a.sess_path, path, buf.cstr_len(path)) or not buf.buf_ensure_nul(&a.sess_path)) then return false end
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	agent_reset_acp_session(a)
@@ -596,10 +528,11 @@ function open_history(a: *AgentState, path: *const u8): bool
 	a.messages = messages
 	messages = old
 	a.msg_count = count
-	a.turn_count = 0
-	a.total_in_tok = 0
-	a.total_out_tok = 0
-	a.total_cached_tok = 0
+	a.turn_count = stats.turns
+	a.total_in_tok = stats.input
+	a.total_out_tok = stats.output
+	a.total_cached_tok = stats.cached
+	if stats.uncertain then print_stderr("abra: interrupted tool outcome unknown; verify effects before retrying.\n") end
 	return true
 end
 
@@ -670,6 +603,14 @@ function save_record(a: *AgentState, kind: u8, flags: u16, ptr: *const u8, len: 
 	return false
 end
 
+function admit_tools(a: *AgentState, through: usize): bool
+	if a.has_session == 0 then return true end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	return buf.buf_push_u64(&data, through as u64) and save_record(a, sess.REC_CUSTOM, journal.DISPATCH, data.ptr, data.len) and host.fs_fsync(a.session.fd) == 0
+end
+
 function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
 	local p_exp: buf.Buf
 	local _pei = buf.buf_init(&p_exp, 0)
@@ -736,20 +677,22 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 	if not buf.buf_push_byte(&obj, 125) then
 		return false
 	end
-	ensure_history(a)
-	if not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
+	if not ensure_history(a) or not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
+	if a.has_session ~= 0 and host.fs_fsync(a.session.fd) ~= 0 then return false end
 	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
 end
 
-function ensure_history(a: *AgentState)
+function ensure_history(a: *AgentState): bool
 	if a.automatic and a.has_session == 0 and a.msg_count == 0 then
 		if sess.history_create(&a.session, &a.home, &a.cwd, &a.sess_path) then
 			a.has_session = 1
 		else
-			if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Could not create project history. This session is ephemeral.")
-			else print_stderr("abra: could not create project history; continuing without saving.\n") end
+			if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot create project history. Use --no-session to work without saving.")
+			else print_stderr("abra: cannot create project history. Use --no-session to work without saving.\n") end
+			return false
 		end
 	end
+	return true
 end
 
 function agent_append_assistant_msg(a: *AgentState, reply: *const prov.LlmReply): bool
@@ -2379,6 +2322,15 @@ end
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
+	local rc = run_turn(a, prompt_ptr, prompt_len, out_final)
+	if a.has_session ~= 0 and (not journal.usage(&a.session, a.turn_count, a.total_in_tok, a.total_out_tok, a.total_cached_tok, rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0) or host.fs_fsync(a.session.fd) ~= 0) then
+		print_stderr("abra: journal commit failed; verify effects before retrying.\n")
+		return -1
+	end
+	return rc
+end
+
+function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	defer clear_pending_calls(a)
 	defer tui.tui_jobs_finish(&a.tui_st)
 	a.ui_progress.cancelled = false
@@ -2725,7 +2677,9 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 							if (a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0) and bb_task_cnt > 0 then
 								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len)
 							end
-							if bb_task_cnt > 0 then
+							if bb_task_cnt > 0 and not admit_tools(a, run_end) then
+								bb_append_err = true
+							elseif bb_task_cnt > 0 then
 								bb_outs[0].progress = a.p_cfg.progress
 								local _bb_run = tools.tool_bash_batch(a.safe_envp.ptr as *const u64, bb_tasks, bb_task_cnt, bb_outs)
 							end
@@ -2746,7 +2700,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 
 							// Emit results for this contiguous run in exact tool_call_id order.
 							local bb_ek: usize = 0
-							while bb_ek < run_len do
+							while not bb_append_err and bb_ek < run_len do
 								local bb_tce = prov.llm_reply_tc_get(&reply, i + bb_ek)
 								local bb_ide = ((reply.tc_pool.ptr as u64) + (bb_tce.id_off as u64)) as *const u8
 								local bb_nme = ((reply.tc_pool.ptr as u64) + (bb_tce.name_off as u64)) as *const u8
@@ -2757,12 +2711,13 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 								if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
 									extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
 								end
-								show_tool_result(a, bb_nme, bb_tce.name_len, &bb_targ, bb_outp)
-								buf.buf_free(&bb_targ)
 								if not agent_append_tool_result(a, bb_ide, bb_tce.id_len, bb_outp.text.ptr as *const u8, bb_outp.text.len) then
+									buf.buf_free(&bb_targ)
 									bb_append_err = true
 									break
 								end
+								show_tool_result(a, bb_nme, bb_tce.name_len, &bb_targ, bb_outp)
+								buf.buf_free(&bb_targ)
 								bb_ek = bb_ek + 1
 							end
 							bb_batch_ran = true
@@ -2808,20 +2763,21 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local tout: tools.ToolOut
 			tools.tool_out_init(&tout)
 			tout.progress = a.p_cfg.progress
-			dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
-			show_tool_result(a, nm_p, tc.name_len, &targ, &tout)
-
-			if not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
+			local admitted = admit_tools(a, i + 1)
+			if admitted then dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout) end
+			if not admitted or not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
 				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
 				prov.llm_reply_free(&reply)
 				return -1
 			end
+			show_tool_result(a, nm_p, tc.name_len, &targ, &tout)
 			buf.buf_free(&targ)
 			tools.tool_out_free(&tout)
 			i = i + 1
 		end
 		prov.llm_reply_free(&reply)
+		if a.has_session ~= 0 and host.fs_fsync(a.session.fd) ~= 0 then return -1 end
 		if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) then
 			if a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
@@ -5471,7 +5427,8 @@ function server_history(a: *AgentState, path: *const u8, len: usize, out: *buf.B
 				local _init = buf.buf_init(&msgs, 0)
 				defer buf.buf_free(&msgs)
 				local count: u64 = 0
-				return restore_messages(&saved, &msgs, &count) and buf.buf_push_cstr(out, "{\"messages\":[") and
+				local stats: journal.Stats
+				return journal.restore(&saved, &msgs, &count, &stats) and buf.buf_push_cstr(out, "{\"messages\":[") and
 					buf.buf_push_bytes(out, msgs.ptr, msgs.len) and buf.buf_push_cstr(out, "]}")
 			end
 		else
@@ -6079,7 +6036,7 @@ function mirror_turn(a: *AgentState, doc: *const json.JsonDoc, first: i32, promp
 	local text: buf.Buf
 	local _init = buf.buf_init(&text, 0)
 	defer buf.buf_free(&text)
-	if i >= 0 then ensure_history(a) end
+	if i >= 0 and not ensure_history(a) then return false end
 	while i >= 0 do
 		local role, n = json.json_raw_slice(doc, json.json_obj_get(doc, i, "role", 4))
 		local raw, size = json.json_raw_slice(doc, i)

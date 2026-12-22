@@ -20,6 +20,7 @@ HYDRO_MODS := \
 	abra/json.asm \
 	abra/tools.asm \
 	abra/session.asm \
+	abra/journal.asm \
 	abra/http.asm \
 	abra/config.asm \
 	abra/prompts.asm \
@@ -75,6 +76,11 @@ abra/tools.asm: src/tools.hydro src/buf.hydro asm/host.asm | abra
 
 abra/session.asm: src/session.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/journal.asm: src/journal.hydro src/session.hydro src/buf.hydro src/json.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/agent.asm: src/journal.hydro
 
 abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -170,6 +176,11 @@ test-acp: cli
 test-steering: cli
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
+.PHONY: test-durable
+test-durable: cli
+	python3 tests/test_durable.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_durable.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-history: cli
 	python3 tests/test_history.py ./$(BUILD_DIR)/abra_x64
