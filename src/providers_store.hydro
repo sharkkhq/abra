@@ -30,6 +30,7 @@ end
 const assert(sizeof(ProviderStore) == 56)
 
 struct _ModelsAcc
+	acp_wire: bool
 	seen_pool: buf.Buf
 	seen_meta: buf.Buf
 	tmp_id: buf.Buf
@@ -1310,6 +1311,7 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 end
 
 function _models_acc_init(a: *_ModelsAcc)
+	a.acp_wire = false
 	host.mem_zero(a as *u8, sizeof(_ModelsAcc))
 	local _i1 = buf.buf_init(&a.seen_pool, 0)
 	local _i2 = buf.buf_init(&a.seen_meta, 0)
@@ -1390,6 +1392,7 @@ function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, pr
 	if not buf.buf_push_json_str(out, prov_ptr, prov_len) then
 		return false
 	end
+	if a.acp_wire and not buf.buf_push_cstr(out, ",\"wire\":\"acp\"") then return false end
 	if not buf.buf_push_byte(out, 125) then
 		return false
 	end
@@ -1437,6 +1440,7 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
 		local nptr = p.name.ptr as *const u8
 		local nlen = p.name.len
+		acc.acp_wire = p.wire == prov.PROV_ACP
 		if nlen > 0 then
 			if p.default_model.len > 0 then
 				if not _models_acc_emit(&acc, out, nptr, nlen, p.default_model.ptr as *const u8, p.default_model.len) then
@@ -1530,6 +1534,7 @@ export function provider_store_builtin_models_json(out: *buf.Buf): bool
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-neon" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-hydrogen" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-carbon" as *const u8) then return false end
+	acc.acp_wire = true
 	if not _emit_acp_models(&acc, out, "acp" as *const u8, 3) then return false end
 	return buf.buf_push_byte(out, 93)
 end

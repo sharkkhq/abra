@@ -41,13 +41,21 @@ class Terminal:
         os.close(self.fd)
 
 
-def model_picker(cmd, work):
+def model_picker(cmd, work, remote=False):
     # Put Hydrogen before Neon so its remaining variants are not contiguous.
     config = work / '.abra' / 'providers.toml'
     config.parent.mkdir(exist_ok=True)
     config.write_text('version = 1\nactive = "custom"\n[[provider]]\nname = "custom"\n'
                       'wire = "acp"\nbase_url = "acp://agy"\ndefault_model = "gemini-4-hydrogen-medium"\n')
-    tty = Terminal([*cmd, '--no-plugins'], work)
+    server = None
+    args = [*cmd, '--no-plugins']
+    if remote:
+        server = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'local-test'],
+                                  env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
+                                  stderr=subprocess.PIPE, text=True)
+        url = server.stderr.readline().strip().split()[-1]
+        args += ['--connect', url, '--token', 'local-test']
+    tty = Terminal(args, work)
     try:
         tty.expect(b'custom/gemini-4-hydrogen-medium')
         tty.send(b'/model\r')
@@ -70,6 +78,9 @@ def model_picker(cmd, work):
         tty.expect(b'Switched model -> custom/gemini-pro-orchestrator-neon')
     finally:
         tty.close()
+        if server:
+            server.terminate()
+            server.wait(timeout=5)
         config.unlink()
 
 
@@ -186,6 +197,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         model_picker(cmd, work)
+        model_picker(cmd, work, remote=True)
         print('PASS model and effort selection', flush=True)
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],

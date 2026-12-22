@@ -3019,37 +3019,29 @@ struct _ModelOption
 	spec_off: usize
 	base_len: usize
 	levels: u32
+	plain: bool
 end
 
 function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u8
 	return ((pool.ptr as u64) + (o.spec_off as u64)) as *const u8
 end
 
-function _model_provider_is_acp(a: *AgentState, ptr: *const u8, len: usize): bool
-	local alias = buf.bytes_ieq(ptr, len, "acp" as *const u8, 3) or buf.bytes_ieq(ptr, len, "acp-gemini" as *const u8, 10)
-	if a.remote_mode ~= 0 then return alias end
-	local idx = pstore.provider_store_find(&a.prov_store, ptr, len)
-	if idx >= 0 then
-		local p = pstore.provider_store_at(&a.prov_store, idx as usize)
-		return (p as u64) ~= 0 and p.wire == prov.PROV_ACP
-	end
-	return alias
-end
-
 // One record per provider/model. A saved default may precede the other variants
 // by many entries, so collect levels by base name, independent of catalog order.
-function _model_add(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf): bool
+function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf): bool
 	local sp = spec.ptr as *const u8
 	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
 	local o: _ModelOption
 	o.spec_off = pool.len
 	o.base_len = spec.len
 	o.levels = 0
-	if not prefixed or _model_provider_is_acp(a, sp, slash) then
+	o.plain = true
+	if acp_wire or not prefixed then
 		local prefix: usize = 0
 		if prefixed then prefix = slash + 1 end
 		local base, level = acp.acp_split_effort_variant(((sp as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
 		if level > 0 then
+			o.plain = false
 			o.base_len = prefix + base
 			local suffix = ((sp as u64) + ((o.base_len + 1) as u64)) as *const u8
 			o.levels = acp.acp_effort_bit(suffix, level)
@@ -3059,6 +3051,7 @@ function _model_add(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 		while i < recs.len / sizeof(_ModelOption) do
 			if buf.bytes_eq(_model_spec_ptr(pool, &options[i]), options[i].base_len, sp, o.base_len) then
 				options[i].levels = options[i].levels | o.levels
+				options[i].plain = options[i].plain or o.plain
 				return true
 			end
 			i += 1
@@ -3091,7 +3084,14 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 	local ei = json.json_arr_get(&doc, 0, 0)
 	while ei >= 0 do
 		if models_json_parse_entry(&doc, ei, &tmp) and tmp.len > 0 then
-			if not _model_add(a, pool, recs, &tmp) then return false end
+			local wire = json.json_obj_get(&doc, ei, "wire", 4)
+			local wp, wn = json.json_raw_slice(&doc, wire)
+			local is_acp = buf.bytes_eq(wp, wn, "acp", 3)
+			if wire < 0 and a.remote_mode ~= 0 then
+				// Older servers only advertise the provider name.
+				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
+			end
+			if not _model_add(is_acp, pool, recs, &tmp) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
@@ -3137,6 +3137,8 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local options = recs.ptr as *const _ModelOption
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
+	local _slash, qualified = buf.bytes_find(cur_ptr, cur_len, "/", 1, 0)
+	local matches: usize = 0
 	local i: usize = 0
 	while i < count do
 		local opt = &options[i]
@@ -3150,19 +3152,34 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			end
 			rank += 1
 		end
-		if buf.bytes_eq(cur_ptr, cur_len, label, opt.base_len) then
+		local base = label
+		local n = opt.base_len
+		if not qualified and cur_len > 0 then
+			local sep, has_provider = buf.bytes_find(label, n, "/", 1, 0)
+			if has_provider then
+				base = ((label as u64) + ((sep + 1) as u64)) as *const u8
+				n -= sep + 1
+			end
+		end
+		if buf.bytes_eq(cur_ptr, cur_len, base, n) then
 			init_sel = menu.count as i32
 			current_level = 0
-		elseif opt.levels ~= 0 and cur_len > opt.base_len + 1 and cur_ptr[opt.base_len] == 45 and buf.bytes_starts_with(cur_ptr, cur_len, label, opt.base_len) then
-			local suffix = ((cur_ptr as u64) + ((opt.base_len + 1) as u64)) as *const u8
-			local bit = acp.acp_effort_bit(suffix, cur_len - opt.base_len - 1)
+			matches += 1
+		elseif opt.levels ~= 0 and cur_len > n + 1 and cur_ptr[n] == 45 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
+			local suffix = ((cur_ptr as u64) + ((n + 1) as u64)) as *const u8
+			local bit = acp.acp_effort_bit(suffix, cur_len - n - 1)
 			if (opt.levels & bit) ~= 0 then
 				init_sel = menu.count as i32
 				current_level = bit
+				matches += 1
 			end
 		end
 		if not tui.tui_menu_add(&menu, label, opt.base_len, desc.ptr, desc.len) then return 0 end
 		i += 1
+	end
+	if matches ~= 1 then
+		init_sel = 0
+		current_level = 0
 	end
 	local custom_idx = menu.count as i32
 	if mode == 0 then
@@ -3212,13 +3229,17 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	defer tui.tui_menu_free(&emenu)
 	local picks: [acp.ACP_EFFORT_COUNT]u32
 	local init_eff: i32 = 0
-	if choice ~= init_sel or current_level == 0 then current_level = acp.acp_effort_bit("high", 4) end
+	if sel.plain then
+		if not tui.tui_menu_add_cstr(&emenu, "default", "use model default") then return 0 end
+	end
+	local offset = emenu.count
+	if not sel.plain and (choice ~= init_sel or current_level == 0) then current_level = acp.acp_effort_bit("high", 4) end
 	local r: u32 = 0
 	while r < acp.ACP_EFFORT_COUNT do
 		local bit = (1 as u32) << r
 		if (sel.levels & bit) ~= 0 then
 			if current_level == bit then init_eff = emenu.count as i32 end
-			picks[emenu.count] = r
+			picks[emenu.count - offset] = r
 			if not tui.tui_menu_add_cstr(&emenu, acp.acp_effort_name(r), "") then return 0 end
 		end
 		r = r + 1
@@ -3227,7 +3248,8 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	if not buf.buf_push_cstr(&desc, "Select effort · ") or not buf.buf_push_bytes(&desc, out_spec.ptr, out_spec.len) or not buf.buf_ensure_nul(&desc) then return 0 end
 	local effort = tui.tui_select(&a.tui_st, desc.ptr, &emenu, init_eff, true)
 	if effort < 0 or (effort as usize) >= emenu.count then return 0 end
-	if not buf.buf_push_byte(out_spec, 45) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[effort as usize])) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	if (effort as usize) < offset then return 1 end
+	if not buf.buf_push_byte(out_spec, 45) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[(effort as usize) - offset])) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	return 1
 end
 
