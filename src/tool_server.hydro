@@ -1,21 +1,22 @@
 // src/tool_server.hydro — Minimal Native Stdio MCP Server for Abra
 // NDJSON JSON-RPC 2.0: initialize, notifications, ping, tools/list, tools/call.
-// Accepts OpenAI tools JSON (array of {"type":"function","function":{name,description,parameters}})
-// or an object wrapper {"tools":[...]}, or MCP-style {"name","description","inputSchema"} entries.
-// Only listed tools may be called. Zero artificial limits; all buffers grow dynamically.
+// Schema bytes must be a JSON array of MCP tool objects:
+//   [{"name":"read","description":"...","inputSchema":{...}}, ...]
+// The schema bytes must stay valid for the duration of tool_server_run.
+// Only tools present in the schema may be called. Zero artificial limits.
 
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
+import "rpc.hydro" as rpc
 import "tools.hydro" as tools
 
 struct Server
 	ctx: u64
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
-	catalog: buf.Buf
-	names: buf.Buf
+	schema: json.JsonDoc
 	resp: buf.Buf
 end
 
@@ -37,227 +38,104 @@ function trim_span(ptr: *const u8, len: usize): (*const u8, usize)
 	return ((ptr as u64) + (s as u64)) as *const u8, e - s
 end
 
-function push_u32_le(out: *buf.Buf, v: u32): bool
-	if not buf.buf_push_byte(out, (v & 255) as u8) then
+function validate_tool_entry(doc: *const json.JsonDoc, elem_idx: i32): bool
+	local etok = json.json_tok_get(doc, elem_idx)
+	if (etok as u64) == 0 or etok.kind ~= json.JSON_OBJ then
 		return false
 	end
-	if not buf.buf_push_byte(out, ((v >> 8) & 255) as u8) then
+	local name_i = json.json_obj_get(doc, elem_idx, "name" as *const u8, 4)
+	if name_i < 0 then
 		return false
 	end
-	if not buf.buf_push_byte(out, ((v >> 16) & 255) as u8) then
+	local ntok = json.json_tok_get(doc, name_i)
+	if (ntok as u64) == 0 or ntok.kind ~= json.JSON_STR then
 		return false
 	end
-	return buf.buf_push_byte(out, ((v >> 24) & 255) as u8)
-end
-
-function read_u32_le(ptr: *const u8): u32
-	local b0 = ptr[0] as u32
-	local b1 = ptr[1] as u32
-	local b2 = ptr[2] as u32
-	local b3 = ptr[3] as u32
-	return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-end
-
-function names_contains(names: *const buf.Buf, name_ptr: *const u8, name_len: usize): bool
-	local off: usize = 0
-	while off + 4 <= names.len do
-		local n = read_u32_le(((names.ptr as u64) + (off as u64)) as *const u8) as usize
-		off = off + 4
-		if n > names.len - off then
+	local np, nl = json.json_raw_slice(doc, name_i)
+	if (np as u64) == 0 or nl == 0 then
+		return false
+	end
+	local desc_i = json.json_obj_get(doc, elem_idx, "description" as *const u8, 11)
+	if desc_i >= 0 then
+		local dtok = json.json_tok_get(doc, desc_i)
+		if (dtok as u64) == 0 then
 			return false
 		end
-		if buf.bytes_eq(((names.ptr as u64) + (off as u64)) as *const u8, n, name_ptr, name_len) then
-			return true
+		if dtok.kind ~= json.JSON_STR and dtok.kind ~= json.JSON_NULL then
+			return false
 		end
-		off = off + n
 	end
-	return false
-end
-
-function names_add(names: *buf.Buf, name_ptr: *const u8, name_len: usize): bool
-	if name_len > 4294967295 then
+	local schema_i = json.json_obj_get(doc, elem_idx, "inputSchema" as *const u8, 11)
+	if schema_i < 0 then
 		return false
 	end
-	if not push_u32_le(names, name_len as u32) then
+	local stok = json.json_tok_get(doc, schema_i)
+	if (stok as u64) == 0 or stok.kind ~= json.JSON_OBJ then
 		return false
 	end
-	return buf.buf_push_bytes(names, name_ptr, name_len)
+	return true
 end
 
-function build_catalog(schema_ptr: *const u8, schema_len: usize, catalog: *buf.Buf, names: *buf.Buf): bool
+function init_schema(schema_ptr: *const u8, schema_len: usize, doc: *json.JsonDoc): bool
 	if (schema_ptr as u64) == 0 or schema_len == 0 then
 		return false
 	end
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, schema_ptr, schema_len) or doc.count == 0 then
+	if not json.json_parse(doc, schema_ptr, schema_len) or doc.count == 0 then
 		return false
 	end
-	local root = json.json_tok_get(&doc, 0)
-	if (root as u64) == 0 then
+	local root = json.json_tok_get(doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
 		return false
 	end
-
-	local arr_idx: i32 = -1
-	if root.kind == json.JSON_ARR then
-		arr_idx = 0
-	elseif root.kind == json.JSON_OBJ then
-		local ti = json.json_obj_get(&doc, 0, "tools" as *const u8, 5)
-		if ti < 0 then
-			return false
-		end
-		local tarr = json.json_tok_get(&doc, ti)
-		if (tarr as u64) == 0 or tarr.kind ~= json.JSON_ARR then
-			return false
-		end
-		arr_idx = ti
-	else
-		return false
-	end
-
-	local arr_tok = json.json_tok_get(&doc, arr_idx)
-	if (arr_tok as u64) == 0 then
-		return false
-	end
-	local count = arr_tok.size
-
-	local name_buf: buf.Buf
-	local desc_buf: buf.Buf
-	if not buf.buf_init(&name_buf, 0) then
-		return false
-	end
-	defer buf.buf_free(&name_buf)
-	if not buf.buf_init(&desc_buf, 0) then
-		return false
-	end
-	defer buf.buf_free(&desc_buf)
-
-	buf.buf_clear(catalog)
-	buf.buf_clear(names)
-	if not buf.buf_push_byte(catalog, 91) then
-		return false
-	end
-
 	local i: u32 = 0
-	while i < count do
-		local ei = json.json_arr_get(&doc, arr_idx, i)
-		if ei < 0 then
-			return false
-		end
-		local etok = json.json_tok_get(&doc, ei)
-		if (etok as u64) == 0 or etok.kind ~= json.JSON_OBJ then
-			return false
-		end
-
-		// OpenAI wrapper {"type":"function","function":{...}} or direct MCP tool object.
-		local fn_idx = ei
-		local fld = json.json_obj_get(&doc, ei, "function" as *const u8, 8)
-		if fld >= 0 then
-			local ftok = json.json_tok_get(&doc, fld)
-			if (ftok as u64) == 0 or ftok.kind ~= json.JSON_OBJ then
-				return false
-			end
-			fn_idx = fld
-		end
-
-		local name_i = json.json_obj_get(&doc, fn_idx, "name" as *const u8, 4)
-		if name_i < 0 then
-			return false
-		end
-		local ntok = json.json_tok_get(&doc, name_i)
-		if (ntok as u64) == 0 or ntok.kind ~= json.JSON_STR then
-			return false
-		end
-		buf.buf_clear(&name_buf)
-		if not json.json_unescape(&doc, name_i, &name_buf) or name_buf.len == 0 then
-			return false
-		end
-		if names_contains(names, name_buf.ptr as *const u8, name_buf.len) then
-			return false
-		end
-
-		local has_desc = false
-		local desc_i = json.json_obj_get(&doc, fn_idx, "description" as *const u8, 11)
-		if desc_i >= 0 then
-			local dtok = json.json_tok_get(&doc, desc_i)
-			if (dtok as u64) == 0 then
-				return false
-			end
-			if dtok.kind == json.JSON_STR then
-				buf.buf_clear(&desc_buf)
-				if not json.json_unescape(&doc, desc_i, &desc_buf) then
-					return false
-				end
-				has_desc = true
-			elseif dtok.kind ~= json.JSON_NULL then
-				return false
-			end
-		end
-
-		local params_i = json.json_obj_get(&doc, fn_idx, "parameters" as *const u8, 10)
-		if params_i < 0 then
-			params_i = json.json_obj_get(&doc, fn_idx, "inputSchema" as *const u8, 11)
-		end
-		local schema_raw_ptr: *const u8 = 0 as *const u8
-		local schema_raw_len: usize = 0
-		if params_i >= 0 then
-			local ptok = json.json_tok_get(&doc, params_i)
-			if (ptok as u64) == 0 then
-				return false
-			end
-			if ptok.kind == json.JSON_OBJ then
-				local rp, rl = json.json_raw_slice(&doc, params_i)
-				if (rp as u64) == 0 or rl == 0 then
-					return false
-				end
-				schema_raw_ptr = rp
-				schema_raw_len = rl
-			elseif ptok.kind ~= json.JSON_NULL then
-				return false
-			end
-		end
-
-		if i > 0 then
-			if not buf.buf_push_byte(catalog, 44) then
-				return false
-			end
-		end
-		if not buf.buf_push_cstr(catalog, "{\"name\":" as *const u8) then
-			return false
-		end
-		if not buf.buf_push_json_str(catalog, name_buf.ptr as *const u8, name_buf.len) then
-			return false
-		end
-		if has_desc then
-			if not buf.buf_push_cstr(catalog, ",\"description\":" as *const u8) then
-				return false
-			end
-			if not buf.buf_push_json_str(catalog, desc_buf.ptr as *const u8, desc_buf.len) then
-				return false
-			end
-		end
-		if not buf.buf_push_cstr(catalog, ",\"inputSchema\":" as *const u8) then
-			return false
-		end
-		if schema_raw_len > 0 then
-			if not buf.buf_push_bytes(catalog, schema_raw_ptr, schema_raw_len) then
-				return false
-			end
-		else
-			if not buf.buf_push_cstr(catalog, "{\"type\":\"object\",\"properties\":{}}" as *const u8) then
-				return false
-			end
-		end
-		if not buf.buf_push_byte(catalog, 125) then
-			return false
-		end
-		if not names_add(names, name_buf.ptr as *const u8, name_buf.len) then
+	while i < root.size do
+		local ei = json.json_arr_get(doc, 0, i)
+		if ei < 0 or not validate_tool_entry(doc, ei) then
 			return false
 		end
 		i = i + 1
 	end
-	return buf.buf_push_byte(catalog, 93)
+	return true
+end
+
+function tool_name_equals(doc: *const json.JsonDoc, elem_idx: i32, name_ptr: *const u8, name_len: usize): bool
+	local name_i = json.json_obj_get(doc, elem_idx, "name" as *const u8, 4)
+	if name_i < 0 then
+		return false
+	end
+	local tok = json.json_tok_get(doc, name_i)
+	if (tok as u64) == 0 or tok.kind ~= json.JSON_STR then
+		return false
+	end
+	if (tok.flags & json.JSON_FLAG_ESCAPED) == 0 then
+		local p, l = json.json_raw_slice(doc, name_i)
+		return buf.bytes_eq(p, l, name_ptr, name_len)
+	end
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 0) then
+		return false
+	end
+	defer buf.buf_free(&tmp)
+	if not json.json_unescape(doc, name_i, &tmp) then
+		return false
+	end
+	return buf.bytes_eq(tmp.ptr as *const u8, tmp.len, name_ptr, name_len)
+end
+
+function schema_has_tool(doc: *const json.JsonDoc, name_ptr: *const u8, name_len: usize): bool
+	local root = json.json_tok_get(doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then
+		return false
+	end
+	local i: u32 = 0
+	while i < root.size do
+		local ei = json.json_arr_get(doc, 0, i)
+		if ei >= 0 and tool_name_equals(doc, ei, name_ptr, name_len) then
+			return true
+		end
+		i = i + 1
+	end
+	return false
 end
 
 function append_quoted_raw(out: *buf.Buf, ptr: *const u8, len: usize): bool
@@ -309,7 +187,7 @@ function tok_str_eq(doc: *const json.JsonDoc, idx: i32, lit_ptr: *const u8, lit_
 end
 
 function write_resp(s: *Server): bool
-	local n = host.fd_write_all(1, s.resp.ptr as *const u8, s.resp.len)
+	local n = host.fd_write_all(host.STDOUT_FD, s.resp.ptr as *const u8, s.resp.len)
 	return n == (s.resp.len as i64)
 end
 
@@ -490,13 +368,17 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		if not params_obj_or_absent(&doc, p_i) then
 			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
 		end
+		local sp, sl = json.json_raw_slice(&s.schema, 0)
+		if (sp as u64) == 0 or sl == 0 then
+			return send_error(s, &doc, id_i, -32603, "Internal error" as *const u8)
+		end
 		if not result_begin(s, &doc, id_i) then
 			return false
 		end
 		if not buf.buf_push_cstr(&s.resp, "{\"tools\":" as *const u8) then
 			return false
 		end
-		if not buf.buf_push_bytes(&s.resp, s.catalog.ptr as *const u8, s.catalog.len) then
+		if not buf.buf_push_bytes(&s.resp, sp, sl) then
 			return false
 		end
 		if not buf.buf_push_byte(&s.resp, 125) then
@@ -529,7 +411,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		if not json.json_unescape(&doc, name_i, &name_buf) or name_buf.len == 0 then
 			return send_error(s, &doc, id_i, -32602, "Invalid params" as *const u8)
 		end
-		if not names_contains(&s.names, name_buf.ptr as *const u8, name_buf.len) then
+		if not schema_has_tool(&s.schema, name_buf.ptr as *const u8, name_buf.len) then
 			return send_error(s, &doc, id_i, -32602, "Unknown tool" as *const u8)
 		end
 
@@ -588,35 +470,8 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 		return finish_result(s)
 	end
 
+	// Unknown methods (including server/discover) return Method not found.
 	return send_error(s, &doc, id_i, -32601, "Method not found" as *const u8)
-end
-
-function drain_lines(s: *Server, rx: *buf.Buf): bool
-	local start: usize = 0
-	local i: usize = 0
-	local total = rx.len
-	while i < total do
-		if rx.ptr[i] == 10 then
-			local fp = ((rx.ptr as u64) + (start as u64)) as *const u8
-			local fl = i - start
-			local tp, tl = trim_span(fp, fl)
-			if tl > 0 then
-				if not handle_line(s, tp, tl) then
-					return false
-				end
-			end
-			start = i + 1
-		end
-		i = i + 1
-	end
-	if start > 0 then
-		local rem = rx.len - start
-		if rem > 0 then
-			host.mem_copy(rx.ptr, ((rx.ptr as u64) + (start as u64)) as *const u8, rem)
-		end
-		rx.len = rem
-	end
-	return true
 end
 
 export function tool_server_run(
@@ -632,56 +487,41 @@ export function tool_server_run(
 	local s: Server
 	s.ctx = ctx
 	s.cb = cb
-	if not buf.buf_init(&s.catalog, 0) then
+	json.json_doc_init(&s.schema)
+	defer json.json_doc_free(&s.schema)
+	if not init_schema(schema_ptr, schema_len, &s.schema) then
 		return false
 	end
-	defer buf.buf_free(&s.catalog)
-	if not buf.buf_init(&s.names, 0) then
-		return false
-	end
-	defer buf.buf_free(&s.names)
 	if not buf.buf_init(&s.resp, 0) then
 		return false
 	end
 	defer buf.buf_free(&s.resp)
-	if not build_catalog(schema_ptr, schema_len, &s.catalog, &s.names) then
-		return false
-	end
 
 	local rx: buf.Buf
 	if not buf.buf_init(&rx, 0) then
 		return false
 	end
 	defer buf.buf_free(&rx)
-
-	local chunk: [8192]u8
-	while true do
-		local n = host.fd_read(0, &chunk[0], 8192)
-		if n == -4 then
-			continue
-		end
-		if n < 0 then
-			return false
-		end
-		if n == 0 then
-			break
-		end
-		if not buf.buf_push_bytes(&rx, &chunk[0] as *const u8, n as usize) then
-			return false
-		end
-		if not drain_lines(&s, &rx) then
-			return false
-		end
+	local line: buf.Buf
+	if not buf.buf_init(&line, 0) then
+		return false
 	end
+	defer buf.buf_free(&line)
 
-	if rx.len > 0 then
-		local tp, tl = trim_span(rx.ptr as *const u8, rx.len)
+	while true do
+		local r = rpc.rpc_read_line(host.STDIN_FD, &rx, &line)
+		if r == 0 then
+			return true
+		end
+		if r < 0 then
+			return false
+		end
+		local tp, tl = trim_span(line.ptr as *const u8, line.len)
 		if tl > 0 then
 			if not handle_line(&s, tp, tl) then
 				return false
 			end
 		end
-		rx.len = 0
 	end
 	return true
 end
