@@ -39,7 +39,10 @@ def turn_metrics(turn, calls):
     main = [r for r in calls if turn['turn'] in r['markers'] and r['status']==200]
     def first(field):
         return min(((r['ts_mono']-start)*1000+r[field] for r in main if r.get(field) is not None),default=None)
-    return dict(**turn, **{k:sum(r[k] for r in calls) for k in ('prompt_tokens','completion_tokens','cache_hit_tokens',
+    return dict(**turn, tool_responses=sum(r['tool_calls']>0 for r in calls),
+                multi_tool_responses=sum(r['tool_calls']>1 for r in calls),
+                tool_response_tokens=sum(r['completion_tokens'] for r in calls if r['tool_calls']),
+                **{k:sum(r[k] for r in calls) for k in ('prompt_tokens','completion_tokens','cache_hit_tokens',
                 'cache_miss_tokens','req_bytes','resp_bytes','upstream_bytes','tool_calls')},
                 api_s=api, non_api_s=max(0,turn['seconds']-api), usd=sum(map(cost,calls)),
                 errors=sum(r['status']!=200 or 'transport_error' in r for r in calls),
@@ -51,12 +54,14 @@ def turn_metrics(turn, calls):
 
 
 def summarize(turns):
-    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','errors','tool_calls','seconds','api_s','non_api_s',
+    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','errors','tool_calls','tool_responses',
+              'multi_tool_responses','tool_response_tokens','seconds','api_s','non_api_s',
               'cpu_user_s','cpu_sys_s','io_read_kb','io_write_kb','prompt_tokens','completion_tokens',
               'cache_hit_tokens','cache_miss_tokens','req_bytes','upstream_bytes','resp_bytes','usd','output_bytes')}
     for field in ('peak_rss_mib','max_threads','max_concurrent_procs','home_bytes','context_tokens'):
         result[field] = max((t[field] for t in turns if t.get(field) is not None),default=None)
     result.update(verified=sum(t['ok'] for t in turns), attempts=len(turns),
+                  no_tool_turns=sum(t['tool_calls']==0 for t in turns),
                   usd_per_turn=result['usd']/len(turns), cache_pct=100*result['cache_hit_tokens']/max(result['prompt_tokens'],1),
                   previous=sum(t['previous'] for t in turns if t['turn']>1),
                   median_s=statistics.median(t['seconds'] for t in turns),p95_s=percentile([t['seconds'] for t in turns],.95),
@@ -141,6 +146,14 @@ def report(all_stats, count):
         table('Time by workload','Active s | Including pauses s | Hands-on s | Other s | Hands-on API calls | Hands-on output tokens',
               lambda s:[round(s['seconds'],2),round(s['elapsed_with_pauses_s'],2),round(s['code_turns']['seconds'],2),
                         round(s['seconds']-s['code_turns']['seconds'],2),s['code_turns']['calls'],s['code_turns']['completion_tokens']])
+        table('Hands-on model responses','Tool actions | Responses with tools | Multi-tool responses | Responses without tools | Reviews without tools | Output tokens in tool responses',
+              lambda s:[s['code_turns']['tool_calls'],s['code_turns']['tool_responses'],s['code_turns']['multi_tool_responses'],
+                        s['code_turns']['calls']-s['code_turns']['tool_responses'],s['kinds'].get('review',{}).get('no_tool_turns'),s['code_turns']['tool_response_tokens']])
+        lines.extend(['Counts reflect tool requests visible to the provider. Multiple calls in one response do not imply parallel execution. Text-based edit formats such as Aider’s do not appear as tool calls.', ''])
+        def phases(s):
+            return [f"{s['kinds'][k]['seconds']:.1f} / {s['kinds'][k]['calls']}" if k in s['kinds'] else None
+                    for k in ('implement','test','review','verify')]
+        table('Hands-on phases (seconds / requests)','Implement | Write tests | Review | Verify',phases)
     table('Tokens','Input | Cache hit | Cache miss | Hit % | Output | Peak request input | Last turn peak input | Missing usage',
           lambda s:[s['prompt_tokens'],s['cache_hit_tokens'],s['cache_miss_tokens'],round(s['cache_pct'],2),s['completion_tokens'],s['context_tokens'],s['final_context'],s['missing_usage']])
     table('Payload and state','Requests MiB | Upstream MiB | Responses MiB | Max system B | Max tools | Max schemas B | Final home MiB',

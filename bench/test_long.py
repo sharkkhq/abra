@@ -51,6 +51,9 @@ class Endurance(unittest.TestCase):
         self.assertEqual(result['api_s'],1)
         self.assertEqual(result['first_content_ms'],1012)
         self.assertEqual(result['prompt_tokens'],120)
+        combined = turn_metrics(turn,[call|dict(tool_calls=3),call|dict(tool_calls=1),call])
+        self.assertEqual((combined['tool_calls'],combined['tool_responses'],combined['multi_tool_responses'],
+                          combined['tool_response_tokens']),(4,2,1,6))
 
     def test_price(self):
         def rate(hour):
