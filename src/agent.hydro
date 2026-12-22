@@ -12,6 +12,7 @@ import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
+import "tool_server.hydro" as tool_server
 import "codemode.hydro" as cm
 import "plugins.hydro" as plugins
 import "compact.hydro" as comp
@@ -360,6 +361,12 @@ end
 
 function sync_acp_client(a: *AgentState): bool
 	if a.p_cfg.kind == prov.PROV_ACP then
+		local subagents = a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT
+		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents then
+			agent_reset_acp_session(a)
+		end
+		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
+		a.acp_cli.subagents = subagents
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
 		return acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len)
 	end
@@ -1623,6 +1630,26 @@ function dispatch_tool(
 	local _u3 = buf.buf_push_byte(&out.text, 39)
 end
 
+function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size: usize, out: *tools.ToolOut): bool
+	dispatch_tool(ctx as *AgentState, name, n, args, size, out)
+	return true
+end
+
+function run_tool_server(a: *AgentState): i64
+	load_user_settings(a)
+	sync_tool_flags(a)
+	local schema: buf.Buf
+	if not buf.buf_init(&schema, 0) then
+		return 1
+	end
+	defer buf.buf_free(&schema)
+	if not prov.provider_build_tools_mcp(&schema, a.p_cfg.enable_chai ~= 0, a.p_cfg.tool_flags) or
+		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, mcp_dispatch) then
+		return 1
+	end
+	return 0
+end
+
 function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	local a = ctx_u as *AgentState
 	if tui.tui_poll_abort(&a.tui_st) then
@@ -2266,6 +2293,7 @@ function print_help()
 	print_stdout("  abra -p \"<prompt>\" [options]            One-shot print mode\n")
 	print_stdout("  abra --mode json -p \"<prompt>\"          Streaming JSONL events on stdout\n")
 	print_stdout("  abra --mode rpc                         Bidirectional JSONL RPC on stdin/stdout\n")
+	print_stdout("  abra mcp [--readonly] [--subagents]     Serve Abra tools over MCP stdio\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
@@ -4981,6 +5009,7 @@ end
 
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local _sp = host.proc_sigpipe_set(1)
+	local mcp_mode = false
 
 	if argc >= 2 then
 		local a1 = argv[1] as *const u8
@@ -4997,6 +5026,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			return run_subcmd_sessions(argc, argv)
 		elseif buf.bytes_eq(a1, l1, "serve", 5) then
 			return run_subcmd_serve(argc, argv, envp)
+		elseif buf.bytes_eq(a1, l1, "mcp", 3) then
+			mcp_mode = true
 		end
 	end
 
@@ -5029,6 +5060,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer buf.buf_free(&connect_tok)
 
 	local i: i64 = 1
+	if mcp_mode then
+		i = 2
+		a.mode = MODE_PRINT
+	end
 	while i < argc do
 		local arg = argv[i as usize] as *const u8
 		local alen = buf.cstr_len(arg)
@@ -5149,6 +5184,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		i = i + 1
 	end
 
+	if mcp_mode then
+		return run_tool_server(&a)
+	end
 	if pstore.provider_store_default_path(a.envp, &a.prov_store_path) and a.prov_store_path.len > 0 then
 		local _pl = pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8)
 	end

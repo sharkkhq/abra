@@ -40,6 +40,8 @@ export struct AcpClient
 	session_active:  u32
 	readonly_mode:   u32
 	transport_dead:  u32
+	chai_enabled:    u32
+	subagents:       u32
 	next_terminal:   u64
 	cwd:             buf.Buf
 	sys_prompt:      buf.Buf
@@ -232,34 +234,33 @@ function _extract_id(doc: *const json.JsonDoc): (*const u8, usize)
 	return p, n
 end
 
-function _handle_permission(c: *AcpClient, id_ptr: *const u8, id_len: usize, params: i32, doc: *const json.JsonDoc): bool
-	if c.readonly_mode ~= 0 then
-		local rb: buf.Buf
-		if not buf.buf_init(&rb, 64 + id_len) then
-			return false
-		end
-		defer buf.buf_free(&rb)
-		local rok = _make_result_prefix(&rb, id_ptr, id_len)
-		rok = rok and buf.buf_push_cstr(&rb, "{\"outcome\":{\"outcome\":\"cancelled\"}}}" as *const u8)
-		return rok and _send(c, rb.ptr as *const u8, rb.len)
+// Only the Abra MCP server runs the same dispatcher and tool policy as this session.
+function _allow_tool(c: *AcpClient, doc: *const json.JsonDoc, call: i32): bool
+	local args = _get(doc, call, "rawInput")
+	if not _str_eq_tok(doc, _get(doc, call, "name"), "call_mcp_tool", 13) or
+		not _str_eq_tok(doc, _get(doc, args, "ServerName"), "abra", 4) then
+		return false
 	end
+	local tool = _get(doc, args, "ToolName")
+	if _str_eq_tok(doc, tool, "read", 4) or _str_eq_tok(doc, tool, "grep", 4) then
+		return true
+	end
+	return c.readonly_mode == 0 and (_str_eq_tok(doc, tool, "write", 5) or _str_eq_tok(doc, tool, "edit", 4) or
+		_str_eq_tok(doc, tool, "bash", 4) or (c.chai_enabled ~= 0 and _str_eq_tok(doc, tool, "chai", 4)) or
+		(c.subagents ~= 0 and _str_eq_tok(doc, tool, "subagent", 8)))
+end
+
+function _handle_permission(c: *AcpClient, id_ptr: *const u8, id_len: usize, params: i32, doc: *const json.JsonDoc): bool
 	local opts = _get(doc, params, "options" as *const u8)
 	local chosen: i32 = -1
 	local otok = json.json_tok_get(doc, opts)
-	if (otok as u64) ~= 0 and otok.kind == json.JSON_ARR then
+	if (otok as u64) ~= 0 and otok.kind == json.JSON_ARR and _allow_tool(c, doc, _get(doc, params, "toolCall")) then
 		local i: u32 = 0
 		while i < otok.size do
 			local oi = json.json_arr_get(doc, opts, i)
 			local oid = _get(doc, oi, "optionId" as *const u8)
-			if _str_eq_tok(doc, oid, "allow_once" as *const u8, 10) or
-				_str_eq_tok(doc, oid, "allow_always" as *const u8, 12) or
-				_str_eq_tok(doc, oid, "allow" as *const u8, 5) then
-				chosen = oid
-				break
-			end
 			local kind = _get(doc, oi, "kind" as *const u8)
-			if _str_eq_tok(doc, kind, "allow_once" as *const u8, 10) or
-				_str_eq_tok(doc, kind, "allow_always" as *const u8, 12) then
+			if _str_eq_tok(doc, kind, "allow_once", 10) then
 				chosen = oid
 				break
 			end
@@ -634,6 +635,9 @@ function _acp_handle_reverse(c: *AcpClient, doc: *const json.JsonDoc): bool
 	end
 	local method = _get(doc, 0, "method" as *const u8)
 	local params = _get(doc, 0, "params" as *const u8)
+	if c.session_active == 0 or not _str_eq_tok(doc, _get(doc, params, "sessionId"), c.session_id.ptr, c.session_id.len) then
+		return _make_error(c, id_ptr, id_len, "unknown session", 15)
+	end
 	if params < 0 then
 		params = 0
 	end
@@ -881,9 +885,6 @@ function _resolve_exe(c: *AcpClient): bool
 	if (ep as u64) ~= 0 and en > 0 then
 		return buf.buf_push_bytes(&c.exe_override, ep, en) and buf.buf_ensure_nul(&c.exe_override)
 	end
-	if host.fs_exists("/home/sky/.local/bin/agy" as *const u8) ~= 0 then
-		return buf.buf_push_cstr(&c.exe_override, "/home/sky/.local/bin/agy" as *const u8) and buf.buf_ensure_nul(&c.exe_override)
-	end
 	local path_buf: [4096]u8
 	local plen = host.proc_find_on_path("agy" as *const u8, c.envp as **const u8, &path_buf[0], 4096)
 	if plen > 0 then
@@ -904,7 +905,10 @@ export function acp_client_configure(c: *AcpClient, cwd_cstr: *const u8, readonl
 	if sys_len ~= c.sys_prompt.len or (sys_len > 0 and not buf.bytes_eq(c.sys_prompt.ptr as *const u8, c.sys_prompt.len, sys_ptr, sys_len)) then
 		changed = true
 	end
-	if changed and c.connected ~= 0 then
+	if not changed then
+		return true
+	end
+	if c.connected ~= 0 then
 		_terminate_child(c)
 	end
 	buf.buf_clear(&c.cwd)
@@ -949,13 +953,8 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	local argv: [4]u64
 	argv[0] = c.exe_override.ptr as u64
 	argv[1] = ("acp" as *const u8) as u64
-	if readonly_mode == 0 then
-		argv[2] = ("--dangerously-skip-permissions" as *const u8) as u64
-		argv[3] = 0
-	else
-		argv[2] = 0
-		argv[3] = 0
-	end
+	argv[2] = ("--include-default-customizations=false" as *const u8) as u64
+	argv[3] = 0
 	local fds: [3]i64
 	fds[0] = -1
 	fds[1] = -1
@@ -1021,12 +1020,27 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	buf.buf_clear(&result)
 	ok = buf.buf_push_cstr(&params, "{\"cwd\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr as *const u8, c.cwd.len)
-	ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[]" as *const u8)
-	if c.sys_prompt.len > 0 then
-		ok = ok and buf.buf_push_cstr(&params, ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":" as *const u8)
-		ok = ok and buf.buf_push_json_str(&params, c.sys_prompt.ptr as *const u8, c.sys_prompt.len)
-		ok = ok and buf.buf_push_cstr(&params, "}}}" as *const u8)
+	// agy launches this process, so /proc/self/exe would refer to agy itself.
+	ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[{\"name\":\"abra\",\"command\":\"/proc/")
+	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
+	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\"")
+	if readonly_mode ~= 0 then
+		ok = ok and buf.buf_push_cstr(&params, ",\"--readonly\"")
+	else
+		if c.chai_enabled ~= 0 then
+			ok = ok and buf.buf_push_cstr(&params, ",\"--code-mode\",\"hybrid\"")
+		end
+		if c.subagents ~= 0 then
+			ok = ok and buf.buf_push_cstr(&params, ",\"--subagents\"")
+		end
 	end
+	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[]}],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":")
+	local instructions: buf.Buf
+	local built = buf.buf_init(&instructions, 0)
+	defer buf.buf_free(&instructions)
+	ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
+	ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+	ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
 	ok = ok and buf.buf_push_byte(&params, 125)
 	if not ok or not _request_simple(c, "session/new" as *const u8, &params, 2, 30000, &result) then
 		_terminate_child(c)
