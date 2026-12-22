@@ -1,0 +1,101 @@
+# Abra HTTP API v1
+
+Abra's terminal and custom web clients can share the same sessions. The wire format is Abra's own HTTP/1.1, JSON and server-sent events (SSE). An OpenCode frontend needs an adapter for these routes and event names.
+
+## Connecting
+
+`abra server start` prints the base URL and is safe to run concurrently. Interactive `abra` starts that service automatically. A startup lock serializes discovery, a lifetime lock identifies the running service, and clients check its PID against `/v1/health`. A stale file after a crash is replaced on the next launch. The service outlives terminals. `abra server status` checks it and `abra server stop` shuts it down.
+
+The managed server binds `127.0.0.1`. Its private `~/.abra/server.json` contains `pid`, `port` and `token`. Read it on the server host. Reread after a restart; both the port and token can change. Port 7742 is preferred. A bind conflict produces a warning and a kernel-assigned free port. An occupied port alone never identifies an Abra server.
+
+For an independent foreground process, run `abra serve --host 127.0.0.1 --port 0`. Supply `ABRA_SERVER_TOKEN` in the service environment or `--token`; otherwise the foreground server prints a generated token once to stderr. Protect that output. `abra --connect URL` accepts the same environment variable or `--token`. Configure providers and sign into ACP agents on the server machine. The server inherits its startup environment and caches the discovery catalog; restart it after changing credentials, installed agents or provider catalogs.
+
+**Security:** Except for `GET /v1/health`, send `Authorization: Bearer <token>` on every request. This is a single trusted account. The token grants access to every session, files readable by the account, and enabled tools including shell execution. `--readonly` restricts tools to read and grep; it provides no filesystem sandbox. Keep the service on loopback. For a UI hosted elsewhere, use SSH forwarding or a private authenticated TLS proxy, protect the UI with its own login and CSRF checks, and inject the Abra token on the backend. Keep it out of browser code, URLs and logs. Abra itself serves cleartext HTTP. Disable proxy buffering for SSE and allow long-running responses. Treat messages, tool results and plugin output as untrusted text when rendering.
+
+### Minimal backend example (Node.js 20+)
+
+Run on the Abra host after starting the service. This sends a real prompt to the configured provider. For another host, supply the protected upstream URL and token from your deployment instead of reading the local file.
+
+```js
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+
+const { port, token } = JSON.parse(await readFile(`${homedir()}/.abra/server.json`, 'utf8'))
+async function api(path, body, stream = false) {
+  const res = await fetch(`http://127.0.0.1:${port}/v1${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: stream ? 'text/event-stream' : 'application/json',
+    },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`Abra ${res.status}: ${await res.text()}`)
+  return stream ? res.body : res.json()
+}
+
+const { id } = await api('/sessions', { title: 'Review', readOnly: true })
+const stream = await api(`/sessions/${id}/prompt`, { message: 'Summarize this project.' }, true)
+for await (const chunk of stream) process.stdout.write(chunk) // forward SSE bytes unchanged
+```
+
+Use a streaming `fetch` or your backend's SSE relay. Native browser `EventSource` cannot set a bearer header. Write JSON bodies with `Content-Length`; request `Transfer-Encoding` is unsupported. The server closes each connection after its response. Headers are limited to 16 KiB. Foreground servers accept requests up to 4 MiB; the managed server also accepts larger authenticated history imports within the JSON parser's 32-bit length range.
+
+## Discovery and sessions
+
+All paths below are relative to `/v1`. Use the returned opaque session ID for `:id`.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /health` | Public `{ok, version, pid, port, sessions}`. |
+| `GET /capabilities` | Version, supported operations, default `cwd`, `defaultModel`, tool settings, agents, skills and plugin commands. |
+| `GET /providers` | Configured provider IDs, wire types and default models. Credentials and endpoint overrides are omitted. |
+| `GET /models` | Array of `{id, name, provider}` plus optional `wire` and `efforts`. Use the full ID; append `#effort=high` only when offered. |
+| `GET /tools` | Default native tool schemas, including `inputSchema`. |
+| `GET /sessions` | Metadata array without transcripts. |
+| `POST /sessions` | Create with `{}` or the options below. Returns `201` with session metadata. |
+| `GET /sessions/:id` | Metadata and committed `messages` in conversation order. |
+| `PATCH /sessions/:id` | Change options, `{"reset":true}` to clear messages, counters and replay, or `{"reload":true}` to rebuild worker context on next use. Returns the updated session. |
+| `DELETE /sessions/:id` | Release the worker and in-memory session. Saved history is unaffected. |
+| `GET /sessions/:id/capabilities` | Tools, agents, skills and plugin commands for this working directory and permission set. |
+
+Session options: `title`, absolute server-side `cwd`, `model`, `agent` (empty to clear), and boolean `readOnly`, `codeMode`, `subagents`. On creation, `messages` can seed a conversation from a previous response. Preserve assistant tool calls, IDs and matching tool results together. A foreground server's `--readonly`, `--code-mode hybrid|off` and `--subagents` / `--no-subagents` govern what sessions may enable. A terminal launched with `--readonly` stays read-only. Session metadata also includes `id`, `attached` (managed terminal), `busy`, `updatedMs`, `msg_count`, `turns`, `in_tokens` and `out_tokens`.
+
+## Driving turns
+
+`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text. Choose one response style:
+
+- Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
+- `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...]}` with this turn's new records on the submitting stream.
+- `"async":true`: receive `202` immediately, then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
+
+`GET /sessions/:id/events` replays the current or most recent turn from the beginning, follows it live if busy, then closes. The next prompt replaces the replay. Replace any partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
+
+| SSE event | Data |
+| --- | --- |
+| `prompt` | `{message}` before inference. |
+| `delta` | `{text}` to append. |
+| `tool_call`, `tool_call_update` | Activity, target, status and results. ACP may emit additional session updates. |
+| `error` | `{error}` including `cancelled`. |
+| `done` | Final result with counters and `ok`. `text` is the final answer; avoid appending it again after deltas. |
+
+`POST /sessions/:id/abort` with `{}` requests cancellation. Wait for `done` or `busy:false` before submitting another turn. Completed tool effects can remain. `"cancelOnDisconnect":true` opts a synchronous prompt into cancellation when the client disconnects. `POST /sessions/:id/steer` asks the native loop to finish the current tool or batch and skip unstarted calls. Send the next message after the turn settles. ACP controls its own response boundary.
+
+For a live session list, subscribe to **`GET /events`** before fetching `/sessions`. Ignore SSE comments. Each `session` event includes `{type, id, busy, updatedMs}`. Types: `created`, `attached`, `detached`, `updated`, `started`, `completed`, `cancelled`, `failed`, `deleted`. Refresh a changed ID, follow the selected turn via `/sessions/:id/events`, and refetch the list after reconnecting. This feed carries no transcript and has no durable cursor.
+
+## Direct actions and history
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode}`. Uses the session's native dispatcher and permissions. Direct calls do not add messages. |
+| `POST /sessions/:id/command` | `{"line":"/plugin-name args"}` → `{notices, stdout, stderr}` for a registered plugin command. Plugin dialogs require the terminal. |
+| `POST /sessions/:id/save` | `{}` → `{id}` for a new private ABRA1 snapshot of the conversation. |
+| `GET /sessions/:id/history` | Project history, newest first: `[{id, title, updatedMs}]`. |
+| `GET /sessions/:id/history/:historyId` | `{messages}` for a saved conversation. Pass this array to `POST /sessions` with the same `cwd` to branch from it. An active writer holds an exclusive lock; use the live session while it is open. |
+
+Server sessions and event replay live in memory. Save web sessions before stopping the service. Managed terminals normally mirror committed turns into project history. Empty and `--no-session` tabs are reclaimed after disconnect. If the server exits, the next local prompt can recreate the session from the terminal's transcript; an interrupted prompt is never automatically resubmitted. A configured session gets an isolated worker on demand. Idle workers retire after about a minute, leaving the transcript available. Separate sessions can work concurrently.
+
+Errors use HTTP status and `{"error":"…"}`. Handle `400` invalid or unavailable operation, `401` missing or incorrect bearer, `403` disabled action, `404` unknown route/session, `405` wrong method, `409` busy session, `413` oversized request, `500` failed turn and `503` unavailable worker. After SSE headers, use `error` and `done.ok`. Only one worker operation can run per session at a time; metadata, events, steering and cancellation remain available during a turn.
+
+`make test-server` exercises the API, concurrent terminals, restart recovery and occupied-port fallback with isolated homes and a local mock provider on x64 and emulated ARM64.

@@ -31,6 +31,21 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 ./build/abra_x64 sessions export work.abra
 ```
 
+## Shared server and remote UIs
+
+Run `abra` in any number of terminals. The first interactive client starts a private loopback server; the others find it through `~/.abra/server.json`. Each tab has its own session and working directory. Independent sessions run concurrently. A prompt sent from the web to an open terminal session appears there when the turn finishes, preserving the draft.
+
+```bash
+abra server start    # start or reuse the shared server, print its URL
+abra server status   # print the running server's URL without starting one
+abra server stop     # stop it and discard in-memory sessions
+abra --standalone    # private terminal session, no server
+```
+
+The default port is **7742**. If it is occupied, Abra warns and asks the OS for a free port. Use the reported URL. `abra serve --host 127.0.0.1 --port 0` starts a separate foreground server on an automatically chosen port. `abra --connect URL` still targets an explicit server. One-shot, RPC, MCP and child-agent invocations remain independent by default.
+
+The [HTTP and SSE API](docs/HTTP.md) covers discovery, live session changes, prompts, cancellation, tools, agents, skills, plugin commands and history. Keep the bearer token on your backend. Use a private tunnel or an authenticated HTTPS proxy for remote access. Anyone holding the token can operate Abra with the server account's privileges.
+
 ## Interactive controls
 
 - **Home:** start in the centered composer. Your first prompt opens a full-width conversation with the composer at the bottom. Ctrl+T opens a new tab. `/clear` returns to the start screen without discarding the model's context.
