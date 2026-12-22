@@ -6,6 +6,8 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 import "tools.hydro" as tools
+import "std/os/poll.asm" as poll
+import "std/enc/codec.asm" as codec
 
 export const ACP_OK: i32 = 0
 export const ACP_ERR: i32 = -1
@@ -26,9 +28,16 @@ end
 const assert(sizeof(AcpPromptReq) == 88)
 
 export struct AcpTerminal
-	id:       buf.Buf
-	output:   buf.Buf
-	exit_code: i64
+	id:              buf.Buf
+	output:          buf.Buf
+	pid:             i64
+	out_fd:          i64
+	exit_code:       i64
+	output_limit:    usize
+	wait_id:         buf.Buf
+	state:           u32
+	truncated:       u32
+	wait_pending:    u32
 end
 
 export struct AcpClient
@@ -51,7 +60,9 @@ export struct AcpClient
 	err_msg:         buf.Buf
 	envp:            *const u64
 	exe_override:    buf.Buf
-	terms:           [16]AcpTerminal
+	terms:           buf.Buf
+	terms_count:     usize
+	poller:          poll.Poller
 end
 
 region text
@@ -409,38 +420,151 @@ function _term_init_cwd(c: *AcpClient, params: i32, doc: *const json.JsonDoc, ou
 			return false
 		end
 	end
-	return buf.buf_ensure_nul(out)
+	return buf.buf_ensure_nul(out) and buf.cstr_len(out.ptr) == out.len
 end
 
-function _push_shell_quote(dst: *buf.Buf, src: *const u8, n: usize): bool
-	if not buf.buf_push_byte(dst, 39) then
-		return false
-	end
-	local i: usize = 0
-	while i < n do
-		if src[i] == 39 then
-			if not buf.buf_push_byte(dst, 39) or not buf.buf_push_byte(dst, 92) or not buf.buf_push_byte(dst, 39) or not buf.buf_push_byte(dst, 39) then
-				return false
-			end
-		else
-			if not buf.buf_push_byte(dst, src[i]) then
-				return false
-			end
-		end
-		i += 1
-	end
-	return buf.buf_push_byte(dst, 39)
+const TERM_READY: u32 = 0
+const TERM_RUNNING: u32 = 1
+const TERM_EXITED: u32 = 2
+const TERM_RELEASED: u32 = 3
+
+function _terminal_slots(c: *AcpClient): *AcpTerminal
+	return c.terms.ptr as *AcpTerminal
 end
 
 function _terminal_find(c: *AcpClient, id: *const u8, n: usize): *AcpTerminal
+	local slots = _terminal_slots(c)
 	local i: usize = 0
-	while i < 16 do
-		if c.terms[i].id.len == n and buf.bytes_eq(c.terms[i].id.ptr as *const u8, c.terms[i].id.len, id, n) then
-			return &c.terms[i]
+	while i < c.terms_count do
+		if slots[i].state ~= TERM_RELEASED and slots[i].id.len == n and
+			buf.bytes_eq(slots[i].id.ptr as *const u8, slots[i].id.len, id, n) then
+			return &slots[i]
 		end
 		i += 1
 	end
 	return 0 as *AcpTerminal
+end
+
+function _terminal_close_fd(term: *AcpTerminal)
+	if term.out_fd >= 0 then
+		local _ = host.fs_close(term.out_fd)
+		term.out_fd = -1
+	end
+end
+
+function _terminal_append(term: *AcpTerminal, p: *const u8, n: usize)
+	// ACP retains the newest bytes. Compact lazily to avoid moving the window on every read.
+	if n >= term.output_limit then
+		if n > term.output_limit or term.output.len > 0 then term.truncated = 1 end
+		buf.buf_clear(&term.output)
+		p = ((p as u64) + ((n - term.output_limit) as u64)) as *const u8
+		n = term.output_limit
+	elseif term.output.len > term.output_limit and term.output.len - term.output_limit >= term.output_limit then
+		local drop = term.output.len - term.output_limit
+		host.mem_copy(term.output.ptr, ((term.output.ptr as u64) + (drop as u64)) as *const u8, term.output_limit)
+		term.output.len = term.output_limit
+	end
+	if not buf.buf_push_bytes(&term.output, p, n) or term.output.len > term.output_limit then
+		term.truncated = 1
+	end
+end
+
+function _terminal_drain(term: *AcpTerminal)
+	local chunk: [8192]u8
+	local rounds: usize = 0
+	while term.out_fd >= 0 and rounds < 32 do
+		local n = host.fd_read(term.out_fd, &chunk[0], 8192)
+		if n > 0 then
+			_terminal_append(term, &chunk[0] as *const u8, n as usize)
+			rounds += 1
+			continue
+		end
+		if n == 0 then
+			_terminal_close_fd(term)
+		elseif n == -4 or n == -11 or n == -35 then
+			break
+		else
+			_terminal_close_fd(term)
+			break
+		end
+	end
+end
+
+function _terminal_reap(term: *AcpTerminal)
+	if term.state ~= TERM_RUNNING or term.pid <= 0 then
+		return
+	end
+	local ec = host.proc_wait(term.pid, 1)
+	if ec == -2 then
+		return
+	end
+	term.exit_code = ec
+	term.pid = -1
+	if ec == -1 then
+		term.exit_code = 1
+	end
+	term.state = TERM_EXITED
+end
+
+function _exit_status(b: *buf.Buf, code: i64): bool
+	if code < -1000 then
+		return buf.buf_push_cstr(b, "{\"signal\":\"") and buf.buf_push_i64(b, -1000 - code) and buf.buf_push_cstr(b, "\"}")
+	end
+	return buf.buf_push_cstr(b, "{\"exitCode\":") and buf.buf_push_i64(b, code) and buf.buf_push_byte(b, 125)
+end
+
+function _terminal_complete_wait(c: *AcpClient, term: *AcpTerminal): bool
+	if term.wait_pending == 0 or term.state ~= TERM_EXITED then
+		return true
+	end
+	_terminal_drain(term)
+	local b: buf.Buf
+	if not buf.buf_init(&b, 80 + term.wait_id.len) then return false end
+	defer buf.buf_free(&b)
+	local ok = _make_result_prefix(&b, term.wait_id.ptr as *const u8, term.wait_id.len)
+	ok = ok and _exit_status(&b, term.exit_code) and buf.buf_push_byte(&b, 125)
+	if not ok or not _send(c, b.ptr as *const u8, b.len) then return false end
+	term.wait_pending = 0
+	buf.buf_clear(&term.wait_id)
+	return true
+end
+
+function _terminals_pump(c: *AcpClient): bool
+	local slots = _terminal_slots(c)
+	local i: usize = 0
+	while i < c.terms_count do
+		if slots[i].state == TERM_RUNNING or slots[i].state == TERM_EXITED then
+			_terminal_drain(&slots[i])
+			_terminal_reap(&slots[i])
+			if not _terminal_complete_wait(c, &slots[i]) then return false end
+		end
+		i += 1
+	end
+	return true
+end
+
+function _terminal_kill(term: *AcpTerminal)
+	if term.pid <= 0 or term.state ~= TERM_RUNNING then
+		return
+	end
+	local _g = host.proc_kill(0 - term.pid, 9)
+	local _p = host.proc_kill(term.pid, 9)
+	term.exit_code = host.proc_wait(term.pid, 0)
+	term.pid = -1
+	term.state = TERM_EXITED
+end
+
+function _terminal_release(term: *AcpTerminal)
+	_terminal_kill(term)
+	_terminal_close_fd(term)
+	buf.buf_clear(&term.id)
+	buf.buf_free(&term.output)
+	buf.buf_clear(&term.wait_id)
+	term.state = TERM_RELEASED
+	term.exit_code = 0
+	term.output_limit = 0
+	term.wait_pending = 0
+	term.truncated = 0
 end
 
 function _terminal_id_arg(c: *AcpClient, params: i32, doc: *const json.JsonDoc, id_out: *buf.Buf): bool
@@ -451,98 +575,227 @@ function _terminal_id_arg(c: *AcpClient, params: i32, doc: *const json.JsonDoc, 
 	return true
 end
 
+function _terminal_alloc_slot(c: *AcpClient): *AcpTerminal
+	local slots = _terminal_slots(c)
+	local i: usize = 0
+	while i < c.terms_count do
+		if slots[i].state == TERM_RELEASED then
+			slots[i].wait_pending = 0
+			buf.buf_clear(&slots[i].wait_id)
+			return &slots[i]
+		end
+		i += 1
+	end
+	if not buf.buf_reserve(&c.terms, sizeof(AcpTerminal)) then
+		return 0 as *AcpTerminal
+	end
+	slots = _terminal_slots(c)
+	local term = &slots[c.terms_count]
+	host.mem_zero(term as *u8, sizeof(AcpTerminal))
+	local ai = buf.buf_init(&term.id, 32)
+	local ao = buf.buf_init(&term.output, 0)
+	local aw = buf.buf_init(&term.wait_id, 0)
+	if not ai or not ao or not aw then
+		buf.buf_free(&term.id)
+		buf.buf_free(&term.output)
+		buf.buf_free(&term.wait_id)
+		return 0 as *AcpTerminal
+	end
+	term.pid = -1
+	term.out_fd = -1
+	term.state = TERM_READY
+	c.terms.len += sizeof(AcpTerminal)
+	c.terms_count += 1
+	return term
+end
+
+function _terminal_env(c: *AcpClient, params: i32, doc: *const json.JsonDoc, storage: *buf.Buf, out: *buf.Buf): (*const u64, bool)
+	local eidx = _get(doc, params, "env" as *const u8)
+	if eidx < 0 then
+		return c.envp, true
+	end
+	local obj = json.json_tok_get(doc, eidx)
+	if (obj as u64) == 0 or obj.kind ~= json.JSON_ARR then
+		return 0 as *const u64, false
+	end
+	if obj.size == 0 then return c.envp, true end
+	local base_count: usize = 0
+	while (c.envp as u64) ~= 0 and c.envp[base_count] ~= 0 do
+		base_count += 1
+	end
+	// Decoded name=value strings fit in the JSON array's original span. Reserve
+	// once so that appending later entries cannot invalidate earlier pointers.
+	local needed = (base_count + (obj.size as usize) + 1) * sizeof(u64)
+	if not buf.buf_reserve(storage, needed) or not buf.buf_reserve(out, (obj.end_off - obj.start) as usize) then
+		return 0 as *const u64, false
+	end
+	local ptrs = storage.ptr as *u64
+	host.mem_copy(storage.ptr, c.envp as *const u8, base_count * sizeof(u64))
+	local cur = eidx + 1
+	local k: u32 = 0
+	while k < obj.size do
+		local off = out.len
+		if not json.json_unescape(doc, _get(doc, cur, "name"), out) or out.len == off then
+			return 0 as *const u64, false
+		end
+		local entry = ((out.ptr as u64) + (off as u64)) as *const u8
+		local n = out.len - off
+		local _idx, invalid = buf.bytes_find(entry, n, "=", 1, 0)
+		if invalid or not buf.buf_push_byte(out, 61) or not json.json_unescape(doc, _get(doc, cur, "value"), out) or
+			not buf.buf_push_byte(out, 0) or buf.cstr_len(entry) ~= out.len - off - 1 then
+			return 0 as *const u64, false
+		end
+		local i: usize = 0
+		while i < base_count do
+			local ep = ptrs[i] as *const u8
+			if buf.bytes_starts_with(ep, buf.cstr_len(ep), entry, n + 1) then break end
+			i += 1
+		end
+		ptrs[i] = entry as u64
+		if i == base_count then base_count += 1 end
+		cur = doc.toks[cur as usize].next_sib
+		k += 1
+	end
+	ptrs[base_count] = 0
+	return storage.ptr as *const u64, true
+end
+
 function _handle_terminal_create(c: *AcpClient, id_ptr: *const u8, id_len: usize, params: i32, doc: *const json.JsonDoc): bool
 	if c.readonly_mode ~= 0 then
 		return _make_error(c, id_ptr, id_len, "read-only" as *const u8, 9)
 	end
-	local cmd: buf.Buf
 	local command: buf.Buf
 	local cwd: buf.Buf
-	local out: tools.ToolOut
-	local a = buf.buf_init(&cmd, 0)
-	local b = buf.buf_init(&command, 0)
-	local d = buf.buf_init(&cwd, 0)
-	if not a or not b or not d then
-		buf.buf_free(&cmd)
-		buf.buf_free(&command)
-		buf.buf_free(&cwd)
+	local argdata: buf.Buf
+	local argvbuf: buf.Buf
+	local envptrs: buf.Buf
+	local envdata: buf.Buf
+	local ci = buf.buf_init(&command, 0)
+	local wi = buf.buf_init(&cwd, 0)
+	local ai = buf.buf_init(&argdata, 0)
+	local vi = buf.buf_init(&argvbuf, 0)
+	local ei = buf.buf_init(&envptrs, 0)
+	local ed = buf.buf_init(&envdata, 0)
+	if not ci or not wi or not ai or not vi or not ei or not ed then
+		buf.buf_free(&command); buf.buf_free(&cwd); buf.buf_free(&argdata)
+		buf.buf_free(&argvbuf); buf.buf_free(&envptrs); buf.buf_free(&envdata)
 		return false
 	end
-	defer buf.buf_free(&cmd)
 	defer buf.buf_free(&command)
 	defer buf.buf_free(&cwd)
-	tools.tool_out_init(&out)
-	defer tools.tool_out_free(&out)
+	defer buf.buf_free(&argdata)
+	defer buf.buf_free(&argvbuf)
+	defer buf.buf_free(&envptrs)
+	defer buf.buf_free(&envdata)
 	local cidx = _get(doc, params, "command" as *const u8)
-	if cidx < 0 or not json.json_unescape(doc, cidx, &command) then
+	if cidx < 0 or not json.json_unescape(doc, cidx, &command) or not buf.buf_ensure_nul(&command) then
 		return _make_error(c, id_ptr, id_len, "invalid command" as *const u8, 15)
 	end
-	if not _push_shell_quote(&cmd, command.ptr as *const u8, command.len) then
-		return false
+	local zi: usize = 0
+	while zi < command.len do
+		if command.ptr[zi] == 0 then return _make_error(c, id_ptr, id_len, "invalid command" as *const u8, 15) end
+		zi += 1
 	end
 	local aidx = _get(doc, params, "args" as *const u8)
 	local atok = json.json_tok_get(doc, aidx)
-	if (atok as u64) ~= 0 and atok.kind == json.JSON_ARR then
-		local i: u32 = 0
-		while i < atok.size do
-			local ai = json.json_arr_get(doc, aidx, i)
-			local ait = json.json_tok_get(doc, ai)
-			if (ait as u64) == 0 or ait.kind ~= json.JSON_STR then
-				return _make_error(c, id_ptr, id_len, "invalid terminal argument" as *const u8, 25)
-			end
-			local av: buf.Buf
-			if not buf.buf_init(&av, 0) then
-				return false
-			end
-			if not json.json_unescape(doc, ai, &av) then
-				buf.buf_free(&av)
-				return _make_error(c, id_ptr, id_len, "invalid terminal argument" as *const u8, 25)
-			end
-			local quoted = buf.buf_push_byte(&cmd, 32) and _push_shell_quote(&cmd, av.ptr as *const u8, av.len)
-			buf.buf_free(&av)
-			if not quoted then
-				return false
-			end
-			i += 1
-		end
-	elseif aidx >= 0 then
+	local argc: usize = 0
+	if aidx >= 0 and ((atok as u64) == 0 or atok.kind ~= json.JSON_ARR) then
 		return _make_error(c, id_ptr, id_len, "invalid terminal arguments" as *const u8, 26)
 	end
+	if (atok as u64) ~= 0 then argc = atok.size as usize end
+	if not buf.buf_reserve(&argvbuf, (argc + 2) * sizeof(u64)) then return false end
+	local argv = argvbuf.ptr as *u64
+	argv[0] = command.ptr as u64
+	local i: u32 = 0
+	while i < argc as u32 do
+		local aiidx = json.json_arr_get(doc, aidx, i)
+		local ait = json.json_tok_get(doc, aiidx)
+		if (ait as u64) == 0 or ait.kind ~= json.JSON_STR then
+			return _make_error(c, id_ptr, id_len, "invalid terminal argument" as *const u8, 25)
+		end
+		local off = argdata.len
+		if not json.json_unescape(doc, aiidx, &argdata) then return false end
+		local j: usize = off
+		while j < argdata.len do
+			if argdata.ptr[j] == 0 then return _make_error(c, id_ptr, id_len, "invalid terminal argument" as *const u8, 25) end
+			j += 1
+		end
+		if not buf.buf_push_byte(&argdata, 0) then return false end
+		i += 1
+	end
+	local arg_off: usize = 0
+	i = 0
+	while i < argc as u32 do
+		argv[(i as usize) + 1] = ((argdata.ptr as u64) + (arg_off as u64))
+		while arg_off < argdata.len and argdata.ptr[arg_off] ~= 0 do
+			arg_off += 1
+		end
+		if arg_off >= argdata.len then return false end
+		arg_off += 1
+		i += 1
+	end
+	argv[argc + 1] = 0
+	argvbuf.len = (argc + 2) * sizeof(u64)
 	if not _term_init_cwd(c, params, doc, &cwd) then
 		return _make_error(c, id_ptr, id_len, "invalid cwd" as *const u8, 11)
 	end
-	if not buf.buf_ensure_nul(&cmd) then
-		return false
+	local envp, envok = _terminal_env(c, params, doc, &envptrs, &envdata)
+	if not envok then return _make_error(c, id_ptr, id_len, "invalid terminal env" as *const u8, 19) end
+	local limit: usize = ~0 as usize
+	local lidx = _get(doc, params, "outputByteLimit" as *const u8)
+	if lidx >= 0 then
+		local lv, lok = json.json_as_i64_loose(doc, lidx)
+		if not lok or lv < 0 then return _make_error(c, id_ptr, id_len, "invalid outputByteLimit" as *const u8, 23) end
+		limit = lv as usize
 	end
-	local slot: usize = 0
-	while slot < 16 and c.terms[slot].id.len ~= 0 do
-		slot += 1
-	end
-	if slot >= 16 then
-		return _make_error(c, id_ptr, id_len, "terminal table full" as *const u8, 19)
-	end
-	local ran = tools.tool_bash(cmd.ptr as *const u8, cmd.len, cwd.ptr, 120, c.envp, &out)
+	local term = _terminal_alloc_slot(c)
+	if (term as u64) == 0 then return false end
+	local old_next = c.next_terminal
 	c.next_terminal += 1
-	local term = &c.terms[slot]
-	buf.buf_clear(&term.id)
-	buf.buf_clear(&term.output)
-	if not buf.buf_push_byte(&term.id, 116) or not buf.buf_push_u64(&term.id, c.next_terminal as u64) or
-		not buf.buf_push_bytes(&term.output, out.text.ptr as *const u8, out.text.len) then
+	if not buf.buf_push_byte(&term.id, 116) or not buf.buf_push_u64(&term.id, c.next_terminal) then
+		c.next_terminal = old_next
+		_terminal_release(term)
 		return false
 	end
-	term.exit_code = out.exit_code as i64
+	local fds: [3]i64
+	fds[0] = -1; fds[1] = -1; fds[2] = -1
+	local args: [6]u64
+	local resolved: [4096]u8
+	args[0] = command.ptr as u64
+	local _slash, has_slash = buf.bytes_find(command.ptr, command.len, "/", 1, 0)
+	if not has_slash then
+		if command.len == 0 or host.proc_find_on_path(command.ptr, envp as **const u8, &resolved[0], 4096) == 0 then
+			_terminal_release(term)
+			return _make_error(c, id_ptr, id_len, "command not found", 17)
+		end
+		args[0] = (&resolved[0]) as u64
+	end
+	args[1] = argvbuf.ptr as u64
+	args[2] = envp as u64
+	args[3] = cwd.ptr as u64
+	args[4] = 154
+	args[5] = (&fds[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0], c.envp)
+	if pid <= 0 or fds[1] < 0 or host.net_set_nonblock(fds[1], 1) < 0 or
+		host.proc_fcntl(fds[1] as i32, 2, 1) < 0 or poll.add(&c.poller, fds[1], 1, 1) < 0 then
+		if fds[1] >= 0 then local _cf = host.fs_close(fds[1]) end
+		if pid > 0 then local _kp = host.proc_kill(pid, 9); local _w = host.proc_wait(pid, 0) end
+		_terminal_release(term)
+		return _make_error(c, id_ptr, id_len, "failed to spawn terminal" as *const u8, 23)
+	end
+	term.pid = pid
+	term.out_fd = fds[1]
+	term.state = TERM_RUNNING
+	term.exit_code = 0
+	term.output_limit = limit
+	term.truncated = 0
 	local bres: buf.Buf
-	if not buf.buf_init(&bres, 80 + term.id.len + id_len) then
-		return false
-	end
+	if not buf.buf_init(&bres, 80 + term.id.len + id_len) then return false end
 	defer buf.buf_free(&bres)
 	local ok = _make_result_prefix(&bres, id_ptr, id_len)
 	ok = ok and buf.buf_push_cstr(&bres, "{\"terminalId\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&bres, term.id.ptr as *const u8, term.id.len)
 	ok = ok and buf.buf_push_byte(&bres, 125) and buf.buf_push_byte(&bres, 125)
-	if not ran and out.text.len == 0 then
-		_set_error_cstr(c, "terminal failed" as *const u8)
-	end
 	return ok and _send(c, bres.ptr as *const u8, bres.len)
 end
 
@@ -563,17 +816,36 @@ function _handle_terminal_output(c: *AcpClient, id_ptr: *const u8, id_len: usize
 	if (term as u64) == 0 then
 		return _make_error(c, id_ptr, id_len, "unknown terminalId" as *const u8, 18)
 	end
+	if not _terminals_pump(c) then return false end
 	local b: buf.Buf
-	if not buf.buf_init(&b, term.output.len + 96 + id_len) then
+	if not buf.buf_init(&b, term.output.len + 128 + id_len) then
 		return false
 	end
 	defer buf.buf_free(&b)
 	local ok = _make_result_prefix(&b, id_ptr, id_len)
 	ok = ok and buf.buf_push_cstr(&b, "{\"output\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(&b, term.output.ptr as *const u8, term.output.len)
-	ok = ok and buf.buf_push_cstr(&b, ",\"truncated\":false,\"exitStatus\":{\"exitCode\":" as *const u8)
-	ok = ok and buf.buf_push_i64(&b, term.exit_code)
-	ok = ok and buf.buf_push_cstr(&b, "}}}" as *const u8)
+	local off: usize = 0
+	if term.output.len > term.output_limit then off = term.output.len - term.output_limit end
+	while off < term.output.len and (term.output.ptr[off] & 192) == 128 do off += 1 end
+	local ptr = ((term.output.ptr as u64) + (off as u64)) as *const u8
+	local size = term.output.len - off
+	// A live pipe may end mid-codepoint. Preserve the partial bytes for the next snapshot.
+	if size > 0 and not codec.utf8_validate(ptr, size) then
+		local valid = size
+		while valid > 0 and size - valid < 3 and not codec.utf8_validate(ptr, valid) do valid -= 1 end
+		if not codec.utf8_validate(ptr, valid) then return _make_error(c, id_ptr, id_len, "non-UTF-8 output", 16) end
+		size = valid
+	end
+	ok = ok and buf.buf_push_json_str(&b, ptr, size)
+	if term.truncated == 0 then
+		ok = ok and buf.buf_push_cstr(&b, ",\"truncated\":false" as *const u8)
+	else
+		ok = ok and buf.buf_push_cstr(&b, ",\"truncated\":true" as *const u8)
+	end
+	if term.state == TERM_EXITED then
+		ok = ok and buf.buf_push_cstr(&b, ",\"exitStatus\":") and _exit_status(&b, term.exit_code)
+	end
+	ok = ok and buf.buf_push_cstr(&b, "}}" as *const u8)
 	return ok and _send(c, b.ptr as *const u8, b.len)
 end
 
@@ -587,16 +859,13 @@ function _handle_terminal_wait(c: *AcpClient, id_ptr: *const u8, id_len: usize, 
 	if (term as u64) == 0 then
 		return _make_error(c, id_ptr, id_len, "unknown terminalId" as *const u8, 18)
 	end
-	local b: buf.Buf
-	if not buf.buf_init(&b, 80 + id_len) then
-		return false
+	if term.wait_pending ~= 0 then
+		return _make_error(c, id_ptr, id_len, "wait already pending" as *const u8, 20)
 	end
-	defer buf.buf_free(&b)
-	local ok = _make_result_prefix(&b, id_ptr, id_len)
-	ok = ok and buf.buf_push_cstr(&b, "{\"exitCode\":" as *const u8)
-	ok = ok and buf.buf_push_i64(&b, term.exit_code)
-	ok = ok and buf.buf_push_cstr(&b, "}}" as *const u8)
-	return ok and _send(c, b.ptr as *const u8, b.len)
+	buf.buf_clear(&term.wait_id)
+	if not buf.buf_push_bytes(&term.wait_id, id_ptr, id_len) then return false end
+	term.wait_pending = 1
+	return _terminals_pump(c)
 end
 
 function _handle_terminal_release(c: *AcpClient, id_ptr: *const u8, id_len: usize, params: i32, doc: *const json.JsonDoc): bool
@@ -609,9 +878,9 @@ function _handle_terminal_release(c: *AcpClient, id_ptr: *const u8, id_len: usiz
 	if (term as u64) == 0 then
 		return _make_error(c, id_ptr, id_len, "unknown terminalId" as *const u8, 18)
 	end
-	buf.buf_clear(&term.id)
-	buf.buf_clear(&term.output)
-	term.exit_code = 0
+	_terminal_kill(term)
+	if not _terminal_complete_wait(c, term) then return false end
+	_terminal_release(term)
 	return _reply_empty(c, id_ptr, id_len)
 end
 
@@ -625,7 +894,8 @@ function _handle_terminal_kill(c: *AcpClient, id_ptr: *const u8, id_len: usize, 
 	if (term as u64) == 0 then
 		return _make_error(c, id_ptr, id_len, "unknown terminalId" as *const u8, 18)
 	end
-	return _reply_empty(c, id_ptr, id_len)
+	_terminal_kill(term)
+	return _terminals_pump(c) and _reply_empty(c, id_ptr, id_len)
 end
 
 function _acp_handle_reverse(c: *AcpClient, doc: *const json.JsonDoc): bool
@@ -673,15 +943,14 @@ end
 function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.Buf): bool
 	local start = host.time_mono_ns()
 	local line: buf.Buf
-	local fd: [1]i64
-	local ready: [1]u32
+	local event: poll.PollEvent
 	local chunk: [8192]u8
 	if not buf.buf_init(&line, 0) then
 		return false
 	end
 	defer buf.buf_free(&line)
-	fd[0] = c.rd_fd
 	while true do
+		if not _terminals_pump(c) then return false end
 		local ls = _next_line(c, &line)
 		while ls > 0 do
 			local doc: json.JsonDoc
@@ -742,8 +1011,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 		if rem_ms > 200 then
 			rem_ms = 200
 		end
-		ready[0] = 0
-		local pr = host.poll_fds(&fd[0], 1, rem_ms as i64, &ready[0])
+		local pr = poll.wait(&c.poller, &event, 1, rem_ms as i32)
 		if pr == -4 then
 			continue
 		end
@@ -813,18 +1081,17 @@ export function acp_client_init(c: *AcpClient, envp: *const u64)
 	ok = buf.buf_init(&c.rx, 8192) and ok
 	ok = buf.buf_init(&c.err_msg, 256) and ok
 	ok = buf.buf_init(&c.exe_override, 0) and ok
-	local i: usize = 0
-	while i < 16 do
-		ok = buf.buf_init(&c.terms[i].id, 0) and ok
-		ok = buf.buf_init(&c.terms[i].output, 0) and ok
-		i += 1
-	end
+	ok = buf.buf_init(&c.terms, 0) and ok
+	c.terms_count = 0
 	if not ok then
 		acp_client_free(c)
 	end
 end
 
 function _terminate_child(c: *AcpClient)
+	if c.connected ~= 0 then
+		local _pc = poll.close(&c.poller)
+	end
 	if c.wr_fd >= 0 then
 		local _cw = host.fs_close(c.wr_fd)
 		c.wr_fd = -1
@@ -853,11 +1120,10 @@ function _terminate_child(c: *AcpClient)
 	buf.buf_clear(&c.session_id)
 	buf.buf_clear(&c.current_model)
 	c.next_terminal = 0
+	local slots = _terminal_slots(c)
 	local i: usize = 0
-	while i < 16 do
-		buf.buf_clear(&c.terms[i].id)
-		buf.buf_clear(&c.terms[i].output)
-		c.terms[i].exit_code = 0
+	while i < c.terms_count do
+		_terminal_release(&slots[i])
 		i += 1
 	end
 end
@@ -871,12 +1137,17 @@ export function acp_client_free(c: *AcpClient)
 	buf.buf_free(&c.rx)
 	buf.buf_free(&c.err_msg)
 	buf.buf_free(&c.exe_override)
+	local slots = _terminal_slots(c)
 	local i: usize = 0
-	while i < 16 do
-		buf.buf_free(&c.terms[i].id)
-		buf.buf_free(&c.terms[i].output)
+	while i < c.terms_count do
+		_terminal_release(&slots[i])
+		buf.buf_free(&slots[i].id)
+		buf.buf_free(&slots[i].output)
+		buf.buf_free(&slots[i].wait_id)
 		i += 1
 	end
+	buf.buf_free(&c.terms)
+	c.terms_count = 0
 end
 
 function _resolve_exe(c: *AcpClient): bool
@@ -991,7 +1262,15 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		_set_error_cstr(c, "failed to configure ACP pipes" as *const u8)
 		return false
 	end
+	if poll.open(&c.poller) < 0 then
+		_terminate_child(c)
+		return false
+	end
 	c.connected = 1
+	if poll.add(&c.poller, c.rd_fd, 1, 0) < 0 then
+		_terminate_child(c)
+		return false
+	end
 	c.transport_dead = 0
 
 	local params: buf.Buf
@@ -1307,8 +1586,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		_terminate_child(c)
 		return false
 	end
-	local fd: [1]i64
-	local ready: [1]u32
+	local event: poll.PollEvent
 	local chunk: [8192]u8
 	local line: buf.Buf
 	if not buf.buf_init(&line, 0) then
@@ -1318,7 +1596,6 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	defer buf.buf_free(&line)
-	fd[0] = c.rd_fd
 	local started = host.time_mono_ns()
 	local cancelled: u32 = 0
 	local was_aborted: u32 = 0
@@ -1326,6 +1603,10 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		was_aborted = 1
 	end
 	while true do
+		if not _terminals_pump(c) then
+			_terminate_child(c)
+			return false
+		end
 		if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
 			cancelled = 1
 			local _ext_cancel = acp_client_cancel(c)
@@ -1370,8 +1651,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
-		ready[0] = 0
-		local pr = host.poll_fds(&fd[0], 1, 200, &ready[0])
+		local pr = poll.wait(&c.poller, &event, 1, 200)
 		if pr == -4 then
 			continue
 		end
@@ -1380,7 +1660,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
-		if ready[0] == 0 then
+		if pr == 0 or event.user_data ~= 0 then
 			continue
 		end
 		local nr = host.fd_read(c.rd_fd, &chunk[0], 8192)

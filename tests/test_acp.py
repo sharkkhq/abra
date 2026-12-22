@@ -24,6 +24,35 @@ def permission(sid, tool, allowed, server='abra', name='call_mcp_tool'):
     assert response['result']['outcome'] == expected, response
 
 
+def terminals(sid, readonly):
+    def request(method, **params):
+        send(id='', method='terminal/' + method, params=dict(sessionId=sid, **params))
+        reply = json.loads(sys.stdin.readline())
+        assert reply['id'] == ''
+        return reply
+
+    reply = request('create', command='sh', args=['-c', 'printf "%s" "$VALUE"; exit 7'],
+                    env=[dict(name='VALUE', value='first'), dict(name='VALUE', value='abcé!')],
+                    outputByteLimit=3)
+    if readonly:
+        assert 'error' in reply
+        return
+    tid = reply['result']['terminalId']
+    assert request('wait_for_exit', terminalId=tid)['result']['exitCode'] == 7
+    out = request('output', terminalId=tid)['result']
+    assert out['output'] == 'é!' and out['truncated'] and out['exitStatus']['exitCode'] == 7, out
+    assert request('release', terminalId=tid)['result'] == {}
+    assert 'error' in request('output', terminalId=tid)
+    for op in ('kill', 'release'):
+        tid = request('create', command='/bin/sleep', args=['30'])['result']['terminalId']
+        assert 'exitStatus' not in request('output', terminalId=tid)['result']
+        for method in ['wait_for_exit', op]:
+            send(id=method, method='terminal/' + method, params=dict(sessionId=sid, terminalId=tid))
+        responses = [json.loads(sys.stdin.readline()) for _ in range(2)]
+        replies = {r['id']: r['result'] for r in responses}
+        assert replies['wait_for_exit']['signal'] and replies[op] == {}, replies
+
+
 def peer():
     assert '--dangerously-skip-permissions' not in sys.argv
     assert '--include-default-customizations=false' in sys.argv
@@ -47,6 +76,8 @@ def peer():
             permission(sid, 'bash', False, server='other')
             permission(sid, 'read', False, name='run_command')
             permission(sid, 'unknown', False)
+            if text.endswith('terminals'):
+                terminals(sid, readonly)
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
             send(method='session/update', params=dict(sessionId=sid, update=dict(
@@ -118,9 +149,10 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
         history(cmd, work, env)
-        ro = subprocess.run([*cmd, '--readonly', '--provider', 'acp', '-p', 'test'], cwd=work,
-                            env=env, timeout=10, check=True, capture_output=True, text=True)
-        assert ro.stdout.strip() == 'ack'
+        for flags in [[], ['--readonly']]:
+            proc = subprocess.run([*cmd, *flags, '--provider', 'acp', '-p', 'terminals'], cwd=work,
+                                  env=env, timeout=10, capture_output=True, text=True)
+            assert proc.returncode == 0 and proc.stdout.strip() == 'ack', proc.stderr
     print('ACP protocol passed:', *cmd)
 
 
