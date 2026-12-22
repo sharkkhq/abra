@@ -44,6 +44,7 @@ export struct SessionTab
 	in_tokens:  u64
 	out_tokens: u64
 	leaf_id:    u32
+	literal_draft: bool
 end
 
 struct ServerContext
@@ -2091,7 +2092,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		while i < tc_cnt do
 			// Finish a running batch, but don't start stale work after a correction.
 			// Every advertised tool ID still needs a result before another user turn.
-			if a.p_cfg.aborted ~= 0 or progress.tick(a.p_cfg.progress) or tui.tui_queue_count(&a.tui_st) > 0 then
+			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or tui.tui_queue_count(&a.tui_st) > 0 then
 				local skipped: *const u8 = "Skipped: user supplied new instructions."
 				if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then skipped = "Skipped: user interrupted." end
 				while i < tc_cnt do
@@ -2385,7 +2386,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			i = i + 1
 		end
 		prov.llm_reply_free(&reply)
-		if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
+		if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) then
 			if a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
 			end
@@ -4208,6 +4209,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	end
 	local _sm = tab_buf_copy(&t.messages, a.messages.ptr as *const u8, a.messages.len)
 	t.msg_count = a.msg_count
+	t.literal_draft = a.tui_st.literal_draft
 	if a.has_session ~= 0 then t.leaf_id = a.session.hdr.leaf_id end
 	tui.tui_transcript_export(&a.tui_st as *const tui.TuiState, &t.tx_pool, &t.tx_offs, &t.tx_count)
 	if a.provider_configured ~= 0 or a.remote_mode ~= 0 then
@@ -4239,6 +4241,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	local _lm = tab_buf_copy(&a.messages, t.messages.ptr as *const u8, t.messages.len)
 	if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, t.leaf_id) end
 	a.msg_count = t.msg_count
+	a.tui_st.literal_draft = t.literal_draft
 	a.turn_count = t.turns
 	a.total_in_tok = t.in_tokens
 	a.total_out_tok = t.out_tokens
@@ -4310,6 +4313,7 @@ function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draf
 		end
 	end
 	a.active_tab = idx as usize
+	a.tui_st.literal_draft = false
 	if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, 0) end
 	agent_reset_acp_session(a)
 	buf.buf_clear(&a.messages)
@@ -4332,6 +4336,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		return false
 	end
 	if a.tab_count <= 1 then
+		a.tui_st.literal_draft = false
 		if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, 0) end
 		agent_reset_acp_session(a)
 		buf.buf_clear(&a.messages)
@@ -5505,18 +5510,17 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	while true do
 		sync_tui_status(&a)
 		// Steering is prompt text, never an implicit slash command or !shell.
-		if tui.tui_queue_count(&a.tui_st) > 0 then
+		local queued = tui.tui_queue_count(&a.tui_st) > 0
+		local act = tui.TUI_ACT_SUBMIT
+		if queued then
 			if not tui.tui_queue_pop(&a.tui_st, &line) then
 				tui.tui_queue_restore(&a.tui_st)
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not dequeue message.")
-			elseif a.remote_mode ~= 0 then
-				local _remote = remote_run_prompt(&a, line.ptr, line.len, &final)
-			else
-				local _local = agent_run_prompt(&a, line.ptr, line.len, &final)
+				continue
 			end
-			continue
+		else
+			act = tui.tui_read_composer(&a.tui_st, &line)
 		end
-		local act = tui.tui_read_composer(&a.tui_st, &line)
 		if act == tui.TUI_ACT_QUIT then
 			break
 		elseif act == tui.TUI_ACT_TOGGLE_EXPAND then
@@ -5549,7 +5553,17 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			continue
 		end
+		local literal = queued or a.tui_st.literal_draft
+		a.tui_st.literal_draft = false
 		if line.len == 0 then
+			continue
+		end
+		if literal then
+			if a.remote_mode ~= 0 then
+				local _remote = remote_run_prompt(&a, line.ptr, line.len, &final)
+			else
+				local _local = agent_run_prompt(&a, line.ptr, line.len, &final)
+			end
 			continue
 		end
 		// Direct shell passthrough: `!command` (0 LLM tokens! Restores cooked tty around child)

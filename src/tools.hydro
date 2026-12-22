@@ -1414,6 +1414,18 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		return false
 	end
 
+	// A shell can close both output descriptors long before it exits.
+	local ec: i64 = -2
+	while not timed_out do
+		ec = host.proc_wait(pid, 1)
+		if ec ~= -2 then break end
+		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns) end
+		if host.time_mono_ns() - start_ns >= timeout_ns then
+			timed_out = true
+		else
+			local _pause = host.sleep_ns(1000000)
+		end
+	end
 	if timed_out then
 		local _d70 = host.proc_kill(0 - pid, 15)
 		local _d71 = host.proc_kill(pid, 15)
@@ -1437,7 +1449,6 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	end
 
 	local _d80 = host.fs_close(out_r)
-	local ec = host.proc_wait(pid, 0)
 	out.exit_code = ec as i32
 	if ec ~= 0 then
 		out.is_error = 1

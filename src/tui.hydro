@@ -108,10 +108,17 @@ export struct TuiState
 	tab_active: u32
 	busy_draft: buf.Buf
 	busy_cursor: usize
+	literal_draft: bool
+	busy_wrap: buf.Buf
+	busy_wrap_width: u32
 	queue_pool: buf.Buf
 	queue_offs: buf.Buf
 	queue_head: usize
 	spinner_started_ns: u64
+	paste_active: u32
+	paste_match: u32
+	paste_saw_cr: u32
+	paste_pending: buf.Buf
 end
 
 export struct TuiToolCard
@@ -769,8 +776,10 @@ export function tui_init(t: *TuiState)
 	local _n = buf.buf_init(&t.tab_titles, 0)
 	local _o = buf.buf_init(&t.tab_flags, 0)
 	local _p = buf.buf_init(&t.busy_draft, 0)
+	local _wrap = buf.buf_init(&t.busy_wrap, 0)
 	local _q = buf.buf_init(&t.queue_pool, 0)
 	local _r = buf.buf_init(&t.queue_offs, 0)
+	local _s = buf.buf_init(&t.paste_pending, 0)
 end
 
 function drain_stdin_briefly()
@@ -871,8 +880,10 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tab_titles)
 	buf.buf_free(&t.tab_flags)
 	buf.buf_free(&t.busy_draft)
+	buf.buf_free(&t.busy_wrap)
 	buf.buf_free(&t.queue_pool)
 	buf.buf_free(&t.queue_offs)
+	buf.buf_free(&t.paste_pending)
 end
 
 export function tui_tabs_set(
@@ -1606,6 +1617,8 @@ export function tui_queue_restore(t: *TuiState)
 	t.busy_draft.len = restored.len
 	t.busy_draft.cap = restored.cap
 	t.busy_cursor = t.busy_draft.len
+	t.busy_wrap_width = 0
+	t.literal_draft = true
 	buf.buf_clear(&t.queue_pool)
 	buf.buf_clear(&t.queue_offs)
 	t.queue_head = 0
@@ -1865,7 +1878,7 @@ function decode_csi_u(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
 	ev.kind = KEY_NONE
 end
 
-function decode_csi_tilde(pbuf: *const u8, plen: usize, ev: *KeyEvent)
+function decode_csi_tilde(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
 	local p1, pos = parse_u32_at(pbuf, plen, 0)
 	local p2: u32 = 1
 	local p3: u32 = 0
@@ -1949,6 +1962,7 @@ function decode_csi_tilde(pbuf: *const u8, plen: usize, ev: *KeyEvent)
 	end
 
 	if p1 == 200 then
+		paste_begin(t)
 		ev.kind = KEY_PASTE
 	elseif p1 == 1 or p1 == 7 then
 		ev.kind = KEY_HOME
@@ -2003,7 +2017,7 @@ function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *Ke
 	end
 
 	if fin == 126 then
-		decode_csi_tilde(pbuf, plen, ev)
+		decode_csi_tilde(t, pbuf, plen, ev)
 		return
 	end
 
@@ -2192,6 +2206,10 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 			continue
 		end
 		if pr <= 0 or rdy[0] == 0 then
+			if t.paste_active ~= 0 and t.paste_pending.len > utf8_incomplete_tail(t.paste_pending.ptr, t.paste_pending.len) then
+				ev.kind = KEY_PASTE
+				return
+			end
 			if not wait then return end
 			continue
 		end
@@ -2204,6 +2222,49 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 		if nr <= 0 then
 			ev.kind = KEY_EOF
 			return
+		end
+
+		if t.paste_active ~= 0 then
+			if ch == 3 then
+				t.paste_match = 0
+				buf.buf_clear(&t.paste_pending)
+				t.paste_active = 0
+				t.paste_saw_cr = 0
+				ev.kind = KEY_CTRL
+				ev.cp = 99
+				return
+			end
+			if t.paste_match > 0 and ch == paste_match_byte(t.paste_match) then
+				if t.paste_match == 5 then
+					t.paste_match = 0
+					t.paste_active = 0
+					ev.kind = KEY_PASTE
+					return
+				end
+				t.paste_match = t.paste_match + 1
+				continue
+			elseif ch == 27 then
+				if t.paste_match > 0 then
+					local replay = t.paste_match
+					local i: u32 = 0
+					while i < replay do
+						paste_raw_byte(t, paste_match_byte(i))
+						i = i + 1
+					end
+				end
+				t.paste_match = 1
+				continue
+			elseif t.paste_match > 0 then
+				local replay2 = t.paste_match
+				local j: u32 = 0
+				while j < replay2 do
+					paste_raw_byte(t, paste_match_byte(j))
+					j = j + 1
+				end
+				t.paste_match = 0
+			end
+			paste_raw_byte(t, ch)
+			continue
 		end
 
 		if ch == 27 then
@@ -2349,25 +2410,18 @@ function cursor_to_visual(out: *const buf.Buf, lb: *const buf.Buf, nlines: usize
 	if nlines == 0 then
 		return 0, 0
 	end
-	local found: usize = nlines - 1
-	local idx: usize = 0
-	while idx < nlines do
-		local ls, le = wrap_line_get(lb, idx)
-		if idx + 1 < nlines then
-			local nls, _nle = wrap_line_get(lb, idx + 1)
-			if cursor >= ls and cursor < le then
-				found = idx
-				break
-			end
-			if cursor == le and nls > le then
-				found = idx
-				break
-			end
+	// Last visual row starting at or before the cursor. This also distinguishes
+	// soft wraps (shared boundary) from a real newline between two rows.
+	local found: usize = 0
+	local hi = nlines
+	while found + 1 < hi do
+		local mid = found + (hi - found) / 2
+		local start, _end = wrap_line_get(lb, mid)
+		if start <= cursor then
+			found = mid
 		else
-			found = idx
-			break
+			hi = mid
 		end
-		idx = idx + 1
 	end
 
 	local fls, fle = wrap_line_get(lb, found)
@@ -3226,13 +3280,10 @@ function render_busy_screen(t: *TuiState, is_streaming: bool)
 		local _ws = host.term_winsize(&t.cols, &t.rows)
 		t.force_full_redraw = 1
 	end
-	local wlines: buf.Buf
-	local _wi = buf.buf_init(&wlines, 0)
-	defer buf.buf_free(&wlines)
 	local rc: RenderCtx
 	host.mem_zero(&rc as *u8, sizeof(RenderCtx))
 	rc.streaming = is_streaming
-	render_composer_frame(t, &t.busy_draft, t.busy_cursor, 0 as *const CompList, &wlines, &rc)
+	render_composer_frame(t, &t.busy_draft, t.busy_cursor, 0 as *const CompList, &t.busy_wrap, &rc)
 end
 
 // ============================================================================
@@ -3586,7 +3637,8 @@ function render_composer_frame(
 		busy_status(t, &line, max_w, rc.streaming)
 		frame_push_line(&frame, line.ptr, line.len)
 	end
-	local nl_count = count_newlines(out)
+	local nl_count: u64 = 0
+	if rc.paste_pill ~= 0 then nl_count = count_newlines(out) end
 	local use_pill = (rc.paste_pill ~= 0) and (nl_count >= 5)
 
 	local cur_row: u32 = 1
@@ -3629,7 +3681,11 @@ function render_composer_frame(
 		build_border_line(&line, max_w, false, 0)
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	else
-		local nlines = compute_wrap_lines(out, text_w, wlines)
+		local nlines = wlines.len / 24
+		if (cl as u64) ~= 0 or t.busy_wrap_width ~= text_w or nlines == 0 then
+			nlines = compute_wrap_lines(out, text_w, wlines)
+			if (cl as u64) == 0 then t.busy_wrap_width = text_w end
+		end
 		local cur_vline, cur_vcol = cursor_to_visual(out, wlines as *const buf.Buf, nlines, cursor)
 
 		local soff = rc.scroll_off
@@ -3748,12 +3804,13 @@ function render_composer_frame(
 end
 
 function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
+	t.busy_wrap_width = 0
 	if ev.kind == KEY_ESC then
 		return true
 	elseif ev.kind == KEY_CTRL and ev.cp == 99 then
 		return true
 	elseif ev.kind == KEY_PASTE then
-		read_bracketed_paste(&t.busy_draft, &t.busy_cursor)
+		paste_flush(t, &t.busy_draft, &t.busy_cursor, t.paste_active == 0)
 	elseif ev.kind == KEY_ENTER then
 		if (ev.mod_mask & (MOD_SHIFT | MOD_ALT | MOD_CTRL)) ~= 0 then
 			local nl: u8 = 10
@@ -3959,82 +4016,56 @@ function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
 	t.tx_scroll = 0
 end
 
-// Read bracketed paste bytes until ESC[201~, normalizing CR/CRLF -> LF and stripping C0/C1/ESC/DEL.
-function read_bracketed_paste(out: *buf.Buf, cursor_ptr: *usize)
-	local raw: buf.Buf
-	if not buf.buf_init(&raw, 512) then
-		return
+function paste_begin(t: *TuiState)
+	t.paste_active = 1
+	t.paste_match = 0
+	t.paste_saw_cr = 0
+	buf.buf_clear(&t.paste_pending)
+end
+
+function paste_raw_byte(t: *TuiState, ch: u8)
+	if ch == 13 then
+		local _cr = buf.buf_push_byte(&t.paste_pending, 10)
+		t.paste_saw_cr = 1
+	elseif ch == 10 then
+		if t.paste_saw_cr == 0 then
+			local _lf = buf.buf_push_byte(&t.paste_pending, 10)
+		end
+		t.paste_saw_cr = 0
+	else
+		local _ch = buf.buf_push_byte(&t.paste_pending, ch)
+		t.paste_saw_cr = 0
 	end
-	defer buf.buf_free(&raw)
+end
 
-	local stage: u32 = 0
-	local last_was_cr = false
-	local staged: [6]u8
-	while true do
-		local ch, ok = read_byte_blocking()
-		if ok <= 0 then
-			break
-		end
-		local matched = false
-		if stage == 0 and ch == 27 then
-			matched = true
-		elseif stage == 1 and ch == 91 then
-			matched = true
-		elseif stage == 2 and ch == 50 then
-			matched = true
-		elseif stage == 3 and ch == 48 then
-			matched = true
-		elseif stage == 4 and ch == 49 then
-			matched = true
-		elseif stage == 5 and ch == 126 then
-			break
-		end
+function paste_match_byte(stage: u32): u8
+	if stage == 0 then return 27 end
+	if stage == 1 then return 91 end
+	if stage == 2 then return 50 end
+	if stage == 3 then return 48 end
+	if stage == 4 then return 49 end
+	return 126
+end
 
-		if matched then
-			staged[stage] = ch
-			stage = stage + 1
-		else
-			if stage > 0 then
-				local si: u32 = 0
-				while si < stage do
-					local sc = staged[si]
-					if sc >= 32 or sc == 10 or sc == 9 then
-						local _sp = buf.buf_push_byte(&raw, sc)
-					end
-					si = si + 1
-				end
-				stage = 0
-				last_was_cr = false
-				if ch == 27 then
-					staged[0] = 27
-					stage = 1
-					continue
-				end
-			end
-			if ch == 13 then
-				local _cr = buf.buf_push_byte(&raw, 10)
-				last_was_cr = true
-			elseif ch == 10 then
-				if not last_was_cr then
-					local _lf = buf.buf_push_byte(&raw, 10)
-				end
-				last_was_cr = false
-			else
-				local _rb = buf.buf_push_byte(&raw, ch)
-				last_was_cr = false
-			end
-		end
+function paste_flush(t: *TuiState, out: *buf.Buf, cursor_ptr: *usize, final: bool)
+	local take = t.paste_pending.len
+	if not final then
+		take = take - utf8_incomplete_tail(t.paste_pending.ptr as *const u8, take)
 	end
-
 	local clean: buf.Buf
-	if not buf.buf_init(&clean, raw.len + 16) then
-		return
-	end
-	defer buf.buf_free(&clean)
-	if tui_sanitize_into(&clean, raw.ptr as *const u8, raw.len, true) and clean.len > 0 then
-		if buf_insert_bytes(out, cursor_ptr[0], clean.ptr as *const u8, clean.len) then
-			cursor_ptr[0] = cursor_ptr[0] + clean.len
+	if buf.buf_init(&clean, take + 16) then
+		if tui_sanitize_into(&clean, t.paste_pending.ptr as *const u8, take, true) and clean.len > 0 then
+			if buf_insert_bytes(out, cursor_ptr[0], clean.ptr as *const u8, clean.len) then
+				cursor_ptr[0] = cursor_ptr[0] + clean.len
+			end
 		end
+		buf.buf_free(&clean)
+	end
+	buf_delete_range(&t.paste_pending, 0, take)
+	if final then
+		t.paste_active = 0
+		t.paste_match = 0
+		t.paste_saw_cr = 0
 	end
 end
 
@@ -4064,6 +4095,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		if not buf.buf_push_bytes(out, t.busy_draft.ptr, t.busy_draft.len) then return TUI_ACT_QUIT end
 		cursor = t.busy_cursor
 		buf.buf_clear(&t.busy_draft)
+		t.busy_wrap_width = 0
 		t.busy_cursor = 0
 	else
 		buf.buf_clear(out)
@@ -4101,6 +4133,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 
 	local ev: KeyEvent
 	while true do
+		if out.len == 0 then t.literal_draft = false end
 		comp_update(out as *const buf.Buf, cursor, &cl)
 		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
 
@@ -4113,7 +4146,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		elseif ev.kind == KEY_EOF then
 			return TUI_ACT_QUIT
 		elseif ev.kind == KEY_PASTE then
-			read_bracketed_paste(out, &cursor)
+			paste_flush(t, out, &cursor, t.paste_active == 0)
 			t.tx_scroll = 0
 			rc.popup_dismissed = 0
 			if count_newlines(out as *const buf.Buf) >= 5 then
@@ -5543,15 +5576,15 @@ end
 
 // --- Single-Line Prompt with Optional Masking (tui_input) ---
 
-function read_bracketed_paste_singleline(out: *buf.Buf, cursor_ptr: *usize)
+function flush_bracketed_paste_singleline(t: *TuiState, out: *buf.Buf, cursor_ptr: *usize)
 	local tmp: buf.Buf
-	if not buf.buf_init(&tmp, 256) then
+	if not buf.buf_init(&tmp, t.paste_pending.len + 16) then
 		return
 	end
 	defer buf.buf_free(&tmp)
 	defer tui_zero_buf(&tmp)
 	local tmp_cur: usize = 0
-	read_bracketed_paste(&tmp, &tmp_cur)
+	paste_flush(t, &tmp, &tmp_cur, t.paste_active == 0)
 	if tmp.len == 0 then
 		return
 	end
@@ -5815,7 +5848,7 @@ export function tui_input(
 			local _zn = buf.buf_ensure_nul(out)
 			return true
 		elseif ev.kind == KEY_PASTE then
-			read_bracketed_paste_singleline(out, &ic.cursor)
+			flush_bracketed_paste_singleline(t, out, &ic.cursor)
 			continue
 		elseif ev.kind == KEY_LEFT then
 			if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then

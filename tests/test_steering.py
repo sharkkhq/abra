@@ -114,7 +114,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             # No response headers or text yet. Animation must be clock-driven.
             for icon in '⠋⠙⠹':
                 tty.expect(icon.encode())
-            tty.send('wrong\x7ff\r'.encode() + b'\x1b[200~second\nline\x1b[201~\r' + 'draft π'.encode())
+            tty.send(b'wrong\x7ff\r\x1b[200~second\r')
+            tty.expect(b'queued 1')
+            tty.send(b'\nline\x1b[201~\r' + 'draft π'.encode())
             tty.expect(b'queued 2')
             tty.expect('draft π'.encode())
             for text, user in [('first-answer', 'wronf'), ('second-answer', 'second\nline')]:
@@ -128,17 +130,30 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\r')
             assert requests.get(timeout=4)[-1]['content'] == 'draft π'
         elif scenario == 'restore':
-            tty.send(b'first correction\rsecond draft')
+            tty.send(b'!touch unexpected\rsecond draft')
             tty.expect(b'queued 1')
             tty.expect(b'second draft')
-            tty.send(b'\x1b')
+            tty.send(b'\x1b[200~\x03')
             tty.expect(b'[aborted]')
-            tty.expect(b'first correction')
+            tty.expect(b'!touch unexpected')
             tty.expect(b'second draft')
             replies.put(None)
             tty.send(b'\r')
             turn = requests.get(timeout=4)
-            assert turn[-1]['content'] == 'first correction\nsecond draft', turn
+            assert turn[-1]['content'] == '!touch unexpected\nsecond draft', turn
+            assert not (work / 'unexpected').exists()
+        elif scenario in ('redirect', 'batch'):
+            calls = [dict(index=i, id=f'abort-{i}', type='function', function=dict(
+                name='bash', arguments=json.dumps(dict(command='exec >/dev/null 2>&1; sleep 20'))))
+                for i in range(1 if scenario == 'redirect' else 2)]
+            replies.put(dict(tool_calls=calls))
+            tty.expect(b'exec >' if scenario == 'redirect' else b'bash (parallel)')
+            tty.send(b'\x1b')
+            tty.expect(b'[aborted]', 3)
+            tty.send(b'next turn\r')
+            turn = requests.get(timeout=4)
+            assert [m['tool_call_id'] for m in turn if m['role'] == 'tool'] == [c['id'] for c in calls]
+            assert turn[-1]['content'] == 'next turn'
         elif scenario == 'tools':
             calls = [dict(index=i, id=f'call-{i}', type='function',
                           function=dict(name=name, arguments=json.dumps(args)))
@@ -176,6 +191,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools', 'redirect', 'batch']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)
