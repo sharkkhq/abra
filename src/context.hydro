@@ -299,7 +299,15 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 		local tok = &doc.toks[obj as usize]
 		if tok.kind ~= json.JSON_OBJ then return false end
 		if not role(&doc, obj, "tool", 4) then
-			if rebuild and i == st.boundary then cut = i; off = previous; break end
+			if rebuild and i == st.boundary then
+				// Reconstruct the previous generation first. The new tail can
+				// itself trigger a sweep, including on the very first cold turn.
+				if st.allowance == 0 then cut = i; off = previous; break end
+				if not project(&doc, i, (st.allowance - 1) as usize, &st.prefix, st, false) then return false end
+				st.consumed = previous; st.revision += 1; rebuild = false
+				if not force and not pressure(st, messages.len, system_len, window) then return deliver(st, messages, system_len, out) end
+				projected = estimate(st, system_len + tail_extra(st, previous) + st.prefix.len + messages.len - previous + 2)
+			end
 			if not force and not rebuild and estimate(st, messages.len - previous) <= window / 3 then cut = i; off = previous; break end
 			cut = i; off = previous
 		end

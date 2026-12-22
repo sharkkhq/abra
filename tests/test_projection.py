@@ -1,5 +1,6 @@
 """Compare two rendering policies over identical recorded observations."""
 import http.server
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,12 +32,39 @@ class Provider(http.server.BaseHTTPRequestHandler):
         else:
             delta, reason = dict(content='Checked.'), 'stop'
         chunk = dict(choices=[dict(delta=delta, finish_reason=reason)])
+        if self.server.replay is not None:
+            self.server.replay.append(hashlib.sha256(raw).digest())
+            chunk['usage'] = dict(prompt_tokens=len(raw) // (2 + len(self.server.sizes) % 3),
+                                  completion_tokens=3, prompt_cache_hit_tokens=123)
         body = ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def calibrated_replay(req, mock):
+    # Seed a canonical exchange so there are no transient workspace/plugin
+    # overlays. Compare complete requests across repeated sweeps and restarts.
+    expected = None
+    for cold in (False, True):
+        init = dict(contextWindow=12000, messages=[dict(role='user', content='Keep the DB intact'),
+                                                   dict(role='assistant', content='Understood.')])
+        path = 'sessions/' + req('sessions', init, status=201)['id']
+        mock.replay, mock.sizes = [], []
+        for turn in range(20):
+            req(path + '/prompt', {'message': f'calibrate {turn}'})
+            if turn in (6, 13):
+                assert req(path + '/compact', {})['boundary'] > 0
+            if cold:
+                req(path, {'reload': True}, method='PATCH')
+                assert req(path + '/context')['cacheRead'] == 123
+            if expected:
+                assert mock.replay == expected[:len(mock.replay)], (turn, mock.sizes[-2:])
+        assert len(mock.replay) == 40
+        expected = mock.replay
+    mock.replay = None
 
 
 def exercise(cmd, root, mock):
@@ -88,6 +116,7 @@ def exercise(cmd, root, mock):
         assert req(path + '/tool', {'name': 'read', 'arguments': {'path': 'session:3'}})['isError']
         assert len(mock.sizes) == before
         print(f'{rounds} turns (wire bytes, last request, journal bytes), full / folded: {policy}')
+        calibrated_replay(req, mock)
     finally:
         p.terminate()
         p.wait(timeout=5)
@@ -117,6 +146,7 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as mock:
         mock.follow_up = threading.Event()
+        mock.replay = None
         threading.Thread(target=mock.serve_forever, daemon=True).start()
         try:
             exercise(cmd, Path(tmp), mock)

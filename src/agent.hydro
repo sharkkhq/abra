@@ -56,6 +56,7 @@ export struct SessionTab
 	coarse: bool
 	allowance: u64
 	rate: u64
+	cache_read: u64
 	used: u64
 	window: u64
 	literal_draft: bool
@@ -563,7 +564,7 @@ function open_history(a: *AgentState, path: *const u8): bool
 	context.free(&a.view)
 	a.view.boundary = stats.boundary
 	a.view.coarse = stats.coarse
-	a.view.allowance = stats.allowance; a.view.rate = stats.rate
+	a.view.allowance = stats.allowance; a.view.rate = stats.rate; a.view.cached = stats.cache_read
 	a.journal_failed = false
 	a.uncertain = stats.uncertain
 	a.turn_count = stats.turns
@@ -2496,7 +2497,12 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 	if a.journal_failed then return -2 end
 	local rc = run_turn(a, prompt_ptr, prompt_len, out_final)
 	if a.journal_failed then return -2 end
-	if a.has_session ~= 0 and not journal.usage(&a.session, a.turn_count, a.total_in_tok, a.total_out_tok, a.total_cached_tok, rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0) then
+	if a.has_session == 0 then return rc end
+	local stats: journal.Stats
+	stats.turns = a.turn_count; stats.input = a.total_in_tok; stats.output = a.total_out_tok; stats.cached = a.total_cached_tok
+	stats.interrupted = rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0
+	stats.rate = a.view.rate; stats.cache_read = a.view.cached
+	if not journal.usage(&a.session, &stats) then
 		print_stderr("abra: journal commit failed; verify effects before retrying.\n")
 		a.journal_failed = true
 		return -2
@@ -5211,7 +5217,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	t.msg_count = a.msg_count
 	t.boundary = a.view.boundary; t.used = a.view.used; t.window = a.view.window
 	t.coarse = a.view.coarse
-	t.allowance = a.view.allowance; t.rate = a.view.rate
+	t.allowance = a.view.allowance; t.rate = a.view.rate; t.cache_read = a.view.cached
 	t.literal_draft = a.tui_st.literal_draft
 	if a.has_session ~= 0 then t.leaf_id = a.session.hdr.leaf_id end
 	tui.tui_transcript_export(&a.tui_st as *const tui.TuiState, &t.tx_pool, &t.tx_offs, &t.tx_count)
@@ -5249,7 +5255,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	context.free(&a.view)
 	a.view.boundary = t.boundary; a.view.used = t.used; a.view.window = t.window
 	a.view.coarse = t.coarse
-	a.view.allowance = t.allowance; a.view.rate = t.rate
+	a.view.allowance = t.allowance; a.view.rate = t.rate; a.view.cached = t.cache_read
 	a.tui_st.literal_draft = t.literal_draft
 	a.turn_count = t.turns
 	a.total_in_tok = t.in_tokens
@@ -5798,7 +5804,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if s.configured_window > 0 then a.window = s.configured_window end
 		a.uncertain = s.uncertain
 		a.view.boundary = s.boundary; a.view.coarse = s.coarse
-		a.view.allowance = s.allowance; a.view.rate = s.rate
+		a.view.allowance = s.allowance; a.view.rate = s.rate; a.view.cached = s.cache_read
 	end
 	local expanded: buf.Buf
 	local _init = buf.buf_init(&expanded, 0)

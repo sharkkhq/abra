@@ -20,6 +20,7 @@ export struct Stats
 	coarse: bool
 	allowance: u64
 	rate: u64
+	cache_read: u64
 	interrupted: bool
 	uncertain: bool
 end
@@ -74,7 +75,7 @@ export function seed(s: *sess.Session, messages: *const buf.Buf): bool
 		end
 		i = doc.toks[i as usize].next_sib
 	end
-	return pending < 0 and host.fs_fsync(s.fd) == 0
+	return pending < 0
 end
 
 export function append(messages: *buf.Buf, ptr: *const u8, len: usize): bool
@@ -180,6 +181,9 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 					stats.turns = counter(&doc, 0); stats.input = counter(&doc, 1)
 					stats.output = counter(&doc, 2); stats.cached = counter(&doc, 3)
 					stats.interrupted = counter(&doc, 4) ~= 0
+					if doc.toks[0].size >= 7 then
+						stats.rate = counter(&doc, 5); stats.cache_read = counter(&doc, 6)
+					end
 				end
 				continue
 			elseif kind ~= sess.REC_USER and kind ~= sess.REC_ASSISTANT and kind ~= sess.REC_TOOL_CALL and kind ~= sess.REC_TOOL_RESULT then
@@ -237,15 +241,19 @@ function counter(doc: *const json.JsonDoc, index: u32): u64
 	return 0
 end
 
-export function usage(s: *sess.Session, turns: u64, input: u64, output: u64, cached: u64, interrupted_turn: bool): bool
+export function usage(s: *sess.Session, stats: *const Stats): bool
 	local data: buf.Buf
 	if not buf.buf_init(&data, 0) then return false end
 	defer buf.buf_free(&data)
 	local status: u8 = 48
-	if interrupted_turn then status = 49 end
-	return buf.buf_push_byte(&data, 91) and buf.buf_push_u64(&data, turns) and buf.buf_push_byte(&data, 44) and buf.buf_push_u64(&data, input) and
-		buf.buf_push_byte(&data, 44) and buf.buf_push_u64(&data, output) and buf.buf_push_byte(&data, 44) and buf.buf_push_u64(&data, cached) and
-		buf.buf_push_byte(&data, 44) and buf.buf_push_byte(&data, status) and buf.buf_push_byte(&data, 93) and record(s, sess.REC_USAGE, 0, data.ptr, data.len)
+	if stats.interrupted then status = 49 end
+	if not buf.buf_push_byte(&data, 91) or not buf.buf_push_u64(&data, stats.turns) or not buf.buf_push_byte(&data, 44) or not buf.buf_push_u64(&data, stats.input) or
+		not buf.buf_push_byte(&data, 44) or not buf.buf_push_u64(&data, stats.output) or not buf.buf_push_byte(&data, 44) or not buf.buf_push_u64(&data, stats.cached) or
+		not buf.buf_push_byte(&data, 44) or not buf.buf_push_byte(&data, status) then return false end
+	if stats.rate > 0 or stats.cache_read > 0 then
+		if not buf.buf_push_byte(&data, 44) or not buf.buf_push_u64(&data, stats.rate) or not buf.buf_push_byte(&data, 44) or not buf.buf_push_u64(&data, stats.cache_read) then return false end
+	end
+	return buf.buf_push_byte(&data, 93) and record(s, sess.REC_USAGE, 0, data.ptr, data.len)
 end
 
 end

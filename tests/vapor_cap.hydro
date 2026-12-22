@@ -2941,12 +2941,15 @@ function journal_partial_tool_case(st: *AbraCapState, content: *const buf.Buf): 
 		not buf.buf_push_byte(&result_json, 125) then
 		cap_flag_error(st, INV_HELPER_IO); return false
 	end
+	local usage: journal.Stats
+	usage.turns = 2; usage.input = 111; usage.output = 22; usage.cached = 7
+	usage.rate = 323; usage.cache_read = 5; usage.interrupted = true
 	if not journal.record(&js, sess.REC_USER, 0, "partial tool user" as *const u8, 17) or
 		not journal.record(&js, sess.REC_TOOL_CALL, sess.FLAG_MESSAGE_JSON, assist_json, alen) or
 		not journal.record(&js, sess.REC_CUSTOM, journal.DISPATCH, "2" as *const u8, 1) or
 		not journal.record(&js, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, result_json.ptr as *const u8, result_json.len) or
-		not journal.record(&js, sess.REC_CONTEXT_EDIT, 4, "3" as *const u8, 1) or
-		not journal.usage(&js, 2, 111, 22, 7, true) then
+		not journal.record(&js, sess.REC_CONTEXT_EDIT, 4, "[3,1,342]", 9) or
+		not journal.usage(&js, &usage) then
 		cap_flag_error(st, INV_JOURNAL); return false
 	end
 	sess.session_close(&js)
@@ -2964,7 +2967,7 @@ function journal_partial_tool_case(st: *AbraCapState, content: *const buf.Buf): 
 	local stats: journal.Stats
 	if not journal.restore(&js, &restored, &mcount, &stats) or
 		mcount ~= 5 or stats.interrupted ~= true or stats.uncertain ~= true or
-		stats.boundary ~= 3 or stats.coarse ~= true or
+		stats.boundary ~= 3 or stats.coarse ~= true or stats.allowance ~= 1 or stats.rate ~= 323 or stats.cache_read ~= 5 or
 		stats.turns ~= 2 or stats.input ~= 111 or stats.output ~= 22 or stats.cached ~= 7 then
 		cap_flag_error(st, INV_JOURNAL); return false
 	end
