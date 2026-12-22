@@ -100,12 +100,13 @@ def composer(cmd, work):
         assert len(set(re.findall(rb'48;5;(\d+)m', initial))) == 1 and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
-        assert home[19].startswith(' ' * 18 + '› What would you like') and len(home[19]) == 92, home
+        assert home[19].startswith(' ' * 16 + '▍   What would you like') and len(home[19]) == 92, home
+        assert initial.count('▍'.encode()) == 3 and b'38;5;115m' + '▍'.encode() in initial
         assert 'gemini-4-neon-high · acp' in home[22] and home[22].endswith('/ commands   @ files')
         tty.send(b'first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '› first' in enlarged[18] and enlarged[19].strip() == 'second', enlarged
+        assert '▍   first' in enlarged[18] and enlarged[19].strip() == '▍   second', enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
@@ -129,7 +130,7 @@ def composer(cmd, work):
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
-        assert '/help' in menu[7] and '/code-mode' in menu[10] and '› /' in menu[19], menu
+        assert '/help' in menu[7] and '/code-mode' in menu[10] and '▍   /' in menu[19], menu
         tty.send(b'\x1b[<35;22;11M\x1b[<35;6;8M\r')  # fourth row, then outside the menu
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
@@ -455,14 +456,31 @@ def provider(cmd, work, version=None, scenario='abort'):
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
+        elif scenario in ('commands', 'remote-commands'):
+            tty.send(b'/mdoel\r')
+            tty.expect(b'submit commands after this turn')
+            replies.put(dict(content='COMMAND_READY'))
+            tty.expect(b'COMMAND_READY')
+            tty.expect(b'\x1b[28;13H\x1b[?25h')
+            tty.send(b'\r')
+            tty.expect(b'Unknown or malformed command')
+            tty.send(b'/help unexpected\r')
+            tty.expect(b'Unknown or malformed command')
+            tty.send(b'  /oops\r')
+            tty.expect(b'Malformed command')
+            tty.send(b'/code-mode typo\r')
+            tty.expect(b'Usage: /code-mode hybrid|off')
+            tty.send(b'ordinary follow up\r')
+            turn = requests.get(timeout=5)
+            assert turn[-1]['content'] == 'ordinary follow up' and 'mdoel' not in str(turn), turn
         elif scenario == 'layout':
             replies.put(dict(content='A short response.'))
             tty.expect(b'A short response.')
             tty.expect(' · gpt-5 · '.encode())
             chat = tty.redraw(108)
-            assert chat[0].strip().startswith('Abra') and chat[2].strip() == 'You  original', chat
+            assert chat[0].strip().startswith('Abra') and chat[2].strip() == '▍ You  original', chat
             assert chat[4] == '     A short response.' and 'Abra · gpt-5 · ' in chat[6], chat
-            assert chat[27].strip() == '› Follow up…' and len(chat[27]) == 106, chat
+            assert chat[27].strip() == '▍   Follow up…' and len(chat[27]) == 106, chat
             assert not any('What would you like' in row for row in chat)
             tty.send(b'keep draft\x14')  # Ctrl+T
             tty.expect(b'What would you like')
@@ -499,6 +517,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['layout', 'markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'layout', 'markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)

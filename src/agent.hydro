@@ -5776,6 +5776,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if line.len == 0 then
 			continue
 		end
+		if (tui.slash_input(&line) and (literal or line.ptr[0] ~= 47)) or (line.len == 1 and line.ptr[0] == 33) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Malformed command. Use /help for commands.")
+			continue
+		end
 		if literal then
 			if a.remote_mode ~= 0 then
 				local _remote = remote_run_prompt(&a, line.ptr, line.len, &final)
@@ -5884,6 +5888,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then
 				a.p_cfg.enable_chai = 0
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Chai Code Mode OFF.")
+			elseif not buf.bytes_ieq(cmarg, line.len - 11, "hybrid", 6) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Usage: /code-mode hybrid|off")
+				continue
 			elseif a.readonly_mode ~= 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Chai Code Mode disabled in --readonly mode.")
 				continue
@@ -6036,8 +6043,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			continue
 		end
-		// A slash-prefixed prompt that no command handled is still user text.
-		if line.ptr[0] == 47 and a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &line) end
+		if line.ptr[0] == 47 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unknown or malformed command. Use /help for commands.")
+			continue
+		end
 		if a.remote_mode ~= 0 then
 			local _rrp = remote_run_prompt(&a, line.ptr as *const u8, line.len, &final)
 		else

@@ -2647,10 +2647,18 @@ function surface_row(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
 	frame_push_line(frame, line.ptr, line.len)
 end
 
-function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
+// Keep the accent inside the existing horizontal padding on every visual row.
+function message_edge(t: *const TuiState, line: *buf.Buf)
 	buf.buf_clear(line)
 	shade.paint(&t.palette, line, shade.SURFACE)
-	surface_row(frame, line, width, 0)
+	shade.paint(&t.palette, line, shade.ACCENT)
+	local _edge = buf.buf_push_cstr(line, "▍")
+	shade.paint(&t.palette, line, shade.SURFACE)
+end
+
+function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
+	message_edge(t, line)
+	surface_row(frame, line, width, 1)
 end
 
 function model_offset(t: *const TuiState): usize
@@ -2821,7 +2829,7 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&row)
 	local indent: u32 = 0
-	if width >= 16 then indent = 7 end
+	if width >= 16 then indent = 7 elseif width >= 5 then indent = 2 end
 	local i = start
 	while i < t.tx_count do
 		local src, len = tx_get_line(t, i)
@@ -2831,19 +2839,18 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 		draft.len = len - 1
 		draft.cap = draft.len
 		local text_w = width - indent
-		if indent > 0 then text_w -= 2 end
+		if indent == 7 then text_w -= 2 end
 		local n = compute_wrap_lines(&draft, text_w, &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			buf.buf_clear(&row)
-			shade.paint(&t.palette, &row, shade.SURFACE)
-			if i == start and j == 0 and indent > 0 then
+			if indent > 0 then message_edge(t, &row) else buf.buf_clear(&row) end
+			if i == start and j == 0 and indent == 7 then
 				shade.paint(&t.palette, &row, shade.SECONDARY)
-				local _who = buf.buf_push_cstr(&row, "  You  ")
+				local _who = buf.buf_push_cstr(&row, " You  ")
 				shade.paint(&t.palette, &row, shade.SURFACE)
-			else
-				push_spaces(&row, indent)
+			elseif indent > 0 then
+				push_spaces(&row, indent - 1)
 			end
 			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
 			surface_row(vis, &row, width, indent + w)
@@ -4143,16 +4150,11 @@ function render_composer_frame(
 	while vi < soff + max_vis and (vi as usize) < nlines do
 		local ls, le = wrap_line_get(wlines, vi as usize)
 		local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
-		buf.buf_clear(&line)
-		shade.paint(&t.palette, &line, shade.SURFACE)
 		if width >= 8 then
-			if vi == soff then
-				shade.paint(&t.palette, &line, shade.ACCENT)
-				local _focus = push_esc(&line, "[1m  › ")
-				shade.paint(&t.palette, &line, shade.SURFACE)
-			else
-				push_spaces(&line, 4)
-			end
+			message_edge(t, &line)
+			push_spaces(&line, 3)
+		else
+			buf.buf_clear(&line)
 		end
 		local used: u32 = 0
 		if out.len == 0 then
@@ -4203,6 +4205,14 @@ function scroll_chat(t: *TuiState, up: bool, step: u32)
 	end
 end
 
+// Check before queuing as well as before normal dispatch. A typo must never
+// turn into a literal steering prompt just because the model is busy.
+export function slash_input(line: *const buf.Buf): bool
+	local i: usize = 0
+	while i < line.len and line.ptr[i] <= 32 do i += 1 end
+	return i < line.len and line.ptr[i] == 47
+end
+
 function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	if ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
 		scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
@@ -4226,7 +4236,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 			end
 		elseif t.busy_cursor > 0 and t.busy_draft.ptr[t.busy_cursor - 1] == 92 then
 			t.busy_draft.ptr[t.busy_cursor - 1] = 10
-		elseif t.busy_draft.len > 0 and queue_push(t, t.busy_draft.ptr as *const u8, t.busy_draft.len) then
+		elseif t.busy_draft.len > 0 and not slash_input(&t.busy_draft) and queue_push(t, t.busy_draft.ptr as *const u8, t.busy_draft.len) then
 			buf.buf_clear(&t.busy_draft)
 			t.busy_cursor = 0
 		end
@@ -4321,7 +4331,9 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 		push_duration_s(&text, t.spinner_elapsed_ms)
 	end
 	local qn = tui_queue_count(t)
-	if qn > 0 then
+	if slash_input(&t.busy_draft) then
+		local _cmd = buf.buf_push_cstr(&text, " · submit commands after this turn")
+	elseif qn > 0 then
 		local _q0 = buf.buf_push_cstr(&text, " · queued ")
 		local _q1 = buf.buf_push_u64(&text, qn as u64)
 		local base = (t.queue_offs.ptr as u64) + ((t.queue_head * 16) as u64)
@@ -4566,7 +4578,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			t.tx_scroll = 0
 			if out.len > 0 then
-				if out.ptr[0] ~= 47 or t.literal_draft then commit_prompt_to_transcript(t, out) end
+				if not slash_input(out) and not (out.len == 1 and out.ptr[0] == 33) then commit_prompt_to_transcript(t, out) end
 				hist_push(t, out.ptr as *const u8, out.len)
 				render_busy_screen(t, false)
 			end
