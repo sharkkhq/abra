@@ -29,6 +29,7 @@ export const REC_CUSTOM: u8 = 10
 export const REC_LABEL: u8 = 11
 export const REC_SESSION_INFO: u8 = 12
 export const REC_USAGE: u8 = 13
+export const FLAG_MESSAGE_JSON: u16 = 1
 
 const ABRA_HDR_SZ: usize = 64
 const ABRA_REC_HDR_SZ: usize = 40
@@ -92,6 +93,15 @@ export struct Session
 	scratch: *u8
 end
 const assert(sizeof(Session) == 112)
+
+export struct Recent
+	path_off: usize
+	path_len: usize
+	title_off: usize
+	title_len: usize
+	updated: u64
+	created: u64
+end
 
 region text
 
@@ -259,16 +269,151 @@ export function session_compute_project_id(key_ptr: *const u8, key_len: usize, o
 	host.blake3_hash(key_ptr, key_len, out8, 8)
 end
 
+// A worktree's .git may be a directory or a file. Outside Git use the
+// physical cwd itself so unrelated directories never share history.
+export function project_id(cwd: *const buf.Buf, id: *u8): bool
+	if cwd.len == 0 or cwd.ptr[0] ~= 47 then return false end
+	local probe: buf.Buf
+	if not buf.buf_init(&probe, cwd.len + 6) then return false end
+	defer buf.buf_free(&probe)
+	if not buf.buf_push_bytes(&probe, cwd.ptr, cwd.len) then return false end
+	local n = cwd.len
+	while n > 1 do
+		probe.len = n
+		if not buf.buf_push_cstr(&probe, "/.git") or not buf.buf_ensure_nul(&probe) then return false end
+		if host.fs_exists(probe.ptr) ~= 0 then break end
+		while n > 1 and cwd.ptr[n - 1] ~= 47 do n -= 1 end
+		if n > 1 then n -= 1 end
+	end
+	if n == 1 then n = cwd.len end
+	session_compute_project_id(cwd.ptr, n, id)
+	return true
+end
+
+function private_dir(path: *buf.Buf): bool
+	if not buf.buf_ensure_nul(path) then return false end
+	local rc = host.fs_mkdir(path.ptr, 448)
+	return rc == 0 or (rc == -17 and host.fs_is_dir(path.ptr) > 0)
+end
+
+function history_dir(home: *const buf.Buf, id: *const u8, create: bool, path: *buf.Buf): bool
+	buf.buf_clear(path)
+	if home.len == 0 or home.ptr[0] ~= 47 then return false end
+	if not buf.buf_push_bytes(path, home.ptr, home.len) or not buf.buf_push_cstr(path, "/.abra") then return false end
+	if create and not private_dir(path) then return false end
+	if not buf.buf_push_cstr(path, "/sessions") or (create and not private_dir(path)) then return false end
+	if not buf.buf_push_byte(path, 47) or not buf.buf_push_hex(path, id, 8) then return false end
+	if create and not private_dir(path) then return false end
+	return buf.buf_push_byte(path, 47) and buf.buf_ensure_nul(path)
+end
+
+export function history_create(s: *Session, home: *const buf.Buf, cwd: *const buf.Buf, path: *buf.Buf): bool
+	local id: [8]u8
+	local nonce: [8]u8
+	if not project_id(cwd, &id[0]) or not history_dir(home, &id[0], true, path) then return false end
+	if host.rand_fill(&nonce[0], 8) ~= 0 or not buf.buf_push_u64(path, host.time_real_ns()) or
+		not buf.buf_push_byte(path, 45) or not buf.buf_push_hex(path, &nonce[0], 8) or
+		not buf.buf_push_cstr(path, ".abra") or not buf.buf_ensure_nul(path) then return false end
+	return session_create_new(s, path.ptr, &id[0])
+end
+
+// Look at headers and the first prompt only. Browsing never opens a writer
+// or triggers tail repair. Managed files start with a user record.
+function preview(path: *const u8, id: *const u8, entry: *Recent, title: *buf.Buf, want_title: bool): bool
+	local fd = host.fs_open_ro(path)
+	if fd < 0 then return false end
+	defer do local _close = host.fs_close(fd) end
+	local h: AbraHdr
+	if not pread_exact(fd, &h as *u8, ABRA_HDR_SZ, 0) or h.magic ~= ABRA_HDR_MAGIC or h.version ~= ABRA_VERSION or
+		h.leaf_id == 0 or not buf.bytes_eq(&h.project_id[0], 8, id, 8) then return false end
+	local rec: AbraRecHdr
+	if not pread_exact(fd, &rec as *u8, ABRA_REC_HDR_SZ, ABRA_HDR_SZ as u64) or rec.kind ~= REC_USER or rec.magic ~= ABRA_REC_MAGIC or rec.id ~= 1 then return false end
+	local off = (ABRA_HDR_SZ + ABRA_REC_HDR_SZ) as u64
+	if host.fs_handle_size(fd) < ((off + (rec.disk_len as u64)) as i64) then return false end
+	entry.updated = h.updated_ms
+	entry.created = h.created_ms
+	buf.buf_clear(title)
+	return not want_title or read_payload(fd, off, rec.codec, rec.raw_len as usize, rec.disk_len as usize, title)
+end
+
+export function history_list(home: *const buf.Buf, cwd: *const buf.Buf, pool: *buf.Buf, entries: *buf.Buf, latest: bool): bool
+	local id: [8]u8
+	local path: buf.Buf
+	local title: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not buf.buf_init(&title, 0) then return false end
+	defer buf.buf_free(&title)
+	if not project_id(cwd, &id[0]) or not history_dir(home, &id[0], false, &path) then return false end
+	local prefix = path.len
+	local fd = host.fs_open_ro(path.ptr)
+	if fd < 0 then return fd == -2 end
+	defer do local _close = host.fs_close(fd) end
+	local block: [8192]u8
+	while true do
+		local size = host.fs_getdents64(fd as i32, &block[0], 8192)
+		if size == -4 then continue end
+		if size <= 0 then return size == 0 end
+		local pos: usize = 0
+		while pos + 19 <= (size as usize) do
+			local p = ((&block[0] as u64) + (pos as u64)) as *const u8
+			local span = (p[16] as usize) | ((p[17] as usize) << 8)
+			if span < 20 or pos + span > (size as usize) then return false end
+			pos += span
+			if p[18] ~= 8 and p[18] ~= 0 then continue end
+			local n: usize = 19
+			while n < span and p[n] ~= 0 do n += 1 end
+			if n == span or n <= 24 or not buf.bytes_eq(((p as u64) + ((n - 5) as u64)) as *const u8, 5, ".abra", 5) then continue end
+			path.len = prefix
+			if not buf.buf_push_bytes(&path, ((p as u64) + 19) as *const u8, n - 19) or not buf.buf_ensure_nul(&path) then return false end
+			local e: Recent
+			if not preview(path.ptr, &id[0], &e, &title, not latest) then continue end
+			if not buf.buf_reserve(entries, sizeof(Recent)) then return false end
+			local list = entries.ptr as *Recent
+			local i = entries.len / sizeof(Recent)
+			while i > 0 and (list[i - 1].updated < e.updated or (list[i - 1].updated == e.updated and list[i - 1].created < e.created)) do
+				list[i] = list[i - 1]
+				i -= 1
+			end
+			if latest then
+				if i ~= 0 then continue end
+				buf.buf_clear(pool)
+				buf.buf_clear(entries)
+			end
+			e.path_off = pool.len
+			e.path_len = path.len
+			if not buf.buf_push_bytes(pool, path.ptr, path.len + 1) then return false end
+			e.title_off = pool.len
+			e.title_len = title.len
+			if not buf.buf_push_bytes(pool, title.ptr, title.len) then return false end
+			list[i] = e
+			entries.len += sizeof(Recent)
+		end
+	end
+	return true
+end
+
 export function session_create(s: *Session, path_cstr: *const u8, project_id8: *const u8): bool
+	return create_file(s, path_cstr, project_id8, false)
+end
+
+// Agent-created sessions must never truncate an existing conversation, even
+// when two processes start in the same directory at the same instant.
+export function session_create_new(s: *Session, path_cstr: *const u8, project_id8: *const u8): bool
+	return create_file(s, path_cstr, project_id8, true)
+end
+
+function create_file(s: *Session, path_cstr: *const u8, project_id8: *const u8, exclusive: bool): bool
 	host.mem_zero(s as *u8, sizeof(Session))
 	s.fd = -1
 
-	// Open read-write (create if missing) and truncate to 0 so reads work immediately
-	local fd = host.fs_open_rw_create(path_cstr)
+	local fd: i64 = -1
+	if exclusive then fd = host.fs_open_excl_temp(path_cstr) else fd = host.fs_open_rw_create(path_cstr) end
 	if fd < 0 then
 		return false
 	end
-	if host.fs_ftruncate(fd, 0) < 0 then
+	// FD_CLOEXEC; LOCK_EX | LOCK_NB. Don't pass the writer lock to tools.
+	if (exclusive and host.proc_fcntl(fd as i32, 2, 1) < 0) or host.fs_flock(fd, 6) < 0 or host.fs_ftruncate(fd, 0) < 0 then
 		local _ = host.fs_close(fd)
 		return false
 	end
@@ -317,6 +462,11 @@ export function session_open(s: *Session, path_cstr: *const u8): bool
 		return false
 	end
 
+	// Recovery may truncate a partial tail. Never race a live writer.
+	if host.fs_flock(fd, 6) < 0 then
+		local _close = host.fs_close(fd)
+		return false
+	end
 	local fsz_i = host.fs_handle_size(fd)
 	if fsz_i < (ABRA_HDR_SZ as i64) then
 		local _ = host.fs_close(fd)
@@ -561,7 +711,7 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	s.hdr.leaf_id = new_id
 	s.hdr.updated_ms = ts
 
-	local _hdr_ok = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
+	if not pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) then return 0 end
 	return new_id
 end
 
@@ -570,11 +720,11 @@ export function session_read_payload(s: *const Session, node_id: u32, out: *buf.
 		return false
 	end
 
-	local idx = (node_id - 1) as usize
-	local raw_len = s.nodes[idx].raw_len as usize
-	local disk_len = s.nodes[idx].disk_len as usize
-	local codec = s.nodes[idx].codec
-	local payload_off = s.nodes[idx].file_off + (ABRA_REC_HDR_SZ as u64)
+	local node = &s.nodes[(node_id - 1) as usize]
+	return read_payload(s.fd, node.file_off + (ABRA_REC_HDR_SZ as u64), node.codec, node.raw_len as usize, node.disk_len as usize, out)
+end
+
+function read_payload(fd: i64, payload_off: u64, codec: u8, raw_len: usize, disk_len: usize, out: *buf.Buf): bool
 
 	if raw_len == 0 then
 		return true
@@ -588,7 +738,7 @@ export function session_read_payload(s: *const Session, node_id: u32, out: *buf.
 			return false
 		end
 		local dst = ((out.ptr as u64) + (out.len as u64)) as *u8
-		if not pread_exact(s.fd, dst, disk_len, payload_off) then
+		if not pread_exact(fd, dst, disk_len, payload_off) then
 			return false
 		end
 		out.len = out.len + disk_len
@@ -600,7 +750,7 @@ export function session_read_payload(s: *const Session, node_id: u32, out: *buf.
 		if not buf.buf_init(&tmp, disk_len) then
 			return false
 		end
-		if not pread_exact(s.fd, tmp.ptr, disk_len, payload_off) then
+		if not pread_exact(fd, tmp.ptr, disk_len, payload_off) then
 			buf.buf_free(&tmp)
 			return false
 		end

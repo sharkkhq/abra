@@ -142,6 +142,8 @@ alias fs_open_rw_create = osfs.open_rw_create
 alias fs_open_write_trunc = osfs.open_write_trunc
 // hydro: function fs_open_excl_temp(path: *const u8): i64
 alias fs_open_excl_temp = osfs.open_excl_temp
+// hydro: function fs_flock(fd: i64, op: u32): i64
+alias fs_flock = osfs.flock
 // hydro: function fs_close(fd: i64): i64
 alias fs_close = osfs.close
 // hydro: function fs_pread(fd: i64, dst: *u8, len: usize, offset: u64): isize
