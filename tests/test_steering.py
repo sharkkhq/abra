@@ -46,7 +46,12 @@ def composer(cmd, work):
     tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
     try:
         initial = tty.expect(b'ctx 0')
-        assert b'\x1b[?1006h' in initial and '▌'.encode() in initial and b'turn 0' not in initial
+        assert b'\x1b[?1006h' in initial and initial.count('▏'.encode()) == 1 and b'turn 0' not in initial
+        assert b'\x1b[31;1H\x1b[40;96m' in initial and b'\x1b[48;' not in initial
+        tty.send(b'first\x0asecond')
+        enlarged = tty.expect(b'second')
+        assert b'\x1b[30;1H\x1b[40;96m' in enlarged
+        tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         tty.expect(b'Select Model')
         tty.send(b'\x1b')
@@ -204,8 +209,8 @@ def provider(cmd, work, version=None, scenario='abort'):
         assert first[-1]['content'].endswith('original')
         if scenario == 'queue':
             # No response headers or text yet. Animation must be clock-driven.
-            for color in (130, 166, 202):
-                tty.expect(f'\x1b[38;5;{color}m●'.encode())
+            for color in ('2;33', '33', '93'):
+                tty.expect(f'\x1b[{color}m●'.encode())
             tty.send(b'wrong\x7ff\r\x1b[200~second\r')
             tty.expect(b'queued 1')
             tty.send(b'\nline\x1b[201~\r' + 'draft π'.encode())
@@ -274,10 +279,15 @@ def provider(cmd, work, version=None, scenario='abort'):
             if remote:
                 assert disconnected.wait(3), 'server kept waiting for the upstream provider'
         elif scenario == 'markdown':
-            replies.put(['## Title\n- **bo', 'ld** and *italic*\n> quote\n',
+            replies.put(['one ' * 25 + 'alphabet\n' + 'one ' * 25 + '**important**\n',
+                         'one ' * 25 + '[documentation](https://example.org/)\n',
+                         '## Title\n- **bo', 'ld** and *italic*\n> quote\n',
                          '[source](src/a b.', 'py#L8)\n[web](https://example.org/)\n',
                          '[bad](javascript:alert)\n`src/app.py:12`\n``', '`diff\n+hello\n-old\n```\nEND_MD'])
             output = tty.expect(b'END_MD')
+            for word in (b'alphabet', b'important', b'documentation'):
+                assert word in output, word
+            assert b'\x1b[38;' not in output and b'\x1b[48;' not in output
             assert b'\x1b[1;96mTitle' in output and b'\x1b[1mbold' in output
             assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
