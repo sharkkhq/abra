@@ -162,6 +162,11 @@ def exercise(cmd, root, provider):
             request('sessions', {'readOnly': False}, status=400)
             request('sessions', {'cwd': '/does-not-exist'}, status=400)
             request('sessions', {'messages': [123]}, status=400)
+            large = [{'role': 'user', 'content': 'x' * (4 * 1024 * 1024 + 1)}]
+            imported = request('sessions', {'messages': large}, status=201, timeout=15)
+            target = 'sessions/' + imported['id']
+            assert request(target, timeout=15)['messages'] == large
+            request(target, method='DELETE')
             project = 'sessions/' + request('sessions', {'cwd': str(root / 'project')}, status=201)['id']
             caps = request(project + '/capabilities')
             assert {t['name'] for t in caps['tools']} == {'read', 'grep'}
