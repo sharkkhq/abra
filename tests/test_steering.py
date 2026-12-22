@@ -51,7 +51,9 @@ def composer(cmd, work):
         tty.expect(b'Select Model')
         tty.send(b'\x1b')
         tty.expect(b'ctx 0')
-        tty.send(b'/cod\r')
+        tty.send(b'/')
+        tty.expect(b'\x1b[?1003h')
+        tty.send(b'\x1b[<35;6;29M\r')  # fourth row, /code-mode
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
         tty.expect(b'Chai Code Mode OFF')
@@ -274,11 +276,12 @@ def provider(cmd, work, version=None, scenario='abort'):
         elif scenario == 'markdown':
             replies.put(['## Title\n- **bo', 'ld** and *italic*\n> quote\n',
                          '[source](src/a b.', 'py#L8)\n[web](https://example.org/)\n',
-                         '[bad](javascript:alert)\n``', '`diff\n+hello\n-old\n```\nEND_MD'])
+                         '[bad](javascript:alert)\n`src/app.py:12`\n``', '`diff\n+hello\n-old\n```\nEND_MD'])
             output = tty.expect(b'END_MD')
             assert b'\x1b[1;96mTitle' in output and b'\x1b[1mbold' in output
             assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
+            assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
             assert b'\x1b[32m+hello' in output and b'\x1b[31m-old' in output
         elif scenario == 'stream':

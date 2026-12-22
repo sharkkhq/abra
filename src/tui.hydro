@@ -51,6 +51,7 @@ const KEY_ALT_CHAR: u32 = 18
 const KEY_RESIZE: u32 = 19
 const KEY_WHEEL_UP: u32 = 20
 const KEY_WHEEL_DOWN: u32 = 21
+const KEY_HOVER: u32 = 22
 
 const MOD_SHIFT: u32 = 1
 const MOD_ALT: u32 = 2
@@ -157,6 +158,8 @@ end
 
 struct RenderCtx
 	streaming: bool
+	popup_first: usize
+	popup_rows: u32
 	scroll_off: u32
 	max_vis: u32
 	paste_pill: u32
@@ -2014,6 +2017,13 @@ function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *Ke
 		if fin == 77 and pos < plen and pbuf[pos] == 59 then
 			if (btn & 227) == 64 then ev.kind = KEY_WHEEL_UP end
 			if (btn & 227) == 65 then ev.kind = KEY_WHEEL_DOWN end
+			if btn == 35 or btn == 0 then
+				local _col, sep = parse_u32_at(pbuf, plen, pos + 1)
+				if sep < plen and pbuf[sep] == 59 then
+					local row, stop = parse_u32_at(pbuf, plen, sep + 1)
+					if row > 0 and stop == plen then ev.kind = KEY_HOVER; ev.cp = row end
+				end
+			end
 		end
 		return
 	end
@@ -3754,6 +3764,7 @@ function render_composer_frame(
 	end
 
 	// Autocomplete popup below bottom border (capped to remaining viewport rows so frame fits in t.rows - top_h)
+	rc.popup_rows = 0
 	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 then
 		local max_pop: usize = 0
 		if eff_rows > frame.count + 1 then
@@ -3764,8 +3775,11 @@ function render_composer_frame(
 		if show_pop > max_pop then
 			show_pop = max_pop
 		end
-		local k: usize = 0
-		if cl.selected >= show_pop then k = cl.selected + 1 - show_pop end
+		if rc.popup_first + show_pop > cl.count then rc.popup_first = cl.count - show_pop end
+		if cl.selected < rc.popup_first then rc.popup_first = cl.selected end
+		if cl.selected >= rc.popup_first + show_pop then rc.popup_first = cl.selected + 1 - show_pop end
+		rc.popup_rows = show_pop as u32
+		local k = rc.popup_first
 		local last = k + show_pop
 		while k < last do
 			buf.buf_clear(&line)
@@ -4110,6 +4124,12 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 
 	local rc: RenderCtx
 	rc.streaming = false
+	rc.popup_first = 0
+	rc.popup_rows = 0
+	local tracking = false
+	defer do
+		if tracking then send_esc_now("[?1003l"); send_esc_now("[?1000h") end
+	end
 	rc.scroll_off = 0
 	rc.max_vis = 5
 	rc.paste_pill = 0
@@ -4126,6 +4146,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 		if out.len == 0 then t.literal_draft = false end
 		if t.literal_draft then comp_clear(&cl) else comp_update(out, cursor, &cl) end
 		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
+		local hover = cl.mode == 1 and rc.popup_rows > 0
+		if hover ~= tracking then
+			if hover then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1000h") end
+			tracking = hover
+		end
 
 		read_key_event(t, &ev)
 
@@ -4135,6 +4160,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			continue
 		elseif ev.kind == KEY_EOF then
 			return TUI_ACT_QUIT
+		elseif ev.kind == KEY_HOVER then
+			if hover and ev.cp < t.rows and t.rows - ev.cp <= rc.popup_rows then
+				cl.selected = rc.popup_first + ((rc.popup_rows - (t.rows - ev.cp)) as usize)
+			end
+			continue
 		elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
 			scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
 			continue
@@ -4166,7 +4196,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				rc.popup_dismissed = 0
 				continue
 			end
-			if cl.mode == 1 and cl.selected < cl.count and rc.popup_dismissed == 0 then
+			if hover and cl.selected < cl.count then
 				local idx = cl.descs[cl.selected]
 				local cmd = slash_cmd_at(idx as usize)
 				if not buf.buf_reserve(out, buf.cstr_len(cmd) + 2) then continue end

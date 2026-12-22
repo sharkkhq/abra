@@ -35,11 +35,17 @@ function link_start(out: *buf.Buf, cwd: *const buf.Buf, path: *const u8, len: us
 	if len == 0 or path[0] == 35 then return false end
 	local web = buf.bytes_starts_with(path, len, "https://", 8) or buf.bytes_starts_with(path, len, "http://", 7)
 	local file = buf.bytes_starts_with(path, len, "file:///", 8)
+	local path_len = len
+	if not web then
+		local digits = len
+		while digits > 0 and path[digits - 1] >= 48 and path[digits - 1] <= 57 do digits -= 1 end
+		if digits < len and digits > 1 and path[digits - 1] == 58 then path_len = digits - 1 end
+	end
 	local relative = not web and not file and path[0] ~= 47
 	if relative then
 		if cwd.len == 0 or cwd.ptr[0] ~= 47 then return false end
 		local i: usize = 0
-		while i < len and path[i] ~= 47 do
+		while i < path_len and path[i] ~= 47 do
 			if path[i] == 58 then return false end
 			i += 1
 		end
@@ -52,12 +58,38 @@ function link_start(out: *buf.Buf, cwd: *const buf.Buf, path: *const u8, len: us
 		ok = ok and uri_bytes(out, cwd.ptr, cwd.len, false)
 		if cwd.ptr[cwd.len - 1] ~= 47 then ok = ok and buf.buf_push_byte(out, 47) end
 	end
-	return ok and uri_bytes(out, path, len, true) and buf.buf_push_byte(out, 7)
+	ok = ok and uri_bytes(out, path, path_len, true)
+	if path_len < len then
+		ok = ok and buf.buf_push_cstr(out, "#L") and buf.buf_push_bytes(out, at(path, path_len + 1), len - path_len - 1)
+	end
+	return ok and buf.buf_push_byte(out, 7)
+end
+
+function link_end(out: *buf.Buf): bool
+	return buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, "]8;;") and buf.buf_push_byte(out, 7)
+end
+
+// Link inline code only when it looks like a source path, not an expression.
+function source_path(p: *const u8, n: usize): bool
+	local slash = false
+	local dot = false
+	local line = false
+	local i: usize = 0
+	while i < n do
+		local c = p[i]
+		if c == 47 then slash = true; dot = false
+		elseif c == 46 then dot = i + 1 < n
+		elseif c == 58 or c == 35 then line = true
+		elseif c ~= 45 and c ~= 95 and not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)) then return false end
+		i += 1
+	end
+	return dot and (line or slash)
 end
 
 function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize): usize
-	local end_label, found = buf.bytes_find(p, n, "](", 2, 1)
-	if not found or end_label <= 1 then return 0 end
+	local end_label: usize = 1
+	while end_label < n and p[end_label] ~= 93 and p[end_label] ~= 91 do end_label += 1 end
+	if end_label <= 1 or end_label + 1 >= n or p[end_label] ~= 93 or p[end_label + 1] ~= 40 then return 0 end
 	local start = end_label + 2
 	local stop = start
 	local depth: usize = 1
@@ -79,7 +111,7 @@ function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize): usize
 	if end_label > 3 and p[1] == 96 and p[end_label - 1] == 96 then label += 1; end_label -= 1 end
 	sgr(out, "[4;96m")
 	local ok = buf.buf_push_bytes(out, at(p, label), end_label - label)
-	ok = ok and buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, "]8;;") and buf.buf_push_byte(out, 7)
+	ok = ok and link_end(out)
 	if not ok then out.len = before; return 0 end
 	sgr(out, "[24;39m")
 	return stop + 1
@@ -98,9 +130,14 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 		elseif c == 96 then
 			local j, found = buf.bytes_find(p, n, "`", 1, i + 1)
 			if found then
-				sgr(out, "[38;5;222m")
-				local _code = buf.buf_push_bytes(out, at(p, i + 1), j - i - 1)
-				sgr(out, "[39m")
+				local text = at(p, i + 1)
+				local size = j - i - 1
+				local before = out.len
+				local linked = source_path(text, size) and link_start(out, cwd, text, size)
+				if linked then sgr(out, "[4;96m") else out.len = before; sgr(out, "[38;5;222m") end
+				local _code = buf.buf_push_bytes(out, text, size)
+				if linked then local _close = link_end(out) end
+				sgr(out, "[24;39m")
 				i = j + 1
 				continue
 			end

@@ -33,12 +33,31 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 
 ## Interactive controls
 
+- **Commands:** type `/`, then hover or use ↑/↓ to highlight a command. Enter runs it or fills in a trailing space for commands that take parameters. Tab completes without submitting.
+- **Scroll:** the mouse wheel, PgUp/PgDn and Shift+↑/↓ move through the conversation. Plain ↑/↓ still navigate the composer, suggestions and history. Hold Shift for native text selection in terminals that reserve mouse events for the application.
+- **Transcript:** the TUI renders headings, emphasis, lists, quotes, inline code, fenced code and diffs. Markdown web and file links use OSC 8. Relative paths resolve against the workspace; opening a link and jumping to a line depend on the terminal and file handler. Print and JSON modes keep the original text.
 - **Pick a model:** `/model` lists each ACP model once. Select a model to choose its effort level. Only available levels appear; Esc cancels without changing the current model. `/settings` uses the same picker for the subagent default. Scripts can still pass a full ID such as `--model acp/gemini-4-neon-high`.
 - **Steer a turn:** type while Abra is working, then press Enter to queue a message. The activity line shows the count and a preview. Shift+Enter or Alt+Enter inserts a newline. Messages run in order as prompt text, including text beginning with `!` or `/`.
 - **When steering takes effect:** Abra lets the active tool or parallel batch finish, skips any remaining unstarted calls from that response, then sends the correction. With ACP or `--connect`, queued prompts follow the current agent response. An unfinished draft stays in the composer.
 - **Interrupt:** Esc or Ctrl+C stops the active turn and returns unsent messages to the composer as one editable draft. Nothing from that draft is sent until you submit it.
 
 `make test-steering` runs local terminal tests for both architectures, including HTTP and TLS streaming, using Python 3.11+, OpenSSL and QEMU. It requires no provider credentials.
+
+## GitHub Copilot OAuth
+
+Install GitHub's `copilot` CLI on `PATH` (tested with 1.0.129). In Abra, open **`/copilot`** or **`/provider` → GitHub Copilot · OAuth**. Choose an existing sign-in, GitHub's browser flow, or a device code. After verifying access, Abra makes the provider active and opens `/model` with the enabled models reported by Copilot. Use `/copilot` again to refresh the list.
+
+```bash
+abra copilot login                 # sign in and activate the provider
+abra copilot login --device-code   # authorize from another device
+abra copilot status                # check access without changing the active provider
+abra copilot models                # print the live, deduplicated model IDs
+abra --provider copilot-oauth --model auto
+```
+
+GitHub Copilot CLI handles OAuth consent and credential storage. Abra saves the provider selection in `~/.abra/providers.toml` and keeps model discovery in memory. An existing manual `github-copilot` provider is preserved; the OAuth entry then uses `copilot-oauth`. For `--connect`, sign in on the server host and restart `abra serve` to refresh the server catalog.
+
+The OAuth provider runs `copilot --acp` with Abra's native MCP tools. Copilot owns the model turn, and the CLI's account and organization policies apply. The original token-based HTTP provider remains available. `make test-copilot` tests the login handoff, cancellation, model discovery and routing offline.
 
 ## Gemini through Antigravity ACP
 
