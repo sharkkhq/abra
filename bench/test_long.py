@@ -8,7 +8,7 @@ from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
-from long_bench import reconcile, rows
+from long_bench import DEFAULT_HARNESSES, HARNESSES, reconcile, rows
 from long_report import cost, interval_union, percentile, turn_metrics
 from long_tasks import tasks_for_run
 from long_wire import metrics, event, delta, model_catalog, MODEL
@@ -16,6 +16,10 @@ import long_worker
 
 
 class Endurance(unittest.TestCase):
+    def test_endurance_roster(self):
+        self.assertEqual(DEFAULT_HARNESSES, ('abra-core','abra-hybrid','pi','claude-code'))
+        self.assertTrue(set(DEFAULT_HARNESSES).issubset(HARNESSES))
+
     def test_codex_analytics(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(long_worker, 'HOME', Path(tmp)):
             for first in (True,False):
@@ -70,6 +74,9 @@ class Endurance(unittest.TestCase):
                     cache_miss_tokens=10,cache_hit_tokens=50,prompt_tokens=60,completion_tokens=3,
                     req_bytes=123,resp_bytes=19,upstream_bytes=140,tool_calls=0)
         result = turn_metrics(turn,[call,call])
+        self.assertEqual((result['calls'],result['extra_calls']),(2,1))
+        self.assertEqual(turn_metrics(turn,[])['extra_calls'],0)
+        self.assertEqual(turn_metrics(dict(turn,calls=0),[call])['calls'],1)
         self.assertEqual(result['api_s'],1)
         self.assertEqual(result['first_content_ms'],1012)
         self.assertEqual(result['post_api_ms'],0)

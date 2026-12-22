@@ -16,6 +16,7 @@ from run_bench import harness_definitions
 
 HERE = Path(__file__).resolve().parent
 HARNESSES = [h['id'] for h in harness_definitions()]
+DEFAULT_HARNESSES = ('abra-core', 'abra-hybrid', 'pi', 'claude-code')
 IMAGE = 'localhost/abra-bench:latest'
 
 
@@ -131,7 +132,8 @@ def run_locked(hid, dst, tasks, key, catalog, smoke, rebellion_dir):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('name')
-    parser.add_argument('--only',nargs='+',choices=HARNESSES,default=HARNESSES)
+    parser.add_argument('--only',nargs='+',choices=HARNESSES,default=DEFAULT_HARNESSES,
+                        help='Configurations to run (default: '+ ' '.join(DEFAULT_HARNESSES)+')')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--rebellion-dir',type=Path,help='Read-only Linux CLI distribution to use instead of the image copy')
     args = parser.parse_args()

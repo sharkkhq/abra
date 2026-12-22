@@ -36,6 +36,8 @@ def percentile(xs, p):
 
 
 def turn_metrics(turn, calls):
+    # The completed trace also captures requests logged after the CLI exited.
+    turn = dict(turn, calls=len(calls), extra_calls=max(0,len(calls)-1))
     start = turn['start']
     end = start+turn['seconds']
     api = interval_union((max(start,r['ts_mono']),min(end,r['ts_mono']+r['wall_ms']/1000)) for r in calls)
@@ -60,13 +62,14 @@ def turn_metrics(turn, calls):
 
 
 def summarize(turns):
-    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','http_errors','transport_warnings','tool_calls','tool_responses',
+    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','extra_calls','http_errors','transport_warnings','tool_calls','tool_responses',
               'multi_tool_responses','tool_response_tokens','seconds','api_s','non_api_s',
               'cpu_user_s','cpu_sys_s','io_read_kb','io_write_kb','prompt_tokens','completion_tokens',
               'cache_hit_tokens','cache_miss_tokens','req_bytes','upstream_bytes','resp_bytes','usd','output_bytes')}
     for field in ('peak_rss_mib','max_threads','max_concurrent_procs','home_bytes','context_tokens'):
         result[field] = max((t[field] for t in turns if t.get(field) is not None),default=None)
     result.update(verified=sum(t['ok'] for t in turns), attempts=len(turns),
+                  calls_per_turn=result['calls']/len(turns),p95_calls=percentile([t['calls'] for t in turns],.95),
                   no_tool_turns=sum(t['tool_calls']==0 for t in turns),
                   usd_per_turn=result['usd']/len(turns), cache_pct=100*result['cache_hit_tokens']/max(result['prompt_tokens'],1),
                   previous=sum(t['previous'] for t in turns if t['turn']>1),
@@ -158,6 +161,10 @@ def report(all_stats, count):
     table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms | Median after last API ms',
           lambda s:[round(s[k],2) if s[k] is not None else None for k in ('seconds','api_s','non_api_s','median_s','p95_s','median_first_request_ms','median_first_content_ms','median_post_api_ms')])
     if all(s['code_turns'] for s in all_stats.values()):
+        table('Model round trips','Extra calls, all prompts | Hands-on prompts | Hands-on extra calls | Hands-on calls/prompt | Hands-on p95 calls',
+              lambda s:[s['extra_calls'],s['code_turns']['attempts'],s['code_turns']['extra_calls'],
+                        round(s['code_turns']['calls_per_turn'],2),s['code_turns']['p95_calls']])
+        lines.extend(['Extra calls count every generation request after the first per prompt, including retries and auxiliary requests. Hands-on prompts cover implementation, test writing, review and verification.', ''])
         table('Time by workload','Active s | Including pauses s | Hands-on s | Other s | Hands-on API calls | Hands-on output tokens',
               lambda s:[round(s['seconds'],2),round(s['elapsed_with_pauses_s'],2),round(s['code_turns']['seconds'],2),
                         round(s['seconds']-s['code_turns']['seconds'],2),s['code_turns']['calls'],s['code_turns']['completion_tokens']])
