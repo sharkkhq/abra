@@ -20,6 +20,7 @@ def copilot():
         (home / 'login').write_text(' '.join(sys.argv[1:]))
         return 0
     assert sys.argv[1] == '--acp' and '--allow-all' not in sys.argv
+    (home / 'discovery').touch()
     assert '--disable-builtin-mcps' in sys.argv
     for line in sys.stdin:
         req = json.loads(line)
@@ -81,6 +82,23 @@ def test(cmd, work):
     assert (work / 'picked').read_text() == 'seat-only-high'
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'
+    cache = config.with_name('copilot-models')
+    assert cache.read_text().splitlines() == ['auto', 'seat-only-high', 'mai-code-2']
+    assert cache.stat().st_mode & 0o077 == 0
+    (work / 'discovery').unlink()
+    for corrupt in (False, True):
+        if corrupt:
+            cache.write_bytes(b'invalid\x1b[0m\npartial')
+        tty = Terminal([*cmd, '--no-plugins'], work, path=path)
+        try:
+            tty.expect(b'github-copilot')
+            tty.send(b'/model\r')
+            tty.expect(b'github-copilot/seat-only-high')
+            assert (work / 'discovery').exists() == corrupt
+            assert cache.read_text().splitlines() == ['auto', 'seat-only-high', 'mai-code-2']
+        finally:
+            tty.close()
+    cache.write_text('old-model\n')
     tty = Terminal([*cmd, '--no-plugins'], work, path=path)
     try:
         tty.expect(b'github-copilot')
@@ -89,6 +107,7 @@ def test(cmd, work):
         tty.send(b'\r')
         tty.expect(b'Select Model')
         tty.expect(b'github-copilot/seat-only-high')
+        assert 'old-model' not in cache.read_text()
         tty.send(b'mai-code-2\r')
         tty.expect(b'Switched model -> github-copilot/mai-code-2')
     finally:

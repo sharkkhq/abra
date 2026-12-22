@@ -26,7 +26,7 @@ export struct ProviderStore
 	items: buf.Buf
 	count: usize
 	active_name: buf.Buf
-	seat_models: buf.Buf // per-process discovery; never written to providers.toml
+	seat_models: buf.Buf // enabled Copilot IDs only; never written to providers.toml
 end
 const assert(sizeof(ProviderStore) == 80)
 
@@ -764,6 +764,40 @@ export function provider_store_save(s: *const ProviderStore, path_cstr: *const u
 		i = i + 1
 	end
 
+	return _save_private(path_cstr, &out)
+end
+
+// Discovery is expensive. Persist only the validated newline-separated IDs,
+// never an ACP response, provider settings or authentication information.
+export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
+	if s.seat_models.len > 0 then return true end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not _home_join(envp, ".abra/copilot-models", &path) then return false end
+	local ids: buf.Buf
+	if not buf.buf_init(&ids, 0) then return false end
+	defer buf.buf_free(&ids)
+	if not buf.read_file_all(path.ptr, &ids) or ids.len == 0 or ids.ptr[ids.len - 1] ~= 10 then return false end
+	local i: usize = 0
+	while i < ids.len do
+		local c = ids.ptr[i]
+		if c == 10 then
+			if i == 0 or ids.ptr[i - 1] == 10 then return false end
+		elseif c < 33 or c > 126 then return false end
+		i += 1
+	end
+	return buf.buf_push_bytes(&s.seat_models, ids.ptr, ids.len)
+end
+
+export function save_seat_models(s: *const ProviderStore, envp: *const u64): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	return s.seat_models.len > 0 and provider_store_ensure_dir(envp) and _home_join(envp, ".abra/copilot-models", &path) and _save_private(path.ptr, &s.seat_models)
+end
+
+function _save_private(path_cstr: *const u8, out: *const buf.Buf): bool
 	local tb: buf.Buf
 	if not buf.buf_init(&tb, 0) then
 		return false

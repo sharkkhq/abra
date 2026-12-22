@@ -114,6 +114,8 @@ export struct AgentState
 	p_cfg:            prov.ProviderCfg
 	prov_store:       pstore.ProviderStore
 	prov_store_path:  buf.Buf
+	model_pool: buf.Buf
+	model_options: buf.Buf
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
 	tui_st:           tui.TuiState
@@ -244,6 +246,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.messages, 8192)
 	ok = ok and buf.buf_init(&a.sess_path, 256)
 	ok = ok and buf.buf_init(&a.prov_store_path, 0)
+	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0)
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
 	ok = ok and buf.buf_init(&a.tabs, 0)
@@ -310,6 +313,8 @@ function agent_free(a: *AgentState)
 	acp.acp_client_free(&a.acp_cli)
 	pstore.provider_store_free(&a.prov_store)
 	buf.buf_free(&a.prov_store_path)
+	buf.buf_free(&a.model_pool)
+	buf.buf_free(&a.model_options)
 	prov.provider_cfg_free(&a.p_cfg)
 	buf.buf_free(&a.safe_envp)
 	buf.buf_free(&a.cwd)
@@ -2636,6 +2641,7 @@ function apply_saved_provider_preserve_cli(a: *AgentState, idx: usize): bool
 end
 
 function save_provider_store(a: *AgentState): bool
+	buf.buf_clear(&a.model_options)
 	if a.store_load_failed then return false end
 	if a.prov_store_path.len == 0 then
 		if not pstore.provider_store_default_path(a.envp, &a.prov_store_path) then
@@ -2745,13 +2751,23 @@ function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize
 end
 
 function copilot_refresh(a: *AgentState): bool
+	local fresh: buf.Buf
+	if not buf.buf_init(&fresh, 0) then return false end
+	defer buf.buf_free(&fresh)
 	local ui: *progress.Progress = 0 as *progress.Progress
 	if a.tui_st.raw_active ~= 0 then
 		a.ui_progress.cancelled = false
 		ui = &a.ui_progress
 		tui.tui_spinner_tick(&a.tui_st, "Checking Copilot access", 23, 0)
 	end
-	local ok = acp.copilot_models(a.safe_envp.ptr as *const u64, a.cwd.ptr, ui, &a.prov_store.seat_models)
+	local ok = acp.copilot_models(a.safe_envp.ptr as *const u64, a.cwd.ptr, ui, &fresh)
+	if ok then
+		local old = a.prov_store.seat_models
+		a.prov_store.seat_models = fresh
+		fresh = old
+		buf.buf_clear(&a.model_options)
+		local _saved = pstore.save_seat_models(&a.prov_store, a.envp)
+	end
 	if a.tui_st.raw_active ~= 0 then
 		tui.tui_spinner_clear(&a.tui_st)
 		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
@@ -3228,7 +3244,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
-		if pstore.copilot_oauth_index(&a.prov_store) >= 0 and a.prov_store.seat_models.len == 0 then
+		if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not pstore.load_seat_models(&a.prov_store, a.envp) then
 			if not copilot_refresh(a) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Copilot models unavailable. Use /copilot to sign in again.")
 			end
@@ -3263,16 +3279,14 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 end
 
 function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf): i32
-	local pool: buf.Buf
-	local recs: buf.Buf
-	if not buf.buf_init(&pool, 512) then return 0 end
-	if not buf.buf_init(&recs, 256) then
-		buf.buf_free(&pool)
-		return 0
+	// Both pickers share the grouped catalog. Keep selection and effort local
+	// to each invocation, since the active tab or subagent may have changed.
+	local pool = &a.model_pool
+	local recs = &a.model_options
+	if recs.len == 0 then
+		buf.buf_clear(pool)
+		if not _model_list_load(a, pool, recs) then buf.buf_clear(recs); return 0 end
 	end
-	defer buf.buf_free(&pool)
-	defer buf.buf_free(&recs)
-	if not _model_list_load(a, &pool, &recs) then return 0 end
 	local count = recs.len / sizeof(_ModelOption)
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
@@ -3306,7 +3320,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local i: usize = 0
 	while i < count do
 		local opt = &options[i]
-		local label = _model_spec_ptr(&pool, opt)
+		local label = _model_spec_ptr(pool, opt)
 		buf.buf_clear(&desc)
 		local rank: u32 = 0
 		while rank < acp.ACP_EFFORT_COUNT do
@@ -3346,11 +3360,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		current_level = 0
 	end
 	local custom_idx = menu.count as i32
-	if mode == 0 then
-		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom <provider>/<model>..." as *const u8, "enter any provider/model spec manually" as *const u8)
-	else
-		local _mc2 = tui.tui_menu_add_cstr(&menu, "+ Custom..." as *const u8, "enter <provider>/<model> manually" as *const u8)
-	end
+	local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
 	local choice = tui.tui_select(&a.tui_st, title, &menu as *const tui.TuiMenu, init_sel, true)
 	if choice < 0 then return 0 end
 	if mode ~= 0 and choice == 0 then
@@ -3386,7 +3396,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	if rel >= count then return 0 end
 	local sel = &options[rel]
 	buf.buf_clear(out_spec)
-	if not buf.buf_push_bytes(out_spec, _model_spec_ptr(&pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	if sel.levels == 0 then return 1 end
 	local emenu: tui.TuiMenu
 	tui.tui_menu_init(&emenu)
@@ -5004,7 +5014,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 	end
 	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
-	if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not copilot_refresh(&a) then
+	if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not pstore.load_seat_models(&a.prov_store, a.envp) and not copilot_refresh(&a) then
 		print_stderr("Warning: could not load Copilot seat models. Run abra copilot login.\n")
 	end
 	local ctx: ServerContext
@@ -5785,6 +5795,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			append_tui_banner(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			buf.buf_clear(&a.model_options)
+			buf.buf_clear(&a.prov_store.seat_models)
 			if a.no_plugins == 0 then
 				local _np_r = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
 			end

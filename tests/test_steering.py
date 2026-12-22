@@ -217,6 +217,43 @@ def model_picker(cmd, work, remote=False):
         config.unlink()
 
 
+def remote_catalog(cmd, work):
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == '/v1/models':
+                calls.append(self.path)
+                rows = [dict(spec=f'remote/catalog-{len(calls)}')]
+            else:
+                rows = [dict(id='session', title='main')]
+            body = json.dumps(rows).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1', 0), Handler) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        tty = Terminal([*cmd, '--no-plugins', '--connect', f'http://127.0.0.1:{srv.server_port}', '--token', 'local'], work)
+        try:
+            tty.expect(b'\x1b[?25h')
+            for attempt in (1, 1, 2):
+                if attempt == 2:
+                    tty.send(b'/reload\r')
+                    tty.expect(b'Reloaded system prompt')
+                tty.send(b'/model\r')
+                tty.expect(f'remote/catalog-{attempt}'.encode())
+                assert len(calls) == attempt, calls
+                tty.send(b'\x03')
+        finally:
+            tty.close()
+            srv.shutdown()
+
+
 def stalled_handshake(cmd, work):
     with socket.create_server(('127.0.0.1', 0)) as listener:
         listener.settimeout(6)
@@ -442,6 +479,7 @@ if __name__ == '__main__':
         print('PASS slash selection and mouse scrolling', flush=True)
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)
+        remote_catalog(cmd, work)
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
