@@ -42,6 +42,32 @@ class Terminal:
         os.close(self.fd)
 
 
+def composer(cmd, work):
+    tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
+    try:
+        initial = tty.expect(b'ctx 0')
+        assert b'\x1b[?1006h' in initial and '▌'.encode() in initial and b'turn 0' not in initial
+        tty.send(b'/\x1b[B\r')
+        tty.expect(b'Select Model')
+        tty.send(b'\x1b')
+        tty.expect(b'ctx 0')
+        tty.send(b'/cod\r')
+        tty.expect(b'/code-mode ')
+        tty.send(b'off\r')
+        tty.expect(b'Chai Code Mode OFF')
+        for _ in range(6):
+            tty.send(b'/he\r')
+            tty.expect(b'Commands:')
+        tty.send(b'draft\x1b[<64;13;4M')
+        tty.expect(b'3 lines')
+        tty.send(b'\x1b[<65;13;4M!')
+        tty.expect(b'draft!')
+        tty.send(b'\x15/quit\r')
+        tty.expect(b'\x1b[?1006l')
+    finally:
+        tty.close()
+
+
 def model_picker(cmd, work, remote=False):
     # Put Hydrogen before Neon so its remaining variants are not contiguous.
     config = work / '.abra' / 'providers.toml'
@@ -167,8 +193,8 @@ def provider(cmd, work, version=None, scenario='abort'):
         assert first[-1]['content'].endswith('original')
         if scenario == 'queue':
             # No response headers or text yet. Animation must be clock-driven.
-            for icon in '⠋⠙⠹':
-                tty.expect(icon.encode())
+            for color in (130, 166, 202):
+                tty.expect(f'\x1b[38;5;{color}m●'.encode())
             tty.send(b'wrong\x7ff\r\x1b[200~second\r')
             tty.expect(b'queued 1')
             tty.send(b'\nline\x1b[201~\r' + 'draft π'.encode())
@@ -253,6 +279,8 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
+        composer(cmd, work)
+        print('PASS slash selection and mouse scrolling', flush=True)
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)
         print('PASS model and effort selection', flush=True)

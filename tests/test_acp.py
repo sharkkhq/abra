@@ -226,7 +226,7 @@ def interactive(cmd, work, env):
         expect(b'queued 1')
         os.write(resume, b'1')
         expect(b'SECOND_ANSWER')
-        expect(b'turn 2')
+        expect(b'\x1b[?25h')
         assert (work / 'models').read_text().splitlines()[-1] == 'gemini-4-hydrogen'
         assert (work / 'efforts').read_text().splitlines()[-1] == 'low'
         assert (work / 'inherited').read_text().splitlines()[-1] == 'acp/gemini-4-hydrogen-low'
