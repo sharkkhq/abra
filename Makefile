@@ -180,8 +180,9 @@ $(BUILD_DIR)/test_suite_a64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO
 	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
-	./$(BUILD_DIR)/test_suite_x64
-	$(QEMU_A64) ./$(BUILD_DIR)/test_suite_a64
+	@mkdir -p $(BUILD_DIR)/test-home
+	HOME=$(abspath $(BUILD_DIR))/test-home ./$(BUILD_DIR)/test_suite_x64
+	HOME=$(abspath $(BUILD_DIR))/test-home $(QEMU_A64) ./$(BUILD_DIR)/test_suite_a64
 
 test-acp: cli
 	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64
