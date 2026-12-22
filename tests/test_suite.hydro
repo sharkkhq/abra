@@ -74,6 +74,50 @@ function join_path(dir: *const u8, dir_len: usize, rel: *const u8, out: *buf.Buf
 	return buf.buf_ensure_nul(out)
 end
 
+function file_put_all(path: *const u8, b: *const buf.Buf): bool
+	local n = host.fs_write_all(path, b.ptr as *const u8, b.len)
+	return n == 0
+end
+
+function raw_read_all(path: *const u8, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	return buf.read_file_all(path, out)
+end
+
+function raw_get_u32(p: *const u8, off: usize): u32
+	local v: u32 = 0
+	host.mem_copy(&v as *u8, ((p as u64) + (off as u64)) as *const u8, 4)
+	return v
+end
+
+function raw_put_u32(p: *u8, off: usize, v: u32)
+	host.mem_copy(((p as u64) + (off as u64)) as *u8, &v as *const u8, 4)
+end
+
+function raw_fix_rec_crc(b: *buf.Buf, rec_off: usize): bool
+	if rec_off + 40 > b.len then
+		return false
+	end
+	local dlen = raw_get_u32(b.ptr as *const u8, rec_off + 28) as usize
+	if rec_off + 40 + dlen > b.len then
+		return false
+	end
+	local rp = ((b.ptr as u64) + (rec_off as u64)) as *const u8
+	local c = host.crc32c_hash(rp, 32)
+	c = host.crc32c_update(c, ((rp as u64) + 40) as *const u8, dlen)
+	raw_put_u32(b.ptr, rec_off + 32, c)
+	return true
+end
+
+function build_tool_json(out: *buf.Buf, id_ptr: *const u8, id_len: usize, content: *const u8, clen: usize): bool
+	buf.buf_clear(out)
+	return buf.buf_push_cstr(out, "{\"role\":\"tool\",\"tool_call_id\":") and
+		buf.buf_push_json_str(out, id_ptr, id_len) and
+		buf.buf_push_cstr(out, ",\"content\":") and
+		buf.buf_push_json_str(out, content, clen) and
+		buf.buf_push_byte(out, 125)
+end
+
 function cleanup_dir(dir: *const u8, dir_len: usize, envp: *const u64)
 	local cmd: buf.Buf
 	if not buf.buf_init(&cmd, 256) then
@@ -677,6 +721,678 @@ function test_session_compact(test_dir: *const u8, test_dir_len: usize): i64
 	local zero_score = compact.session_search_file(p_sess.ptr as *const u8, "zzznonexistentzzz", 17, &snips)
 	if zero_score ~= 0 then
 		return fail(name, "session_search_file false positive")
+	end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
+// Test 4b: journal recovery, durability faults, preview, locks
+// ============================================================================
+
+function test_journal_recovery(test_dir: *const u8, test_dir_len: usize): i64
+	local name = "journal_recovery"
+
+	local p: buf.Buf
+	if not buf.buf_init(&p, 256) then return fail(name, "p init") end
+	defer buf.buf_free(&p)
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return fail(name, "raw init") end
+	defer buf.buf_free(&raw)
+	local ids_buf: buf.Buf
+	if not buf.buf_init(&ids_buf, 64) then return fail(name, "ids init") end
+	defer buf.buf_free(&ids_buf)
+
+	local pid_a: [8]u8
+	sess.session_compute_project_id("projJ", 5, &pid_a[0])
+
+	// --- Header stale (checksummed old snapshot), metadata head recovery ---
+	if not join_path(test_dir, test_dir_len, "j_meta.abra", &p) then return fail(name, "join meta") end
+	local s: sess.Session
+	if not sess.session_create(&s, p.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create meta session")
+	end
+	local u1 = "user one"
+	local a1 = "assistant one"
+	local usage_j = "{\"tokens\":10}"
+	local info_j = "{\"title\":\"meta\"}"
+	local id1 = sess.session_append(&s, sess.REC_USER, 0, 0, u1, buf.cstr_len(u1))
+	local id2 = sess.session_append(&s, sess.REC_ASSISTANT, 0, id1, a1, buf.cstr_len(a1))
+	local id3 = sess.session_append(&s, sess.REC_USAGE, 0, id2, usage_j, buf.cstr_len(usage_j))
+	local id4 = sess.session_append(&s, sess.REC_SESSION_INFO, 0, id3, info_j, buf.cstr_len(info_j))
+	if id1 ~= 1 or id2 ~= 2 or id3 ~= 3 or id4 ~= 4 then
+		sess.session_close(&s)
+		return fail(name, "metadata record ids mismatch")
+	end
+	if not sess.session_sync(&s) then
+		sess.session_close(&s)
+		return fail(name, "session_sync true failed")
+	end
+	sess.session_close(&s)
+
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "read meta raw") end
+	local h: sess.AbraHdr
+	host.mem_copy(&h as *u8, raw.ptr as *const u8, sizeof(sess.AbraHdr))
+	h.entry_count = 2
+	h.leaf_id = 2
+	sess.session_header_seal(&h)
+	host.mem_copy(raw.ptr, &h as *const u8, sizeof(sess.AbraHdr))
+	if not file_put_all(p.ptr as *const u8, &raw) then return fail(name, "write stale header") end
+
+	local s2: sess.Session
+	if not sess.session_open(&s2, p.ptr as *const u8) then
+		return fail(name, "open stale header failed")
+	end
+	if s2.node_count ~= 4 or s2.hdr.entry_count ~= 4 or s2.hdr.leaf_id ~= 2 then
+		sess.session_close(&s2)
+		return fail(name, "stale header recovery count/head mismatch")
+	end
+	if not sess.session_header_checksum_valid(&s2.hdr) then
+		sess.session_close(&s2)
+		return fail(name, "recovered header checksum invalid")
+	end
+	if s2.nodes[2].kind ~= sess.REC_USAGE or s2.nodes[3].kind ~= sess.REC_SESSION_INFO then
+		sess.session_close(&s2)
+		return fail(name, "metadata record kinds lost")
+	end
+	buf.buf_clear(&ids_buf)
+	if not sess.session_branch_path(&s2, s2.hdr.leaf_id, &ids_buf) or ids_buf.len ~= 8 then
+		sess.session_close(&s2)
+		return fail(name, "recovered head branch path wrong")
+	end
+	sess.session_close(&s2)
+
+	// --- Checksum-invalid header; readonly must recover in memory but not repair ---
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "reread meta raw") end
+	host.mem_copy(&h as *u8, raw.ptr as *const u8, sizeof(sess.AbraHdr))
+	if h.entry_count ~= 4 or h.leaf_id ~= 2 or not sess.session_header_checksum_valid(&h) then
+		return fail(name, "writer did not persist repaired header")
+	end
+	h.entry_count = 999
+	h.leaf_id = 999
+	host.mem_copy(raw.ptr, &h as *const u8, sizeof(sess.AbraHdr))
+	if not file_put_all(p.ptr as *const u8, &raw) then return fail(name, "write corrupt header") end
+	local before_hdr: [64]u8
+	host.mem_copy(&before_hdr[0], raw.ptr as *const u8, 64)
+	local before_len = raw.len
+
+	local r: sess.Session
+	if not sess.session_open_readonly(&r, p.ptr as *const u8) then
+		return fail(name, "readonly open corrupt header failed")
+	end
+	if r.node_count ~= 4 or r.hdr.entry_count ~= 4 or r.hdr.leaf_id ~= 2 then
+		sess.session_close(&r)
+		return fail(name, "readonly in-memory recovery wrong")
+	end
+	if sess.session_append(&r, sess.REC_USER, 0, 0, u1, 1) ~= 0 or
+		sess.session_set_leaf(&r, 1) or sess.session_sync(&r) then
+		sess.session_close(&r)
+		return fail(name, "readonly session accepted mutation")
+	end
+	sess.session_close(&r)
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "reread after readonly") end
+	if raw.len ~= before_len or not buf.bytes_eq(raw.ptr as *const u8, 64, &before_hdr[0] as *const u8, 64) then
+		return fail(name, "readonly open mutated file or header")
+	end
+
+	local s3: sess.Session
+	if not sess.session_open(&s3, p.ptr as *const u8) then
+		return fail(name, "writer reopen after corrupt header failed")
+	end
+	if s3.hdr.entry_count ~= 4 or s3.hdr.leaf_id ~= 2 then
+		sess.session_close(&s3)
+		return fail(name, "writer repair after corrupt header mismatch")
+	end
+	sess.session_close(&s3)
+
+	// --- Write/sync fault propagation ---
+	local p_fault: buf.Buf
+	if not buf.buf_init(&p_fault, 256) then return fail(name, "fault path init") end
+	defer buf.buf_free(&p_fault)
+	if not join_path(test_dir, test_dir_len, "j_fault.abra", &p_fault) then return fail(name, "join fault") end
+	local sf: sess.Session
+	if not sess.session_create(&sf, p_fault.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create fault session")
+	end
+	local fid = sess.session_append(&sf, sess.REC_USER, 0, 0, u1, buf.cstr_len(u1))
+	if fid ~= 1 then
+		sess.session_close(&sf)
+		return fail(name, "fault session initial append")
+	end
+	local closed_fd = sf.fd
+	local _cf = host.fs_close(closed_fd)
+	if sess.session_append(&sf, sess.REC_ASSISTANT, 0, fid, a1, buf.cstr_len(a1)) ~= 0 then
+		sf.fd = -1
+		sess.session_close(&sf)
+		return fail(name, "append succeeded on bad fd")
+	end
+	if sess.session_sync(&sf) then
+		sf.fd = -1
+		sess.session_close(&sf)
+		return fail(name, "session_sync succeeded on bad fd")
+	end
+	if sess.session_set_leaf(&sf, fid) then
+		sf.fd = -1
+		sess.session_close(&sf)
+		return fail(name, "set_leaf succeeded on bad fd")
+	end
+	sf.fd = -1
+	sess.session_close(&sf)
+
+	// --- Partial tail: readonly ignores without repair; writer truncates ---
+	local p_tail: buf.Buf
+	if not buf.buf_init(&p_tail, 256) then return fail(name, "tail path init") end
+	defer buf.buf_free(&p_tail)
+	if not join_path(test_dir, test_dir_len, "j_tail.abra", &p_tail) then return fail(name, "join tail") end
+	local st: sess.Session
+	if not sess.session_create(&st, p_tail.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create tail session")
+	end
+	local tid1 = sess.session_append(&st, sess.REC_USER, 0, 0, u1, buf.cstr_len(u1))
+	local tid2 = sess.session_append(&st, sess.REC_ASSISTANT, 0, tid1, a1, buf.cstr_len(a1))
+	local saved_off = st.write_off
+	sess.session_close(&st)
+	if tid2 ~= 2 then return fail(name, "tail setup ids") end
+	if not raw_read_all(p_tail.ptr as *const u8, &raw) then return fail(name, "read tail raw") end
+	local garbage = "PARTIAL_TAIL_TORN_BYTES_12345"
+	local _gp = buf.buf_push_cstr(&raw, garbage)
+	local tail_size = raw.len
+	if not file_put_all(p_tail.ptr as *const u8, &raw) then return fail(name, "write tail garbage") end
+
+	local rt: sess.Session
+	if not sess.session_open_readonly(&rt, p_tail.ptr as *const u8) then
+		return fail(name, "readonly open with tail failed")
+	end
+	if rt.node_count ~= 2 or rt.write_off ~= saved_off then
+		sess.session_close(&rt)
+		return fail(name, "readonly tail prefix count/write_off wrong")
+	end
+	sess.session_close(&rt)
+	if host.fs_file_size(p_tail.ptr as *const u8) ~= (tail_size as i64) then
+		return fail(name, "readonly open truncated tail")
+	end
+	local st2: sess.Session
+	if not sess.session_open(&st2, p_tail.ptr as *const u8) then
+		return fail(name, "writer tail recovery failed")
+	end
+	if st2.node_count ~= 2 or st2.write_off ~= saved_off then
+		sess.session_close(&st2)
+		return fail(name, "writer tail prefix wrong")
+	end
+	sess.session_close(&st2)
+	if host.fs_file_size(p_tail.ptr as *const u8) ~= (saved_off as i64) then
+		return fail(name, "writer did not truncate tail")
+	end
+
+	// --- Interior corruption: fail closed, never discard intact suffix ---
+	local p_int: buf.Buf
+	if not buf.buf_init(&p_int, 256) then return fail(name, "int path init") end
+	defer buf.buf_free(&p_int)
+	if not join_path(test_dir, test_dir_len, "j_int.abra", &p_int) then return fail(name, "join int") end
+	local si: sess.Session
+	if not sess.session_create(&si, p_int.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create int session")
+	end
+	local ii1 = sess.session_append(&si, sess.REC_USER, 0, 0, u1, buf.cstr_len(u1))
+	local ii2 = sess.session_append(&si, sess.REC_ASSISTANT, 0, ii1, a1, buf.cstr_len(a1))
+	local ii3 = sess.session_append(&si, sess.REC_USER, 0, ii2, "third record", 12)
+	local msg4 = "fourth intact suffix bytes!"
+	local ii4 = sess.session_append(&si, sess.REC_ASSISTANT, 0, ii3, msg4, buf.cstr_len(msg4))
+	local off2 = si.nodes[1].file_off
+	local off4 = si.nodes[3].file_off
+	sess.session_close(&si)
+	if ii4 ~= 4 then return fail(name, "int setup ids") end
+	if not raw_read_all(p_int.ptr as *const u8, &raw) then return fail(name, "read int raw") end
+	local int_size = raw.len
+	local boff = (off2 as usize) + 40 + 1
+	raw.ptr[boff] = raw.ptr[boff] ^ 255
+	if not file_put_all(p_int.ptr as *const u8, &raw) then return fail(name, "write int corruption") end
+
+	local sc: sess.Session
+	if sess.session_open(&sc, p_int.ptr as *const u8) then
+		sess.session_close(&sc)
+		return fail(name, "writer open accepted interior corruption")
+	end
+	if sess.session_open_readonly(&sc, p_int.ptr as *const u8) then
+		sess.session_close(&sc)
+		return fail(name, "readonly open accepted interior corruption")
+	end
+	if host.fs_file_size(p_int.ptr as *const u8) ~= (int_size as i64) then
+		return fail(name, "interior corruption truncated file")
+	end
+	if not raw_read_all(p_int.ptr as *const u8, &raw) then return fail(name, "reread int raw") end
+	local suf_ptr = ((raw.ptr as u64) + (off4 + 40)) as *const u8
+	if not buf.bytes_eq(suf_ptr, buf.cstr_len(msg4), msg4 as *const u8, buf.cstr_len(msg4)) then
+		return fail(name, "intact suffix was modified/discarded")
+	end
+
+	// --- History preview with interleaved metadata and corrupt header ---
+	local home: buf.Buf
+	local proj: buf.Buf
+	local gitdir: buf.Buf
+	local hpath: buf.Buf
+	local pool: buf.Buf
+	local entries: buf.Buf
+	if not buf.buf_init(&home, 256) or not buf.buf_init(&proj, 256) or not buf.buf_init(&gitdir, 256) or
+		not buf.buf_init(&hpath, 512) or not buf.buf_init(&pool, 0) or not buf.buf_init(&entries, 0) then
+		return fail(name, "preview buffers init")
+	end
+	defer buf.buf_free(&home)
+	defer buf.buf_free(&proj)
+	defer buf.buf_free(&gitdir)
+	defer buf.buf_free(&hpath)
+	defer buf.buf_free(&pool)
+	defer buf.buf_free(&entries)
+	if not join_path(test_dir, test_dir_len, "jhome", &home) or
+		not join_path(test_dir, test_dir_len, "jproj", &proj) or
+		not join_path(test_dir, test_dir_len, "jproj/.git", &gitdir) then
+		return fail(name, "preview join paths")
+	end
+	local _mh = host.fs_mkdir(home.ptr as *const u8, 493)
+	local _mp = host.fs_mkdir(proj.ptr as *const u8, 493)
+	local _mg = host.fs_mkdir(gitdir.ptr as *const u8, 493)
+	local hs: sess.Session
+	if not sess.history_create(&hs, &home, &proj, &hpath) then
+		return fail(name, "history_create failed")
+	end
+	local title_msg = "PreviewTitle prompt for history"
+	local hid1 = sess.session_append(&hs, sess.REC_USER, 0, 0, title_msg, buf.cstr_len(title_msg))
+	local meta_msg = "{\"info\":1}"
+	local hid2 = sess.session_append(&hs, sess.REC_SESSION_INFO, 0, hid1, meta_msg, buf.cstr_len(meta_msg))
+	local reply_msg = "assistant response"
+	local hid3 = sess.session_append(&hs, sess.REC_ASSISTANT, 0, hid2, reply_msg, buf.cstr_len(reply_msg))
+	sess.session_close(&hs)
+	if hid3 ~= 3 then return fail(name, "preview session ids") end
+	if not sess.history_list(&home, &proj, &pool, &entries, false) then
+		return fail(name, "history_list preview failed")
+	end
+	if entries.len ~= sizeof(sess.Recent) then
+		return fail(name, "history_list latest entry count wrong")
+	end
+	local re = entries.ptr as *sess.Recent
+	local title_ptr = ((pool.ptr as u64) + (re.title_off as u64)) as *const u8
+	if not buf.bytes_eq(title_ptr, re.title_len, title_msg as *const u8, buf.cstr_len(title_msg)) then
+		return fail(name, "history preview title mismatch")
+	end
+
+	if not raw_read_all(hpath.ptr as *const u8, &raw) then return fail(name, "read preview raw") end
+	host.mem_copy(&h as *u8, raw.ptr as *const u8, sizeof(sess.AbraHdr))
+	h.entry_count = 777
+	h.leaf_id = 777
+	host.mem_copy(raw.ptr, &h as *const u8, sizeof(sess.AbraHdr))
+	if not file_put_all(hpath.ptr as *const u8, &raw) then return fail(name, "corrupt preview header") end
+	buf.buf_clear(&pool)
+	buf.buf_clear(&entries)
+	if not sess.history_list(&home, &proj, &pool, &entries, false) or entries.len ~= sizeof(sess.Recent) then
+		return fail(name, "history preview failed on stale header")
+	end
+	re = entries.ptr as *sess.Recent
+	title_ptr = ((pool.ptr as u64) + (re.title_off as u64)) as *const u8
+	if not buf.bytes_eq(title_ptr, re.title_len, title_msg as *const u8, buf.cstr_len(title_msg)) then
+		return fail(name, "history preview title mismatch after stale header")
+	end
+
+	pass(name)
+	return 0
+end
+
+function test_journal_locks(test_dir: *const u8, test_dir_len: usize): i64
+	local name = "journal_locks"
+	local p: buf.Buf
+	if not buf.buf_init(&p, 256) then return fail(name, "path init") end
+	defer buf.buf_free(&p)
+	if not join_path(test_dir, test_dir_len, "j_lock.abra", &p) then return fail(name, "join lock") end
+	local pid_a: [8]u8
+	local pid_b: [8]u8
+	sess.session_compute_project_id("lockA", 5, &pid_a[0])
+	sess.session_compute_project_id("lockB", 5, &pid_b[0])
+
+	local s: sess.Session
+	if not sess.session_create(&s, p.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create lock session")
+	end
+	local u = "lock test user"
+	local id1 = sess.session_append(&s, sess.REC_USER, 0, 0, u, buf.cstr_len(u))
+	if id1 ~= 1 then
+		sess.session_close(&s)
+		return fail(name, "lock initial append")
+	end
+
+	local s_other: sess.Session
+	if sess.session_open(&s_other, p.ptr as *const u8) then
+		sess.session_close(&s_other)
+		sess.session_close(&s)
+		return fail(name, "second writer acquired lock")
+	end
+	local r: sess.Session
+	if sess.session_open_readonly(&r, p.ptr as *const u8) then
+		sess.session_close(&r)
+		sess.session_close(&s)
+		return fail(name, "readonly shielded writer lock")
+	end
+	if compact.session_relocate_file(p.ptr as *const u8, &pid_b[0] as *const u8) then
+		sess.session_close(&s)
+		return fail(name, "relocate ignored writer lock")
+	end
+	if not sess.session_sync(&s) then
+		sess.session_close(&s)
+		return fail(name, "sync with lock failed")
+	end
+	sess.session_close(&s)
+
+	local r1: sess.Session
+	local r2: sess.Session
+	if not sess.session_open_readonly(&r1, p.ptr as *const u8) then
+		return fail(name, "readonly r1 failed")
+	end
+	if not sess.session_open_readonly(&r2, p.ptr as *const u8) then
+		sess.session_close(&r1)
+		return fail(name, "second shared readonly failed")
+	end
+	if sess.session_open(&s_other, p.ptr as *const u8) then
+		sess.session_close(&s_other)
+		sess.session_close(&r1)
+		sess.session_close(&r2)
+		return fail(name, "writer acquired lock while shared readers")
+	end
+	if compact.session_relocate_file(p.ptr as *const u8, &pid_b[0] as *const u8) then
+		sess.session_close(&r1)
+		sess.session_close(&r2)
+		return fail(name, "relocate ignored shared readonly lock")
+	end
+	sess.session_close(&r1)
+	if sess.session_open(&s_other, p.ptr as *const u8) then
+		sess.session_close(&s_other)
+		sess.session_close(&r2)
+		return fail(name, "writer acquired lock while reader r2 held")
+	end
+	sess.session_close(&r2)
+
+	if not sess.session_open(&s_other, p.ptr as *const u8) then
+		return fail(name, "writer reopen after readers failed")
+	end
+	sess.session_close(&s_other)
+	if not compact.session_relocate_file(p.ptr as *const u8, &pid_b[0] as *const u8) then
+		return fail(name, "relocate after unlock failed")
+	end
+	if not sess.session_open_readonly(&r1, p.ptr as *const u8) then
+		return fail(name, "readonly reopen after relocate failed")
+	end
+	local pid_ok = buf.bytes_eq(&r1.hdr.project_id[0] as *const u8, 8, &pid_b[0] as *const u8, 8)
+	sess.session_close(&r1)
+	if not pid_ok then
+		return fail(name, "relocated project_id mismatch")
+	end
+
+	// Missing file: readonly must not create a zombie.
+	local nope: buf.Buf
+	if not buf.buf_init(&nope, 256) then return fail(name, "nope path init") end
+	defer buf.buf_free(&nope)
+	if not join_path(test_dir, test_dir_len, "j_nope.abra", &nope) then return fail(name, "join nope") end
+	local rn: sess.Session
+	if sess.session_open_readonly(&rn, nope.ptr as *const u8) or host.fs_exists(nope.ptr as *const u8) ~= 0 then
+		return fail(name, "readonly missing file created or opened")
+	end
+
+	pass(name)
+	return 0
+end
+
+function test_journal_dedup(test_dir: *const u8, test_dir_len: usize): i64
+	local name = "journal_dedup"
+	local p: buf.Buf
+	local raw: buf.Buf
+	local content: buf.Buf
+	local pA: buf.Buf
+	local pB: buf.Buf
+	local pC: buf.Buf
+	local pD: buf.Buf
+	local pE: buf.Buf
+	local rb: buf.Buf
+	local jsonl: buf.Buf
+	local snips: buf.Buf
+	if not buf.buf_init(&p, 256) or not buf.buf_init(&raw, 0) or not buf.buf_init(&content, 4096) or
+		not buf.buf_init(&pA, 0) or not buf.buf_init(&pB, 0) or not buf.buf_init(&pC, 0) or
+		not buf.buf_init(&pD, 0) or not buf.buf_init(&pE, 0) or not buf.buf_init(&rb, 0) or
+		not buf.buf_init(&jsonl, 4096) or not buf.buf_init(&snips, 1024) then
+		return fail(name, "dedup buffers init")
+	end
+	defer buf.buf_free(&p)
+	defer buf.buf_free(&raw)
+	defer buf.buf_free(&content)
+	defer buf.buf_free(&pA)
+	defer buf.buf_free(&pB)
+	defer buf.buf_free(&pC)
+	defer buf.buf_free(&pD)
+	defer buf.buf_free(&pE)
+	defer buf.buf_free(&rb)
+	defer buf.buf_free(&jsonl)
+	defer buf.buf_free(&snips)
+
+	local rep: usize = 0
+	while rep < 120 do
+		local _pp = buf.buf_push_cstr(&content, "ZxQUniqueToken abcdefghijklmnopqrstuvwxyz0123456789 ")
+		rep = rep + 1
+	end
+	if not build_tool_json(&pA, "call_A", 6, content.ptr as *const u8, content.len) or
+		not build_tool_json(&pB, "call_B_long", 11, content.ptr as *const u8, content.len) or
+		not build_tool_json(&pC, "call_C", 6, content.ptr as *const u8, content.len) or
+		not build_tool_json(&pD, "call_D", 6, content.ptr as *const u8, content.len) or
+		not build_tool_json(&pE, "call_E", 6, content.ptr as *const u8, content.len) then
+		return fail(name, "build tool json failed")
+	end
+	local pid_a: [8]u8
+	sess.session_compute_project_id("projDedup", 9, &pid_a[0])
+	if not join_path(test_dir, test_dir_len, "j_dedup.abra", &p) then return fail(name, "join dedup") end
+	local s: sess.Session
+	if not sess.session_create(&s, p.ptr as *const u8, &pid_a[0] as *const u8) then
+		return fail(name, "create dedup session")
+	end
+	local u = "branch root"
+	local id1 = sess.session_append(&s, sess.REC_USER, 0, 0, u, buf.cstr_len(u))
+	local id2 = sess.session_append(&s, sess.REC_ASSISTANT, 0, id1, "assistant", 9)
+	local id3 = sess.session_append(&s, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id2, pA.ptr as *const u8, pA.len)
+	local id4 = sess.session_append(&s, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id3, pB.ptr as *const u8, pB.len)
+	local id5 = sess.session_append(&s, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id4, pC.ptr as *const u8, pC.len)
+	if id1 ~= 1 or id2 ~= 2 or id3 ~= 3 or id4 ~= 4 or id5 ~= 5 then
+		sess.session_close(&s)
+		return fail(name, "dedup record ids mismatch")
+	end
+	if (s.nodes[2].flags & sess.FLAG_DEDUP_REF) ~= 0 or
+		(s.nodes[3].flags & sess.FLAG_DEDUP_REF) == 0 or
+		(s.nodes[4].flags & sess.FLAG_DEDUP_REF) == 0 then
+		sess.session_close(&s)
+		return fail(name, "dedup flags wrong")
+	end
+	if s.nodes[3].raw_len ~= (pB.len as u32) or s.nodes[3].disk_len >= (pB.len as u32) / 4 or
+		s.nodes[4].disk_len >= (pC.len as u32) / 4 then
+		sess.session_close(&s)
+		return fail(name, "dedup stored size mismatch")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&s, id3, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pA.ptr as *const u8, pA.len) then
+		sess.session_close(&s)
+		return fail(name, "root tool payload roundtrip mismatch")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&s, id4, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pB.ptr as *const u8, pB.len) then
+		sess.session_close(&s)
+		return fail(name, "dedup tool payload B roundtrip mismatch")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&s, id5, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pC.ptr as *const u8, pC.len) then
+		sess.session_close(&s)
+		return fail(name, "dedup tool payload C roundtrip mismatch")
+	end
+	local off3 = s.nodes[2].file_off
+	local off4 = s.nodes[3].file_off
+	local off5 = s.nodes[4].file_off
+	sess.session_close(&s)
+
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "read dedup raw") end
+	if raw_get_u32(raw.ptr as *const u8, (off4 as usize) + 40) ~= 0x31435441 or
+		raw_get_u32(raw.ptr as *const u8, (off5 as usize) + 40) ~= 0x31435441 then
+		return fail(name, "content ref magic missing")
+	end
+	if raw_get_u32(raw.ptr as *const u8, (off4 as usize) + 44) ~= 3 or
+		raw_get_u32(raw.ptr as *const u8, (off5 as usize) + 44) ~= 3 then
+		return fail(name, "dedup references not direct to root")
+	end
+
+	// Reopen: lazy index rebuilt from records; append another duplicate and a branch.
+	local s2: sess.Session
+	if not sess.session_open(&s2, p.ptr as *const u8) then return fail(name, "reopen dedup writer failed") end
+	if s2.node_count ~= 5 then
+		sess.session_close(&s2)
+		return fail(name, "reopen dedup node_count wrong")
+	end
+	local id6 = sess.session_append(&s2, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id5, pD.ptr as *const u8, pD.len)
+	if id6 ~= 6 or (s2.nodes[5].flags & sess.FLAG_DEDUP_REF) == 0 then
+		sess.session_close(&s2)
+		return fail(name, "lazy dedup index did not dedup after reopen")
+	end
+	if not sess.session_set_leaf(&s2, id2) or s2.hdr.leaf_id ~= id2 then
+		sess.session_close(&s2)
+		return fail(name, "dedup branch set_leaf failed")
+	end
+	local id7 = sess.session_append(&s2, sess.REC_ASSISTANT, 0, id2, "branch B reply", 14)
+	local id8 = sess.session_append(&s2, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id7, pE.ptr as *const u8, pE.len)
+	if id7 ~= 7 or id8 ~= 8 or (s2.nodes[7].flags & sess.FLAG_DEDUP_REF) == 0 then
+		sess.session_close(&s2)
+		return fail(name, "cross-branch dedup append failed")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&s2, id8, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pE.ptr as *const u8, pE.len) then
+		sess.session_close(&s2)
+		return fail(name, "cross-branch dedup roundtrip mismatch")
+	end
+	local bp: buf.Buf
+	if not buf.buf_init(&bp, 64) then
+		sess.session_close(&s2)
+		return fail(name, "branch buf init")
+	end
+	defer buf.buf_free(&bp)
+	if not sess.session_branch_path(&s2, id8, &bp) or bp.len ~= 16 then
+		sess.session_close(&s2)
+		return fail(name, "dedup branch path length wrong")
+	end
+	local bidp = bp.ptr as *const u32
+	if bidp[0] ~= 1 or bidp[1] ~= 2 or bidp[2] ~= 7 or bidp[3] ~= 8 then
+		sess.session_close(&s2)
+		return fail(name, "dedup branch path ids wrong")
+	end
+	local off6 = s2.nodes[5].file_off
+	local off8 = s2.nodes[7].file_off
+	sess.session_close(&s2)
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "reread dedup raw") end
+	if raw_get_u32(raw.ptr as *const u8, (off6 as usize) + 44) ~= 3 or
+		raw_get_u32(raw.ptr as *const u8, (off8 as usize) + 44) ~= 3 then
+		return fail(name, "dedup after reopen not direct root ref")
+	end
+
+	// Readonly export/search must reconstruct exact payloads and preserve branch.
+	local r: sess.Session
+	if not sess.session_open_readonly(&r, p.ptr as *const u8) then return fail(name, "readonly dedup open failed") end
+	if r.hdr.leaf_id ~= 8 then
+		sess.session_close(&r)
+		return fail(name, "readonly dedup leaf mismatch")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&r, id8, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pE.ptr as *const u8, pE.len) then
+		sess.session_close(&r)
+		return fail(name, "readonly dedup payload mismatch")
+	end
+	if not sess.session_export_jsonl(&r, &jsonl) then
+		sess.session_close(&r)
+		return fail(name, "readonly dedup export failed")
+	end
+	if not has_sub(&jsonl, "call_B_long") or not has_sub(&jsonl, "ZxQUniqueToken") then
+		sess.session_close(&r)
+		return fail(name, "dedup export missing reconstructed content")
+	end
+	sess.session_close(&r)
+	buf.buf_clear(&snips)
+	local score = compact.session_search_file(p.ptr as *const u8, "ZxQUniqueToken", 14, &snips)
+	if score == 0 or snips.len == 0 then
+		return fail(name, "dedup search failed")
+	end
+
+	// Small repeated tool content must not use a reference record.
+	local ps: buf.Buf
+	if not buf.buf_init(&ps, 256) then return fail(name, "small path init") end
+	defer buf.buf_free(&ps)
+	if not join_path(test_dir, test_dir_len, "j_small.abra", &ps) then return fail(name, "join small") end
+	local small_content = "tiny repeated content"
+	local sm1: buf.Buf
+	local sm2: buf.Buf
+	if not buf.buf_init(&sm1, 0) or not buf.buf_init(&sm2, 0) then return fail(name, "small payload init") end
+	defer buf.buf_free(&sm1)
+	defer buf.buf_free(&sm2)
+	local _b1 = build_tool_json(&sm1, "s1", 2, small_content as *const u8, buf.cstr_len(small_content))
+	local _b2 = build_tool_json(&sm2, "s2", 2, small_content as *const u8, buf.cstr_len(small_content))
+	local ss: sess.Session
+	if not sess.session_create(&ss, ps.ptr as *const u8, &pid_a[0] as *const u8) then return fail(name, "create small session") end
+	local sid1 = sess.session_append(&ss, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, 0, sm1.ptr as *const u8, sm1.len)
+	local sid2 = sess.session_append(&ss, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, sid1, sm2.ptr as *const u8, sm2.len)
+	if sid2 ~= 2 or (ss.nodes[1].flags & sess.FLAG_DEDUP_REF) ~= 0 then
+		sess.session_close(&ss)
+		return fail(name, "small repeated tool content was deduped")
+	end
+	sess.session_close(&ss)
+
+	// --- Validated backward references: bad hash rejects on read; bad/chain ref rejects on open ---
+	local pbad: buf.Buf
+	if not buf.buf_init(&pbad, 256) then return fail(name, "bad path init") end
+	defer buf.buf_free(&pbad)
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "read base dedup raw") end
+
+	// bad content hash in record 4 descriptor, with CRC recomputed
+	raw.ptr[(off4 as usize) + 40 + 24] = raw.ptr[(off4 as usize) + 40 + 24] ^ 255
+	if not raw_fix_rec_crc(&raw, off4 as usize) then return fail(name, "fix badhash crc failed") end
+	if not join_path(test_dir, test_dir_len, "j_badhash.abra", &pbad) then return fail(name, "join badhash") end
+	if not file_put_all(pbad.ptr as *const u8, &raw) then return fail(name, "write badhash") end
+	local rbad: sess.Session
+	if not sess.session_open_readonly(&rbad, pbad.ptr as *const u8) then
+		return fail(name, "open structurally valid badhash ref failed")
+	end
+	buf.buf_clear(&rb)
+	if sess.session_read_payload(&rbad, 4, &rb) then
+		sess.session_close(&rbad)
+		return fail(name, "bad content hash reference was accepted")
+	end
+	buf.buf_clear(&rb)
+	if not sess.session_read_payload(&rbad, 3, &rb) or not buf.bytes_eq(rb.ptr as *const u8, rb.len, pA.ptr as *const u8, pA.len) then
+		sess.session_close(&rbad)
+		return fail(name, "root payload unreadable next to bad hash ref")
+	end
+	sess.session_close(&rbad)
+
+	// self/forward reference (ref_id == own id) rejected by open
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "read base for self ref") end
+	raw_put_u32(raw.ptr, (off4 as usize) + 44, 4)
+	if not raw_fix_rec_crc(&raw, off4 as usize) then return fail(name, "fix selfref crc failed") end
+	if not join_path(test_dir, test_dir_len, "j_selfref.abra", &pbad) then return fail(name, "join selfref") end
+	if not file_put_all(pbad.ptr as *const u8, &raw) then return fail(name, "write selfref") end
+	local self_size = raw.len
+	local x: sess.Session
+	if sess.session_open(&x, pbad.ptr as *const u8) or sess.session_open_readonly(&x, pbad.ptr as *const u8) then
+		sess.session_close(&x)
+		return fail(name, "non-backward reference accepted")
+	end
+	if host.fs_file_size(pbad.ptr as *const u8) ~= (self_size as i64) then
+		return fail(name, "invalid ref open truncated file")
+	end
+
+	// chained reference (record 5 points to record 4 which is itself a ref)
+	if not raw_read_all(p.ptr as *const u8, &raw) then return fail(name, "read base for chain ref") end
+	raw_put_u32(raw.ptr, (off5 as usize) + 44, 4)
+	if not raw_fix_rec_crc(&raw, off5 as usize) then return fail(name, "fix chainref crc failed") end
+	if not join_path(test_dir, test_dir_len, "j_chainref.abra", &pbad) then return fail(name, "join chainref") end
+	if not file_put_all(pbad.ptr as *const u8, &raw) then return fail(name, "write chainref") end
+	if sess.session_open(&x, pbad.ptr as *const u8) or sess.session_open_readonly(&x, pbad.ptr as *const u8) then
+		sess.session_close(&x)
+		return fail(name, "chained reference accepted")
 	end
 
 	pass(name)
@@ -2881,6 +3597,9 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_json() end
 	if rc == 0 then rc = test_tools(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_session_compact(dir.ptr as *const u8, dir.len) end
+	if rc == 0 then rc = test_journal_recovery(dir.ptr as *const u8, dir.len) end
+	if rc == 0 then rc = test_journal_locks(dir.ptr as *const u8, dir.len) end
+	if rc == 0 then rc = test_journal_dedup(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_prompts_config(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_codemode(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_copilot_sdk(dir.ptr as *const u8, dir.len, envp) end
@@ -2896,7 +3615,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 15 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 18 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end
