@@ -52,6 +52,7 @@ export struct AcpClient
 	transport_dead:  u32
 	chai_enabled:    u32
 	subagents:       u32
+	parent_model:    *const buf.Buf // borrowed for session/new only
 	trust_project:   u32
 	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
@@ -1334,6 +1335,13 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		end
 		if c.subagents ~= 0 then
 			ok = ok and buf.buf_push_cstr(&params, ",\"--subagents\"")
+			if (c.parent_model as u64) ~= 0 and c.parent_model.len > 0 then
+				local model: buf.Buf
+				local _init = buf.buf_init(&model, 0)
+				defer buf.buf_free(&model)
+				ok = ok and buf.buf_push_cstr(&model, "acp/") and buf.buf_push_bytes(&model, c.parent_model.ptr, c.parent_model.len)
+				ok = ok and buf.buf_push_cstr(&params, ",\"--model\",") and buf.buf_push_json_str(&params, model.ptr, model.len)
+			end
 			if c.trust_project ~= 0 then
 				ok = ok and buf.buf_push_cstr(&params, ",\"--trust\"")
 			end
@@ -1497,6 +1505,8 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 	if not ok or not _request_simple(c, "session/set_model" as *const u8, &params, id1, 30000, &result) then
 		return false
 	end
+	// The previous model can no longer be assumed even if configuring effort fails.
+	buf.buf_clear(&c.current_model)
 	if level_len > 0 then
 		buf.buf_clear(&params)
 		buf.buf_clear(&result)
@@ -1512,12 +1522,7 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 			return false
 		end
 	end
-	buf.buf_clear(&c.current_model)
-	if not buf.buf_push_bytes(&c.current_model, model_ptr, model_len) then
-		buf.buf_clear(&c.current_model)
-		return false
-	end
-	return true
+	return buf.buf_push_bytes(&c.current_model, model_ptr, model_len)
 end
 
 function _send_cancel(c: *AcpClient): bool

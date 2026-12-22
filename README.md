@@ -31,6 +31,15 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 ./build/abra_x64 sessions export work.abra
 ```
 
+## Interactive controls
+
+- **Pick a model:** `/model` lists each ACP model once. Select a model to choose its effort level. Only available levels appear; Esc cancels without changing the current model. `/settings` uses the same picker for the subagent default. Scripts can still pass a full ID such as `--model acp/gemini-4-neon-high`.
+- **Steer a turn:** type while Abra is working, then press Enter to queue a message. The activity line shows the count and a preview. Shift+Enter or Alt+Enter inserts a newline. Messages run in order as prompt text, including text beginning with `!` or `/`.
+- **When steering takes effect:** Abra lets the active tool or parallel batch finish, skips any remaining unstarted calls from that response, then sends the correction. With ACP or `--connect`, queued prompts follow the current agent response. An unfinished draft stays in the composer.
+- **Interrupt:** Esc or Ctrl+C stops the active turn and returns unsent messages to the composer as one editable draft. Nothing from that draft is sent until you submit it.
+
+`make test-steering` runs local terminal tests for both architectures, including HTTP and TLS streaming, using Python 3.11+, OpenSSL and QEMU. It requires no provider credentials.
+
 ## Gemini through Antigravity ACP
 
 Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.1). Abra starts `agy acp` and registers the running Abra binary as a local stdio MCP server. Linux `/proc` must be available.

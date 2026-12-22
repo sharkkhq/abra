@@ -79,6 +79,9 @@ def peer():
             assert server['args'][1:3] == ['--cwd', params['cwd']]
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
+            if '--subagents' in server['args']:
+                with open('inherited', 'a') as f:
+                    print(server['args'][server['args'].index('--model') + 1], file=f)
             result = {'sessionId': sid}
         elif method == 'session/prompt':
             text = params['prompt'][-1]['text']
@@ -101,6 +104,11 @@ def peer():
                     sessionUpdate='tool_call', name='waiting-for-cancel', status='in_progress')))
                 assert json.loads(sys.stdin.readline())['method'] == 'session/cancel'
                 return
+            if text.endswith('hold-turn'):
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', name='waiting-for-queue', status='in_progress')))
+                with open('resume', 'rb') as fifo:
+                    assert fifo.read(1) == b'1'
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -112,14 +120,18 @@ def peer():
                 update('tool_call_update', rawInput=args, toolCallId='r', status='completed', rawOutput='result')
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
+            answer = 'SECOND_ANSWER' if text == 'queued correction' else 'ack'
             send(method='session/update', params=dict(sessionId=sid, update=dict(
-                sessionUpdate='agent_message_chunk', content=dict(type='text', text='ack'))))
+                sessionUpdate='agent_message_chunk', content=dict(type='text', text=answer))))
             result = {'stopReason': 'end_turn'}
         elif method == 'session/set_model':
             with open('models', 'a') as f:
                 print(params['modelId'], file=f)
         else:
             assert method == 'session/set_config_option', method
+            if params['configId'] == 'thought_level':
+                with open('efforts', 'a') as f:
+                    print(params['value'], file=f)
         send(id=req['id'], result=result)
 
 
@@ -191,6 +203,8 @@ def interactive(cmd, work, env):
     """Exercise Esc without text deltas, then pivot a saved conversation and reopen it."""
     args = [*cmd, '--provider', 'acp', '--session', 'saved.abra']
     master, slave = os.openpty()
+    os.mkfifo(work / 'resume')
+    resume = os.open(work / 'resume', os.O_RDWR | os.O_NONBLOCK)
     termios.tcsetwinsize(slave, (32, 110))
     proc = subprocess.Popen(args, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
@@ -204,6 +218,18 @@ def interactive(cmd, work, env):
 
     try:
         expect(b'gemini-4-neon')
+        os.write(master, b'/model\rhydrogen\rlow\r')
+        expect(b'Switched model -> acp/gemini-4-hydrogen-low')
+        os.write(master, b'hold-turn\r')
+        expect(b'waiting-for-queue')
+        os.write(master, b'queued correction\r')
+        expect(b'queued 1')
+        os.write(resume, b'1')
+        expect(b'SECOND_ANSWER')
+        expect(b'turn 2')
+        assert (work / 'models').read_text().splitlines()[-1] == 'gemini-4-hydrogen'
+        assert (work / 'efforts').read_text().splitlines()[-1] == 'low'
+        assert (work / 'inherited').read_text().splitlines()[-1] == 'acp/gemini-4-hydrogen-low'
         os.write(master, b'quiet-turn\r')
         expect(b'waiting-for-cancel')
         os.write(master, b'\x1b')
@@ -216,6 +242,7 @@ def interactive(cmd, work, env):
         proc.terminate()
         proc.wait(timeout=5)
         os.close(master)
+        os.close(resume)
     subprocess.run([*args, '-p', 'reopen'], cwd=work, env=env, capture_output=True, timeout=10, check=True)
     last = json.loads((work / 'requests').read_text().splitlines()[-1])[1]
     assert last.endswith('reopen') and 'quiet-turn' not in last

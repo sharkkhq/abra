@@ -77,6 +77,18 @@ def model_picker(cmd, work, remote=False):
         tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
         tty.send(b'/model\rorchestrator-neon\r')
         tty.expect(b'Switched model -> custom/gemini-pro-orchestrator-neon')
+        if not remote:
+            tty.send(b'/settings\r')
+            tty.expect(b'Subagent default model')
+            tty.send(b'\x1b[B\r')
+            tty.expect(b'Subagent Default Model')
+            tty.send(b'hydrogen\r')
+            tty.expect('Select effort · custom/gemini-4-hydrogen'.encode())
+            tty.send(b'low\r')
+            tty.expect(b'custom/gemini-4-hydrogen-low')
+            settings = config.with_name('settings.toml')
+            assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
+            settings.unlink()
     finally:
         tty.close()
         if server:

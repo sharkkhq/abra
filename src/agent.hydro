@@ -371,11 +371,18 @@ end
 function sync_acp_client(a: *AgentState): bool
 	if a.p_cfg.kind == prov.PROV_ACP then
 		local subagents = a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT
+		// The MCP child receives its inherited model at session creation. A fresh
+		// session also clears any prior explicit effort when choosing Default.
+		if a.acp_cli.current_model.len > 0 and not buf.bytes_eq(a.acp_cli.current_model.ptr, a.acp_cli.current_model.len, a.p_cfg.model.ptr, a.p_cfg.model.len) then
+			local _base, effort = acp.acp_split_effort_variant(a.p_cfg.model.ptr, a.p_cfg.model.len)
+			if subagents ~= 0 or effort == 0 then agent_reset_acp_session(a) end
+		end
 		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents then
 			agent_reset_acp_session(a)
 		end
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.subagents = subagents
+		a.acp_cli.parent_model = &a.p_cfg.model
 		a.acp_cli.trust_project = a.trust_project
 		a.acp_cli.reverse_tools = a.acp_reverse
 		a.acp_cli.on_update = acp_update
@@ -1607,14 +1614,24 @@ function dispatch_tool(
 		end
 
 		local scfg: tools.SubagentCfg
+		local inherited: buf.Buf
+		local _init_model = buf.buf_init(&inherited, 0)
+		defer buf.buf_free(&inherited)
 		scfg.exe_cstr = a.self_exe.ptr as *const u8
 		scfg.cwd_cstr = a.cwd.ptr as *const u8
 		scfg.envp = a.envp
+		scfg.default_model = 0 as *const u8
 		if a.settings.subagents_default_model.len > 0 then
 			local _sdmn = buf.buf_ensure_nul(&a.settings.subagents_default_model)
 			scfg.default_model = a.settings.subagents_default_model.ptr as *const u8
-		else
-			scfg.default_model = 0 as *const u8
+		elseif a.provider_configured == 0 and a.p_cfg.model.len > 0 then
+			// `abra mcp --model` carries the parent's qualified model spec.
+			scfg.default_model = a.p_cfg.model.ptr
+		elseif a.provider_configured ~= 0 and provider_status_label(a, &inherited) and buf.buf_ensure_nul(&inherited) then
+			local slash, found = buf.bytes_find(inherited.ptr, inherited.len, "/", 1, 0)
+			if found and pstore.provider_store_find(&a.prov_store, inherited.ptr, slash) >= 0 then
+				scfg.default_model = inherited.ptr
+			end
 		end
 		scfg.timeout_sec = a.settings.subagents_timeout_sec
 		scfg.max_parallel = a.settings.subagents_max_parallel
@@ -3625,6 +3642,7 @@ function handle_cmd_settings(a: *AgentState)
 			if not cfgmod.settings_save(&a.settings as *const cfgmod.AbraSettings, a.home.ptr as *const u8, a.home.len) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Warning: failed saving ~/.abra/settings.toml")
 			end
+			if choice == 1 then agent_reset_acp_session(a) end
 			sync_tool_flags(a)
 			local _rb = agent_rebuild_system_prompt(a)
 			sync_tui_status(a)
