@@ -156,6 +156,19 @@ struct FrameLines
 	count: u32
 end
 
+struct TableColumn
+	width: u32
+	minimum: u32
+	align: i32
+	first: u32
+	lines: u32
+end
+
+struct TableScratch
+	line: buf.Buf
+	parts: FrameLines
+end
+
 struct RenderCtx
 	streaming: bool
 	popup_first: usize
@@ -2370,9 +2383,7 @@ end
 function compute_wrap_lines(out: *const buf.Buf, max_cols: u32, lb: *buf.Buf): usize
 	buf.buf_clear(lb)
 	local mc = max_cols
-	if mc < 4 then
-		mc = 4
-	end
+	if mc == 0 then mc = 1 end
 	if out.len == 0 then
 		wrap_line_push(lb, 0, 0, 0)
 		return 1
@@ -2770,21 +2781,33 @@ function ansi_end(src: *const u8, len: usize, start: usize): usize
 	return i
 end
 
-function ansi_width(src: *const u8, len: usize, word: bool): u32
+// Count display cells, not UTF-8 bytes or escape sequences. The widest word
+// is the lower bound for a column when fitting a table to the viewport.
+function measure_ansi(src: *const u8, len: usize, first_word: bool): (u32, u32)
 	local i: usize = 0
 	local width: u32 = 0
+	local word: u32 = 0
+	local longest: u32 = 0
 	while i < len do
 		if src[i] == 27 then
 			i = ansi_end(src, len, i)
 			continue
 		end
-		if word and (src[i] == 32 or src[i] == 9) then break end
 		local cp, size = utf8_decode_at(src, len, i)
 		if size == 0 then break end
-		width += cp_display_width(cp)
+		local w = cp_display_width(cp)
+		if cp == 32 or cp == 9 then
+			if first_word then break end
+			word = 0
+		else
+			if cp == (md.CELL_BREAK as u32) then w = 1 end
+			word += w
+			if word > longest then longest = word end
+		end
+		width += w
 		i += size
 	end
-	return width
+	return width, longest
 end
 
 function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: *FrameLines)
@@ -2835,6 +2858,14 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 	local word_start = true
 	local has_text = false
 	local i: usize = 0
+	// A word may fit the viewport but not the usual response indentation.
+	// Reclaim only the leading spaces needed to avoid splitting it.
+	local indent: usize = 0
+	while indent < len and src[indent] == 32 do indent += 1 end
+	if indent > 0 and indent < len then
+		local word, _longest = measure_ansi(((src as u64) + (indent as u64)) as *const u8, len - indent, true)
+		if word <= mc and indent > ((mc - word) as usize) then i = indent - ((mc - word) as usize) end
+	end
 	while i < len do
 		// Internally generated OSC 8 spans are zero-width. Balance each
 		// physical row so differential redraws never leak a clickable target.
@@ -2877,6 +2908,7 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 			break
 		end
 		local w = cp_display_width(cp)
+		if cp == (md.CELL_BREAK as u32) then w = 1 end
 		local space = cp == 32 or cp == 9
 		if space and vcol >= mc and has_text then
 			word_start = true
@@ -2887,7 +2919,7 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 		// codepoint boundaries only for tokens wider than the entire row.
 		local needed = w
 		if word_start and not space and has_text then
-			local word_w = ansi_width(((src as u64) + (i as u64)) as *const u8, len - i, true)
+			local word_w, _longest = measure_ansi(((src as u64) + (i as u64)) as *const u8, len - i, true)
 			if word_w <= mc then needed = word_w end
 		end
 		if vcol + needed > mc and vcol > 0 then
@@ -2909,7 +2941,9 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 		end
 		word_start = space
 		if not space then has_text = true end
-		if cp == 9 then
+		if cp == (md.CELL_BREAK as u32) then
+			local _pipe = buf.buf_push_byte(&line, 124)
+		elseif cp == 9 then
 			// Expand tab to single space so display width matches terminal cursor column
 			local _tb = buf.buf_push_byte(&line, 32)
 		else
@@ -2924,6 +2958,194 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 		local _rst2 = push_esc(&line, "[0m")
 	end
 	frame_push_line(vis, line.ptr as *const u8, line.len)
+end
+
+// Layout uses the same retained rows for completed messages and streaming
+// previews. Nothing stored in a tab depends on the current terminal width.
+function transcript_line(t: *const TuiState, idx: u32): (*const u8, usize)
+	if idx == t.tx_count then return t.tx_cur_line.ptr, t.tx_cur_line.len end
+	local p, n = tx_get_line(t, idx)
+	return p, n
+end
+
+function table_border(vis: *FrameLines, line: *buf.Buf, cols: *const TableColumn, count: usize, kind: u32)
+	local left: *const u8 = "  ╭"
+	local joint: *const u8 = "┬"
+	local right: *const u8 = "╮"
+	if kind == 1 then left = "  ├"; joint = "┼"; right = "┤"
+	elseif kind == 2 then left = "  ╰"; joint = "┴"; right = "╯" end
+	buf.buf_clear(line)
+	local _start = push_esc(line, "[2m") and buf.buf_push_cstr(line, left)
+	local i: usize = 0
+	while i < count do
+		if i > 0 then local _j = buf.buf_push_cstr(line, joint) end
+		push_dashes(line, cols[i].width + 2)
+		i += 1
+	end
+	local _end = buf.buf_push_cstr(line, right) and push_esc(line, "[0m")
+	frame_push_line(vis, line.ptr, line.len)
+end
+
+function table_row(vis: *FrameLines, scratch: *TableScratch, cols: *TableColumn, count: usize, cells: *const md.TableCell, header: bool)
+	local line = &scratch.line
+	local parts = &scratch.parts
+	buf.buf_clear(&parts.pool)
+	buf.buf_clear(&parts.offs)
+	parts.count = 0
+	local height: u32 = 1
+	local j: usize = 0
+	while j < count do
+		cols[j].first = parts.count
+		local w, _word = measure_ansi(cells[j].ptr, cells[j].len, false)
+		local _tab, has_tab = buf.bytes_find(cells[j].ptr, cells[j].len, "\t", 1, 0)
+		if w > cols[j].width or has_tab then
+			wrap_ansi_line_into_frame(cells[j].ptr, cells[j].len, cols[j].width, parts)
+		else
+			frame_push_line(parts, cells[j].ptr, cells[j].len)
+		end
+		cols[j].lines = parts.count - cols[j].first
+		if cols[j].lines > height then height = cols[j].lines end
+		j += 1
+	end
+	local row: u32 = 0
+	while row < height do
+		buf.buf_clear(line)
+		local _start = push_esc(line, "[2m  │") and push_esc(line, "[0m")
+		j = 0
+		while j < count do
+			local col = &cols[j]
+			if row < col.lines then
+				local p, n = frame_line_get(&parts.pool, &parts.offs, col.first + row)
+				local w, _longest = measure_ansi(p, n, false)
+				local pad: u32 = 0
+				if w < col.width then pad = col.width - w end
+				local left: u32 = 0
+				if col.align == 1 then left = pad / 2 elseif col.align == 2 then left = pad end
+				push_spaces(line, left + 1)
+				if header then local _h = push_esc(line, "[1;36m") end
+				local _v = buf.buf_push_bytes(line, p, n) and push_esc(line, "[0m")
+				push_spaces(line, pad - left + 1)
+			else
+				push_spaces(line, col.width + 2)
+			end
+			local _sep = push_esc(line, "[2m│") and push_esc(line, "[0m")
+			j += 1
+		end
+		frame_push_line(vis, line.ptr, line.len)
+		row += 1
+	end
+end
+
+// Return the first row after the table, or start if this is ordinary prose.
+function render_table(t: *const TuiState, start: u32, limit: u32, max_w: u32, vis: *FrameLines): u32
+	local rule, rl = transcript_line(t, start + 1)
+	if not md.has_cells(rule, rl) then return start end
+	local data: buf.Buf
+	local _init = buf.buf_init(&data, 0)
+	defer buf.buf_free(&data)
+	local count = md.table_cells(rule, rl, &data)
+	if count == 0 then return start end
+	local storage: buf.Buf
+	if not buf.buf_init(&storage, count * sizeof(TableColumn)) then return start end
+	defer buf.buf_free(&storage)
+	local cols = storage.ptr as *TableColumn
+	local j: usize = 0
+	while j < count do
+		local rules = data.ptr as *const md.TableCell
+		cols[j].align = md.alignment(&rules[j])
+		if cols[j].align < 0 then return start end
+		cols[j].width = 1
+		cols[j].minimum = 1
+		j += 1
+	end
+	buf.buf_clear(&data)
+	local i = start
+	while i < limit do
+		if i == start + 1 then i += 1; continue end
+		local p, n = transcript_line(t, i)
+		local off = data.len
+		local fields = md.table_cells(p, n, &data)
+		if fields == 0 or fields > count or (i == start and fields ~= count) then
+			data.len = off
+			break
+		end
+		local missing = (count - fields) * sizeof(md.TableCell)
+		if missing > 0 then
+			if not buf.buf_reserve(&data, missing) then return start end
+			host.mem_zero(((data.ptr as u64) + (data.len as u64)) as *u8, missing)
+			data.len += missing
+		end
+		local row = ((data.ptr as u64) + (off as u64)) as *const md.TableCell
+		j = 0
+		while j < count do
+			local w, word = measure_ansi(row[j].ptr, row[j].len, false)
+			if w > cols[j].width then cols[j].width = w end
+			if word > cols[j].minimum then cols[j].minimum = word end
+			j += 1
+		end
+		i += 1
+	end
+	if i == start then return start end
+	local cells = data.ptr as *const md.TableCell
+	local rows = data.len / sizeof(md.TableCell) / count
+	// Budget for indent, dividers and one space on either side of every cell.
+	local min_width = 3 + count * 3
+	local extra: usize = 0
+	j = 0
+	while j < count do
+		min_width += cols[j].minimum as usize
+		extra += (cols[j].width - cols[j].minimum) as usize
+		j += 1
+	end
+	local scratch: TableScratch
+	local line = &scratch.line
+	local _li = buf.buf_init(line, 0)
+	defer buf.buf_free(line)
+	if min_width > (max_w as usize) then
+		// Display labeled values instead of clipping columns on small screens.
+		local r: usize = 1
+		if rows == 1 then r = 0 end
+		while r < rows do
+			j = 0
+			while j < count do
+				buf.buf_clear(line)
+				local _name = push_esc(line, "[1;36m  ") and buf.buf_push_bytes(line, cells[j].ptr, cells[j].len) and push_esc(line, "[0m")
+				if r > 0 then
+					local cell = &cells[r * count + j]
+					local _value = buf.buf_push_cstr(line, ": ") and buf.buf_push_bytes(line, cell.ptr, cell.len)
+				end
+				wrap_ansi_line_into_frame(line.ptr, line.len, max_w, vis)
+				j += 1
+			end
+			r += 1
+			if r < rows then frame_push_line(vis, "", 0) end
+		end
+		return i
+	end
+	local remaining = (max_w as usize) - min_width
+	if remaining < extra then
+		j = 0
+		while j < count and extra > 0 do
+			local desired = (cols[j].width - cols[j].minimum) as usize
+			local share = (remaining * desired) / extra
+			cols[j].width = cols[j].minimum + (share as u32)
+			remaining -= share
+			extra -= desired
+			j += 1
+		end
+	end
+	if not frame_init(&scratch.parts) then return start end
+	defer frame_free(&scratch.parts)
+	table_border(vis, line, cols, count, 0)
+	table_row(vis, &scratch, cols, count, cells, true)
+	if rows > 1 then table_border(vis, line, cols, count, 1) end
+	local r: usize = 1
+	while r < rows do
+		table_row(vis, &scratch, cols, count, &cells[r * count], false)
+		r += 1
+	end
+	table_border(vis, line, cols, count, 2)
+	return i
 end
 
 function tab_title_at(t: *const TuiState, idx: u32): (*const u8, usize)
@@ -3203,14 +3425,24 @@ function compose_and_flush_screen(
 		if t.tx_count > need_logical then
 			start_idx = t.tx_count - need_logical
 		end
+		local limit = t.tx_count
+		if t.tx_cur_line.len > 0 then limit += 1 end
+		// The visible tail can start inside a long table. Keep its header and
+		// delimiter in the layout pass so scrolling doesn't change the columns.
+		while start_idx > 0 do
+			local prev, prev_len = tx_get_line(t, start_idx - 1)
+			if not md.has_cells(prev, prev_len) then break end
+			start_idx -= 1
+		end
 		local li = start_idx
-		while li < t.tx_count do
-			local lp, ll = tx_get_line(t as *const TuiState, li)
+		while li < limit do
+			local lp, ll = transcript_line(t, li)
+			if li + 1 < limit and md.has_cells(lp, ll) then
+				local next = render_table(t, li, limit, max_w, &vis)
+				if next > li then li = next; continue end
+			end
 			wrap_ansi_line_into_frame(lp, ll, max_w, &vis)
 			li = li + 1
-		end
-		if t.tx_cur_line.len > 0 then
-			wrap_ansi_line_into_frame(t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len, max_w, &vis)
 		end
 
 		local max_scroll: u32 = 0

@@ -3,6 +3,15 @@ module_version 1, 0, 0
 
 import "buf.hydro" as buf
 
+// Sanitization removes C0 controls before Markdown parsing. Mark only pipes
+// outside code, escapes and links so a later separator can resolve the header.
+export const CELL_BREAK: u8 = 31
+
+export struct TableCell
+	ptr: *const u8
+	len: usize
+end
+
 region text
 
 function at(p: *const u8, i: usize): *const u8
@@ -141,7 +150,9 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 				i = j + 1
 				continue
 			end
-		elseif c == 92 and i + 1 < n and (p[i + 1] == 42 or p[i + 1] == 91 or p[i + 1] == 96) then
+		elseif c == 124 then
+			c = CELL_BREAK
+		elseif c == 92 and i + 1 < n and (p[i + 1] == 42 or p[i + 1] == 91 or p[i + 1] == 96 or p[i + 1] == 124) then
 			i += 1
 			c = p[i]
 		elseif (c == 42 or c == 95 or c == 126) and i + 1 < n and p[i + 1] == c then
@@ -169,6 +180,59 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 		local _c = buf.buf_push_byte(out, c)
 		i += 1
 	end
+end
+
+export function has_cells(p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		if p[i] == CELL_BREAK then return true end
+		i += 1
+	end
+	return false
+end
+
+// Append borrowed spans into the retained transcript. The final reset belongs
+// to the line, not to its last cell. Leading/trailing pipes are optional.
+export function table_cells(p: *const u8, n: usize, cells: *buf.Buf): usize
+	if not has_cells(p, n) then return 0 end
+	if n >= 4 and p[n - 4] == 27 and buf.bytes_eq(at(p, n - 3), 3, "[0m", 3) then n -= 4 end
+	local i: usize = 0
+	while i < n and (p[i] == 32 or p[i] == 9) do i += 1 end
+	while n > i and (p[n - 1] == 32 or p[n - 1] == 9) do n -= 1 end
+	if i < n and p[i] == CELL_BREAK then i += 1 end
+	if n > i and p[n - 1] == CELL_BREAK then n -= 1 end
+	local count: usize = 0
+	while i <= n do
+		local start = i
+		while i < n and p[i] ~= CELL_BREAK do i += 1 end
+		local stop = i
+		while start < stop and (p[start] == 32 or p[start] == 9) do start += 1 end
+		while stop > start and (p[stop - 1] == 32 or p[stop - 1] == 9) do stop -= 1 end
+		local cell: TableCell
+		cell.ptr = at(p, start)
+		cell.len = stop - start
+		if not buf.buf_push_bytes(cells, &cell as *const u8, sizeof(TableCell)) then return 0 end
+		count += 1
+		i += 1
+	end
+	return count
+end
+
+// -1: not a delimiter; 0: left, 1: centered, 2: right.
+export function alignment(cell: *const TableCell): i32
+	local i: usize = 0
+	local end_i = cell.len
+	if end_i > 0 and cell.ptr[0] == 58 then i += 1 end
+	if end_i > i and cell.ptr[end_i - 1] == 58 then end_i -= 1 end
+	if i == end_i then return -1 end
+	local start = i
+	while i < end_i do
+		if cell.ptr[i] ~= 45 then return -1 end
+		i += 1
+	end
+	if end_i == cell.len then return 0 end
+	if start > 0 then return 1 end
+	return 2
 end
 
 // The caller commits the returned fence state only when the line is complete.

@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -40,6 +42,18 @@ class Terminal:
         self.proc.terminate()
         self.proc.wait(timeout=5)
         os.close(self.fd)
+
+    def redraw(self, width):
+        termios.tcsetwinsize(self.fd, (32, width))
+        os.kill(self.proc.pid, signal.SIGWINCH)
+        self.send(b'\x0c')  # force a full redraw, including unchanged rows
+        self.expect(b'\x1b[2J')
+        self.expect(b'\x1b[1;1H')
+        frame = self.expect(b'\x1b[?25h')
+        assert b'\x1f' not in frame
+        assert not re.search(rb'\x1b\[(?:38|48);(?:2|5);', frame)
+        plain = re.sub(rb'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;]*m', b'', frame)
+        return [row.decode() for row in re.findall(rb'\x1b\[\d+;1H(.*?)\x1b\[K', plain)]
 
 
 def composer(cmd, work):
@@ -294,6 +308,28 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
             assert b'\x1b[32m+hello' in output and b'\x1b[31m-old' in output
+        elif scenario == 'table':
+            replies.put(['| Name | Rank | Notes |\n| :--', '- | :---: | ---: |\n',
+                         '| **Rosa** | 1 | a\\|b and `x|y` |\n| 東京 | 22 | [Spec](docs/spec.md) |\n',
+                         '| Bee | 333 | a longer description with several whole words |\n\n',
+                         'A | B\n--- | ---\nC | D\n\nordinary | prose\n',
+                         '```txt\n| x | y |\n| --- | --- |\n```\nTABLE_DONE'])
+            output = tty.expect(b'TABLE_DONE')
+            assert b'/docs/spec.md\x07' in output and b'\x1f' not in output
+            tty.expect(b'\x1b[?25h')
+            wide = tty.redraw(108)
+            assert sum('╭─' in row and '┬' in row for row in wide) == 2, wide
+            assert any('│ Rosa │  1   │' in row and row.endswith('a|b and x|y │') for row in wide), wide
+            assert any('│ 東京 │  22  │' in row and row.endswith('Spec │') for row in wide), wide
+            assert any('ordinary | prose' in row for row in wide)
+            assert any('| --- | --- |' in row for row in wide)
+            narrow = tty.redraw(40)
+            assert any('description' in row and '│' in row for row in narrow), narrow
+            assert all(len(row) < 40 for row in narrow), narrow
+            tiny = tty.redraw(24)
+            assert any('Name: Rosa' in row for row in tiny), tiny
+            assert any('description' in row for row in tiny), tiny
+            assert wide == tty.redraw(108)
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
@@ -322,6 +358,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['markdown', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)
