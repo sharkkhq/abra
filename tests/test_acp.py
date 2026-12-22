@@ -217,9 +217,9 @@ def interactive(cmd, work, env):
             seen.extend(os.read(master, 32768))
 
     try:
-        expect(b'gemini-4-neon')
+        expect(b'Gemini 4 Neon')
         os.write(master, b'/model\rhydrogen\rlow\r')
-        expect(b'Switched model -> acp/gemini-4-hydrogen-low')
+        expect('Switched model -> Google Antigravity ACP/Gemini 4 Hydrogen · low'.encode())
         os.write(master, b'hold-turn\r')
         expect(b'waiting-for-queue')
         os.write(master, b'queued correction\r')

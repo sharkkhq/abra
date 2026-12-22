@@ -1911,19 +1911,76 @@ function provider_status_label(a: *AgentState, out: *buf.Buf): bool
 	return buf.buf_push_cstr(out, "(no model)")
 end
 
+// Presentation only: routing, search aliases, settings and tab snapshots use IDs.
+function display_provider(out: *buf.Buf, p: *const u8, n: usize): bool
+	if buf.bytes_ieq(p, n, "acp", 3) or buf.bytes_ieq(p, n, "acp-gemini", 10) then return buf.buf_push_cstr(out, "Google Antigravity ACP") end
+	if buf.bytes_ieq(p, n, "github-copilot", 14) or buf.bytes_ieq(p, n, "copilot", 7) then return buf.buf_push_cstr(out, "GitHub Copilot") end
+	if buf.bytes_ieq(p, n, "copilot-oauth", 13) then return buf.buf_push_cstr(out, "GitHub Copilot OAuth") end
+	if buf.bytes_ieq(p, n, "openai", 6) then return buf.buf_push_cstr(out, "OpenAI") end
+	if buf.bytes_ieq(p, n, "openai-compat", 13) then return buf.buf_push_cstr(out, "OpenAI Compatible") end
+	if buf.bytes_ieq(p, n, "openai-responses", 16) then return buf.buf_push_cstr(out, "OpenAI Responses") end
+	if buf.bytes_ieq(p, n, "anthropic", 9) then return buf.buf_push_cstr(out, "Anthropic") end
+	if buf.bytes_ieq(p, n, "deepseek", 8) then return buf.buf_push_cstr(out, "DeepSeek") end
+	if buf.bytes_ieq(p, n, "gemini", 6) then return buf.buf_push_cstr(out, "Google Gemini") end
+	if buf.bytes_ieq(p, n, "openrouter", 10) then return buf.buf_push_cstr(out, "OpenRouter") end
+	return buf.buf_push_bytes(out, p, n)
+end
+
+function display_model(out: *buf.Buf, p: *const u8, n: usize): bool
+	if buf.bytes_eq(p, n, "auto", 4) then return buf.buf_push_cstr(out, "Auto") end
+	local claude = buf.bytes_starts_with(p, n, "claude-", 7)
+	local gpt = buf.bytes_starts_with(p, n, "gpt-", 4)
+	local family: *const u8 = ""
+	if claude then family = "Claude"
+	elseif gpt then family = "GPT"
+	elseif buf.bytes_starts_with(p, n, "gemini-", 7) then family = "Gemini"
+	elseif buf.bytes_starts_with(p, n, "mai-", 4) then family = "MAI"
+	elseif buf.bytes_starts_with(p, n, "grok-", 5) then family = "Grok"
+	elseif buf.bytes_starts_with(p, n, "deepseek-", 9) then family = "DeepSeek"
+	else return buf.buf_push_bytes(out, p, n) end
+	if not buf.buf_push_cstr(out, family) then return false end
+	local i = buf.cstr_len(family)
+	while i < n do
+		local c = p[i]
+		if c == 45 then
+			if claude and p[i - 1] >= 48 and p[i - 1] <= 57 and i + 1 < n and p[i + 1] >= 48 and p[i + 1] <= 57 then c = 46
+			elseif not gpt or i ~= 3 then c = 32 end
+		elseif p[i - 1] == 45 and c >= 97 and c <= 122 then c -= 32 end
+		if not buf.buf_push_byte(out, c) then return false end
+		i += 1
+	end
+	return true
+end
+
+function display_spec(out: *buf.Buf, p: *const u8, n: usize, with_provider: bool): bool
+	local slash, qualified = buf.bytes_find(p, n, "/", 1, 0)
+	if qualified and slash > 0 and p[slash - 1] ~= 32 then
+		if with_provider and (not display_provider(out, p, slash) or not buf.buf_push_byte(out, 47)) then return false end
+		p = ((p as u64) + ((slash + 1) as u64)) as *const u8
+		n -= slash + 1
+	end
+	local base, level = acp.copilot_split_effort(p, n)
+	if level == 0 then
+		local b, l = acp.acp_split_effort_variant(p, n)
+		base = b; level = l
+	end
+	if not display_model(out, p, base) then return false end
+	if level == 0 then return true end
+	return buf.buf_push_cstr(out, " · ") and buf.buf_push_bytes(out, ((p as u64) + ((n - level) as u64)) as *const u8, level)
+end
+
 function sync_tui_status(a: *AgentState)
 	local lbl: buf.Buf
 	if buf.buf_init(&lbl, 128) then
 		local _pl = provider_status_label(a, &lbl)
-		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH or a.remote_mode ~= 0 then
-			local base, level = acp.copilot_split_effort(lbl.ptr, lbl.len)
-			if level > 0 then
-				local rank = acp.acp_effort_bit(((lbl.ptr as u64) + ((lbl.len - level) as u64)) as *const u8, level)
-				lbl.len = base
-				local _effort = buf.buf_push_cstr(&lbl, " · ") and buf.buf_push_cstr(&lbl, acp.acp_effort_name(ctz32(rank)))
-			end
+		local pretty: buf.Buf
+		local _init = buf.buf_init(&pretty, 0)
+		defer buf.buf_free(&pretty)
+		if display_spec(&pretty, lbl.ptr, lbl.len, true) then
+			tui.tui_set_model(&a.tui_st, pretty.ptr, pretty.len)
+		else
+			tui.tui_set_model(&a.tui_st, lbl.ptr, lbl.len)
 		end
-		tui.tui_set_model(&a.tui_st, lbl.ptr as *const u8, lbl.len)
 		buf.buf_free(&lbl)
 	else
 		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
@@ -1954,7 +2011,7 @@ function notify_model_switched(a: *AgentState)
 	end
 	defer buf.buf_free(&msg)
 	local _m1 = buf.buf_push_cstr(&msg, "Switched model -> ")
-	local _m2 = buf.buf_push_bytes(&msg, lbl.ptr as *const u8, lbl.len)
+	local _m2 = display_spec(&msg, lbl.ptr, lbl.len, true)
 	tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
 end
 
@@ -2730,7 +2787,7 @@ function format_saved_desc(a: *const AgentState, p: *const pstore.SavedProvider,
 	local _w = buf.buf_push_cstr(out, pstore.wire_kind_to_cstr(p.wire))
 	if p.default_model.len > 0 then
 		local _s1 = buf.buf_push_cstr(out, " · ")
-		local _m = buf.buf_push_bytes(out, p.default_model.ptr as *const u8, p.default_model.len)
+		local _m = display_spec(out, p.default_model.ptr, p.default_model.len, false)
 	end
 	if a.prov_store.active_name.len > 0 and buf.bytes_ieq(p.name.ptr as *const u8, p.name.len, a.prov_store.active_name.ptr as *const u8, a.prov_store.active_name.len) then
 		local _s2 = buf.buf_push_cstr(out, " · active")
@@ -2747,11 +2804,11 @@ function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize
 	defer buf.buf_free(&msg)
 	local _p1 = buf.buf_push_cstr(&msg, "Provider switched to ")
 	if (name as u64) ~= 0 and name_len > 0 then
-		local _p2 = buf.buf_push_bytes(&msg, name, name_len)
+		local _p2 = display_provider(&msg, name, name_len)
 	end
 	if (model as u64) ~= 0 and model_len > 0 then
 		local _p3 = buf.buf_push_cstr(&msg, " (")
-		local _p4 = buf.buf_push_bytes(&msg, model, model_len)
+		local _p4 = display_spec(&msg, model, model_len, false)
 		local _p5 = buf.buf_push_byte(&msg, 41)
 	end
 	local _p6 = buf.buf_push_byte(&msg, 46)
@@ -2823,7 +2880,7 @@ function handle_cmd_copilot(a: *AgentState)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not save the Copilot provider. Check providers.toml.")
 	else
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Copilot access verified. Choose a seat model.")
-		handle_cmd_model(a)
+		handle_cmd_model(a, 0 as *const u8)
 	end
 end
 
@@ -3118,6 +3175,15 @@ function run_remove_provider_wizard(a: *AgentState)
 	end
 end
 
+function add_provider_choice(menu: *tui.TuiMenu, name: *const buf.Buf, desc: *const buf.Buf)
+	local label: buf.Buf
+	local _init = buf.buf_init(&label, 0)
+	defer buf.buf_free(&label)
+	if display_provider(&label, name.ptr, name.len) and tui.tui_menu_add(menu, label.ptr, label.len, desc.ptr, desc.len) then
+		tui.tui_menu_alias(menu, name.ptr, name.len)
+	end
+end
+
 function handle_cmd_provider(a: *AgentState)
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
@@ -3136,7 +3202,7 @@ function handle_cmd_provider(a: *AgentState)
 			init_sel = i as i32
 		end
 		format_saved_desc(a as *const AgentState, p as *const pstore.SavedProvider, &desc)
-		local _ma = tui.tui_menu_add(&menu, p.name.ptr as *const u8, p.name.len, desc.ptr as *const u8, desc.len)
+		add_provider_choice(&menu, &p.name, &desc)
 		i = i + 1
 	end
 
@@ -3153,11 +3219,11 @@ function handle_cmd_provider(a: *AgentState)
 			local _d1 = buf.buf_push_cstr(&desc, "preset · ")
 			local _d2 = buf.buf_push_cstr(&desc, pstore.wire_kind_to_cstr(tmp.wire))
 			local _d3 = buf.buf_push_cstr(&desc, " · ")
-			local _d4 = buf.buf_push_bytes(&desc, tmp.default_model.ptr as *const u8, tmp.default_model.len)
+			local _d4 = display_model(&desc, tmp.default_model.ptr, tmp.default_model.len)
 			if tmp.wire == prov.PROV_GITHUB_COPILOT then
 				local _manual = tui.tui_menu_add_cstr(&menu, "GitHub Copilot · manual token", "configure the HTTP provider")
 			else
-				local _mp = tui.tui_menu_add(&menu, tmp.name.ptr, tmp.name.len, desc.ptr, desc.len)
+				add_provider_choice(&menu, &tmp.name, &desc)
 			end
 		end
 		pstore.saved_provider_free(&tmp)
@@ -3166,15 +3232,15 @@ function handle_cmd_provider(a: *AgentState)
 
 	local oauth_idx = menu.count as i32
 	local _oauth = tui.tui_menu_add_cstr(&menu, "GitHub Copilot · OAuth", "sign in or refresh seat models")
-	local add_idx: i32 = menu.count as i32
-	local _madd = tui.tui_menu_add_cstr(&menu, "+ Add custom provider...", "configure wire protocol, URL, model & key")
-
 	local rm_idx: i32 = -1
 	if saved_cnt > 0 then
 		rm_idx = menu.count as i32
 		local _mrm = tui.tui_menu_add_cstr(&menu, "Remove saved provider...", "delete entry from ~/.abra/providers.toml")
 	end
 
+	local add_idx = menu.count as i32
+	local _add = tui.tui_menu_add_cstr(&menu, "+ Add Custom Provider", "")
+	menu.action = menu.count
 	local choice = tui.tui_select(&a.tui_st, "Providers", &menu as *const tui.TuiMenu, init_sel, true)
 	if choice < 0 then
 		return
@@ -3339,7 +3405,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 	return true
 end
 
-function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf): i32
+function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf, requested: *const u8): i32
 	// Both pickers share the grouped catalog. Keep selection and effort local
 	// to each invocation, since the active tab or subagent may have changed.
 	local pool = &a.model_pool
@@ -3370,9 +3436,9 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		local _inh = tui.tui_menu_add_cstr(&menu, "(inherit active)" as *const u8, "use active session model" as *const u8)
 		menu_base = menu.count
 	end
-	local desc: buf.Buf
-	if not buf.buf_init(&desc, 128) then return 0 end
-	defer buf.buf_free(&desc)
+	local pretty: buf.Buf
+	if not buf.buf_init(&pretty, 128) then return 0 end
+	defer buf.buf_free(&pretty)
 	local options = recs.ptr as *const _ModelOption
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
@@ -3386,15 +3452,6 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		if opt.provider_len > 0 and (i == 0 or not buf.bytes_eq(label, opt.provider_len, _model_spec_ptr(pool, &options[i - 1]), options[i - 1].provider_len)) then
 			menu.provider_groups += 1
 		end
-		buf.buf_clear(&desc)
-		local rank: u32 = 0
-		while rank < acp.ACP_EFFORT_COUNT do
-			if (opt.levels & ((1 as u32) << rank)) ~= 0 then
-				if desc.len > 0 and not buf.buf_push_cstr(&desc, " · ") then return 0 end
-				if not buf.buf_push_cstr(&desc, acp.acp_effort_name(rank)) then return 0 end
-			end
-			rank += 1
-		end
 		local base = label
 		local n = opt.base_len
 		if not qualified and opt.provider_len > 0 then
@@ -3402,7 +3459,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			n -= opt.provider_len + 1
 		end
 		if buf.bytes_eq(cur_ptr, cur_len, base, n) then
-			init_sel = menu.count as i32
+			init_sel = (menu_base + i) as i32
 			current_level = 0
 			matches += 1
 		elseif opt.levels ~= 0 and cur_len > n + 1 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
@@ -3411,21 +3468,39 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			elseif not opt.copilot and cur_ptr[n] == 45 then level = cur_len - n - 1 end
 			local bit = acp.acp_effort_bit(((cur_ptr as u64) + ((cur_len - level) as u64)) as *const u8, level)
 			if (opt.levels & bit) ~= 0 then
-				init_sel = menu.count as i32
+				init_sel = (menu_base + i) as i32
 				current_level = bit
 				matches += 1
 			end
 		end
-		if not tui.tui_menu_add(&menu, label, opt.base_len, desc.ptr, desc.len) then return 0 end
+		if (requested as u64) == 0 then
+			buf.buf_clear(&pretty)
+			if not display_spec(&pretty, label, opt.base_len, true) or not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, "", 0) then return 0 end
+			tui.tui_menu_alias(&menu, label, opt.base_len)
+		end
 		i += 1
 	end
 	if matches ~= 1 then
 		init_sel = 0
 		current_level = 0
 	end
-	local custom_idx = menu.count as i32
-	local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
-	local choice = tui.tui_select(&a.tui_st, title, &menu as *const tui.TuiMenu, init_sel, true)
+	local custom_idx = (menu_base + count) as i32
+	local choice = init_sel
+	if (requested as u64) ~= 0 then
+		if matches ~= 1 or options[init_sel as usize].levels == 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "The active model has no effort options. Use /model to switch.")
+			return 0
+		end
+	else
+		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
+		menu.action = menu.count
+		if mode == 0 and a.remote_mode == 0 then
+			local _provider = tui.tui_menu_add_cstr(&menu, "+ Add Custom Provider", "")
+			menu.action = menu.count
+		end
+		choice = tui.tui_select(&a.tui_st, title, &menu, init_sel, true)
+		if choice == custom_idx + 1 then run_custom_provider_wizard(a); return 0 end
+	end
 	if choice < 0 then return 0 end
 	if mode ~= 0 and choice == 0 then
 		buf.buf_clear(out_spec)
@@ -3462,6 +3537,16 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	buf.buf_clear(out_spec)
 	if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	if sel.levels == 0 then return 1 end
+	if (requested as u64) ~= 0 and requested[0] ~= 0 then
+		local len = buf.cstr_len(requested)
+		if sel.plain and buf.bytes_ieq(requested, len, "default", 7) then return 1 end
+		local bit = acp.acp_effort_bit(requested, len)
+		if (bit & sel.levels) == 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unsupported effort. Use /effort to see available levels.")
+			return 0
+		end
+		return set_model_effort(out_spec, sel.copilot, ctz32(bit))
+	end
 	local emenu: tui.TuiMenu
 	tui.tui_menu_init(&emenu)
 	defer tui.tui_menu_free(&emenu)
@@ -3483,14 +3568,18 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		end
 		r = r + 1
 	end
-	buf.buf_clear(&desc)
-	if not buf.buf_push_cstr(&desc, "Select effort · ") or not buf.buf_push_bytes(&desc, out_spec.ptr, out_spec.len) or not buf.buf_ensure_nul(&desc) then return 0 end
-	local effort = tui.tui_select(&a.tui_st, desc.ptr, &emenu, init_eff, true)
+	buf.buf_clear(&pretty)
+	if not buf.buf_push_cstr(&pretty, "Select effort · ") or not display_spec(&pretty, out_spec.ptr, out_spec.len, false) or not buf.buf_ensure_nul(&pretty) then return 0 end
+	local effort = tui.tui_select(&a.tui_st, pretty.ptr, &emenu, init_eff, true)
 	if effort < 0 or (effort as usize) >= emenu.count then return 0 end
 	if (effort as usize) < offset then return 1 end
+	return set_model_effort(out_spec, sel.copilot, picks[(effort as usize) - offset])
+end
+
+function set_model_effort(out_spec: *buf.Buf, copilot: bool, rank: u32): i32
 	local delimiter: *const u8 = "-"
-	if sel.copilot then delimiter = "#effort=" end
-	if not buf.buf_push_cstr(out_spec, delimiter) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(picks[(effort as usize) - offset])) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	if copilot then delimiter = "#effort=" end
+	if not buf.buf_push_cstr(out_spec, delimiter) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(rank)) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	return 1
 end
 
@@ -3610,13 +3699,13 @@ function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): boo
 	return false
 end
 
-function handle_cmd_model(a: *AgentState)
+function handle_cmd_model(a: *AgentState, requested: *const u8)
 	local out_spec: buf.Buf
 	if not buf.buf_init(&out_spec, 128) then
 		return
 	end
 	defer buf.buf_free(&out_spec)
-	local pick = _pick_model_spec(a, "Select Model" as *const u8, 0, &out_spec)
+	local pick = _pick_model_spec(a, "Select Model", 0, &out_spec, requested)
 	if pick == 0 or pick == 2 or out_spec.len == 0 then
 		return
 	end
@@ -3641,7 +3730,7 @@ function pick_subagent_default_model(a: *AgentState): bool
 		return false
 	end
 	defer buf.buf_free(&out_spec)
-	local pick = _pick_model_spec(a, "Subagent Default Model" as *const u8, 1, &out_spec)
+	local pick = _pick_model_spec(a, "Subagent Default Model", 1, &out_spec, 0 as *const u8)
 	if pick == 0 then
 		return false
 	end
@@ -3722,7 +3811,7 @@ function handle_cmd_settings(a: *AgentState)
 
 		buf.buf_clear(&d_model)
 		if a.settings.subagents_default_model.len > 0 then
-			local _dm1 = buf.buf_push_bytes(&d_model, a.settings.subagents_default_model.ptr as *const u8, a.settings.subagents_default_model.len)
+			local _dm1 = display_spec(&d_model, a.settings.subagents_default_model.ptr, a.settings.subagents_default_model.len, true)
 		else
 			local _dm2 = buf.buf_push_cstr(&d_model, "(inherit active)")
 		end
@@ -5858,7 +5947,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id]\nWorkspace: /tab [action] /tabs /new [name] /cd <dir> /tree /pivot /compact /clear /reload /quit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /cd <dir> /tree /pivot /compact /clear /reload /quit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
@@ -5969,8 +6058,14 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/acp ", 5) then
 			local _acp1 = handle_cmd_acp(&a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
 			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/effort", 7) or buf.bytes_starts_with(line.ptr, line.len, "/effort ", 8) then
+			local start: usize = 7
+			while start < line.len and line.ptr[start] == 32 do start += 1 end
+			while line.len > start and line.ptr[line.len - 1] == 32 do line.len -= 1 end
+			if buf.buf_ensure_nul(&line) then handle_cmd_model(&a, ((line.ptr as u64) + (start as u64)) as *const u8) end
+			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/model", 6) then
-			handle_cmd_model(&a)
+			handle_cmd_model(&a, 0 as *const u8)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) then
 			local ms: usize = 7
@@ -5982,7 +6077,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				me = me - 1
 			end
 			if me == ms then
-				handle_cmd_model(&a)
+				handle_cmd_model(&a, 0 as *const u8)
 			else
 				local mspec = ((line.ptr as u64) + (ms as u64)) as *const u8
 				local mlen = me - ms

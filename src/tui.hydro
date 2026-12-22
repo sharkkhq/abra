@@ -134,7 +134,7 @@ export struct TuiToolCard
 	_pad: u32
 end
 
-const SLASH_COUNT = 21
+const SLASH_COUNT = 22
 struct CompList
 	items: buf.Buf
 	offs: [SLASH_COUNT]usize
@@ -190,9 +190,10 @@ end
 
 export struct TuiMenu
 	pool: buf.Buf     // UTF-8 string bytes
-	entries: buf.Buf  // 4 x u64 per item (32 bytes): label_off, label_len, desc_off, desc_len
+	entries: buf.Buf  // label offset, then lengths of label, description and search alias
 	count: usize
 	provider_groups: usize // Display-only headings; labels retain the searchable provider/model.
+	action: usize // one-based index of a separated action, zero for ordinary menus
 end
 
 struct SelectCtx
@@ -1246,6 +1247,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 17 then return "/agent" end
 	if idx == 18 then return "/plugins" end
 	if idx == 19 then return "/copilot" end
+	if idx == 20 then return "/effort" end
 	return "/quit"
 end
 
@@ -1270,6 +1272,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 17 then return "choose an agent" end
 	if idx == 18 then return "list plugins" end
 	if idx == 19 then return "GitHub sign-in and seat models" end
+	if idx == 20 then return "change reasoning effort" end
 	return "exit abra"
 end
 
@@ -2601,7 +2604,7 @@ function panel_width(cols: u32, home: bool): u32
 end
 
 function editor_width(width: u32): u32
-	if width >= 8 then return width - 6 end
+	if width >= 8 then return width - 5 end
 	return width
 end
 
@@ -2828,8 +2831,8 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 	local _ri = buf.buf_init(&row, 0)
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&row)
-	local indent: u32 = 0
-	if width >= 16 then indent = 7 elseif width >= 5 then indent = 2 end
+	local padded = t.rows >= 14 and width >= 28
+	if padded then editor_pad(t, vis, &row, width) end
 	local i = start
 	while i < t.tx_count do
 		local src, len = tx_get_line(t, i)
@@ -2838,27 +2841,27 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 		draft.ptr = ((src as u64) + 1) as *u8
 		draft.len = len - 1
 		draft.cap = draft.len
-		local text_w = width - indent
-		if indent == 7 then text_w -= 2 end
+		local text_w = editor_width(width)
 		local n = compute_wrap_lines(&draft, text_w, &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			if indent > 0 then message_edge(t, &row) else buf.buf_clear(&row) end
-			if i == start and j == 0 and indent == 7 then
-				shade.paint(&t.palette, &row, shade.SECONDARY)
-				local _who = buf.buf_push_cstr(&row, " You  ")
-				shade.paint(&t.palette, &row, shade.SURFACE)
-			elseif indent > 0 then
-				push_spaces(&row, indent - 1)
-			end
+			local indent = message_start(t, &row, width)
 			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
 			surface_row(vis, &row, width, indent + w)
 			j += 1
 		end
 		i += 1
 	end
+	if padded then editor_pad(t, vis, &row, width) end
 	return i
+end
+
+function message_start(t: *const TuiState, line: *buf.Buf, width: u32): u32
+	if width < 8 then buf.buf_clear(line); return 0 end
+	message_edge(t, line)
+	push_spaces(line, 2)
+	return 3
 end
 
 function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: *FrameLines)
@@ -4145,17 +4148,12 @@ function render_composer_frame(
 	if padded then editor_pad(t, &frame, &line, width) end
 	local cur_row = frame.count + cur_vline - soff
 	local cur_col = margin + cur_vcol
-	if width >= 8 then cur_col += 4 end
+	if width >= 8 then cur_col += 3 end
 	local vi = soff
 	while vi < soff + max_vis and (vi as usize) < nlines do
 		local ls, le = wrap_line_get(wlines, vi as usize)
 		local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
-		if width >= 8 then
-			message_edge(t, &line)
-			push_spaces(&line, 3)
-		else
-			buf.buf_clear(&line)
-		end
+		local indent = message_start(t, &line, width)
 		local used: u32 = 0
 		if out.len == 0 then
 			shade.paint(&t.palette, &line, shade.SECONDARY)
@@ -4167,8 +4165,7 @@ function render_composer_frame(
 		else
 			used = push_trunc_str(&line, seg, le - ls, text_w)
 		end
-		if width >= 8 then used += 4 end
-		surface_row(&frame, &line, width, used)
+		surface_row(&frame, &line, width, used + indent)
 		vi += 1
 	end
 
@@ -5189,6 +5186,7 @@ export function tui_menu_init(m: *TuiMenu)
 	local _b = buf.buf_init(&m.entries, 0)
 	m.count = 0
 	m.provider_groups = 0
+	m.action = 0
 end
 
 export function tui_menu_free(m: *TuiMenu)
@@ -5196,6 +5194,7 @@ export function tui_menu_free(m: *TuiMenu)
 	buf.buf_free(&m.entries)
 	m.count = 0
 	m.provider_groups = 0
+	m.action = 0
 end
 
 export function tui_menu_clear(m: *TuiMenu)
@@ -5203,6 +5202,7 @@ export function tui_menu_clear(m: *TuiMenu)
 	buf.buf_clear(&m.entries)
 	m.count = 0
 	m.provider_groups = 0
+	m.action = 0
 end
 
 export function tui_menu_add(
@@ -5222,7 +5222,6 @@ export function tui_menu_add(
 		end
 		l_len = label_len
 	end
-	local desc_off = m.pool.len as u64
 	local d_len: usize = 0
 	if (desc as u64) ~= 0 and desc_len > 0 then
 		if not buf.buf_push_bytes(&m.pool, desc, desc_len) then
@@ -5234,8 +5233,8 @@ export function tui_menu_add(
 	local rec: [4]u64
 	rec[0] = label_off
 	rec[1] = l_len as u64
-	rec[2] = desc_off
-	rec[3] = d_len as u64
+	rec[2] = d_len as u64
+	rec[3] = 0
 	if not buf.buf_push_bytes(&m.entries, &rec[0] as *const u8, 32) then
 		m.pool.len = orig_pool_len
 		return false
@@ -5265,11 +5264,17 @@ function menu_get_label(m: *const TuiMenu, idx: usize): (*const u8, usize)
 	return p, ln
 end
 
+export function tui_menu_alias(m: *TuiMenu, ptr: *const u8, len: usize)
+	if m.count == 0 or len == 0 then return end
+	local rec = m.entries.ptr as *u64
+	if buf.buf_push_bytes(&m.pool, ptr, len) then rec[m.count * 4 - 1] += len as u64 end
+end
+
 function menu_get_desc(m: *const TuiMenu, idx: usize): (*const u8, usize)
 	local base = (m.entries.ptr as u64) + ((idx * 32) as u64)
 	local rec = base as *const u64
-	local off = rec[2] as usize
-	local ln = rec[3] as usize
+	local off = (rec[0] + rec[1]) as usize
+	local ln = rec[2] as usize
 	local p = ((m.pool.ptr as u64) + (off as u64)) as *const u8
 	return p, ln
 end
@@ -5315,11 +5320,14 @@ function select_window(menu: *const TuiMenu, matches: *const buf.Buf, sc: *Selec
 	while left > 0 do
 		local up = first > 0 and (first > sc.scroll_off or last == count)
 		local cost: usize = 1
+		local boundary = last
 		if up then
+			boundary = first
 			if needs_heading(menu, matches, first - 1, first) then cost += 1 end
 		elseif last < count then
 			if needs_heading(menu, matches, last, last - 1) then cost += 1 end
 		else break end
+		if rows >= 3 and menu.action > 0 and match_get(matches, boundary) + 1 == menu.action then cost += 1 end
 		if cost > left then break end
 		if up then first -= 1 else last += 1 end
 		left -= cost
@@ -5342,9 +5350,10 @@ function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *
 				ok = true
 			else
 				local dp, dl = menu_get_desc(menu, i)
-				if dl > 0 and bytes_icontains(dp, dl, query.ptr as *const u8, query.len) then
-					ok = true
-				end
+				local rec = menu.entries.ptr as *const u64
+				local al = rec[i * 4 + 3] as usize
+				local alias = ((dp as u64) + (dl as u64)) as *const u8
+				ok = bytes_icontains(dp, dl, query.ptr, query.len) or bytes_icontains(alias, al, query.ptr, query.len)
 			end
 		end
 		if ok then
@@ -5480,6 +5489,8 @@ function render_select_frame(
 		local vi = sc.scroll_off
 		while vi < vis_end do
 			local orig_idx = match_get(matches, vi)
+			local action = menu.action == orig_idx + 1
+			if action and vi > sc.scroll_off and max_vis >= 3 then frame_push_line(&frame, "", 0) end
 			local lp, ll = menu_get_label(menu, orig_idx)
 			local dp, dl = menu_get_desc(menu, orig_idx)
 			if grouped then
@@ -5500,6 +5511,10 @@ function render_select_frame(
 			end
 			local is_sel = (vi == sc.sel)
 			local used = choice_start(t, &line, is_sel, max_w)
+			if action then
+				shade.paint(&t.palette, &line, shade.ACCENT)
+				local _strong = push_esc(&line, "[1m")
+			end
 			local end_col = max_w
 			if max_w >= 12 then end_col -= 3 end
 			used += push_trunc_str(&line, lp, ll, end_col - used)
@@ -5525,6 +5540,7 @@ function render_select_frame(
 	// Keep the search field stationary as filtering changes the match count.
 	if filter then
 		local slots = menu.count + menu.provider_groups
+		if menu.action > 1 then slots += 1 end
 		if slots > max_vis then slots = max_vis end
 		local filled = (frame.count - first_item) as usize
 		while filled < slots do frame_push_line(&frame, "", 0); filled += 1 end
