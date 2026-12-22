@@ -56,6 +56,7 @@ export struct PluginRuntime
 	result_buf:           buf.Buf      // internal hook result channel
 	model_ctx:            u64
 	pick_model:           function(u64, *const u8, *buf.Buf, *buf.Buf): bool
+	notices:              *buf.Buf
 end
 const assert(offsetof(PluginRuntime, stdout_buf) == 0)
 const assert(offsetof(PluginRuntime, stderr_buf) == 24)
@@ -629,6 +630,13 @@ function _nat_ui_notify(vm: *u8, rt: *PluginRuntime, args: *const u64, argc: u64
 		end
 	end
 	local level = _notify_level(lp, ll)
+	if (rt.notices as u64) ~= 0 then
+		local out = rt.notices
+		if out.len > 0 then local _sep = buf.buf_push_byte(out, 44) end
+		local _notice = buf.buf_push_cstr(out, "{\"level\":") and buf.buf_push_json_str(out, lp, ll) and
+			buf.buf_push_cstr(out, ",\"message\":") and buf.buf_push_json_str(out, mp, ml) and buf.buf_push_byte(out, 125)
+		return cb.VAL_NONE
+	end
 	if (rt.tui_st as u64) ~= 0 then
 		tui.tui_append_notice(rt.tui_st, level, mp, ml)
 		return cb.VAL_NONE

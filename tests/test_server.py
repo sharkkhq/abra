@@ -64,6 +64,9 @@ def shared_clients(cmd, root, provider):
 
     args = [*cmd, '--no-plugins', '--readonly', '--provider', 'openai', '--base-url',
             f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only']
+    plugin = root / '.abra/plugins/fixture.py'
+    plugin.parent.mkdir(parents=True, exist_ok=True)
+    plugin.write_text('COMMANDS = ["/probe"]\ndef on_command(cmd, args, ctx):\n    abra.ui.notify("info", "probe " + args)\n')
     clients = []
     try:
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
@@ -84,6 +87,10 @@ def shared_clients(cmd, root, provider):
         assert len(sessions) == 12 and len({s['id'] for s in sessions}) == 12, len(sessions)
         assert all(s['cwd'] == str(root) and s['readOnly'] and s['attached'] for s in sessions)
         assert 'fake-local-only' not in json.dumps(sessions)
+        assert '/probe' in request('capabilities')['pluginCommands']
+        scratch = 'sessions/' + request('sessions', {}, status=201)['id']
+        assert request(scratch + '/command', {'line': '/probe ok'})['notices'] == [{'level': 'info', 'message': 'probe ok'}]
+        request(scratch, method='DELETE')
         for i, tty in enumerate(clients):
             tty.send(f'client-{i:02}\r'.encode())
         for i, tty in enumerate(clients):
@@ -181,6 +188,9 @@ def exercise(cmd, root, provider):
                 request(a + '/prompt', {'message': 'overlap'}, status=409)
                 request(a, {'reset': True}, method='PATCH', status=409)
                 request(a, method='DELETE', status=409)
+                for _ in range(8):
+                    with urllib.request.urlopen(urllib.request.Request(url + '/v1/' + a + '/events', headers=headers), timeout=2) as dropped:
+                        assert dropped.readline() == b'event: prompt\n'
                 watcher = pool.submit(request, a + '/events', stream=True, timeout=12)
                 assert request(b + '/prompt', {'message': 'fast'}, timeout=2)['text'] == 'reply fast'
                 clients = [pool.submit(request, 'sessions', {'title': str(j)}, status=201) for j in range(32)]
@@ -191,6 +201,10 @@ def exercise(cmd, root, provider):
                 assert watcher.result() == events == request(a + '/events', stream=True)
             assert request(a)['messages'][-1]['content'] == 'reply hold'
             assert request(b)['messages'][-1]['content'] == 'reply fast'
+            text = 'quoted "line"\nnext \\ line'
+            stream = request(b + '/prompt', {'message': text, 'includeMessages': True}, stream=True)
+            assert json.loads(stream.splitlines()[1][6:])['message'] == text
+            assert 'event: messages' in stream
             request(b + '/prompt', {'message': 'bad', 'async': 'no'}, status=400)
             main = 'sessions/' + request('sessions')[0]['id']
             request(main + '/prompt', {'message': 'before-connect'})

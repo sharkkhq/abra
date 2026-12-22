@@ -5416,10 +5416,16 @@ function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: 
 		local idx = prompts.ext_catalog_find(&cat, name.ptr, name.len)
 		return idx >= 0 and prompts.load_skill_expanded(&cat, idx as usize, args.ptr, args.len, out) and out.len > 0
 	elseif op == server.COMMAND then
+		local notices: buf.Buf
+		local _init = buf.buf_init(&notices, 0)
+		defer buf.buf_free(&notices)
+		a.plugins_rt.notices = &notices
+		defer do a.plugins_rt.notices = 0 as *buf.Buf end
 		if a.no_plugins ~= 0 or a.readonly_mode ~= 0 or not extract_str_arg(&doc, 0, "line", 4, &name) or
 			not plugins.plugins_try_command(&a.plugins_rt, name.ptr, name.len) then return false end
 		local rt = &a.plugins_rt
-		return buf.buf_push_cstr(out, "{\"stdout\":") and buf.buf_push_json_str(out, rt.stdout_buf.ptr, rt.stdout_buf.len) and
+		return buf.buf_push_cstr(out, "{\"notices\":[") and buf.buf_push_bytes(out, notices.ptr, notices.len) and
+			buf.buf_push_cstr(out, "],\"stdout\":") and buf.buf_push_json_str(out, rt.stdout_buf.ptr, rt.stdout_buf.len) and
 			buf.buf_push_cstr(out, ",\"stderr\":") and buf.buf_push_json_str(out, rt.stderr_buf.ptr, rt.stderr_buf.len) and buf.buf_push_byte(out, 125)
 	end
 	local idx = json.json_obj_get(&doc, 0, "arguments", 9)
@@ -5449,6 +5455,8 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			a.cm_ctx.cwd_cstr = a.cwd.ptr
 		end
 		a.shared_worker = s.local_client
+		// Forked workers must not share the parent's provider cache key.
+		if not tab_buf_copy(&a.p_cfg.cache_key, s.id.ptr, s.id.len) then return -1 end
 		if s.local_client then
 			if s.no_plugins then a.no_plugins = 1 end
 			if s.no_context then a.no_context_files = 1 end
@@ -6097,10 +6105,9 @@ function remote_populate_tabs(a: *AgentState)
 				local _i2 = buf.buf_init(&title_b, 64)
 				local _i3 = buf.buf_init(&cwd_b, 128)
 				local _i4 = buf.buf_init(&mod_b, 64)
-				local n: u32 = 0
-				while n < root.size do
-					local oidx = json.json_arr_get(&doc as *const json.JsonDoc, 0, n)
-					if oidx >= 0 then
+				local oidx = json.json_arr_get(&doc, 0, 0)
+				while oidx >= 0 do
+					if doc.toks[oidx as usize].kind == json.JSON_OBJ then
 						buf.buf_clear(&id_b)
 						buf.buf_clear(&title_b)
 						buf.buf_clear(&cwd_b)
@@ -6144,7 +6151,7 @@ function remote_populate_tabs(a: *AgentState)
 							end
 						end
 					end
-					n = n + 1
+					oidx = doc.toks[oidx as usize].next_sib
 				end
 				buf.buf_free(&id_b)
 				buf.buf_free(&title_b)

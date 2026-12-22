@@ -31,6 +31,7 @@ export struct ServerSession
 	busy:       u32
 	cancel_on_disconnect: u32
 	worker: u64
+	listeners: u64
 	updated_ms: u64
 	events: buf.Buf
 	agent: buf.Buf
@@ -111,6 +112,8 @@ struct Peer
 	need: usize
 	deadline: u64
 	session_idx: usize
+	index: usize
+	next: u64
 end
 
 const SRV_MAX_HEADER_BYTES: usize = 16384
@@ -1328,19 +1331,29 @@ function _handle_prompt(r: *const _PromptReq)
 		sess.operation = SKILL
 	end
 	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
+	if not detached and not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then local _oom = _send_error(fd, 500, "oom"); return end
 	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached
 	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
 	_notify(srv, sess, "started", false)
 	if detached then
 		local _accepted = _send_response(fd, 202, "application/json", "{\"ok\":true}", 11)
-		return
+	else
+		fd.state = PROMPT
+		fd.owner = cancel
+		if stream_req or r.accept_sse ~= 0 then
+			fd.state = STREAM
+			local _headers = _send_sse_headers(fd)
+		end
+		_subscribe(sess, fd)
 	end
-	fd.state = PROMPT
-	fd.owner = cancel
-	local _id = _buf_assign(&fd.sid, sess.id.ptr, sess.id.len)
-	if stream_req or r.accept_sse ~= 0 then
-		fd.state = STREAM
-		local _headers = _send_sse_headers(fd)
+	// A watcher joining a running turn can display its user message before
+	// the provider responds. Preserve JSON escaping without a second decode.
+	local raw, size = json.json_raw_slice(&doc, vidx)
+	local frame: buf.Buf
+	local _init = buf.buf_init(&frame, 0)
+	defer buf.buf_free(&frame)
+	if buf.buf_push_cstr(&frame, "event: prompt\ndata: {\"message\":\"") and buf.buf_push_bytes(&frame, raw, size) and buf.buf_push_cstr(&frame, "\"}\n\n") then
+		_broadcast(srv, sess, frame.ptr, frame.len)
 	end
 end
 
@@ -1369,7 +1382,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		local _sb3 = _send_error(fd, 400, "transfer encoding unsupported" as *const u8)
 		return
 	end
-	if meta.content_length > (SRV_MAX_BODY_BYTES as u64) then
+	if meta.content_length > (SRV_MAX_BODY_BYTES as u64) and (not srv.managed or meta.content_length > 4294967295) then
 		local _s413 = _send_error(fd, 413, "body too large" as *const u8)
 		return
 	end
@@ -1394,6 +1407,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		local _s401 = _send_error(fd, 401, "unauthorized" as *const u8)
 		return
 	end
+	if is_health and meta.content_length > 0 then local _bad = _send_error(fd, 400, "unexpected body"); return end
 	fd.need = hdr_end + 4 + (meta.content_length as usize)
 	if reqbuf.len < fd.need then
 		fd.deadline = host.time_mono_ns() + 15000000000
@@ -1508,6 +1522,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				local _err = _send_error(fd, 503, "worker unavailable"); return
 			end
 			fd.state = PROMPT
+			_subscribe(s, fd)
 			return
 		end
 		if get and srv.managed and buf.bytes_eq(suffix_ptr, suffix_len, "link", 4) then
@@ -1519,6 +1534,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			s.attached = true
 			fd.state = LINK
 			local _link = _send_sse_headers(fd)
+			_notify(srv, s, "attached", false)
 			return
 		end
 		if post and buf.bytes_eq(suffix_ptr, suffix_len, "steer", 5) then
@@ -1546,7 +1562,10 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				// between retrieving the prefix and following live deltas.
 				local _headers = _send_sse_headers(fd)
 				local _replay = buf.buf_push_bytes(&fd.output, s.events.ptr, s.events.len)
-				if s.busy ~= 0 and s.operation <= SKILL and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then fd.state = WATCH end
+				if s.busy ~= 0 and s.operation <= SKILL and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then
+					fd.state = WATCH
+					_subscribe(s, fd)
+				end
 			end
 			return
 		end
@@ -1584,6 +1603,7 @@ function _peer(srv: *AbraServer, fd: i64, state: u32): *Peer
 		p.deadline = host.time_mono_ns() + 5000000000
 		if host.net_set_nonblock(fd, 1) == 0 and buf.buf_reserve(&srv.peers, 8) and poll.add(&srv.loop, fd, 1, p as u64) == 0 then
 			local addr = p as u64
+			p.index = srv.peers.len / 8
 			local _add = buf.buf_push_bytes(&srv.peers, &addr as *const u8, 8)
 			return p
 		end
@@ -1634,21 +1654,39 @@ function _notify(srv: *AbraServer, s: *const ServerSession, kind: *const u8, loc
 end
 
 function _cancel(s: *ServerSession)
-	if s.busy == 0 or s.worker == 0 then return end
+	if s.busy == 0 or s.worker == 0 or s.cancelling then return end
 	local w = s.worker as *Peer
 	s.cancelling = true
 	w.deadline = host.time_mono_ns() + 5000000000
 	local _signal = host.net_shutdown(w.fd as i32, 1)
 end
 
+// Peer allocations are stable even when the session table grows or moves.
+// Walk only this turn's listeners on the per-token streaming path.
+function _subscribe(s: *ServerSession, p: *Peer)
+	p.next = s.listeners
+	s.listeners = p as u64
+end
+
 function _drop(srv: *AbraServer, p: *Peer)
 	if p.state == LINK then
 		local s = _session(srv, p)
-		if (s as u64) ~= 0 then s.attached = false end
+		if (s as u64) ~= 0 then
+			s.attached = false
+			_notify(srv, s, "detached", false)
+		end
 	end
-	if p.owner then
+	if p.state == STREAM or p.state == WATCH or p.state == PROMPT then
 		local s = _session(srv, p)
-		if (s as u64) ~= 0 then _cancel(s) end
+		if (s as u64) ~= 0 then
+			local link = &s.listeners
+			while link[0] ~= 0 do
+				if link[0] == (p as u64) then link[0] = p.next; break end
+				local other = link[0] as *Peer
+				link = &other.next
+			end
+			if p.owner then _cancel(s) end
+		end
 	end
 	local _rm = poll.remove(&srv.loop, p.fd)
 	local _close = host.net_close(p.fd as i32)
@@ -1656,15 +1694,10 @@ function _drop(srv: *AbraServer, p: *Peer)
 		local _pid = buf.buf_push_bytes(&srv.children, &p.pid as *const u8, 8)
 	end
 	local peers = srv.peers.ptr as *u64
-	local i: usize = 0
-	while i < srv.peers.len / 8 do
-		if peers[i] == (p as u64) then
-			srv.peers.len -= 8
-			peers[i] = peers[srv.peers.len / 8]
-			break
-		end
-		i += 1
-	end
+	srv.peers.len -= 8
+	local last = peers[srv.peers.len / 8] as *Peer
+	peers[p.index] = last as u64
+	last.index = p.index
 	buf.buf_free(&p.input)
 	buf.buf_free(&p.output)
 	buf.buf_free(&p.sid)
@@ -1785,31 +1818,26 @@ end
 
 function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: usize)
 	local _cache = buf.buf_push_bytes(&s.events, ptr, len)
-	local peers = srv.peers.ptr as *const u64
-	local i: usize = 0
-	while i < srv.peers.len / 8 do
-		local p = peers[i] as *Peer
-		if (p.state == STREAM or p.state == WATCH) and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then
+	local p = s.listeners as *Peer
+	while (p as u64) ~= 0 do
+		if p.state == STREAM or p.state == WATCH then
+			local pending = p.sent < p.output.len
 			if not buf.buf_push_bytes(&p.output, ptr, len) then p.closing = true end
-			_arm(srv, p)
+			if not pending then _arm(srv, p) end
 		end
-		i += 1
+		p = p.next as *Peer
 	end
 end
 
 function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: bool)
 	s.busy = 0
 	if s.operation > SKILL then
-		local peers = srv.peers.ptr as *const u64
-		local i: usize = 0
-		while i < srv.peers.len / 8 do
-			local p = peers[i] as *Peer
-			i += 1
-			if p.state == PROMPT and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then
-				if ok then local _reply = _send_json_body(p, 200, text)
-				else local _err = _send_error(p, 400, "operation failed or unavailable") end
-				_arm(srv, p)
-			end
+		if s.listeners ~= 0 then
+			local p = s.listeners as *Peer
+			s.listeners = 0
+			if ok then local _reply = _send_json_body(p, 200, text)
+			else local _err = _send_error(p, 400, "operation failed or unavailable") end
+			_arm(srv, p)
 		end
 		s.cancelling = false
 		return
@@ -1831,20 +1859,16 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 	end
 	local _done = buf.buf_push_cstr(&event, "event: done\ndata: ") and buf.buf_push_bytes(&event, result.ptr, result.len) and buf.buf_push_cstr(&event, "\n\n")
 	_broadcast(srv, s, event.ptr, event.len)
-	local peers = srv.peers.ptr as *const u64
-	local i: usize = 0
-	while i < srv.peers.len / 8 do
-		local p = peers[i] as *Peer
-		if (p.state == STREAM or p.state == WATCH or p.state == PROMPT) and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then
-			p.owner = false
-			if p.state == PROMPT then
-				if ok then local _json = _send_json_body(p, 200, &result)
-				else local _error = _send_error(p, 500, err) end
-			end
-			p.state = REPLY
-			_arm(srv, p)
+	while s.listeners ~= 0 do
+		local p = s.listeners as *Peer
+		s.listeners = p.next
+		p.owner = false
+		if p.state == PROMPT then
+			if ok then local _json = _send_json_body(p, 200, &result)
+			else local _error = _send_error(p, 500, err) end
 		end
-		i += 1
+		p.state = REPLY
+		_arm(srv, p)
 	end
 	if ok then _notify(srv, s, "completed", not s.owner_turn)
 	elseif s.cancelling then _notify(srv, s, "cancelled", not s.owner_turn)
@@ -1877,15 +1901,13 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				if c.appended > 0 then
 					local skip: usize = 0
 					if delta[0] == 44 then skip = 1 end
-					local peers = srv.peers.ptr as *const u64
-					local i: usize = 0
-					while i < srv.peers.len / 8 do
-						local dst = peers[i] as *Peer
-						if dst.include_messages and dst.state == STREAM and buf.bytes_eq(dst.sid.ptr, dst.sid.len, s.id.ptr, s.id.len) then
+					local dst = s.listeners as *Peer
+					while (dst as u64) ~= 0 do
+						if dst.include_messages and dst.state == STREAM then
 							local _append = buf.buf_push_cstr(&dst.output, "event: messages\ndata: {\"append\":[") and
 								buf.buf_push_bytes(&dst.output, ((delta as u64) + (skip as u64)) as *const u8, c.appended - skip) and buf.buf_push_cstr(&dst.output, "]}\n\n")
 						end
-						i += 1
+						dst = dst.next as *Peer
 					end
 				end
 				s.msg_count = c.count; s.turns = c.turns
@@ -1962,7 +1984,16 @@ function _service(srv: *AbraServer, p: *Peer, events: u32): bool
 		if p.sent > 0 then
 			buf.buf_clear(&p.output)
 			p.sent = 0; p.deadline = 0
+			if p.state == WORKER then
+				local s = _session(srv, p)
+				if (s as u64) ~= 0 and s.busy == 0 then p.deadline = host.time_mono_ns() + 60000000000 end
+			end
 		end
+	elseif p.sent >= p.output.len - p.sent and p.state ~= REPLY then
+		// Reclaim sent prefixes of long-lived feeds even for slow readers.
+		p.output.len -= p.sent
+		host.mem_copy(p.output.ptr, ((p.output.ptr as u64) + (p.sent as u64)) as *const u8, p.output.len)
+		p.sent = 0
 	end
 	_arm(srv, p)
 	return not p.closing
