@@ -39,6 +39,7 @@ def turn_metrics(turn, calls):
     start = turn['start']
     end = start+turn['seconds']
     api = interval_union((max(start,r['ts_mono']),min(end,r['ts_mono']+r['wall_ms']/1000)) for r in calls)
+    last = max((r['ts_mono']+r['wall_ms']/1000 for r in calls), default=None)
     main = [r for r in calls if turn['turn'] in r['markers'] and r['status']==200]
     def first(field):
         return min(((r['ts_mono']-start)*1000+r[field] for r in main if r.get(field) is not None),default=None)
@@ -48,6 +49,7 @@ def turn_metrics(turn, calls):
                 **{k:sum(r[k] for r in calls) for k in ('prompt_tokens','completion_tokens','cache_hit_tokens',
                 'cache_miss_tokens','req_bytes','resp_bytes','upstream_bytes','tool_calls')},
                 api_s=api, non_api_s=max(0,turn['seconds']-api), usd=sum(map(cost,calls)),
+                post_api_ms=max(0,end-last)*1000 if last is not None and not turn.get('wire_only') else None,
                 http_errors=sum(r['status']!=200 for r in calls),
                 transport_warnings=sum('transport_error' in r for r in calls),
                 first_request_ms=min(((r['ts_mono']-start)*1000 for r in calls), default=None),
@@ -70,7 +72,7 @@ def summarize(turns):
                   previous=sum(t['previous'] for t in turns if t['turn']>1),
                   median_s=statistics.median(t['seconds'] for t in turns),p95_s=percentile([t['seconds'] for t in turns],.95),
                   final_home_bytes=turns[-1].get('home_bytes'),final_context=turns[-1]['context_tokens'])
-    for k in ('first_request_ms','first_byte_ms','first_content_ms'):
+    for k in ('first_request_ms','first_byte_ms','first_content_ms','post_api_ms'):
         result['median_'+k] = percentile([t[k] for t in turns],.5)
     for k in ('case','recall','brief'):
         probes = [t for t in turns if t['kind']==k]
@@ -153,8 +155,8 @@ def report(all_stats, count):
               lambda s:[s['quality']['scale'].get(k) for k in ('large_decimal','exponent')])
         table('Production code indicators','Lines | Functions | Return annotations | Longest function | Max decisions | Lines >100 | Broad excepts | Stale notes',
               lambda s:[s['quality'][k] for k in ('lines','functions','annotated','max_function_lines','max_decisions','long_lines','broad_excepts','stale_notes')])
-    table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms',
-          lambda s:[round(s[k],2) if s[k] is not None else None for k in ('seconds','api_s','non_api_s','median_s','p95_s','median_first_request_ms','median_first_content_ms')])
+    table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms | Median after last API ms',
+          lambda s:[round(s[k],2) if s[k] is not None else None for k in ('seconds','api_s','non_api_s','median_s','p95_s','median_first_request_ms','median_first_content_ms','median_post_api_ms')])
     if all(s['code_turns'] for s in all_stats.values()):
         table('Time by workload','Active s | Including pauses s | Hands-on s | Other s | Hands-on API calls | Hands-on output tokens',
               lambda s:[round(s['seconds'],2),round(s['elapsed_with_pauses_s'],2),round(s['code_turns']['seconds'],2),

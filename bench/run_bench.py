@@ -920,6 +920,9 @@ def invoke_harness(hid: str, ws: Path, home_dir: Path, api_key: str, trace_path:
         toml = f'''model_provider = "deepseek"
 model = "deepseek-chat"
 
+[analytics]
+enabled = false
+
 [model_providers.deepseek]
 name = "DeepSeek"
 base_url = "{PROXY_BASE}/v1"

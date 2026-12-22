@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from long_wire import Wire, key_file
+from long_wire import Wire, key_file, model_catalog
 from run_bench import harness_definitions
 
 HERE = Path(__file__).resolve().parent
@@ -55,15 +55,15 @@ def reconcile(dst, history, tasks):
         tmp.replace(dst/'turns.jsonl')
 
 
-def run(hid, root, tasks, key, smoke):
+def run(hid, root, tasks, key, catalog, smoke, rebellion_dir):
     dst = root / hid
     dst.mkdir(exist_ok=True)
     with (dst/'runner.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        run_locked(hid, dst, tasks, key, smoke)
+        run_locked(hid, dst, tasks, key, catalog, smoke, rebellion_dir)
 
 
-def run_locked(hid, dst, tasks, key, smoke):
+def run_locked(hid, dst, tasks, key, catalog, smoke, rebellion_dir):
     work = dst / 'work'
     work.mkdir(parents=True, exist_ok=True)
     repo = work/'repo'
@@ -80,12 +80,14 @@ def run_locked(hid, dst, tasks, key, smoke):
         raise RuntimeError('unsettled generation: inspect before continuing')
     name = 'long-'+hid+'-'+str(os.getpid())
     with tempfile.TemporaryDirectory(dir='/tmp/opencode', prefix='abra-wire-') as td, \
-         Wire(Path(td)/'api.sock', dst/'wire.jsonl', key) as wire, (dst/'worker.log').open('a') as log:
+         Wire(Path(td)/'api.sock', dst/'wire.jsonl', key, catalog) as wire, (dst/'worker.log').open('a') as log:
         cmd = ['podman','run','--rm','-i','--name',name,'--network=none','--userns=keep-id:uid=1001,gid=1001',
                '--tmpfs','/bench', '-v',f'{work}:/work:rw', '-v',f'{td}:/wire:ro',
                '-v',f'{HERE.parent}/build/abra_x64:/usr/local/bin/abra:ro',
                '-e', 'BENCH_RESUME='+('1' if history else '0'),
                '-e','BENCH_TIMEOUT_SEC='+('45' if smoke else '600')]
+        if hid == 'rebellion' and rebellion_dir:
+            cmd += ['-v',f'{rebellion_dir}:/opt/rebellion:ro']
         for script in ('long_worker.py','run_bench.py'):
             cmd += ['-v',f'{HERE/script}:/opt/{script}:ro']
         cmd += ['--entrypoint','python3',IMAGE,'-u','/opt/long_worker.py',hid]
@@ -131,7 +133,12 @@ def main():
     parser.add_argument('name')
     parser.add_argument('--only',nargs='+',choices=HARNESSES,default=HARNESSES)
     parser.add_argument('--smoke',action='store_true')
+    parser.add_argument('--rebellion-dir',type=Path,help='Read-only Linux CLI distribution to use instead of the image copy')
     args = parser.parse_args()
+    if args.rebellion_dir:
+        args.rebellion_dir = args.rebellion_dir.resolve()
+        if not os.access(args.rebellion_dir/'rebellion', os.X_OK):
+            parser.error('Expected an executable rebellion in --rebellion-dir')
     os.umask(0o077)
     root = HERE/'results'/args.name
     root.mkdir(parents=True, exist_ok=True)
@@ -146,9 +153,14 @@ def main():
         raise SystemExit('Use a new run name for changed tasks')
     manifest.write_text(json.dumps(tasks, indent=2))
     key = key_file()
+    catalog = model_catalog(key)
+    metadata = root/'models.json'
+    if metadata.exists() and json.loads(metadata.read_text()) != catalog:
+        raise SystemExit('Model capabilities changed. Use a fresh run name.')
+    metadata.write_text(json.dumps(catalog, indent=2))
     failed = False
     with concurrent.futures.ThreadPoolExecutor(len(args.only)) as pool:
-        futures = {pool.submit(run, h, root, tasks, key, args.smoke):h for h in args.only}
+        futures = {pool.submit(run, h, root, tasks, key, catalog, args.smoke, args.rebellion_dir):h for h in args.only}
         for f in concurrent.futures.as_completed(futures):
             if f.exception():
                 print(futures[f], type(f.exception()).__name__, str(f.exception())[:150], flush=True)

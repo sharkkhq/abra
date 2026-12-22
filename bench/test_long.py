@@ -1,17 +1,39 @@
 """Fast offline checks: python3 -m unittest discover -s bench -p test_long.py."""
 import json
+import io
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
 from long_bench import reconcile, rows
 from long_report import cost, interval_union, percentile, turn_metrics
 from long_tasks import tasks_for_run
-from long_wire import metrics, event, delta
+from long_wire import metrics, event, delta, model_catalog, MODEL
+import long_worker
 
 
 class Endurance(unittest.TestCase):
+    def test_codex_analytics(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(long_worker, 'HOME', Path(tmp)):
+            for first in (True,False):
+                cmd = long_worker.command('codex','example',first,[])
+                cfg = tomllib.loads((Path(tmp)/'.codex/config.toml').read_text())
+                self.assertIs(cfg['analytics']['enabled'],False)
+                self.assertEqual('resume' in cmd,not first)
+
+    def test_catalog_filters_metadata(self):
+        response = io.BytesIO(json.dumps({'data':[{'id':'other'}, {'id':MODEL,'context_window':1048576,
+            'max_output_tokens':393216,'parallel_tool_calls':False,'client_metadata':{'private':1}}]}).encode())
+        response.status = 200
+        with patch('long_wire.http.client.HTTPSConnection') as conn:
+            conn.return_value.getresponse.return_value = response
+            self.assertEqual(model_catalog('test-only')['data'],[dict(id=MODEL,context_window=1048576,
+                            max_output_tokens=393216,parallel_tool_calls=False)])
+            conn.return_value.close.assert_called_once()
+
     def test_late_wire_completion(self):
         with tempfile.TemporaryDirectory() as tmp:
             dst = Path(tmp)
@@ -50,6 +72,9 @@ class Endurance(unittest.TestCase):
         result = turn_metrics(turn,[call,call])
         self.assertEqual(result['api_s'],1)
         self.assertEqual(result['first_content_ms'],1012)
+        self.assertEqual(result['post_api_ms'],0)
+        self.assertEqual(turn_metrics(turn,[call|dict(wall_ms=750)])['post_api_ms'],250)
+        self.assertIsNone(turn_metrics(turn,[])['post_api_ms'])
         self.assertEqual(result['prompt_tokens'],120)
         combined = turn_metrics(turn,[call|dict(tool_calls=3),call|dict(tool_calls=1),call])
         self.assertEqual((combined['tool_calls'],combined['tool_responses'],combined['multi_tool_responses'],

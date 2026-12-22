@@ -26,6 +26,24 @@ def key_file():
     return key
 
 
+def model_catalog(key):
+    """Expose only the selected model's public capabilities to the workers."""
+    conn = http.client.HTTPSConnection('api.deepseek.com', timeout=15)
+    try:
+        conn.request('GET', '/models', headers={'Authorization': 'Bearer '+key})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f'DeepSeek model catalog HTTP {response.status}')
+        models = json.load(response)['data']
+    finally:
+        conn.close()
+    selected = next((m for m in models if m.get('id')==MODEL), None)
+    if not selected:
+        raise RuntimeError(f'{MODEL} is not available')
+    fields = ('id','object','owned_by','context_window','max_output_tokens','parallel_tool_calls')
+    return {'object':'list', 'data':[{k:selected[k] for k in fields if k in selected}]}
+
+
 def event(line):
     if line.startswith(b'data:'):
         line = line[5:].strip()
@@ -78,7 +96,7 @@ class Handler(ProxyHandler):
     def forward(self, method):
         path = self.path.split('?')[0]
         if method == 'GET' and path in ('/v1/models', '/models'):
-            data = json.dumps({'object': 'list', 'data': [{'object': 'model', 'id': MODEL}]}).encode()
+            data = self.server.catalog
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(data)))
@@ -175,8 +193,9 @@ class Handler(ProxyHandler):
 class Wire(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, sock, trace, key):
+    def __init__(self, sock, trace, key, catalog):
         self.trace, self.key = trace, key
+        self.catalog = json.dumps(catalog).encode()
         self.turn, self.expected = 0, None
         self.records = []
         self.lock = threading.Lock()

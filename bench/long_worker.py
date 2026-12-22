@@ -71,6 +71,8 @@ def command(hid, prompt, first, files):
         config('.codex/config.toml', f'''model_provider = "deepseek"
 model = "{MODEL}"
 web_search = "disabled"
+[analytics]
+enabled = false
 [model_providers.deepseek]
 name = "DeepSeek"
 base_url = "{URL}"
