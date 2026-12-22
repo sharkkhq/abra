@@ -5,6 +5,8 @@
 **Conceptual Lineage:** [Pi](https://pi.dev) · [Freehand](https://arxiv.org/abs/2612.02442) · [Mingbird](https://arxiv.org/abs/2610.02001) · [Pydantic Code Mode](https://pydantic.dev/articles/why-code-mode-is-the-future)
 **Supporting Research:** [`docs/RESEARCH.md`](RESEARCH.md)
 
+This document includes proposed features. For current behavior see [project history and context](../README.md#project-history), the [HTTP API](HTTP.md) and [VAPOR verification](../tests/vapor.md).
+
 ---
 
 ## 1. Philosophy & Design Principles
@@ -247,7 +249,14 @@ At the end of each tool-result batch (or user turn envelope — strictly *after*
 ```
 This gives frontier models situational awareness of context budget, cache health, cost, and elapsed time without any hardcoded workflow rules.
 
-### 5.5 Auto-Compaction, Overflow Recovery, Branch Summarization & `context_edit` (`src/compact.hydro`)
+### 5.5 Working context (`src/context.hydro`, `src/recall.hydro`)
+
+The active branch supplies the original messages. Abra projects a separate provider view before inference, calibrating a byte estimate from reported input usage. At pressure boundaries it preserves user text, keeps tool calls paired with results, and replaces older observations with excerpts and one-based `session:` references. A second pass can collapse old read-only exchanges when the protocol fields themselves take too much space. Every pass reads original evidence. A protected exchange that cannot fit causes an error. No automatic retry or model-generated summary is required.
+
+Projection metadata records the boundary, excerpt budget, coarse mode and calibration. Usage records carry forward the latest estimate and cache-read count. A cold worker reconstructs the prior prefix and checks the new tail against the same pressure threshold. Temporary launch context and plugin rewrites are provider-only inputs. `/compact` requests a pass; `/pivot` starts fresh.
+
+<details>
+<summary>Earlier compaction proposals, retained for design history</summary>
 
 Fast, lightweight, deterministic context management that supports both **hands-off automatic compaction** and **Freehand-style manual/self-managed context**:
 
@@ -262,7 +271,9 @@ Fast, lightweight, deterministic context management that supports both **hands-o
   - When jumping branches via `/tree`, finds the deepest common ancestor in `O(depth)` over the flat arena tree, collects abandoned branch entries up to budget, and optionally appends a `branch_summary` entry (hookable via `session_before_tree`).
 - **Non-Destructive `context_edit` + Prompt-Cache Guard:**
   - Users (`/prune`) or extensions can append a `context_edit` entry (`target_id`, `replacement: null | string`) to omit or compress noisy past tool outputs on the active branch without altering raw history.
-  - Before pruning inside an active provider KV-cache prefix, Abra warns/defers if cache-invalidation cost would exceed the savings.
+   - Before pruning inside an active provider KV-cache prefix, Abra warns/defers if cache-invalidation cost would exceed the savings.
+
+</details>
 
 ---
 
@@ -312,6 +323,18 @@ Following Pi's *"Four APIs"* principle — plus first-class native **GitHub Copi
 ---
 
 ## 8. Compact Binary Tree Session Format (`ABRA1` + Corphish) & Relocation
+
+**Current implementation.** `src/session.hydro` defines the on-disk layout. The nearest Git worktree root or current directory determines the eight-byte project ID. Sessions live under `~/.abra/sessions/<project-id>/`. The service owns the writer lease for a shared session. `src/journal.hydro` replays the selected branch without executing any saved action. The server catalog stores routing information separately. `abra sessions relocate` updates the project identifier under an exclusive lock.
+
+| Structure | Little-endian fields in order |
+| --- | --- |
+| File header (64 bytes) | `ABRA1` padded to 8 bytes, version and flags (u16), record count, leaf and header CRC32C (u32), creation and update times in ms, total tokens and cost in micros (u64), project ID (8 bytes) |
+| Record header (40 bytes) | `ABR1`, kind and codec (u8), flags (u16), ID and parent (u32), timestamp in ms (u64), raw length, stored length, CRC32C and padding (u32) |
+
+The header checksum covers the header with its checksum field zeroed. The record checksum covers the first 32 bytes and the stored payload. A sealed count is a lower bound: missing committed records fail closed. Complete records after a stale header survive. A writer can trim an incomplete uncommitted tail. `REC_HEAD` persists a branch selection. `REC_CUSTOM` tracks dispatch and external operations. `REC_USAGE` and `REC_CONTEXT_EDIT` restore accounting and projection policy. Large identical tool bodies can reference an earlier full record in the same file. Shell spill retention is separate (`abra storage`).
+
+<details>
+<summary>Earlier storage and knowledge proposals, including a superseded wire format</summary>
 
 Raw JSONL wastes 7×–15× disk space on double-escaped code/diffs/base64 images, forces full-file scans on `/resume`, duplicates repeated file reads, and lacks crash integrity. Abra uses **`ABRA1` (`.abra`)** — a crash-safe, append-only binary tree format built directly on Sapphire's `std/compress/corphish.asm`, `std/hash/crc32c.asm`, and `std/crypto/blake3.asm` — while offering lossless streaming `abra export --format jsonl|md|html` for ecosystem interop.
 
@@ -390,6 +413,8 @@ Abra supports Hermes-class cross-session operational and semantic learning **wit
    - **`/cd <dir>`:** Clean mid-session project switch — resolves project trust for the new directory, swaps project-local Chai extension `VmState`s, reloads the new project's `AGENTS.md`, `.abra/SYSTEM.md`, `.abra/NOTES.md`, skills, prompts, and MCP servers, and emits a clean `SYSTEM` delta (or forks into the new `project_id`).
 
 ---
+
+</details>
 
 ## 9. Extensibility, Built-In MCP, Skills, Prompt Templates & Hot Reload
 

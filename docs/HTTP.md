@@ -40,7 +40,7 @@ const stream = await api(`/sessions/${id}/prompt`, { message: 'Summarize this pr
 for await (const chunk of stream) process.stdout.write(chunk) // forward SSE bytes unchanged
 ```
 
-Use a streaming `fetch` or your backend's SSE relay. Native browser `EventSource` cannot set a bearer header. Write JSON bodies with `Content-Length`; request `Transfer-Encoding` is unsupported. The server closes each connection after its response. Headers are limited to 16 KiB. Foreground servers accept requests up to 4 MiB; the managed server also accepts larger authenticated history imports within the JSON parser's 32-bit length range.
+Use a streaming `fetch` or your backend's SSE relay. Native browser `EventSource` cannot set a bearer header. Write JSON bodies with `Content-Length`; request `Transfer-Encoding` is unsupported. The server closes each connection after its response. Headers are limited to 16 KiB. Authenticated request bodies must fit the JSON parser's 32-bit length range and available memory.
 
 ## Discovery and sessions
 
@@ -57,10 +57,14 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 | `POST /sessions` | Create with `{}` or the options below. Returns `201` with session metadata. |
 | `GET /sessions/:id` | Metadata and committed `messages` in conversation order. |
 | `PATCH /sessions/:id` | Change options, `{"reset":true}` to clear messages, counters and replay, or `{"reload":true}` to rebuild worker context on next use. Returns the updated session. |
-| `DELETE /sessions/:id` | Release the worker and in-memory session. Saved history is unaffected. |
+| `DELETE /sessions/:id` | Remove the live binding and release its worker. Project history is unaffected. |
+| `GET /sessions/:id/context` | Working estimate `contextUsed`, `contextWindow`, `original`, `folded`, `cacheRead`, `boundary`, `messages` (count), `nodes`, `leaf`, `journalBytes`. |
+| `POST /sessions/:id/compact` | `{}` → same metrics after a deterministic reduction. Preserves history. |
 | `GET /sessions/:id/capabilities` | Tools, agents, skills and plugin commands for this working directory and permission set. |
 
 Session options: `title`, absolute server-side `cwd`, `model`, `agent` (empty to clear), and boolean `readOnly`, `codeMode`, `subagents`. On creation, `messages` can seed a conversation from a previous response. Preserve assistant tool calls, IDs and matching tool results together. A foreground server's `--readonly`, `--code-mode hybrid|off` and `--subagents` / `--no-subagents` govern what sessions may enable. A terminal launched with `--readonly` stays read-only. Session metadata also includes `id`, `attached` (managed terminal), `busy`, `updatedMs`, `msg_count`, `turns`, `in_tokens` and `out_tokens`.
+
+Use `ephemeral:true` at creation for temporary work. A positive `contextWindow` on creation or PATCH overrides the model window estimate. A bound conversation's `cwd` must remain in its project; create a different session to switch projects. `durable`, `cold`, `interrupted`, `uncertain` and `needsBinding` report persistence state. For cold sessions list metadata can be stale; fetch the ID to load the current branch. A writer already holding that journal can return `409`.
 
 ## Driving turns
 
@@ -72,9 +76,9 @@ Choose one response style:
 
 - Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
 - `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...]}` with this turn's new records on the submitting stream.
-- `"async":true`: receive `202` immediately, then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
+- `"async":true`: receive `202` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
 
-`GET /sessions/:id/events` replays the current or most recent turn from the beginning, follows it live if busy, then closes. The next prompt replaces the replay. Replace any partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
+`GET /sessions/:id/events` replays the current or most recent turn, follows it live if busy, then closes. Send `Last-Event-ID` with the last complete SSE `id` string to resume after that frame. IDs are opaque; keep them as strings. The next prompt, idle eviction or restart can expire the replay. On `409`, fetch the committed session. Without a cursor replace the partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
 
 | SSE event | Data |
 | --- | --- |
@@ -97,11 +101,15 @@ For a live session list, subscribe to **`GET /events`** before fetching `/sessio
 | --- | --- |
 | `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode}`. Uses the session's native dispatcher and permissions. Direct calls do not add messages. |
 | `POST /sessions/:id/command` | `{"line":"/plugin-name args"}` → `{notices, stdout, stderr}` for a registered plugin command. Plugin dialogs require the terminal. |
-| `POST /sessions/:id/save` | `{}` → `{id}` for a new private ABRA1 snapshot of the conversation. |
+| `POST /sessions/:id/save` | `{}` → `{id, leaf}` for the current committed position. Repeated saves of an unchanged branch reuse the same journal. Store both fields. |
 | `GET /sessions/:id/history` | Project history, newest first: `[{id, title, updatedMs}]`. |
-| `GET /sessions/:id/history/:historyId` | `{messages}` for a saved conversation. Pass this array to `POST /sessions` with the same `cwd` to branch from it. An active writer holds an exclusive lock; use the live session while it is open. |
+| `GET /sessions/:id/history/:historyId` | `{messages}` for a saved conversation. Append `@<leaf>` to the history ID to select an earlier checkpoint. Pass the returned array to `POST /sessions` with the same `cwd` to branch from it. Other active writers hold exclusive locks. |
 
-Server sessions and event replay live in memory. Save web sessions before stopping the service. Managed terminals normally mirror committed turns into project history. Empty and `--no-session` tabs are reclaimed after disconnect. If the server exits, the next local prompt can recreate the session from the terminal's transcript; an interrupted prompt is never automatically resubmitted. A configured session gets an isolated worker on demand. Idle workers retire after about a minute, leaving the transcript available. Separate sessions can work concurrently.
+For original evidence use `read` with `path:"session:3"` or `path:"session:3-8"`. `grep` accepts `path:"session:"` to search the active branch. These are one-based message positions; `leaf` is a journal record ID that also counts internal records.
+
+The server owns durable web and managed terminal journals. A private routing catalog under `~/.abra/live-*.json` restores IDs on restart. Managed and foreground servers use separate catalogs; foreground identity includes the launch project and requested port (including `0`). An additional simultaneous listener uses its own catalog. Private launch credentials, endpoint overrides, and the `--trust` grant are not restored from disk. Reattach the original local client or resume with the appropriate settings if `needsBinding` is true. Empty and temporary local tabs are reclaimed after disconnect. Idle workers retire after about a minute. Durable inactive transcripts can be unloaded and read from disk on demand.
+
+If an acknowledgement or response is lost, inspect the session before retrying. An interrupted turn is never automatically resubmitted; verify unknown external effects separately. A disconnected client cannot infer that a command failed. Prompt-level idempotency keys are not part of this API. Streaming deltas and live previews have no disk replay log.
 
 Errors use HTTP status and `{"error":"…"}`. Handle `400` invalid or unavailable operation, `401` missing or incorrect bearer, `403` disabled action, `404` unknown route/session, `405` wrong method, `409` busy session, `413` oversized request, `500` failed turn and `503` unavailable worker. After SSE headers, use `error` and `done.ok`. Only one worker operation can run per session at a time; metadata, events, steering and cancellation remain available during a turn.
 

@@ -40,7 +40,7 @@ Run `abra` in any number of terminals. The first interactive client starts a pri
 ```bash
 abra server start    # start or reuse the shared server, print its URL
 abra server status   # print the running server's URL without starting one
-abra server stop     # stop it and discard in-memory sessions
+abra server stop     # stop it; durable conversations survive
 abra --standalone    # private terminal session, no server
 ```
 
@@ -93,13 +93,34 @@ abra --continue -p "What next?"    # append a follow-up and print the reply
 abra --no-session                 # do not save this conversation
 ```
 
-In the TUI, `/resume` lists this project's conversations newest first. Type part of the opening prompt to filter, press Enter to resume, or Esc to cancel. Selecting a session open in another tab switches to that tab. Each new tab starts its own history. `/clear` only clears the display; `/pivot` or `/compact` starts fresh context and leaves the old conversation available in `/resume`.
+In the TUI, `/resume` lists this project's conversations newest first. Type part of the opening prompt to filter, press Enter to resume, or Esc to cancel. Selecting a session open in another tab switches to that tab. Each new tab starts its own history. `/clear` clears the display. `/pivot` starts fresh context and leaves the old conversation available in `/resume`. **`/compact` keeps the conversation and reduces the model's working context.**
 
 Local TUI, print and JSON conversations are saved on the first prompt in `~/.abra/sessions/<project-id>/`. The nearest Git worktree root defines the project, including for subdirectories. Outside Git, Abra uses the exact physical working directory. A different checkout, nested repository or moved directory has its own history. Crossing projects with `/cd` starts fresh context.
 
-Session files contain prompts, replies and native tool exchanges, which can include sensitive file contents. Files are private to your account and unencrypted. Use `--no-session` for ephemeral work. `--session <file>` opens a specific file independently of project history. `--connect` uses server sessions (`/tabs`); RPC and child agents do not auto-save. `--continue` reports an error if the latest conversation is missing, unreadable or already open in another process.
+Session files contain prompts, replies and native tool exchanges, which can include sensitive file contents. Files are private to your account and unencrypted. Use `--no-session` for ephemeral conversations; `--connect --no-session` uses isolated temporary tabs. `--session <file>` owns a specific file locally, independently of the shared server. `--connect` uses server sessions (`/tabs`); RPC and child agents do not auto-save. `--continue` reports an error if the latest conversation is missing, unreadable or already open in another process.
 
 Resuming restores the saved conversation using the current provider, model, working directory and permissions. It does not execute saved commands or rerun tools. `make test-history` exercises local project history and terminal replay on both architectures using a mock provider.
+
+## Working context and recovery
+
+- `/context` shows the estimated working window, avoided input tokens and journal size. `--context-window N` or `ABRA_CONTEXT_WINDOW=N` overrides the scheduling estimate. Set it to the model's actual capacity when known. Defaults are 200,000 for `claude-…`, 1,000,000 for `gemini-…`, and 128,000 otherwise. Provider limits and tokenization vary.
+- Abra uses reported prompt usage, including cached tokens, to calibrate estimates. It reserves one eighth for output and starts reducing older observations earlier when it sees no cache reuse. Short turns add no memory prompt or tool definitions. `/compact` forces a pass without a model call. No reduction is required when the available history is already small.
+- User requests stay verbatim. Older tool observations and long replies can become source references with extracts. Under stronger pressure, complete old read/grep exchanges can collapse together. If protected instructions and actions cannot fit, Abra reports it instead of silently dropping them. `/pivot` starts a separate conversation.
+- `read` accepts `session:3` or `session:3-8` for original message ordinals on the active branch. Use the returned continuation for long lines (`session:3@4097` starts at byte 4,097). `grep` with `path: "session:"` or a range performs literal search, optionally case-insensitive. ACP receives folded evidence through a private sealed Linux memory file when starting its MCP client. A live ACP provider manages its own internal context.
+- The server records accepted prompts, tool dispatch and completed results in its journal. After interruption, completed results stay available and an uncertain outcome requires verification before retry. External ACP loops can only be tracked at their execution boundaries. Streaming text, live previews and SSE cursors are transient.
+- Existing ABRA1 journals can be read. Upgraded journals use checksummed headers, durable branch markers and verified backward references for identical large tool bodies. Use the current binary to open them; older releases do not understand the new records. Search/export inspect without repair. A writer may discard an incomplete uncommitted tail; corruption in committed data fails closed.
+
+```sh
+abra storage                                     # byte accounting
+abra storage gc --dry-run --older-than 86400      # seconds
+abra storage gc --older-than 86400 --max-bytes 104857600
+abra storage pin bash-1234-0123456789abcdef.log    # basename from a spill path
+abra storage unpin bash-1234-0123456789abcdef.log
+```
+
+Shell and grep output can spill to private `~/.abra/artifacts/` logs, including during ephemeral runs. Abra requires an account-owned artifacts directory with no group or other access and a parent `.abra` directory writable only by its owner. Plain `gc` cleans orphan manifests. Only an explicit age or byte policy authorizes deletion of completed, unpinned temporary logs. The byte target includes protected logs; a live worker or pin can keep usage above it. Pin evidence you need to retain. Session journals and independent user files are never GC targets. A historical spill path can outlive its temporary file.
+
+`make test-vapor` runs the [deterministic VAPOR campaigns](tests/vapor.md), real crash recovery, context/recall, storage and ACP tests. It requires the sibling `../vapor` checkout, QEMU ARM64 and Linux `libseccomp.so.2` for the sync fault test. `make test-context` includes a measured repeated-read replay; set `ABRA_REPLAY_TURNS=256` to extend it. These tests use isolated fixtures and local mock providers.
 
 ## GitHub Copilot OAuth
 
@@ -194,9 +215,8 @@ Direct ACP filesystem and terminal requests are disabled by default. `--acp-reve
 - **4 Core Tools + First-Class Chai Code Mode**: `read`, `edit`, `write`, `bash` do their jobs *exceedingly* well, paired with an embedded `chai` Code Mode tool (`--code-mode hybrid|only|off`) that avoids the small-task tax while delivering Code Mode's **-58% cost / -51% wall time / +16 pt accuracy** wins on multi-step work.
 - **Complete Agent Essentials — Ultra-Minimal & Fast**:
   - **Hierarchical `AGENTS.md` / `CLAUDE.md`** (`AGENTS.override.md` per-dir precedence) + **`SYSTEM.md` / `APPEND_SYSTEM.md`** overrides.
-  - **Compact `ABRA1` Binary Tree Sessions + Relocation**: Crash-safe CRC32C append-only `.abra` tree logs with unified **Corphish** compression (`TIER_AQUA_JET` live, `TIER_VICE_GRIP` + `FLAG_SEEK_TABLE` for BLAKE3-deduped CAS blobs & `gc`), 64 B headers (`< 1 ms` `/resume`), stable `project_id` keying + `abra sessions move|merge` so moving project folders never orphans sessions, and streaming `abra export --format jsonl|md|html`.
-  - **Zero-Weight, Pivot-Safe Knowledge Layer**: Staleness-anchored `.abra/NOTES.md` + user `~/.abra/MEMORY.md`, executable Chai Python recipes (`.abra/recipes/`), zero-SQLite BM25 `sessions.search()` exposed only inside `chai` (0 prompt tokens), boundary-only `distill.py`, `/pivot`, and `/cd` clean project switching.
-  - **Auto-Compaction & Branch Summarization** (single-pass cut point, split-turn handling, overflow/`length` recovery, per-model overrides, `session_before_compact` hook).
+  - **ABRA1 sessions**: append-only tree records, AquaJet compression, session-local deduplication, CRC32C checks, and `abra sessions search|relocate|export`.
+  - **Working context**: automatic folding, `/context`, `/compact`, `/pivot`, and original evidence through `read` and `grep`. See [working context and recovery](#working-context-and-recovery).
   - **Built-In Lightweight MCP** (built on Sapphire `std/net/mcp.hydro`, stdio + streamable HTTP, lazy background connect, `exposure = "codemode"` default for **0 upfront prompt tokens**).
   - **Sub-2 ms Plugin Hot Reload (`/reload`)**, **Agent Skills (`SKILL.md`)**, **Prompt Templates (`.md` with `$1`/`$@`/`${1:-default}`)**, and live-reloaded **`.toml` Themes & Keybindings**.
 - **Pure Sapphire/Hydro Copilot SDK & Direct Copilot Provider**: Both a `< 32 KiB` zero-libc standalone implementation of the official Microsoft/GitHub Copilot SDK (Protocol v2 + v3/v4 JSON-RPC 2.0 over `stdio`/`tcp`/`streams`/`inproc` + Chai `import copilot_sdk`) **and** a zero-subprocess direct `api.githubcopilot.com` provider over Sapphire TLS 1.3.

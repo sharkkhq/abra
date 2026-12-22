@@ -74,3 +74,14 @@ Wall-clock timestamps/`TrickRoom` timestamps are excluded from deterministic
 digests; built-in `CAP_CLOCK` still runs. Hydro file faults are single-process,
 with lock contention represented by an external `flock` owner; CLI production
 scenarios run the real multi-process-compatible binary.
+
+## Measuring long sessions
+
+`make test-context` runs a local OpenAI-compatible fixture. Each turn requests the same generated source file and receives a short answer. The full and folded runs use identical content and different working windows. `ABRA_REPLAY_TURNS=256 python3 tests/test_projection.py build/abra_x64` extends the replay. A second fixture compares request bodies with and without repeated worker reloads, using a seeded conversation and varying reported token usage.
+
+| Turns | Cumulative request bytes, full → folded | Last request bytes, full → folded | Journal bytes, full → folded |
+| ---: | ---: | ---: | ---: |
+| 64 (x64 and QEMU ARM64) | 42,932,994 → 6,778,488 | 668,772 → 59,050 | 39,059 → 40,352 |
+| 256 (x64) | 683,905,256 → 35,159,566 | 2,669,569 → 83,436 | 143,088 → 154,038 |
+
+These byte counts include JSON envelopes and tool schemas. Provider billing and reasoning quality were outside this measurement. Both journals deduplicate repeated results; the folded run additionally records projection changes. Different observations, tokenization and prompt content will change the ratios.
