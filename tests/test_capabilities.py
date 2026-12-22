@@ -167,7 +167,8 @@ def run(cmd, root, mock):
     assert 'cross-review' in expanded and 'adversarial review' in expanded
     assert all(s not in (prompt+expanded).lower() for s in ('commit','push','skill:abradelegate'))
     tools = {tool['function']['name']:tool['function']['description'] for tool in body['tools']}
-    assert 'api()' in tools['chai'] and 'exit status' in tools['bash'] and 'non-overlapping' in tools['edit']
+    assert 'api()' in tools['chai'] and 'non-overlapping' in tools['edit']
+    assert '/bin/sh' in tools['bash'] and 'exit status' in tools['bash']
     prefs = root/'.abra/plugin-data/allonsy.json'
     prefs.parent.mkdir(exist_ok=True)
     prefs.write_text(json.dumps({'roles': {'implementer':['custom-model'],'reviewer':[],'problemSolver':[]}}))
