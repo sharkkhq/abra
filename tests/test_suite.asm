@@ -14,6 +14,7 @@ import "abra/tools.asm" as atools
 import "abra/session.asm" as asess
 import "abra/compact.asm" as acompact
 import "abra/prompts.asm" as aprompts
+import "abra/bundled.asm" as bundled
 import "abra/config.asm" as aconfig
 import "abra/codemode.asm" as acodemode
 import "abra/plugins.asm" as aplugins
@@ -52,6 +53,7 @@ emit_once atools.text
 emit_once asess.text
 emit_once acompact.text
 emit_once aprompts.text
+emit_once bundled.text
 emit_once aconfig.text
 emit_once acodemode.text
 emit_once aplugins.text
@@ -74,6 +76,7 @@ emit_once atools.rodata
 emit_once asess.rodata
 emit_once acompact.rodata
 emit_once aprompts.rodata
+emit_once bundled.rodata
 emit_once aconfig.rodata
 emit_once acodemode.rodata
 emit_once aplugins.rodata

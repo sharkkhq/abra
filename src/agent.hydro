@@ -2269,7 +2269,7 @@ end
 
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
-	if a.shared and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
+	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
 	defer clear_pending_calls(a)
 	a.ui_progress.cancelled = false
 	local settled = false
@@ -6786,11 +6786,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	elseif a.has_session ~= 0 and a.msg_count > 0 then replay_history(&a) end
 	if prompt_arg.len > 0 then
 		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &prompt_arg) end
-		if a.remote_mode ~= 0 then
-			local _r0r = remote_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
-		else
-			local _r0 = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
-		end
+		local _r0 = agent_run_prompt(&a, prompt_arg.ptr, prompt_arg.len, &final)
 	end
 
 	local line: buf.Buf
@@ -6850,11 +6846,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		end
 		if literal then
-			if a.remote_mode ~= 0 then
-				local _remote = remote_run_prompt(&a, line.ptr, line.len, &final)
-			else
-				local _local = agent_run_prompt(&a, line.ptr, line.len, &final)
-			end
+			local _queued = agent_run_prompt(&a, line.ptr, line.len, &final)
 			continue
 		end
 		// Direct shell passthrough: `!command` (0 LLM tokens! Restores cooked tty around child)
@@ -7136,11 +7128,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unknown or malformed command. Use /help for commands.")
 			continue
 		end
-		if a.remote_mode ~= 0 then
-			local _rrp = remote_run_prompt(&a, line.ptr as *const u8, line.len, &final)
-		else
-			local _rp = agent_run_prompt(&a, line.ptr as *const u8, line.len, &final)
-		end
+		local _rp = agent_run_prompt(&a, line.ptr, line.len, &final)
 	end
 	return 0
 end

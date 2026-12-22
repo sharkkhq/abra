@@ -145,11 +145,13 @@ def native_tools(cmd, work, env):
                  ('tools/call', dict(name='read', arguments=dict(path='sample.txt'))),
                  ('tools/call', dict(name='write', arguments=dict(path='output', content='done')))]
         calls += [('tools/call', dict(name='read', arguments=dict(path='binary')))] + [calls[2]] * 5
+        calls.append(('tools/call', dict(name='read', arguments=dict(path='skill:abra/plugins'))))
         wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
                        for i, (m, p) in enumerate(calls))
         result = subprocess.run([*cmd, 'mcp', *flags], cwd=work, env=env, input=wire,
                                 text=True, capture_output=True, timeout=10, check=True)
-        init, listing, read, write, binary, *repeated = map(json.loads, result.stdout.splitlines())
+        init, listing, read, write, binary, *repeated, skill = map(json.loads, result.stdout.splitlines())
+        assert 'abra.store.set(plugin_id, data)' in skill['result']['content'][0]['text']
         assert binary['result']['isError'] and len(repeated) == 5
         assert all(not r['result']['isError'] for r in repeated)
         assert init['id'] == '0' and init['result']['protocolVersion'] == '2025-06-18'

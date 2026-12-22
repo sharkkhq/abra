@@ -9,10 +9,11 @@ SAPPHIRE_OPT ?= max
 BUILD_DIR    ?= build
 QEMU_A64     ?= qemu-aarch64
 
-HYDRO_FLAGS  := -t portable -I . -I $(CHAI_DIR) -S $(SAPPHIRE_STD)
+HYDRO_FLAGS  := -t portable -I . -I abra -I src -I $(CHAI_DIR) -S $(SAPPHIRE_STD)
 
 HYDRO_MODS := \
 	abra/buf.asm \
+	abra/bundled.asm \
 	abra/progress.asm \
 	abra/markdown.asm \
 	abra/shades.asm \
@@ -48,6 +49,15 @@ abra:
 	@mkdir -p abra
 
 hydro: abra $(HYDRO_MODS)
+
+abra/bundled.hydro: tools/embed_skills.py src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
+	python3 tools/embed_skills.py $@
+
+$(HYDRO_MODS): | abra/bundled.hydro
+abra/bundled.asm: abra/bundled.hydro src/buf.hydro
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/tools.asm abra/prompts.asm: abra/bundled.hydro
 
 abra/buf.asm: src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -174,4 +184,4 @@ test-copilot: cli
 	python3 tests/test_copilot.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 clean:
-	rm -rf $(BUILD_DIR) abra/*.asm
+	rm -rf $(BUILD_DIR) abra/*.asm abra/bundled.hydro

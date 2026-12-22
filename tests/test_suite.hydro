@@ -1996,13 +1996,13 @@ function test_extensions(envp: *const u64): i64
 	defer prompts.ext_catalog_free(&scat)
 
 	local scnt = prompts.discover_skills(home, home_len, proj, proj_len, &scat)
-	if scnt ~= 3 then
-		return fail(name, "skills count != 3")
+	if scnt ~= 4 then
+		return fail(name, "expected one bundled and three local skills")
 	end
-	if not ext_name_is(&scat, 0, "alpha") or not ext_name_is(&scat, 1, "deploy") or not ext_name_is(&scat, 2, "secret") then
-		return fail(name, "skills not sorted deterministically as alpha, deploy, secret")
+	if not ext_name_is(&scat, 0, "abra") or not ext_name_is(&scat, 1, "alpha") or not ext_name_is(&scat, 2, "deploy") or not ext_name_is(&scat, 3, "secret") then
+		return fail(name, "bundled and local skills not sorted deterministically")
 	end
-	if not ext_desc_is(&scat, 1, "project deploy") then
+	if not ext_desc_is(&scat, 2, "project deploy") then
 		return fail(name, "project skill override did not win")
 	end
 
@@ -2027,7 +2027,7 @@ function test_extensions(envp: *const u64): i64
 		return fail(name, "exp_buf init failed")
 	end
 	defer buf.buf_free(&exp_buf)
-	if not prompts.load_skill_expanded(&scat, 1, "prod fast", 9, &exp_buf) then
+	if not prompts.load_skill_expanded(&scat, 2, "prod fast", 9, &exp_buf) then
 		return fail(name, "load_skill_expanded failed")
 	end
 	if not buf_eq_cstr(&exp_buf, "Run prod with prod fast") then
@@ -2040,8 +2040,8 @@ function test_extensions(envp: *const u64): i64
 	end
 	defer prompts.ext_catalog_free(&ecat)
 	local ecnt = prompts.discover_skills(empty_dir, empty_len, empty_dir, empty_len, &ecat)
-	if ecnt ~= 0 then
-		return fail(name, "empty skills discovery count != 0")
+	if ecnt ~= 1 or not ext_name_is(&ecat, 0, "abra") then
+		return fail(name, "missing skill in empty workspace")
 	end
 	local empty_idx: buf.Buf
 	if not buf.buf_init(&empty_idx, 16) then
@@ -2051,8 +2051,15 @@ function test_extensions(envp: *const u64): i64
 	if not prompts.append_skills_index(&ecat, &empty_idx) then
 		return fail(name, "append_skills_index on empty catalog failed")
 	end
-	if empty_idx.len ~= 0 then
-		return fail(name, "empty skills index did not emit 0 bytes")
+	if not buf_eq_cstr(&empty_idx, "\nAbra plugins, configuration & internals: read skill:abra") then
+		return fail(name, "built-in added unexpected context")
+	end
+	buf.buf_clear(&exp_buf)
+	local request = "plugins: keep  \"$1\" verbatim"
+	if not prompts.load_skill_expanded(&ecat, 0, request, buf.cstr_len(request), &exp_buf) or
+		not has_sub(&exp_buf, "abra.ui.pick_model(title, current='')") or not has_sub(&exp_buf, "keep  \"$1\" verbatim") or
+		has_sub(&exp_buf, "{{plugin_api}}") or has_sub(&exp_buf, "skill:abra/<topic>") then
+		return fail(name, "direct skill page or verbatim arguments")
 	end
 
 	// 13b asserts: agents discovery override, model, body

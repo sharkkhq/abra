@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "bundled.hydro" as bundled
 import "progress.hydro" as progress
 import "std/parse/code_scan.asm" as code_scan
 
@@ -279,9 +280,13 @@ function _mkdir_parents(path_cstr: *const u8): bool
 	return true
 end
 
+function skill_path(path: *const u8): bool
+	return (path as u64) ~= 0 and path[0] == 115 and buf.bytes_starts_with(path, buf.cstr_len(path), "skill:", 6)
+end
+
 // Atomic write: exclusive random temp file in same directory + fsync + rename. Creates parent dirs.
 function _write_atomic(path_cstr: *const u8, data: *const u8, len: usize): bool
-	if not _mkdir_parents(path_cstr) then
+	if skill_path(path_cstr) or not _mkdir_parents(path_cstr) then
 		return false
 	end
 	local rnd: [8]u8
@@ -465,7 +470,8 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 		maxb = 65536
 	end
 
-	if host.fs_is_dir(path_cstr) == 1 then
+	local embedded = skill_path(path_cstr)
+	if not embedded and host.fs_is_dir(path_cstr) == 1 then
 		local ok = _read_dir(path_cstr, offset, limit, maxb, out)
 		_finish_wall(out, start_ns)
 		return ok
@@ -473,7 +479,25 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 
 	local fb: buf.Buf
 	local _d32 = buf.buf_init(&fb, 0)
-	if not buf.read_file_all(path_cstr, &fb) then
+	if embedded then
+		local page, n = bundled.lookup(path_cstr, buf.cstr_len(path_cstr))
+		if n == 0 then
+			out.is_error = 1
+			_p_str(&out.text, "Unknown bundled skill page: ")
+			_p_str(&out.text, path_cstr)
+			_finish_wall(out, start_ns)
+			return false
+		end
+		if offset == 1 and n <= maxb and _line_count(page, n) <= limit then
+			local ok = buf.buf_push_bytes(&out.text, page, n)
+			if not ok then out.is_error = 1 end
+			_finish_wall(out, start_ns)
+			return ok
+		end
+		// A zero-capacity view lets the regular line slicer borrow static data.
+		fb.ptr = page as *u8
+		fb.len = n
+	elseif not buf.read_file_all(path_cstr, &fb) then
 		buf.buf_free(&fb)
 		out.is_error = 1
 		_p_str(&out.text, "Error: cannot read " as *const u8)
@@ -3382,6 +3406,7 @@ end
 // ============================================================================
 
 export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
+	if skill_path(path_cstr) then return tool_read(path_cstr, 1, 0, 0, out) end
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
 

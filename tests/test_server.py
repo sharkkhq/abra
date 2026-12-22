@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from test_steering import Terminal
 
+SKILL = Path(__file__).resolve().parents[1] / 'skills/abra'
+
 
 class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -20,6 +22,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.last_messages = req['messages']
         text = req['messages'][-1]['content'].splitlines()[-1]
         if text == 'hold':
             self.server.started.set()
@@ -66,7 +69,7 @@ def shared_clients(cmd, root, provider):
             f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only']
     plugin = root / '.abra/plugins/fixture.py'
     plugin.parent.mkdir(parents=True, exist_ok=True)
-    plugin.write_text('COMMANDS = ["/probe"]\ndef on_command(cmd, args, ctx):\n    abra.ui.notify("info", "probe " + args)\n')
+    plugin.write_text((SKILL / 'references/plugins.md').read_text().split('```python\n')[1].split('```')[0])
     clients = []
     try:
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
@@ -87,9 +90,11 @@ def shared_clients(cmd, root, provider):
         assert len(sessions) == 12 and len({s['id'] for s in sessions}) == 12, len(sessions)
         assert all(s['cwd'] == str(root) and s['readOnly'] and s['attached'] for s in sessions)
         assert 'fake-local-only' not in json.dumps(sessions)
-        assert '/probe' in request('capabilities')['pluginCommands']
+        assert '/hello' in request('capabilities')['pluginCommands']
         scratch = 'sessions/' + request('sessions', {}, status=201)['id']
-        assert request(scratch + '/command', {'line': '/probe ok'})['notices'] == [{'level': 'info', 'message': 'probe ok'}]
+        assert request(scratch + '/command', {'line': '/hello ok'})['notices'] == [{'level': 'info', 'message': 'ok'}]
+        assert request(scratch + '/tool', {'name': 'write', 'arguments': {'path': 'skill:abra', 'content': 'x'}})['isError']
+        assert not (root / 'skill:abra').exists()
         request(scratch, method='DELETE')
         for i, tty in enumerate(clients):
             tty.send(f'client-{i:02}\r'.encode())
@@ -148,7 +153,8 @@ def exercise(cmd, root, provider):
                 return api(url, 'test-only', *args, **kwargs)
             assert api(url, '', 'health')['port'] == actual
             api(url, '', 'sessions', status=401)
-            assert request('capabilities')['abort']
+            defaults = request('capabilities')
+            assert defaults['abort'] and [s['name'] for s in defaults['skills']] == ['abra']
             assert {tool['name'] for tool in request('tools')} == {'read', 'grep'}
             assert 'mock-value' not in json.dumps(request('providers'))
             request('sessions', {'readOnly': False}, status=400)
@@ -157,7 +163,7 @@ def exercise(cmd, root, provider):
             project = 'sessions/' + request('sessions', {'cwd': str(root / 'project')}, status=201)['id']
             caps = request(project + '/capabilities')
             assert {t['name'] for t in caps['tools']} == {'read', 'grep'}
-            assert 'example' in {s['name'] for s in caps['skills']}, caps
+            assert {'abra', 'example'} == {s['name'] for s in caps['skills']}, caps
             read = request(project + '/tool', {'name': 'read', 'arguments': {'path': 'sample.txt'}})
             assert not read['isError'] and 'session relative read' in read['text'], read
             assert request(project + '/tool', {'name': 'bash', 'arguments': {'command': 'true'}})['isError']
@@ -170,6 +176,30 @@ def exercise(cmd, root, provider):
             branch = request('sessions', {'messages': messages}, status=201)
             assert branch['msg_count'] == 2
             assert 'reply expanded ok' in request(project + '/events', stream=True)
+            system = provider.last_messages[0]['content']
+            assert system.count('read skill:abra') == 1 and 'abra.ui.' not in system
+            def page(suffix):
+                return request(project + '/tool', {'name': 'read', 'arguments': {'path': 'skill:abra' + suffix}})
+            index = page('')['text']
+            assert 'skill:abra/<topic>' in index and 'abra.ui.' not in index
+            for ref in (SKILL / 'references').glob('*.md'):
+                assert ref.stem in index
+                text = page('/' + ref.stem)['text']
+                if ref.stem == 'plugins':
+                    assert 'abra.ui.select(title, items)' in text and '{{plugin_api}}' not in text
+                else:
+                    assert text == ref.read_text().strip()
+            assert page('/../sample.txt')['isError']
+            part = request(project + '/tool', {'name': 'read', 'arguments': {'path': 'skill:abra', 'offset': 2, 'limit': 1}})
+            assert part['text'].startswith('2: ' + index.splitlines()[1])
+            request(project + '/prompt', {'skill': 'abra', 'message': 'Explain extensions'})
+            assert provider.last_messages[-1]['content'] == index + '\n\nExplain extensions'
+            override = skill.parent / 'abra.md'
+            override.write_text('Local override $1')
+            request(project + '/prompt', {'skill': 'abra', 'message': 'wins'})
+            assert provider.last_messages[-1]['content'] == 'Local override wins'
+            assert page('')['text'] == index
+            override.unlink()
             request(project, {'reload': True}, method='PATCH')
             headers = {'Authorization': 'Bearer test-only'}
             with urllib.request.urlopen(urllib.request.Request(url + '/v1/events', headers=headers), timeout=3) as feed:
@@ -211,6 +241,9 @@ def exercise(cmd, root, provider):
             remote = Terminal([*cmd, '--connect', url, '--token', 'test-only'], root)
             try:
                 remote.expect(b'reply before-connect')
+                remote.send(b'/skill abra plugins: remote-test\r')
+                remote.expect(b'reply remote-test')
+                assert 'abra.ui.pick_model(' in provider.last_messages[-1]['content']
             finally:
                 remote.close()
             request(b + '/prompt', {'message': 'cancel', 'async': True}, status=202)

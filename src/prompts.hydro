@@ -5,6 +5,9 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "bundled.hydro" as bundled
+
+const BUILTIN: u32 = 4
 
 export struct SkillMeta
 	name_off:    usize
@@ -37,7 +40,7 @@ export struct CatalogEntry
 	path_len:    usize
 	model_off:   usize
 	model_len:   usize
-	flags:       u32   // bit0: disable_model_invocation, bit1: is_project_local
+	flags:       u32   // bit0: disable_model_invocation, bit1: is_project_local, bit2: bundled
 	_pad:        u32
 end
 const assert(sizeof(CatalogEntry) == 72)
@@ -777,6 +780,30 @@ function scan_skills_root(root_cstr: *const u8, root_len: usize, is_project: u32
 	local _sc3 = host.fs_close(fd)
 end
 
+// Filesystem skills retain precedence. Only metadata enters the catalog;
+// the body and each page stay in read-only storage until requested.
+function add_bundled(cat: *ExtCatalog)
+	local i: usize = 0
+	while true do
+		local path, desc = bundled.entry(i)
+		if (path as u64) == 0 then return end
+		i += 1
+		local name = ((path as u64) + 6) as *const u8
+		local n = buf.cstr_len(name)
+		if ext_catalog_find(cat, name, n) >= 0 then continue end
+		local e: CatalogEntry
+		host.mem_zero(&e as *u8, sizeof(CatalogEntry))
+		e.flags = BUILTIN
+		e.path_len = n + 6
+		e.desc_len = buf.cstr_len(desc)
+		local poff, pok = pool_push_str(&cat.pool, path, e.path_len)
+		local doff, dok = pool_push_str(&cat.pool, desc, e.desc_len)
+		e.name_off = poff + 6; e.name_len = n
+		e.path_off = poff; e.desc_off = doff
+		if not pok or not dok or not buf.buf_push_bytes(&cat.entries, &e as *const u8, sizeof(CatalogEntry)) then return end
+	end
+end
+
 export function discover_skills(
 	home_ptr: *const u8,
 	home_len: usize,
@@ -816,6 +843,7 @@ export function discover_skills(
 		end
 	end
 
+	add_bundled(cat)
 	ext_catalog_sort(cat)
 	return ext_catalog_count(cat)
 end
@@ -989,7 +1017,12 @@ export function append_skills_index(cat: *const ExtCatalog, out: *buf.Buf): bool
 	local i: usize = 0
 	while i < cnt do
 		local e = ext_catalog_at(cat, i)
-		if (e.flags & 1) == 0 then
+		if (e.flags & BUILTIN) ~= 0 then
+			local desc = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+			local path = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
+			if not buf.buf_push_byte(out, 10) or not buf.buf_push_bytes(out, desc, e.desc_len) or
+				not buf.buf_push_cstr(out, ": read ") or not buf.buf_push_bytes(out, path, e.path_len) then return false end
+		elseif (e.flags & 1) == 0 then
 			invocable = invocable + 1
 		end
 		i = i + 1
@@ -1003,7 +1036,7 @@ export function append_skills_index(cat: *const ExtCatalog, out: *buf.Buf): bool
 	i = 0
 	while i < cnt do
 		local e = ext_catalog_at(cat, i)
-		if (e.flags & 1) == 0 then
+		if (e.flags & (1 | BUILTIN)) == 0 then
 			local nptr = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
 			local pptr = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
 			if not buf.buf_push_cstr(out, "- ") then
@@ -1051,6 +1084,29 @@ export function load_skill_expanded(
 		return false
 	end
 	local path_cstr = ((cat.pool.ptr as u64) + (e.path_off as u64)) as *const u8
+	if (e.flags & BUILTIN) ~= 0 then
+		// An explicit "topic: request" skips the index and a model round trip.
+		// Keep the request verbatim, including quotes, dollar signs and code.
+		local ptr, size = bundled.lookup(path_cstr, e.path_len)
+		local stop: usize = 0
+		while stop < raw_args_len and raw_args[stop] > 32 and raw_args[stop] ~= 58 do stop += 1 end
+		if stop > 0 and stop < raw_args_len and raw_args[stop] == 58 then
+			local key: buf.Buf
+			if not buf.buf_init(&key, 0) then return false end
+			defer buf.buf_free(&key)
+			if not buf.buf_push_bytes(&key, path_cstr, e.path_len) or not buf.buf_push_byte(&key, 47) or not buf.buf_push_bytes(&key, raw_args, stop) then return false end
+			local page, len = bundled.lookup(key.ptr, key.len)
+			if len > 0 then
+				ptr = page; size = len
+				stop += 1
+				while stop < raw_args_len and raw_args[stop] == 32 do stop += 1 end
+				raw_args = ((raw_args as u64) + (stop as u64)) as *const u8
+				raw_args_len -= stop
+			end
+		end
+		if size == 0 or not buf.buf_push_bytes(out, ptr, size) then return false end
+		return raw_args_len == 0 or (buf.buf_push_cstr(out, "\n\n") and buf.buf_push_bytes(out, raw_args, raw_args_len))
+	end
 	local raw: buf.Buf
 	if not buf.buf_init(&raw, 4096) then
 		return false

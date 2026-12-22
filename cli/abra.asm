@@ -16,6 +16,7 @@ import "abra/session.asm" as sess
 import "abra/http.asm" as http
 import "abra/config.asm" as cfgmod
 import "abra/prompts.asm" as prompts
+import "abra/bundled.asm" as bundled
 import "abra/mcp.asm" as mcp
 import "abra/acp.asm" as acp
 import "abra/tool_server.asm" as tool_server
@@ -67,6 +68,7 @@ emit_once sess.text
 emit_once http.text
 emit_once cfgmod.text
 emit_once prompts.text
+emit_once bundled.text
 emit_once mcp.text
 emit_once acp.text
 emit_once tool_server.text
@@ -92,6 +94,7 @@ emit_once sess.rodata
 emit_once http.rodata
 emit_once cfgmod.rodata
 emit_once prompts.rodata
+emit_once bundled.rodata
 emit_once mcp.rodata
 emit_once acp.rodata
 emit_once tool_server.rodata
