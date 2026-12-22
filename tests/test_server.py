@@ -133,6 +133,31 @@ def shared_clients(cmd, root, provider):
         manage('stop')
 
 
+def restart_catalog(cmd, root):
+    env = dict(PATH=os.environ['PATH'], HOME=str(root))
+    def manage(action):
+        return subprocess.run([*cmd, 'server', action], cwd=root, env=env, timeout=10,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def start():
+        url = manage('start')
+        token = json.loads((root / '.abra/server.json').read_text())['token']
+        return lambda *a, **kw: api(url, token, *a, **kw)
+
+    req = start()
+    try:
+        ids = [req('sessions', {'messages': [dict(role='user', content=str(i))]}, status=201)['id']
+               for i in range(128)]
+        manage('stop')
+        req = start()
+        restored = req('sessions')
+        assert {s['id'] for s in restored} == set(ids) and all(s['cold'] for s in restored)
+        for i in (0, 63, 127):
+            assert req('sessions/' + ids[i])['messages'] == [dict(role='user', content=str(i))]
+    finally:
+        manage('stop')
+
+
 def exercise(cmd, root, provider):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
     skill = root / 'project/.abra/skills/example'
@@ -288,4 +313,6 @@ if __name__ == '__main__':
             shared_clients(cmd, Path(tmp), server)
         finally:
             server.shutdown()
+    with tempfile.TemporaryDirectory() as tmp:
+        restart_catalog(cmd, Path(tmp))
     print('PASS concurrent HTTP/SSE sessions and port fallback:', *cmd)

@@ -584,6 +584,10 @@ export function server_listen(srv: *AbraServer, host_cstr: *const u8, port: u16)
 end
 
 export function server_session_create(srv: *AbraServer, title_ptr: *const u8, title_len: usize, cwd_ptr: *const u8, cwd_len: usize): i32
+	return allocate_session(srv, title_ptr, title_len, cwd_ptr, cwd_len, true)
+end
+
+function allocate_session(srv: *AbraServer, title_ptr: *const u8, title_len: usize, cwd_ptr: *const u8, cwd_len: usize, new_id: bool): i32
 	if (srv as u64) == 0 then
 		return -1
 	end
@@ -608,7 +612,7 @@ export function server_session_create(srv: *AbraServer, title_ptr: *const u8, ti
 	ok = ok and buf.buf_init(&slot.cwd, 0)
 	ok = ok and buf.buf_init(&slot.model, 0)
 	ok = ok and buf.buf_init(&slot.messages, 0)
-	if ok then
+	if ok and new_id then
 		ok = _gen_session_id(srv, &slot.id)
 	end
 	if ok then
@@ -858,7 +862,9 @@ export function catalog_open(srv: *AbraServer, home: *const buf.Buf, managed: bo
 	if not buf.read_file_all(path.ptr, &raw) or not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_ARR then return false end
 	local obj = json.json_arr_get(&doc, 0, 0)
 	while obj >= 0 do
-		local idx = server_session_create(srv, "", 0, "", 0)
+		// Restore the stored ID directly, avoiding a random ID and a scan
+		// of every preceding session for each entry in the catalog.
+		local idx = allocate_session(srv, "", 0, "", 0, false)
 		if idx < 0 then return false end
 		local s = server_session_at(srv, idx as usize)
 		local present: u32 = 0

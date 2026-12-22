@@ -5953,7 +5953,7 @@ end
 
 // Serialize startup separately from the server lifetime lock. A stale JSON
 // file never establishes ownership and a port conflict never means reuse.
-function shared_connect(a: *AgentState, launch: bool): bool
+function shared_connect(a: *AgentState, launch: bool, stop: bool): bool
 	if not pstore.provider_store_ensure_dir(a.envp) then return false end
 	local path: buf.Buf
 	local info: buf.Buf
@@ -6044,6 +6044,12 @@ function shared_connect(a: *AgentState, launch: bool): bool
 	if not client.client_init(&a.remote_cli, path.ptr, path.len, token.ptr, token.len, 0) then return false end
 	a.shared_port = port as u16
 	a.shared = true
+	if stop then
+		// Hold the startup gate until the old server releases its lifetime
+		// lock. The HTTP acknowledgement can precede catalog teardown.
+		if not client.control(&a.remote_cli, 0 as *const buf.Buf, "/v1/shutdown") then return false end
+		return host.fs_flock(lock, 2) == 0
+	end
 	return true
 end
 
@@ -6573,7 +6579,7 @@ end
 function shared_session(a: *AgentState, t: *SessionTab): bool
 	if a.shared_port == 0 then
 		client.client_free(&a.remote_cli)
-		if not shared_connect(a, true) then return false end
+		if not shared_connect(a, true, false) then return false end
 		a.remote_cli.include_messages = 1
 		a.remote_cli.progress = &a.ui_progress
 	end
@@ -6763,11 +6769,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		local start = buf.bytes_eq(action, n, "start", 5)
 		local stop = buf.bytes_eq(action, n, "stop", 4)
 		if not start and not stop and not buf.bytes_eq(action, n, "status", 6) then print_stderr("Usage: abra server start|status|stop\n"); return 2 end
-		if not shared_connect(&a, start) then print_stderr("No shared Abra server available.\n"); return 1 end
-		if stop then
-			if not client.control(&a.remote_cli, 0 as *const buf.Buf, "/v1/shutdown") then return 1 end
-			return 0
-		end
+		if not shared_connect(&a, start, stop) then print_stderr("No shared Abra server available.\n"); return 1 end
+		if stop then return 0 end
 		local _url = host.fd_write_all(host.STDOUT_FD, a.remote_cli.base_url.ptr, a.remote_cli.base_url.len)
 		print_stdout("\n")
 		return 0
@@ -6944,7 +6947,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return run_tool_server(&a)
 	end
 	if not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
-		if not shared_connect(&a, true) then
+		if not shared_connect(&a, true, false) then
 			print_stderr("Could not start or discover shared Abra server. Use --standalone for a private session.\n")
 			return 1
 		end
