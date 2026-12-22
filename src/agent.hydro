@@ -293,6 +293,8 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	cm.codemode_ctx_init(&a.cm_ctx, a.safe_envp.ptr as *const u64, a.cwd.ptr as *const u8)
 	tui.tui_init(&a.tui_st)
 	plugins.plugins_init(&a.plugins_rt, envp, &a.tui_st, 0)
+	a.plugins_rt.model_ctx = a as u64
+	a.plugins_rt.pick_model = plugin_pick_model
 	acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
 	return true
 end
@@ -2172,6 +2174,13 @@ function display_model(out: *buf.Buf, p: *const u8, n: usize): bool
 	return true
 end
 
+function model_parts(p: *const u8, n: usize): (usize, usize)
+	local base, level = acp.copilot_split_effort(p, n)
+	if level > 0 then return base, level end
+	local b, l = acp.acp_split_effort_variant(p, n)
+	return b, l
+end
+
 function display_spec(out: *buf.Buf, p: *const u8, n: usize, with_provider: bool): bool
 	local slash, qualified = buf.bytes_find(p, n, "/", 1, 0)
 	if qualified and slash > 0 and p[slash - 1] ~= 32 then
@@ -2179,11 +2188,7 @@ function display_spec(out: *buf.Buf, p: *const u8, n: usize, with_provider: bool
 		p = ((p as u64) + ((slash + 1) as u64)) as *const u8
 		n -= slash + 1
 	end
-	local base, level = acp.copilot_split_effort(p, n)
-	if level == 0 then
-		local b, l = acp.acp_split_effort_variant(p, n)
-		base = b; level = l
-	end
+	local base, level = model_parts(p, n)
 	if not display_model(out, p, base) then return false end
 	if level == 0 then return true end
 	return buf.buf_push_cstr(out, " · ") and buf.buf_push_bytes(out, ((p as u64) + ((n - level) as u64)) as *const u8, level)
@@ -3599,9 +3604,35 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 	return true
 end
 
+const PICK_SESSION: u32 = 0
+const PICK_SUBAGENT: u32 = 1
+const PICK_ROLE: u32 = 2
+
+// A plugin can request a model for a role without changing the active model
+// or editing provider settings. Capture its display name and exact routed ID.
+function plugin_pick_model(ctx: u64, title: *const u8, spec: *buf.Buf, result: *buf.Buf): bool
+	local a = ctx as *AgentState
+	if a.tui_st.raw_active == 0 or _pick_model_spec(a, title, PICK_ROLE, spec, 0 as *const u8) == 0 then return false end
+	local pretty: buf.Buf
+	if not buf.buf_init(&pretty, 0) then return false end
+	defer buf.buf_free(&pretty)
+	local slash, qualified = buf.bytes_find(spec.ptr, spec.len, "/", 1, 0)
+	local prefix: usize = 0
+	if qualified then
+		prefix = slash + 1
+		if not display_provider(&pretty, spec.ptr, slash) then return false end
+	end
+	local base, _level = model_parts(((spec.ptr as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
+	if not buf.buf_push_cstr(result, "{\"provider\":") or not buf.buf_push_json_str(result, pretty.ptr, pretty.len) then return false end
+	buf.buf_clear(&pretty)
+	if not display_spec(&pretty, spec.ptr, spec.len, false) then return false end
+	return buf.buf_push_cstr(result, ",\"id\":") and buf.buf_push_json_str(result, spec.ptr, spec.len) and
+		buf.buf_push_cstr(result, ",\"base\":") and buf.buf_push_json_str(result, spec.ptr, prefix + base) and
+		buf.buf_push_cstr(result, ",\"name\":") and buf.buf_push_json_str(result, pretty.ptr, pretty.len) and buf.buf_push_byte(result, 125)
+end
+
 function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf, requested: *const u8): i32
-	// Both pickers share the grouped catalog. Keep selection and effort local
-	// to each invocation, since the active tab or subagent may have changed.
+	// Share the grouped catalog, but select the current model for each caller.
 	local pool = &a.model_pool
 	local recs = &a.model_options
 	if recs.len == 0 then
@@ -3617,16 +3648,19 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	defer buf.buf_free(&cur_buf)
 	local cur_ptr: *const u8 = 0 as *const u8
 	local cur_len: usize = 0
-	if mode == 0 then
+	if mode == PICK_SESSION then
 		local _lbl = provider_status_label(a, &cur_buf)
 		cur_ptr = cur_buf.ptr as *const u8
 		cur_len = cur_buf.len
-	else
+	elseif mode == PICK_SUBAGENT then
 		cur_ptr = a.settings.subagents_default_model.ptr as *const u8
 		cur_len = a.settings.subagents_default_model.len
+	else
+		cur_ptr = out_spec.ptr
+		cur_len = out_spec.len
 	end
 	local menu_base = menu.count
-	if mode ~= 0 then
+	if mode == PICK_SUBAGENT then
 		local _inh = tui.tui_menu_add_cstr(&menu, "(inherit active)" as *const u8, "use active session model" as *const u8)
 		menu_base = menu.count
 	end
@@ -3652,7 +3686,13 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			base = ((label as u64) + ((opt.provider_len + 1) as u64)) as *const u8
 			n -= opt.provider_len + 1
 		end
-		if buf.bytes_eq(cur_ptr, cur_len, base, n) then
+		local same = buf.bytes_eq(cur_ptr, cur_len, base, n)
+		if not same and mode == PICK_ROLE and not qualified and cur_len > 0 then
+			// Name-only assignments predate provider-qualified role IDs.
+			buf.buf_clear(&pretty)
+			same = display_model(&pretty, base, n) and buf.bytes_ieq(cur_ptr, cur_len, pretty.ptr, pretty.len)
+		end
+		if same then
 			init_sel = (menu_base + i) as i32
 			current_level = 0
 			matches += 1
@@ -3688,7 +3728,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	else
 		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
 		menu.action = menu.count
-		if mode == 0 and a.remote_mode == 0 then
+		if mode == PICK_SESSION and a.remote_mode == 0 then
 			local _provider = tui.tui_menu_add_cstr(&menu, "+ Add Custom Provider", "")
 			menu.action = menu.count
 		end
@@ -3696,7 +3736,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		if choice == custom_idx + 1 then run_custom_provider_wizard(a); return 0 end
 	end
 	if choice < 0 then return 0 end
-	if mode ~= 0 and choice == 0 then
+	if mode == PICK_SUBAGENT and choice == 0 then
 		buf.buf_clear(out_spec)
 		return 2
 	end
@@ -3706,13 +3746,13 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		defer buf.buf_free(&custom_m)
 		local ititle: *const u8 = "Provider/model" as *const u8
 		local iplaceholder: *const u8 = "e.g. anthropic/claude-opus-4-6" as *const u8
-		if mode ~= 0 then
+		if mode == PICK_SUBAGENT then
 			ititle = "Subagent default model" as *const u8
 			iplaceholder = "e.g. anthropic/claude-sonnet-4-6 (empty = inherit)" as *const u8
 		end
 		if not tui.tui_input(&a.tui_st, ititle, iplaceholder, false, &custom_m) then return 0 end
 		if custom_m.len == 0 then
-			if mode ~= 0 then
+			if mode == PICK_SUBAGENT then
 				buf.buf_clear(out_spec)
 				return 2
 			end
@@ -3899,7 +3939,7 @@ function handle_cmd_model(a: *AgentState, requested: *const u8)
 		return
 	end
 	defer buf.buf_free(&out_spec)
-	local pick = _pick_model_spec(a, "Select Model", 0, &out_spec, requested)
+	local pick = _pick_model_spec(a, "Select Model", PICK_SESSION, &out_spec, requested)
 	if pick == 0 or pick == 2 or out_spec.len == 0 then
 		return
 	end
@@ -3924,7 +3964,7 @@ function pick_subagent_default_model(a: *AgentState): bool
 		return false
 	end
 	defer buf.buf_free(&out_spec)
-	local pick = _pick_model_spec(a, "Subagent Default Model", 1, &out_spec, 0 as *const u8)
+	local pick = _pick_model_spec(a, "Subagent Default Model", PICK_SUBAGENT, &out_spec, 0 as *const u8)
 	if pick == 0 then
 		return false
 	end

@@ -19,53 +19,24 @@ DEFAULT_ROLE_MODELS = {
 
 ROLE_KEYS = ["implementer", "reviewer", "problemSolver"]
 
-ROLE_META = {
-    "implementer": {
-        "key": "implementer",
-        "label": "Implementer",
-        "summary": "Primary implementers (peer-review each other when multiple)",
-        "description": "Models used for implementation, swarming, and mutual code review.",
-    },
-    "reviewer": {
-        "key": "reviewer",
-        "label": "Reviewer",
-        "summary": "Primary adversarial reviewer & rubber-duck",
-        "description": "Models used as the primary adversarial reviewer and sanity check.",
-    },
-    "problemSolver": {
-        "key": "problemSolver",
-        "label": "Problem-Solver",
-        "summary": "Hardcore adversarial reviewer (exceptional cases)",
-        "description": "Heavyweight models reserved for exceptional cases and deep escalations.",
-    },
+ROLE_LABELS = {
+    "implementer": "Implementer",
+    "reviewer": "Reviewer",
+    "problemSolver": "Problem-Solver",
 }
 
 DEFAULT_ALL_TRIGGER = "carte blanche!"
-DEFAULT_TRIGGER = "allons-y!"
-
-COMMANDS = ["/allonsy", "/roles"]
+COMMANDS = ["/allonsy"]
 
 
 # ============================================================================
 # Role model normalization & formatting
 # ============================================================================
 
-def clone_role_model_list(models):
-    result = []
-    for model in models:
-        if not isinstance(model, dict):
-            continue
-        item = {"id": model["id"]}
-        if model.get("name"):
-            item["name"] = model["name"]
-        result.append(item)
-    return result
-
-
 def clone_role_models(roles):
     result = {}
     for key in ROLE_KEYS:
-        result[key] = clone_role_model_list(roles[key])
+        result[key] = normalize_role_model_list(roles[key])
     return result
 
 
@@ -84,14 +55,6 @@ def split_model_variant(model_id):
     return model_id[:idx], model_id[idx + 1:]
 
 
-def with_model_variant(model_id, variant):
-    base_id = split_model_variant(model_id)[0]
-    trimmed = variant.strip() if isinstance(variant, str) else ""
-    if len(trimmed) > 0:
-        return base_id + "#" + trimmed
-    return base_id
-
-
 def normalize_role_model(inp):
     if isinstance(inp, str):
         model_id = inp.strip()
@@ -108,9 +71,14 @@ def normalize_role_model(inp):
         return None
     raw_name = inp.get("name")
     name = raw_name.strip() if isinstance(raw_name, str) else ""
+    model = {"id": model_id}
     if len(name) > 0 and name != model_id:
-        return {"id": model_id, "name": name}
-    return {"id": model_id}
+        model["name"] = name
+    for key in ["provider", "base"]:
+        value = inp.get(key)
+        if isinstance(value, str) and value:
+            model[key] = value
+    return model
 
 
 def normalize_role_model_list(inp):
@@ -166,24 +134,8 @@ def normalize_role_models(inp, fallback=None):
         if has_role_field(inp, key):
             result[key] = normalize_role_model_list(read_role_field(inp, key))
         else:
-            result[key] = clone_role_model_list(fallback[key])
+            result[key] = normalize_role_model_list(fallback[key])
     return result
-
-
-def role_models_equal(left, right):
-    for key in ROLE_KEYS:
-        a = left[key]
-        b = right[key]
-        if len(a) != len(b):
-            return False
-        i = 0
-        while i < len(a):
-            if a[i]["id"] != b[i]["id"]:
-                return False
-            if a[i].get("name") != b[i].get("name"):
-                return False
-            i = i + 1
-    return True
 
 
 def format_role_model(model):
@@ -218,7 +170,7 @@ def format_role_model_label(model):
     variant = split_model_variant(model["id"])[1]
     name = model.get("name")
     if name:
-        if len(variant) > 0:
+        if len(variant) > 0 and " · " not in name:
             return name + " #" + variant
         return name
     return model["id"]
@@ -231,112 +183,6 @@ def format_role_summary(models):
     for model in models:
         parts.append(format_role_model_label(model))
     return ", ".join(parts)
-
-
-def toggle_role_model(models, candidate):
-    candidate_base = split_model_variant(candidate["id"])[0].lower()
-    candidate_id_lower = candidate["id"].lower()
-
-    exact_index = -1
-    i = 0
-    while i < len(models):
-        item_id_lower = models[i]["id"].lower()
-        item_base_lower = split_model_variant(models[i]["id"])[0].lower()
-        if item_id_lower == candidate_id_lower or item_base_lower == candidate_base:
-            exact_index = i
-            break
-        i = i + 1
-
-    if exact_index >= 0:
-        result = []
-        j = 0
-        while j < len(models):
-            if j != exact_index:
-                result.append(models[j])
-            j = j + 1
-        return result
-
-    candidate_name = candidate.get("name")
-    candidate_name_lower = candidate_name.lower() if isinstance(candidate_name, str) else ""
-    if len(candidate_name_lower) > 0 and "/" in candidate["id"]:
-        placeholder_index = -1
-        i = 0
-        while i < len(models):
-            item_id = models[i]["id"]
-            if "/" not in item_id and item_id.lower() == candidate_name_lower:
-                placeholder_index = i
-                break
-            i = i + 1
-        if placeholder_index >= 0:
-            result = []
-            j = 0
-            while j < len(models):
-                if j == placeholder_index:
-                    result.append(candidate)
-                else:
-                    result.append(models[j])
-                j = j + 1
-            return result
-
-    result = []
-    for model in models:
-        result.append(model)
-    result.append(candidate)
-    return result
-
-
-def set_role_model_variant(models, candidate, variant):
-    updated = {"id": with_model_variant(candidate["id"], variant)}
-    if candidate.get("name"):
-        updated["name"] = candidate["name"]
-    target_base_lower = split_model_variant(updated["id"])[0].lower()
-
-    existing_index = -1
-    i = 0
-    while i < len(models):
-        if split_model_variant(models[i]["id"])[0].lower() == target_base_lower:
-            existing_index = i
-            break
-        i = i + 1
-
-    if existing_index >= 0:
-        result = []
-        j = 0
-        while j < len(models):
-            if j == existing_index:
-                result.append(updated)
-            else:
-                result.append(models[j])
-            j = j + 1
-        return result
-
-    candidate_name = candidate.get("name")
-    candidate_name_lower = candidate_name.lower() if isinstance(candidate_name, str) else ""
-    if len(candidate_name_lower) > 0 and "/" in updated["id"]:
-        placeholder_index = -1
-        i = 0
-        while i < len(models):
-            item_id = models[i]["id"]
-            if "/" not in item_id and item_id.lower() == candidate_name_lower:
-                placeholder_index = i
-                break
-            i = i + 1
-        if placeholder_index >= 0:
-            result = []
-            j = 0
-            while j < len(models):
-                if j == placeholder_index:
-                    result.append(updated)
-                else:
-                    result.append(models[j])
-                j = j + 1
-            return result
-
-    result = []
-    for model in models:
-        result.append(model)
-    result.append(updated)
-    return result
 
 
 # ============================================================================
@@ -583,99 +429,9 @@ def load_config():
 
 
 def save_config(cfg):
-    try:
-        abra.store.set("allonsy", json.dumps(cfg))
-    except Exception:
-        pass
-    try:
-        abra.rebuild_system_prompt()
-    except Exception:
-        pass
-
-
-# ============================================================================
-# Model catalog helpers
-# ============================================================================
-
-def catalog_models():
-    raw = None
-    try:
-        raw = abra.models()
-    except Exception:
-        raw = None
-    arr = raw
-    if isinstance(raw, str):
-        try:
-            arr = json.loads(raw)
-        except Exception:
-            arr = []
-    if not isinstance(arr, list):
-        arr = []
-
-    result = []
-    seen = {}
-    for entry in arr:
-        mid = ""
-        name = ""
-        if isinstance(entry, str):
-            mid = entry.strip()
-        elif isinstance(entry, dict):
-            rid = entry.get("id")
-            mid = rid.strip() if isinstance(rid, str) else ""
-            rname = entry.get("name")
-            name = rname.strip() if isinstance(rname, str) else ""
-        if len(mid) == 0:
-            continue
-        key = mid.lower()
-        if key in seen:
-            continue
-        seen[key] = True
-        model = {"id": mid}
-        if len(name) > 0 and name != mid:
-            model["name"] = name
-        result.append(model)
-
-    for role_key in ROLE_KEYS:
-        for default_model in DEFAULT_ROLE_MODELS[role_key]:
-            dkey = default_model["id"].lower()
-            if dkey not in seen:
-                seen[dkey] = True
-                result.append({"id": default_model["id"]})
-
-    return result
-
-
-def available_candidates(selected):
-    selected_bases = {}
-    for model in selected:
-        selected_bases[split_model_variant(model["id"])[0].lower()] = True
-    result = []
-    seen = {}
-    for model in catalog_models():
-        base = split_model_variant(model["id"])[0].lower()
-        if base in selected_bases or base in seen:
-            continue
-        seen[base] = True
-        result.append(model)
-    return result
-
-
-def all_variant_candidates(selected):
-    result = []
-    seen = {}
-    for model in selected:
-        base = split_model_variant(model["id"])[0].lower()
-        if base in seen:
-            continue
-        seen[base] = True
-        result.append(model)
-    for model in catalog_models():
-        base = split_model_variant(model["id"])[0].lower()
-        if base in seen:
-            continue
-        seen[base] = True
-        result.append(model)
-    return result
+    if not abra.store.set("allonsy", json.dumps(cfg)):
+        raise RuntimeError("Could not save Allonsy settings")
+    abra.rebuild_system_prompt()
 
 
 def wrap_line(line, width):
@@ -783,175 +539,62 @@ def notify(level, msg):
         pass
 
 
-def flow_set_variant(role, cfg):
-    meta = ROLE_META[role]
-    candidates = all_variant_candidates(cfg["roles"][role])
-    if len(candidates) == 0:
-        notify("info", "No models available to set a variant on.")
+def choose_model(role, cfg, index):
+    selected = cfg["roles"][role]
+    current = selected[index]["id"] if index >= 0 else ""
+    picked = abra.ui.pick_model(ROLE_LABELS[role] + " model", current)
+    if not picked:
         return
-    opts = []
-    for model in candidates:
-        opts.append({
-            "label": format_role_model_label(model),
-            "desc": model["id"],
-        })
-    idx = abra.ui.select("Variant for " + meta["label"] + " model", opts)
-    if idx < 0 or idx >= len(candidates):
+    model = normalize_role_model(picked)
+    if model is None:
         return
-    model = candidates[idx]
-    base_id = split_model_variant(model["id"])[0]
-    current_variant = split_model_variant(model["id"])[1]
-    label = model.get("name") if model.get("name") else base_id
-    title = "Variant for " + label
-    if len(current_variant) > 0:
-        title = title + " (current #" + current_variant + ")"
-    entered = abra.ui.input(
-        title,
-        "e.g. low, medium, high, xhigh, max (empty = default)",
-        0,
-    )
-    if entered is None:
-        return
-    v = entered.strip()
-    while len(v) > 0 and v[0] == "#":
-        v = v[1:].strip()
-    updated_list = set_role_model_variant(cfg["roles"][role], model, v)
-    cfg["roles"][role] = updated_list
-    save_config(cfg)
-    suffix = " #" + v if len(v) > 0 else " (default)"
-    notify("ok", meta["label"] + ": " + label + suffix)
 
-
-def flow_add_custom(role, cfg):
-    meta = ROLE_META[role]
-    raw = abra.ui.input(
-        "Add custom " + meta["label"] + " model",
-        "providerID/modelID, providerID/modelID#variant, or a model name",
-        0,
-    )
-    if raw is None:
-        return
-    trimmed = raw.strip()
-    if len(trimmed) == 0:
-        return
-    base_id = split_model_variant(trimmed)[0].lower()
-    matched = None
-    for model in catalog_models():
-        if model["id"].lower() == base_id or model["id"].lower() == trimmed.lower():
-            matched = model
+    # Resolve name-only defaults in place, and keep one effort per model.
+    base = picked["base"].lower()
+    label = picked["name"].split(" · ")[0].lower()
+    for i in range(len(selected)):
+        old = selected[i]
+        old_id = old["id"].lower()
+        old_base = old.get("base", split_model_variant(old_id)[0]).lower()
+        if old_base == base or old_id == model["id"].lower() or ("/" not in old_id and old_id == label):
+            if index >= 0 and index != i:
+                notify("info", "Already assigned to this role.")
+                return
+            index = i
             break
-    if matched is not None and matched.get("name"):
-        normalized = normalize_role_model({"id": trimmed, "name": matched.get("name")})
+    if index < 0:
+        selected.append(model)
     else:
-        normalized = normalize_role_model(trimmed)
-    if normalized is None:
-        return
-    already = False
-    for existing in cfg["roles"][role]:
-        if existing["id"].lower() == normalized["id"].lower():
-            already = True
-            break
-    if already:
-        notify("info", normalized["id"] + " is already assigned to " + meta["label"] + ".")
-        return
-    cfg["roles"][role] = cfg["roles"][role] + [normalized]
+        selected[index] = model
     save_config(cfg)
-    label = normalized.get("name") if normalized.get("name") else normalized["id"]
-    notify("ok", "Added " + label + " to " + meta["label"] + ".")
 
 
 def edit_role(role, cfg):
-    meta = ROLE_META[role]
+    label = ROLE_LABELS[role]
     while True:
         selected = cfg["roles"][role]
-        entries = []
-
+        opts = [{"label": "+ Add model", "desc": "Choose a provider and model"}]
         for model in selected:
-            variant = split_model_variant(model["id"])[1]
-            display = model.get("name") if model.get("name") else model["id"]
-            desc = model["id"]
-            if len(variant) > 0:
-                desc = desc + " (variant #" + variant + ")"
-            entries.append({
-                "kind": "toggle",
-                "model": model,
-                "opt": {
-                    "label": "[x] " + display,
-                    "desc": desc,
-                },
-            })
-
-        count = len(selected)
-        noun = "model" if count == 1 else "models"
-        entries.append({
-            "kind": "done",
-            "opt": {
-                "label": "Done \u2014 Back to roles",
-                "desc": "Keep " + str(count) + " " + noun + " for " + meta["label"],
-            },
-        })
-        entries.append({
-            "kind": "variant",
-            "opt": {
-                "label": "Set variant...",
-                "desc": "Assign #high, #xhigh, #max, etc. to a model",
-            },
-        })
-        entries.append({
-            "kind": "custom",
-            "opt": {
-                "label": "+ Add custom model...",
-                "desc": "Enter providerID/modelID, providerID/modelID#variant, or a model name",
-            },
-        })
-        entries.append({
-            "kind": "clear",
-            "opt": {
-                "label": "Clear role",
-                "desc": "Remove all models from " + meta["label"],
-            },
-        })
-
-        for model in available_candidates(selected):
-            display = model.get("name") if model.get("name") else model["id"]
-            entries.append({
-                "kind": "toggle",
-                "model": model,
-                "opt": {
-                    "label": "[ ] " + display,
-                    "desc": model["id"],
-                },
-            })
-
-        opts = []
-        for entry in entries:
-            opts.append(entry["opt"])
-
-        choice = abra.ui.select(
-            meta["label"] + " Models (" + str(count) + " selected)",
-            opts,
-        )
-        if choice < 0:
+            opts.append({"label": format_role_model_label(model), "desc": model.get("provider", "")})
+        if selected:
+            opts.append("Clear role")
+        opts.append("Back to roles")
+        choice = abra.ui.select(label + " models", opts)
+        if choice < 0 or choice == len(opts) - 1:
             return
-        if choice >= len(entries):
-            continue
-
-        entry = entries[choice]
-        kind = entry["kind"]
-        if kind == "done":
-            return
-        elif kind == "toggle":
-            cfg["roles"][role] = toggle_role_model(cfg["roles"][role], entry["model"])
-            save_config(cfg)
-        elif kind == "variant":
-            flow_set_variant(role, cfg)
-        elif kind == "custom":
-            flow_add_custom(role, cfg)
-        elif kind == "clear":
-            if abra.ui.confirm("Clear " + meta["label"] + " models?", False):
-                cfg["roles"][role] = []
+        if choice == 0:
+            choose_model(role, cfg, -1)
+        elif choice <= len(selected):
+            index = choice - 1
+            action = abra.ui.select(format_role_model_label(selected[index]), ["Change model or effort", "Remove from role"])
+            if action == 0:
+                choose_model(role, cfg, index)
+            elif action == 1:
+                cfg["roles"][role] = selected[:index] + selected[index + 1:]
                 save_config(cfg)
-                notify("info", "Cleared " + meta["label"] + " models.")
+        elif abra.ui.confirm("Clear " + label + " models?", False):
+            cfg["roles"][role] = []
+            save_config(cfg)
 
 
 def open_menu():
@@ -960,36 +603,40 @@ def open_menu():
         roles = cfg["roles"]
         opts = []
         for role in ROLE_KEYS:
-            meta = ROLE_META[role]
             assigned = roles[role]
             opts.append({
-                "label": meta["label"] + " (" + str(len(assigned)) + ")",
-                "desc": meta["summary"] + " \u2014 " + format_role_summary(assigned),
+                "group": "Roles",
+                "label": ROLE_LABELS[role] + " (" + str(len(assigned)) + ")",
+                "desc": format_role_summary(assigned),
             })
 
         opts.append({
-            "label": "Preview generated prompts",
-            "desc": "Inspect active Tier 1 invariants and Tier 2 trigger expansions",
+            "group": "Prompts",
+            "label": "Preview prompts",
+            "desc": "Invariants and triggers",
         })
 
         inv_state = "on" if cfg["invariants_enabled"] else "off"
         custom_inv = cfg.get("invariants_custom", "")
         inv_kind = "custom text" if isinstance(custom_inv, str) and len(custom_inv.strip()) > 0 else "dynamic from roles"
         opts.append({
-            "label": "Tier 1 invariants: " + inv_state,
-            "desc": inv_kind + " \u2014 select to toggle on/off",
+            "group": "Prompts",
+            "label": "Invariants: " + inv_state,
+            "desc": inv_kind,
         })
 
         opts.append({
+            "group": "Settings",
             "label": "Reset to defaults",
-            "desc": "Restore baseline Implementer, Reviewer, and Problem-Solver models",
+            "desc": "Reset all Allonsy settings",
         })
         opts.append({
+            "group": "Settings",
             "label": "Exit",
             "desc": "Close Allonsy menu",
         })
 
-        choice = abra.ui.select("Allonsy \u2014 Core Role Models", opts)
+        choice = abra.ui.select("Allonsy", opts)
         if choice < 0:
             return
 
@@ -1005,10 +652,10 @@ def open_menu():
             else:
                 notify("info", "Tier 1 invariants disabled.")
         elif choice == len(ROLE_KEYS) + 2:
-            if abra.ui.confirm("Reset role models?", False):
+            if abra.ui.confirm("Reset all Allonsy settings?", False):
                 cfg = default_config()
                 save_config(cfg)
-                notify("ok", "Role models reset to defaults.")
+                notify("ok", "Allonsy settings reset to defaults.")
         else:
             return
 
@@ -1033,7 +680,5 @@ def on_user_prompt(text, ctx=None):
 
 
 def on_command(cmd, args, ctx=None):
-    if cmd == "/allonsy" or cmd == "/roles":
+    if cmd == "/allonsy":
         open_menu()
-        return None
-    return None

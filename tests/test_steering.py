@@ -138,7 +138,7 @@ def composer(cmd, work):
         assert any('… 21 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('more above' in row for row in middle) and any('more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 13 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
         assert any('… 21 more above' in row for row in last) and not any('more below' in row for row in last), last
@@ -193,6 +193,74 @@ def plugin_commands(cmd, work):
     finally:
         tty.close()
         plugin.unlink(missing_ok=True)
+
+
+def install_allonsy(work):
+    plugin = work / '.abra' / 'plugins' / 'allonsy' / 'plugin.py'
+    plugin.parent.mkdir(parents=True, exist_ok=True)
+    plugin.symlink_to(Path(__file__).resolve().parents[1] / 'plugins/allonsy/plugin.py')
+
+
+def allonsy(cmd, work):
+    # Run the bundled Chai plugin with a local-only catalog. No provider is executed.
+    install_allonsy(work)
+    config = work / '.abra'
+    settings = config / 'plugin-data' / 'allonsy.json'
+    providers = config / 'providers.toml'
+    providers.write_text('version = 1\nactive = "github-copilot"\n[[provider]]\nname = "github-copilot"\n'
+                         'wire = "copilot-oauth"\nbase_url = "acp://copilot"\ndefault_model = "auto"\n'
+                         '[[provider]]\nname = "local"\nwire = "openai-compat"\n'
+                         'base_url = "http://127.0.0.1:1/v1"\ndefault_model = "local-only"\n')
+    (config / 'copilot-models').write_text('auto\t0\nmai-code-2\t84\n')
+    args = [shutil.which(cmd[0]), *cmd[1:], '--no-session', '--readonly']
+    tty = Terminal(args, work, path='/nonexistent')
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'/roles\r')
+        tty.expect(b'Unknown or malformed command')
+        tty.send(b'/allonsy\r')
+        tty.expect(b'Allonsy')
+        main = tty.expect(b'Esc cancel')
+        assert all(b'\x1b[1m  ' + title in main for title in (b'Roles', b'Prompts', b'Settings')), main
+        tty.send(b'\r\r')
+        tty.expect(b'Implementer models')
+        tty.expect(b'Implementer model')
+        menu = tty.expect(b'Esc cancel')
+        for name in [b'Google Antigravity ACP', b'Gemini 4 Neon', b'GitHub Copilot', b'MAI Code 2', b'local-only']:
+            assert name in menu, (name, menu)
+        assert b'xhigh' not in menu and b'inherit active' not in menu
+        tty.send(b'github-copilot/mai-code-2\r')
+        tty.expect('Select effort · MAI Code 2'.encode())
+        levels = tty.expect(b'Esc cancel')
+        assert b'max' in levels and b'medium' not in levels, levels
+        tty.send(b'max\r')
+        tty.expect('MAI Code 2 · max'.encode())
+        assigned = json.loads(settings.read_text())['roles']['implementer']
+        assert len(assigned) == 3 and assigned[2]['id'] == 'github-copilot/mai-code-2#effort=max', assigned
+        tty.send(b'mai code\r\r\r')
+        tty.expect('Select effort · MAI Code 2'.encode())
+        tty.send(b'low\r')
+        tty.expect('MAI Code 2 · low'.encode())
+        tty.send(b'\rneon\rmedium\r')
+        tty.expect('Gemini 4 Neon · medium'.encode())
+        assigned = json.loads(settings.read_text())['roles']['implementer']
+        assert [m['id'] for m in assigned] == ['acp/gemini-4-neon-medium', 'DeepSeek V4.1 Flash 1214',
+                                               'github-copilot/mai-code-2#effort=low'], assigned
+        tty.send(b'\x03\x03')
+        tty.expect(b'\x1b[28;6H\x1b[?25h')
+        assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
+    finally:
+        tty.close()
+    tty = Terminal(args, work, path='/nonexistent')
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'/allonsy\r\r')
+        tty.expect('MAI Code 2 · low'.encode())
+        tty.send(b'mai code\rremove\r')
+        tty.expect(b'Implementer models')
+        assert len(json.loads(settings.read_text())['roles']['implementer']) == 2
+    finally:
+        tty.close()
 
 
 def model_picker(cmd, work, remote=False):
@@ -277,6 +345,7 @@ def model_picker(cmd, work, remote=False):
 
 def remote_catalog(cmd, work):
     calls = []
+    install_allonsy(work)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -297,7 +366,7 @@ def remote_catalog(cmd, work):
 
     with http.server.HTTPServer(('127.0.0.1', 0), Handler) as srv:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        tty = Terminal([*cmd, '--no-plugins', '--connect', f'http://127.0.0.1:{srv.server_port}', '--token', 'local'], work)
+        tty = Terminal([*cmd, '--connect', f'http://127.0.0.1:{srv.server_port}', '--token', 'local'], work)
         try:
             tty.expect(b'\x1b[?25h')
             for attempt in (1, 1, 2):
@@ -314,6 +383,12 @@ def remote_catalog(cmd, work):
                 tty.send(b'Alpha/org')
                 tty.expect(b'Alpha/org')
                 tty.send(b'\x03')
+            tty.send(b'/allonsy\r\r\r')
+            tty.expect(b'Implementer models')
+            tty.expect(b'Implementer model')
+            models = tty.expect(b'Esc cancel')
+            assert b'catalog-2' in models and b'org/model' in models and b'Google Antigravity ACP' not in models, models
+            assert len(calls) == 2, calls
         finally:
             tty.close()
             srv.shutdown()
@@ -601,9 +676,13 @@ if __name__ == '__main__':
         composer(cmd, work)
         plugin_commands(cmd, work)
         print('PASS slash selection and mouse scrolling', flush=True)
+        with tempfile.TemporaryDirectory() as isolated:
+            allonsy(cmd, Path(isolated))
+        print('PASS Allonsy role models and effort selection', flush=True)
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)
-        remote_catalog(cmd, work)
+        with tempfile.TemporaryDirectory() as isolated:
+            remote_catalog(cmd, Path(isolated))
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
