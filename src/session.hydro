@@ -990,10 +990,10 @@ end
 function private_dir(path: *buf.Buf): bool
 	if not buf.buf_ensure_nul(path) then return false end
 	local rc = host.fs_mkdir(path.ptr, 448)
-	return rc == 0 or (rc == -17 and host.fs_is_dir(path.ptr) > 0)
+	return (rc == 0 and sync_parent(path.ptr)) or (rc == -17 and host.fs_is_dir(path.ptr) > 0)
 end
 
-function history_dir(home: *const buf.Buf, id: *const u8, create: bool, path: *buf.Buf): bool
+export function history_dir(home: *const buf.Buf, id: *const u8, create: bool, path: *buf.Buf): bool
 	buf.buf_clear(path)
 	if home.len == 0 or home.ptr[0] ~= 47 then return false end
 	if not buf.buf_push_bytes(path, home.ptr, home.len) or not buf.buf_push_cstr(path, "/.abra") then return false end
@@ -1182,7 +1182,7 @@ function create_file(s: *Session, path_cstr: *const u8, project_id8: *const u8, 
 	end
 	session_header_seal(&s.hdr)
 
-	if not pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) or not fsync_retry(fd) then
+	if not pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) or not fsync_retry(fd) or not sync_parent(path_cstr) then
 		local _ = host.fs_close(fd)
 		return false
 	end
@@ -1196,6 +1196,20 @@ function create_file(s: *Session, path_cstr: *const u8, project_id8: *const u8, 
 	s.write_off = ABRA_HDR_SZ as u64
 	s.readonly = 0
 	return true
+end
+
+export function sync_parent(path: *const u8): bool
+	local n = buf.cstr_len(path)
+	while n > 0 and path[n - 1] ~= 47 do n -= 1 end
+	local dir: buf.Buf
+	if not buf.buf_init(&dir, 0) then return false end
+	defer buf.buf_free(&dir)
+	if n == 0 then path = "."; n = 1 end
+	if not buf.buf_push_bytes(&dir, path, n) or not buf.buf_ensure_nul(&dir) then return false end
+	local fd = host.fs_open_ro(dir.ptr)
+	if fd < 0 then return false end
+	defer do local _close = host.fs_close(fd) end
+	return fsync_retry(fd)
 end
 
 function is_out_of_band_kind(kind: u8): bool
@@ -1357,6 +1371,13 @@ function open_impl(s: *Session, path_cstr: *const u8, readonly: bool): bool
 		local _close = host.fs_close(fd)
 		return false
 	end
+	return open_locked(s, fd, readonly)
+end
+
+// Take ownership of an existing flock'd file description inherited at fork.
+export function open_locked(s: *Session, fd: i64, readonly: bool): bool
+	host.mem_zero(s as *u8, sizeof(Session))
+	s.fd = -1
 	local fsz_i = host.fs_handle_size(fd)
 	if fsz_i < (ABRA_HDR_SZ as i64) then
 		local _ = host.fs_close(fd)
@@ -1458,14 +1479,8 @@ end
 
 export function session_close(s: *Session)
 	if s.fd >= 0 then
-		if s.readonly == 0 then
-			local seal_hdr: AbraHdr
-			host.mem_copy(&seal_hdr as *u8, &s.hdr as *const u8, ABRA_HDR_SZ)
-			session_header_seal(&seal_hdr)
-			if pwrite_exact(s.fd, &seal_hdr as *const u8, ABRA_HDR_SZ, 0) then
-				local _s = fsync_retry(s.fd)
-			end
-		end
+		// Appends and explicit head changes are already synced. A retiring
+		// worker must never overwrite a more recent head on close.
 		local _c = host.fs_close(s.fd)
 		s.fd = -1
 	end

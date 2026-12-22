@@ -7,6 +7,8 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
+import "session.hydro" as session
+import "journal.hydro" as journal
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
 
@@ -20,10 +22,21 @@ export const SAVE: u8 = 6
 
 export struct ServerSession
 	id:         buf.Buf
+	file:       buf.Buf
+	lease:      i64
+	accept_peer: u64
+	prompt_frame: buf.Buf
+	cold:       bool
+	interrupted: bool
+	uncertain: bool
+	rebind: bool
+	boundary: u64
+	cached: u64
 	title:      buf.Buf
 	cwd:        buf.Buf
 	model:      buf.Buf
 	messages:   buf.Buf
+	delta: buf.Buf
 	msg_count:  u64
 	turns:      u64
 	in_tokens:  u64
@@ -72,6 +85,9 @@ export struct AbraServer
 	peers: buf.Buf
 	children: buf.Buf
 	default_cwd: buf.Buf
+	home: buf.Buf
+	manifest: buf.Buf
+	manifest_lock: i64
 	default_model: buf.Buf
 	capabilities: buf.Buf
 	providers: buf.Buf
@@ -95,6 +111,7 @@ const WORKER: u32 = 4
 const WATCH: u32 = 5
 const FEED: u32 = 6
 const LINK: u32 = 7
+const ACCEPT: u32 = 8
 
 struct Peer
 	fd: i64
@@ -357,10 +374,14 @@ function _session_free_fields(s: *ServerSession)
 		return
 	end
 	buf.buf_free(&s.id)
+	buf.buf_free(&s.file)
+	buf.buf_free(&s.prompt_frame)
+	if s.lease >= 0 then local _fd = host.fs_close(s.lease); s.lease = -1 end
 	buf.buf_free(&s.title)
 	buf.buf_free(&s.cwd)
 	buf.buf_free(&s.model)
 	buf.buf_free(&s.messages)
+	buf.buf_free(&s.delta)
 	buf.buf_free(&s.events)
 	buf.buf_free(&s.agent)
 	buf.buf_free(&s.endpoint)
@@ -436,6 +457,7 @@ export function server_init(srv: *AbraServer, prov_store: *pstore.ProviderStore,
 	host.mem_zero(srv as *u8, sizeof(AbraServer))
 	srv.listen_fd = -1
 	srv.lock_fd = -1
+	srv.manifest_lock = -1
 	srv.loop.handle = -1
 	srv.port = 0 as u16
 	srv.require_auth = 0 as u16
@@ -462,6 +484,9 @@ export function server_free(srv: *AbraServer)
 	buf.buf_free(&srv.peers)
 	buf.buf_free(&srv.children)
 	buf.buf_free(&srv.default_cwd)
+	buf.buf_free(&srv.home)
+	buf.buf_free(&srv.manifest)
+	if srv.manifest_lock >= 0 then local _m = host.fs_close(srv.manifest_lock) end
 	buf.buf_free(&srv.default_model)
 	buf.buf_free(&srv.capabilities)
 	buf.buf_free(&srv.providers)
@@ -563,6 +588,7 @@ export function server_session_create(srv: *AbraServer, title_ptr: *const u8, ti
 	end
 	local slot = ((srv.sessions.ptr as u64) + ((srv.session_count as u64) * (sizeof(ServerSession) as u64))) as *ServerSession
 	host.mem_zero(slot as *u8, sizeof(ServerSession))
+	slot.lease = -1
 	slot.updated_ms = host.time_real_ns() / 1000000
 	slot.readonly = srv.readonly
 	slot.code_mode = srv.code_mode
@@ -633,6 +659,11 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 	ok = ok and buf.buf_push_cstr(out, ",\"codeMode\":") and _bool(out, s.code_mode)
 	ok = ok and buf.buf_push_cstr(out, ",\"subagents\":") and _bool(out, s.subagents)
 	ok = ok and buf.buf_push_cstr(out, ",\"attached\":") and _bool(out, s.attached)
+	ok = ok and buf.buf_push_cstr(out, ",\"durable\":") and _bool(out, s.file.len > 0)
+	ok = ok and buf.buf_push_cstr(out, ",\"cold\":") and _bool(out, s.cold)
+	ok = ok and buf.buf_push_cstr(out, ",\"interrupted\":") and _bool(out, s.interrupted)
+	ok = ok and buf.buf_push_cstr(out, ",\"uncertain\":") and _bool(out, s.uncertain)
+	ok = ok and buf.buf_push_cstr(out, ",\"needsBinding\":") and _bool(out, s.rebind)
 	ok = ok and buf.buf_push_cstr(out, ",\"msg_count\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, s.msg_count)
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
@@ -706,6 +737,7 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 		if tok.size > 0 and not _buf_assign(&s.messages, ((p as u64) + 1) as *const u8, n - 2) then return false end
 		s.msg_count = tok.size as u64
 	end
+	if not _option(doc, "ephemeral", &s.ephemeral) then return false end
 	if not srv.managed then return true end
 	local launch = json.json_obj_get(doc, 0, "local", 5)
 	if launch < 0 then return true end
@@ -717,12 +749,146 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 		not _json_str_field(doc, launch, "key", 3, &s.key, &present) or
 		not _json_str_field(doc, launch, "wire", 4, &s.wire, &present) or
 		not _json_str_field(doc, launch, "system", 6, &s.system, &present) then return false end
-	return _option(doc, "ephemeral", &s.ephemeral) and _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noContext", &s.no_context) and
+	return _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noContext", &s.no_context) and
 		_option(doc, "trust", &s.trust) and _option(doc, "insecure", &s.insecure) and _option(doc, "reverse", &s.reverse)
 end
 
 function _directory(cwd: *buf.Buf): bool
 	return cwd.len > 0 and cwd.ptr[0] == 47 and buf.buf_ensure_nul(cwd) and buf.cstr_len(cwd.ptr) == cwd.len and host.fs_is_dir(cwd.ptr) > 0
+end
+
+// Persist routing metadata only on registration/configuration changes. The
+// branch journal is the sole store for messages, effects and usage. In
+// particular, never serialize launch credentials, custom URLs or --trust.
+function catalog_save(srv: *AbraServer, exclude: *const ServerSession): bool
+	if srv.manifest.len == 0 then return true end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	if not buf.buf_push_byte(&data, 91) then return false end
+	local i: usize = 0
+	while i < srv.session_count do
+		local s = server_session_at(srv, i)
+		i += 1
+		if (s as u64) == (exclude as u64) or s.file.len == 0 then continue end
+		if data.len > 1 and not buf.buf_push_byte(&data, 44) then return false end
+		if not _session_json_append(s, &data, false) then return false end
+		data.len -= 1
+		if not buf.buf_push_cstr(&data, ",\"file\":") or not buf.buf_push_json_str(&data, s.file.ptr, s.file.len) or
+			not buf.buf_push_cstr(&data, ",\"local\":") or not _bool(&data, s.local_client) or
+			not buf.buf_push_cstr(&data, ",\"privateConfig\":") or not _bool(&data, s.rebind or s.endpoint.len > 0 or s.system.len > 0) or
+			not buf.buf_push_cstr(&data, ",\"noPlugins\":") or not _bool(&data, s.no_plugins) or
+			not buf.buf_push_cstr(&data, ",\"noContext\":") or not _bool(&data, s.no_context) or not buf.buf_push_byte(&data, 125) then return false end
+	end
+	if not buf.buf_push_byte(&data, 93) or not pstore.save_private(srv.manifest.ptr, &data) then return false end
+	return session.sync_parent(srv.manifest.ptr)
+end
+
+function flag(doc: *const json.JsonDoc, obj: i32, key: *const u8): bool
+	local on, valid = json.json_as_bool_loose(doc, json.json_obj_get(doc, obj, key, buf.cstr_len(key)))
+	return valid and on
+end
+
+function number(doc: *const json.JsonDoc, obj: i32, key: *const u8): u64
+	local n, valid = json.json_as_i64_loose(doc, json.json_obj_get(doc, obj, key, buf.cstr_len(key)))
+	if valid and n > 0 then return n as u64 end
+	return 0
+end
+
+export function catalog_open(srv: *AbraServer, home: *const buf.Buf, managed: bool, requested: u16): bool
+	if home.len == 0 or home.ptr[0] ~= 47 or not _buf_assign(&srv.home, home.ptr, home.len) then return false end
+	local path = &srv.manifest
+	if not buf.buf_push_bytes(path, home.ptr, home.len) or not buf.buf_push_cstr(path, "/.abra/live-") then return false end
+	if managed then
+		if not buf.buf_push_cstr(path, "local") then return false end
+	else
+		local project: [8]u8
+		if not session.project_id(&srv.default_cwd, &project[0]) or not buf.buf_push_hex(path, &project[0], 8) or not buf.buf_push_byte(path, 45) or not buf.buf_push_u64(path, requested as u64) then return false end
+		// An additional explicit listener must never replace a running catalog.
+		local base = path.len
+		while true do
+			local end_pos = path.len
+			if not buf.buf_push_cstr(path, ".lock") or not buf.buf_ensure_nul(path) then return false end
+			local fd = host.fs_open_rw_create(path.ptr)
+			if fd < 0 then return false end
+			path.len = end_pos
+			local rc = host.fs_flock(fd, 6)
+			if rc == 0 then srv.manifest_lock = fd; break end
+			local _close = host.fs_close(fd)
+			if rc ~= -11 or path.len ~= base or not buf.buf_push_byte(path, 45) or not buf.buf_push_u64(path, srv.port as u64) then return false end
+		end
+	end
+	if not buf.buf_push_cstr(path, ".json") or not buf.buf_ensure_nul(path) then return false end
+	if host.fs_exists(path.ptr) == 0 then return true end
+	local raw: buf.Buf
+	local _r = buf.buf_init(&raw, 0)
+	defer buf.buf_free(&raw)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not buf.read_file_all(path.ptr, &raw) or not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_ARR then return false end
+	local obj = json.json_arr_get(&doc, 0, 0)
+	while obj >= 0 do
+		local idx = server_session_create(srv, "", 0, "", 0)
+		if idx < 0 then return false end
+		local s = server_session_at(srv, idx as usize)
+		local present: u32 = 0
+		if not _json_str_field(&doc, obj, "id", 2, &s.id, &present) or present == 0 or s.id.len ~= 16 or
+			not _json_str_field(&doc, obj, "file", 4, &s.file, &present) or not buf.buf_ensure_nul(&s.file) or
+			not _json_str_field(&doc, obj, "title", 5, &s.title, &present) or not _json_str_field(&doc, obj, "cwd", 3, &s.cwd, &present) or
+			not _json_str_field(&doc, obj, "agent", 5, &s.agent, &present) or not _json_str_field(&doc, obj, "model", 5, &s.model, &present) then return false end
+		if not buf.bytes_starts_with(s.file.ptr, s.file.len, home.ptr, home.len) or s.file.len <= home.len + 16 or
+			not buf.bytes_eq(((s.file.ptr as u64) + (home.len as u64)) as *const u8, 16, "/.abra/sessions/", 16) or buf.cstr_len(s.file.ptr) ~= s.file.len then return false end
+		s.cold = true
+		s.local_client = flag(&doc, obj, "local")
+		s.rebind = flag(&doc, obj, "privateConfig")
+		s.no_plugins = flag(&doc, obj, "noPlugins"); s.no_context = flag(&doc, obj, "noContext")
+		s.readonly = srv.readonly or flag(&doc, obj, "readOnly")
+		s.readonly_floor = s.local_client and s.readonly
+		s.code_mode = not s.readonly and (managed or srv.code_mode) and flag(&doc, obj, "codeMode")
+		s.subagents = not s.readonly and (managed or srv.subagents) and flag(&doc, obj, "subagents")
+		s.updated_ms = number(&doc, obj, "updatedMs")
+		s.msg_count = number(&doc, obj, "msg_count")
+		obj = doc.toks[obj as usize].next_sib
+	end
+	return true
+end
+
+function unlock(s: *ServerSession)
+	if s.lease >= 0 then local _fd = host.fs_close(s.lease); s.lease = -1 end
+end
+
+// Keep a lock-only descriptor while attached. Each new worker reconstructs
+// its own append cursor, and inherits no other session's lock.
+function hydrate(s: *ServerSession): bool
+	if s.file.len == 0 or s.lease >= 0 then return true end
+	local file: session.Session
+	if not session.session_open(&file, s.file.ptr) then return false end
+	defer session.session_close(&file)
+	local stats: journal.Stats
+	if not journal.restore(&file, &s.messages, &s.msg_count, &stats) then return false end
+	s.turns = stats.turns; s.in_tokens = stats.input; s.out_tokens = stats.output; s.cached = stats.cached
+	s.interrupted = stats.interrupted; s.uncertain = stats.uncertain; s.boundary = stats.boundary
+	s.updated_ms = file.hdr.updated_ms
+	s.lease = file.fd; file.fd = -1
+	s.cold = false
+	return true
+end
+
+function register(srv: *AbraServer, s: *ServerSession): bool
+	if s.ephemeral or srv.home.len == 0 or s.file.len > 0 then return hydrate(s) end
+	local project: [8]u8
+	local file: session.Session
+	if not session.project_id(&s.cwd, &project[0]) or not journal.filename(&srv.home, &s.cwd, &s.id, &s.file, true) or
+		not session.session_create_new(&file, s.file.ptr, &project[0]) then buf.buf_clear(&s.file); return false end
+	defer session.session_close(&file)
+	if not journal.seed(&file, &s.messages) or not catalog_save(srv, 0 as *const ServerSession) then
+		local _remove = host.fs_unlink(s.file.ptr)
+		buf.buf_clear(&s.file)
+		return false
+	end
+	s.lease = file.fd; file.fd = -1
+	return true
 end
 
 function _json_str_field(doc: *const json.JsonDoc, obj_idx: i32, key_ptr: *const u8, key_len: usize, dst: *buf.Buf, present: *u32): bool
@@ -1110,6 +1276,44 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 		local _se5 = _send_error(fd, 500, "oom" as *const u8)
 		return
 	end
+	if sess.local_client and not sess.ephemeral then
+		local binding = json.json_obj_get(&doc, 0, "local", 5)
+		local history: buf.Buf
+		local _init = buf.buf_init(&history, 0)
+		defer buf.buf_free(&history)
+		local given: u32 = 0
+		if not _json_str_field(&doc, binding, "history", 7, &history, &given) or (given ~= 0 and
+			(not journal.filename(&srv.home, &sess.cwd, &history, &sess.file, false) or not hydrate(sess))) then
+			_remove_session(srv, idx as usize)
+			local _bad = _send_error(fd, 409, "history unavailable"); return
+		end
+		if given ~= 0 then
+			local i: usize = 0
+			while i < (idx as usize) do
+				local prev = server_session_at(srv, i)
+				if buf.bytes_eq(prev.file.ptr, prev.file.len, sess.file.ptr, sess.file.len) then
+					if prev.attached or prev.busy ~= 0 or prev.worker ~= 0 or (prev.readonly_floor and not sess.readonly) then
+						_remove_session(srv, idx as usize)
+						local _busy = _send_error(fd, 409, "history in use"); return
+					end
+					local _reuse = _buf_assign(&sess.id, prev.id.ptr, prev.id.len)
+					local old = prev[0]; prev[0] = sess[0]; sess[0] = old
+					_remove_session(srv, idx as usize)
+					sess = prev
+					break
+				end
+				i += 1
+			end
+			if not catalog_save(srv, 0 as *const ServerSession) then local _io = _send_error(fd, 500, "cannot save session binding"); return end
+		end
+	elseif not sess.local_client then
+		if not register(srv, sess) then
+			_remove_session(srv, idx as usize)
+			local _io = _send_error(fd, 500, "cannot create journal"); return
+		end
+		unlock(sess)
+		if sess.file.len > 0 then buf.buf_free(&sess.messages); sess.cold = true end
+	end
 
 	local b: buf.Buf
 	if not buf.buf_init(&b, 256) then
@@ -1136,6 +1340,8 @@ function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_
 		local _se2 = _send_error(fd, 404, "not found" as *const u8)
 		return
 	end
+	if sess.cold and not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
+	defer do if not sess.attached and sess.worker == 0 then unlock(sess) end end
 	local b: buf.Buf
 	if not buf.buf_init(&b, 512) then
 		local _se3 = _send_error(fd, 500, "oom" as *const u8)
@@ -1199,6 +1405,8 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
 	local reset_session = false
 	local reload = false
+	if not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
+	defer do if not sess.attached and sess.worker == 0 then unlock(sess) end end
 	if (pc ~= 0 and not _directory(&cwd_b)) or not _option(&doc, "reload", &reload) or not _option(&doc, "reset", &reset_session) or not _configure(srv, sess, &doc) then
 		local _bad = _send_error(fd, 400, "invalid or disallowed session options"); return
 	end
@@ -1215,6 +1423,14 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		ok = ok and _buf_assign(&sess.model, model_b.ptr as *const u8, model_b.len)
 	end
 	if ok and reset_session then
+			if sess.lease >= 0 then
+				local file: session.Session
+				local copy = host.proc_fcntl(sess.lease as i32, 1030, 3)
+				if copy < 0 or not session.open_locked(&file, copy, false) then local _io = _send_error(fd, 500, "journal unavailable"); return end
+				defer session.session_close(&file)
+				if not session.session_set_leaf(&file, 0) then local _io = _send_error(fd, 500, "reset failed"); return end
+			end
+			sess.interrupted = false; sess.uncertain = false; sess.boundary = 0; sess.cached = 0
 			buf.buf_clear(&sess.messages)
 			buf.buf_clear(&sess.events)
 			sess.msg_count = 0
@@ -1237,6 +1453,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		local _se6 = _send_error(fd, 500, "oom" as *const u8)
 		return
 	end
+	if sess.file.len > 0 and not catalog_save(srv, 0 as *const ServerSession) then local _io = _send_error(fd, 500, "session metadata write failed"); return end
 	local _sr = _send_json_body(fd, 200, &b)
 	_notify(srv, sess, "updated", true)
 end
@@ -1249,6 +1466,7 @@ function _handle_delete_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, 
 	end
 	local s = server_session_at(srv, idx as usize)
 	if s.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
+	if s.file.len > 0 and not catalog_save(srv, s) then local _io = _send_error(fd, 500, "session metadata write failed"); return end
 	_retire(srv, s)
 	_notify(srv, s, "deleted", true)
 	_remove_session(srv, idx as usize)
@@ -1331,30 +1549,44 @@ function _handle_prompt(r: *const _PromptReq)
 		sess.operation = SKILL
 	end
 	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
-	if not detached and not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then local _oom = _send_error(fd, 500, "oom"); return end
+	if sess.rebind then local _bind = _send_error(fd, 409, "restore the original client provider settings before continuing"); return end
+	if not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then local _oom = _send_error(fd, 500, "oom"); return end
 	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached
 	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
-	_notify(srv, sess, "started", false)
 	if detached then
-		local _accepted = _send_response(fd, 202, "application/json", "{\"ok\":true}", 11)
+		fd.state = ACCEPT
+		sess.accept_peer = fd as u64
 	else
 		fd.state = PROMPT
 		fd.owner = cancel
 		if stream_req or r.accept_sse ~= 0 then
 			fd.state = STREAM
-			local _headers = _send_sse_headers(fd)
 		end
 		_subscribe(sess, fd)
 	end
 	// A watcher joining a running turn can display its user message before
 	// the provider responds. Preserve JSON escaping without a second decode.
 	local raw, size = json.json_raw_slice(&doc, vidx)
-	local frame: buf.Buf
-	local _init = buf.buf_init(&frame, 0)
-	defer buf.buf_free(&frame)
-	if buf.buf_push_cstr(&frame, "event: prompt\ndata: {\"message\":\"") and buf.buf_push_bytes(&frame, raw, size) and buf.buf_push_cstr(&frame, "\"}\n\n") then
-		_broadcast(srv, sess, frame.ptr, frame.len)
+	local frame = &sess.prompt_frame
+	local _event = buf.buf_push_cstr(frame, "event: prompt\ndata: {\"message\":\"") and buf.buf_push_bytes(frame, raw, size) and buf.buf_push_cstr(frame, "\"}\n\n")
+	if sess.file.len == 0 then accepted(srv, sess) end
+end
+
+function accepted(srv: *AbraServer, s: *ServerSession)
+	if s.accept_peer ~= 0 then
+		local peer = s.accept_peer as *Peer
+		s.accept_peer = 0
+		local _ok = _send_response(peer, 202, "application/json", "{\"ok\":true}", 11)
+		_arm(srv, peer)
 	end
+	local p = s.listeners as *Peer
+	while (p as u64) ~= 0 do
+		if p.state == STREAM then local _headers = _send_sse_headers(p); _arm(srv, p) end
+		p = p.next as *Peer
+	end
+	_notify(srv, s, "started", false)
+	_broadcast(srv, s, s.prompt_frame.ptr, s.prompt_frame.len)
+	buf.buf_free(&s.prompt_frame)
 end
 
 // ============================================================================
@@ -1669,10 +1901,18 @@ function _subscribe(s: *ServerSession, p: *Peer)
 end
 
 function _drop(srv: *AbraServer, p: *Peer)
+	if p.state == ACCEPT then
+		local s = _session(srv, p)
+		if (s as u64) ~= 0 then s.accept_peer = 0 end
+	end
 	if p.state == LINK then
 		local s = _session(srv, p)
 		if (s as u64) ~= 0 then
 			s.attached = false
+			if s.busy == 0 then
+				_retire(srv, s)
+				cool(s)
+			end
 			_notify(srv, s, "detached", false)
 		end
 	end
@@ -1702,6 +1942,15 @@ function _drop(srv: *AbraServer, p: *Peer)
 	buf.buf_free(&p.output)
 	buf.buf_free(&p.sid)
 	local _free = host.vm_free(p as *u8, sizeof(Peer))
+end
+
+function cool(s: *ServerSession)
+	if s.file.len == 0 then return end
+	if not s.attached then unlock(s) end
+	if s.lease < 0 then
+		buf.buf_free(&s.messages)
+		s.cold = true
+	end
 end
 
 function _retire(srv: *AbraServer, s: *ServerSession)
@@ -1747,6 +1996,13 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 	local _ls = host.fs_close(srv.listen_fd)
 	local _poll = poll.close(&srv.loop)
 	if srv.lock_fd >= 0 then local _lock = host.fs_close(srv.lock_fd) end
+	if srv.manifest_lock >= 0 then local _index = host.fs_close(srv.manifest_lock) end
+	i = 0
+	while i < srv.session_count do
+		local other = server_session_at(srv, i)
+		if (other as u64) ~= (s as u64) then unlock(other) end
+		i += 1
+	end
 	local cb = srv.prompt_cb_fn as function(u64, *ServerSession, *const u8, usize, i64, *buf.Buf): i32
 	local msg: buf.Buf
 	local answer: buf.Buf
@@ -1761,24 +2017,29 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		buf.buf_clear(&answer)
 		if not _recv_exact(fd, &s.operation, 1) or not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
+		buf.buf_clear(&s.delta)
 		local c: Commit
 		c.marker = 0
 		c.status = cb(srv.host_ctx, s, msg.ptr, len, fd, &answer) as i64
 		if s.messages.len < old then return end
 		c.appended = s.messages.len - old
+		local added = ((s.messages.ptr as u64) + (old as u64)) as *const u8
+		if s.delta.len > 0 then c.appended = s.delta.len; added = s.delta.ptr end
 		c.answer = answer.len
 		c.count = s.msg_count
 		c.turns = s.turns
 		c.in_tokens = s.in_tokens
 		c.out_tokens = s.out_tokens
 		if host.fd_write_all(fd, &c as *const u8, sizeof(Commit)) < 0 then return end
-		if c.appended > 0 and host.fd_write_all(fd, ((s.messages.ptr as u64) + (old as u64)) as *const u8, c.appended) < 0 then return end
+		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
 		if c.status ~= 0 then return end
 	end
 end
 
 function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): bool
+	if s.worker ~= 0 and (s.worker as *Peer).closing then _retire(srv, s) end
+	if s.worker == 0 and not register(srv, s) then return false end
 	if s.worker == 0 then
 		local pair: [2]i32
 		if host.local_pair(&pair[0]) < 0 then return false end
@@ -1831,6 +2092,21 @@ end
 
 function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: bool)
 	s.busy = 0
+	if s.operation <= SKILL then s.interrupted = not ok end
+	if s.accept_peer ~= 0 then
+		local dst = s.accept_peer as *Peer
+		s.accept_peer = 0
+		local _err = _send_error(dst, 500, "prompt not committed")
+		_arm(srv, dst)
+	end
+	if s.prompt_frame.len > 0 then
+		buf.buf_free(&s.prompt_frame)
+		local pending = s.listeners as *Peer
+		while (pending as u64) ~= 0 do
+			if pending.state == STREAM then pending.state = PROMPT end
+			pending = pending.next as *Peer
+		end
+	end
 	if s.operation > SKILL then
 		if s.listeners ~= 0 then
 			local p = s.listeners as *Peer
@@ -1914,6 +2190,10 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				s.in_tokens = c.in_tokens; s.out_tokens = c.out_tokens
 			end
 			if not ok then text.len = 0 end
+			if c.status ~= 0 and s.file.len > 0 then
+				unlock(s)
+				s.cold = true
+			end
 			_finish(srv, s, &text, ok)
 			buf.buf_clear(&p.input)
 			p.deadline = host.time_mono_ns() + 60000000000
@@ -1924,7 +2204,8 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			if n > 0 then p.head = n - 1 end
 			break
 		end
-		_broadcast(srv, s, data, end_pos + 2)
+		if end_pos == 1 and data[0] == 33 then accepted(srv, s)
+		else _broadcast(srv, s, data, end_pos + 2) end
 		pos += end_pos + 2
 		p.head = 0
 	end
@@ -1941,11 +2222,14 @@ function _disconnect(srv: *AbraServer, p: *Peer)
 		if (s as u64) ~= 0 then
 			s.worker = 0
 			if s.busy ~= 0 then
+				unlock(s)
+				s.interrupted = true
 				if s.cancelling and p.pid > 0 then local _stop = host.proc_kill(p.pid, 15) end
 				local empty: buf.Buf
 				local _init = buf.buf_init(&empty, 0)
 				_finish(srv, s, &empty, false)
 			end
+			cool(s)
 		end
 	end
 	_drop(srv, p)
@@ -2024,13 +2308,17 @@ function _maintenance(srv: *AbraServer)
 			children[i] = children[srv.children.len / 8]
 		else i += 1 end
 	end
-	if srv.managed then
+	if srv.home.len > 0 then
 		i = srv.session_count
+		local wall = host.time_real_ns() / 1000000
 		while i > 0 do
 			i -= 1
 			local s = server_session_at(srv, i)
-			if s.local_client and not s.attached and s.busy == 0 and (s.ephemeral or s.msg_count == 0) and
-				host.time_real_ns() / 1000000 > s.updated_ms + 5000 then
+			if s.busy == 0 and not s.attached and s.worker == 0 and wall > s.updated_ms + 60000 then
+				cool(s)
+				buf.buf_free(&s.events)
+			end
+			if s.local_client and not s.attached and s.busy == 0 and s.file.len == 0 and wall > s.updated_ms + 5000 then
 				_retire(srv, s)
 				_notify(srv, s, "deleted", false)
 				_remove_session(srv, i)

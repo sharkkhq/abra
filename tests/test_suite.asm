@@ -12,6 +12,7 @@ import "abra/progress.asm" as progress
 import "abra/json.asm" as ajson
 import "abra/tools.asm" as atools
 import "abra/session.asm" as asess
+import "abra/journal.asm" as journal
 import "abra/compact.asm" as acompact
 import "abra/prompts.asm" as aprompts
 import "abra/bundled.asm" as bundled
@@ -51,6 +52,7 @@ emit_once progress.text
 emit_once ajson.text
 emit_once atools.text
 emit_once asess.text
+emit_once journal.text
 emit_once acompact.text
 emit_once aprompts.text
 emit_once bundled.text
@@ -74,6 +76,7 @@ emit_once chai_bridge.rodata
 emit_once mcp.rodata
 emit_once atools.rodata
 emit_once asess.rodata
+emit_once journal.rodata
 emit_once acompact.rodata
 emit_once aprompts.rodata
 emit_once bundled.rodata

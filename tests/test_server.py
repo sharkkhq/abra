@@ -124,7 +124,9 @@ def shared_clients(cmd, root, provider):
         clients[0].expect(b'Follow up')
         info = json.loads(state.read_text())
         url = manage('status').stdout.strip()
-        assert request('sessions')[0]['msg_count'] == 8
+        assert request(path)['msg_count'] == 8
+        assert len(request('sessions')) == len(sessions)
+        assert 'fake-local-only' not in (root / '.abra/live-local.json').read_text()
     finally:
         for tty in clients:
             tty.close()

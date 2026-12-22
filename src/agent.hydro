@@ -67,8 +67,6 @@ struct _RemoteSseCtx
 	saw_done:  u32
 	saw_error: u32
 	out_final: *buf.Buf
-	prompt: *const u8
-	prompt_len: usize
 end
 
 struct _SubTaskMeta
@@ -117,6 +115,7 @@ export struct AgentState
 	sys_prompt:       buf.Buf
 	sys_override:     buf.Buf
 	messages:         buf.Buf // comma-separated JSON objects (no outer [])
+	user_end: usize
 	msg_count:        u64
 	sess_path:        buf.Buf
 	p_cfg:            prov.ProviderCfg
@@ -608,7 +607,7 @@ function admit_tools(a: *AgentState, through: usize): bool
 	local data: buf.Buf
 	if not buf.buf_init(&data, 0) then return false end
 	defer buf.buf_free(&data)
-	return buf.buf_push_u64(&data, through as u64) and save_record(a, sess.REC_CUSTOM, journal.DISPATCH, data.ptr, data.len) and host.fs_fsync(a.session.fd) == 0
+	return buf.buf_push_u64(&data, through as u64) and save_record(a, sess.REC_CUSTOM, journal.DISPATCH, data.ptr, data.len)
 end
 
 function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
@@ -678,8 +677,11 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 		return false
 	end
 	if not ensure_history(a) or not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
-	if a.has_session ~= 0 and host.fs_fsync(a.session.fd) ~= 0 then return false end
-	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+	// The control loop may acknowledge a detached request only after sync.
+	if a.sse_out_fd >= 0 and a.has_session ~= 0 and host.fd_write_all(a.sse_out_fd, "!\n\n", 3) ~= 3 then return false end
+	if not agent_append_msg_raw(a, obj.ptr, obj.len) then return false end
+	a.user_end = a.messages.len
+	return true
 end
 
 function ensure_history(a: *AgentState): bool
@@ -2323,7 +2325,7 @@ end
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
 	local rc = run_turn(a, prompt_ptr, prompt_len, out_final)
-	if a.has_session ~= 0 and (not journal.usage(&a.session, a.turn_count, a.total_in_tok, a.total_out_tok, a.total_cached_tok, rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0) or host.fs_fsync(a.session.fd) ~= 0) then
+	if a.has_session ~= 0 and not journal.usage(&a.session, a.turn_count, a.total_in_tok, a.total_out_tok, a.total_cached_tok, rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0) then
 		print_stderr("abra: journal commit failed; verify effects before retrying.\n")
 		return -1
 	end
@@ -2777,7 +2779,6 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			i = i + 1
 		end
 		prov.llm_reply_free(&reply)
-		if a.has_session ~= 0 and host.fs_fsync(a.session.fd) ~= 0 then return -1 end
 		if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) then
 			if a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
@@ -4743,7 +4744,7 @@ function run_subcmd_sessions(argc: i64, argv: *const u64): i64
 
 	if buf.bytes_eq(sub, slen, "export", 6) then
 		local s: sess.Session
-		if not sess.session_open(&s, path) then
+		if not sess.session_open_readonly(&s, path) then
 			print_stderr("Error: cannot open ABRA1 session file\n")
 			return 1
 		end
@@ -5419,16 +5420,27 @@ function server_history(a: *AgentState, path: *const u8, len: usize, out: *buf.B
 		local file = ((pool.ptr as u64) + (e.path_off as u64)) as *const u8
 		local id, size = history_name(file, e.path_len)
 		if len > 8 then
-			if buf.bytes_eq(id, size, ((path as u64) + 8) as *const u8, len - 8) then
+			local key = ((path as u64) + 8) as *const u8
+			local stop, pinned = buf.bytes_find(key, len - 8, "@", 1, 0)
+			if not pinned then stop = len - 8 end
+			if buf.bytes_eq(id, size, key, stop) then
 				local saved: sess.Session
-				if not sess.session_open(&saved, file) then return false end
-				defer sess.session_close(&saved)
+				local own = a.has_session ~= 0 and buf.bytes_eq(file, e.path_len, a.sess_path.ptr, a.sess_path.len)
+				if own then saved = a.session
+				elseif not sess.session_open_readonly(&saved, file) then return false end
+				defer do if not own then sess.session_close(&saved) end end
+				local view = saved
+				if pinned then
+					local leaf, valid = buf.parse_u64(((key as u64) + (stop as u64) + 1) as *const u8, len - 9 - stop)
+					if not valid or leaf == 0 or leaf > (view.node_count as u64) then return false end
+					view.hdr.leaf_id = leaf as u32
+				end
 				local msgs: buf.Buf
 				local _init = buf.buf_init(&msgs, 0)
 				defer buf.buf_free(&msgs)
 				local count: u64 = 0
 				local stats: journal.Stats
-				return journal.restore(&saved, &msgs, &count, &stats) and buf.buf_push_cstr(out, "{\"messages\":[") and
+				return journal.restore(&view, &msgs, &count, &stats) and buf.buf_push_cstr(out, "{\"messages\":[") and
 					buf.buf_push_bytes(out, msgs.ptr, msgs.len) and buf.buf_push_cstr(out, "]}")
 			end
 		else
@@ -5444,22 +5456,10 @@ function server_history(a: *AgentState, path: *const u8, len: usize, out: *buf.B
 end
 
 function snapshot_session(a: *AgentState, out: *buf.Buf): bool
-	local data: buf.Buf
-	local _init = buf.buf_init(&data, 0)
-	defer buf.buf_free(&data)
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if a.has_session ~= 0 or a.msg_count == 0 or not buf.buf_push_byte(&data, 91) or not buf.buf_push_bytes(&data, a.messages.ptr, a.messages.len) or
-		not buf.buf_push_byte(&data, 93) or not json.json_parse(&doc, data.ptr, data.len) then return false end
-	local first = json.json_arr_get(&doc, 0, 0)
-	local role, n = json.json_raw_slice(&doc, json.json_obj_get(&doc, first, "role", 4))
-	if not buf.bytes_eq(role, n, "user", 4) or not sess.history_create(&a.session, &a.home, &a.cwd, &a.sess_path) then return false end
-	a.has_session = 1
-	defer do sess.session_close(&a.session); a.has_session = 0 end
-	if not mirror_turn(a, &doc, first, "", 0, true) then local _rm = host.fs_unlink(a.sess_path.ptr); return false end
+	if a.has_session == 0 or a.msg_count == 0 or host.fs_fsync(a.session.fd) < 0 then return false end
 	local id, size = history_name(a.sess_path.ptr, a.sess_path.len)
-	return buf.buf_push_cstr(out, "{\"id\":") and buf.buf_push_json_str(out, id, size) and buf.buf_push_byte(out, 125)
+	return buf.buf_push_cstr(out, "{\"id\":") and buf.buf_push_json_str(out, id, size) and buf.buf_push_cstr(out, ",\"leaf\":") and
+		buf.buf_push_u64(out, a.session.hdr.leaf_id as u64) and buf.buf_push_byte(out, 125)
 end
 
 function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: *buf.Buf): bool
@@ -5524,6 +5524,11 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	// One worker owns one session. Configuration changes retire the worker;
 	// consecutive turns keep its warm transport and provider context.
 	if not ctx.initialized then
+		if s.lease >= 0 then
+			if not sess.open_locked(&a.session, s.lease, false) then return -1 end
+			a.has_session = 1
+			if not tab_buf_copy(&a.sess_path, s.file.ptr, s.file.len) or not buf.buf_ensure_nul(&a.sess_path) then return -1 end
+		end
 		if s.cwd.len > 0 then
 			if not buf.buf_ensure_nul(&s.cwd) or host.fs_chdir(s.cwd.ptr) ~= 0 then return -1 end
 			if not tab_buf_copy(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
@@ -5568,18 +5573,26 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		end
 		if s.agent.len > 0 and not apply_agent_by_name(a, s.agent.ptr, s.agent.len, false) then return -1 end
 		sync_tool_flags(a)
-		if not agent_rebuild_system_prompt(a) or not tab_buf_copy(&a.messages, s.messages.ptr, s.messages.len) then return -1 end
+		if not agent_rebuild_system_prompt(a) then return -1 end
+		// Fork provides a private copy. Keep a single growing transcript here.
+		buf.buf_free(&a.messages)
+		a.messages = s.messages
 		a.msg_count = s.msg_count
 		a.turn_count = s.turns
 		a.total_in_tok = s.in_tokens
 		a.total_out_tok = s.out_tokens
+		a.total_cached_tok = s.cached
 		ctx.initialized = true
 	end
 	local expanded: buf.Buf
 	local _init = buf.buf_init(&expanded, 0)
 	defer buf.buf_free(&expanded)
 	if s.operation > server.SKILL then
-		if worker_action(a, s.operation, text_ptr, text_len, out_text) then return 0 end
+		local direct = a.has_session ~= 0 and (s.operation == server.TOOL or s.operation == server.COMMAND)
+		if direct and not journal.record(&a.session, sess.REC_CUSTOM, journal.DIRECT_START, "direct", 6) then return -1 end
+		local ok = worker_action(a, s.operation, text_ptr, text_len, out_text)
+		if direct and not journal.record(&a.session, sess.REC_CUSTOM, journal.DIRECT_END, "returned", 8) then return -1 end
+		if ok then return 0 end
 		return -1
 	elseif s.operation == server.SKILL then
 		if not worker_action(a, s.operation, text_ptr, text_len, &expanded) then return -1 end
@@ -5601,7 +5614,16 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	a.sse_out_fd = -1
 
 	if (rc ~= 0 and not a.ui_progress.cancelled and a.p_cfg.aborted == 0) or a.messages.len < old then return -1 end
-	if not buf.buf_push_bytes(&s.messages, ((a.messages.ptr as u64) + (old as u64)) as *const u8, a.messages.len - old) then return -1 end
+	// Keep plugin expansion and the repo map in the inference worker only.
+	// The parent, reconnecting clients and disk all see the original request.
+	s.messages = a.messages
+	if a.user_end > old and a.user_end <= a.messages.len then
+		local delta = &s.delta
+		buf.buf_clear(delta)
+		if old > 0 and not buf.buf_push_byte(delta, 44) then return -1 end
+		if not buf.buf_push_cstr(delta, "{\"role\":\"user\",\"content\":") or not buf.buf_push_json_str(delta, text_ptr, text_len) or
+			not buf.buf_push_byte(delta, 125) or not buf.buf_push_bytes(delta, ((a.messages.ptr as u64) + (a.user_end as u64)) as *const u8, a.messages.len - a.user_end) then return -1 end
+	end
 	s.msg_count = a.msg_count
 	s.turns = a.turn_count
 	s.in_tokens = a.total_in_tok
@@ -5987,6 +6009,10 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		print_stderr("Error: failed to bind server socket\n")
 		return 1
 	end
+	if not pstore.provider_store_ensure_dir(a.envp) or not server.catalog_open(&srv, &a.home, (boot as u64) ~= 0, port) then
+		print_stderr("Error: cannot open durable session catalog\n")
+		return 1
+	end
 
 	local banner: buf.Buf
 	if buf.buf_init(&banner, 192) then
@@ -6014,7 +6040,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		if rc < 0 then return 1 end
 		return 0
 	end
-	local sidx0 = server.server_session_create(&srv, "main", 4, a.cwd.ptr as *const u8, a.cwd.len)
+	local sidx0: i32 = -1
+	if srv.session_count == 0 then sidx0 = server.server_session_create(&srv, "main", 4, a.cwd.ptr, a.cwd.len) end
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
 		if (s0 as u64) ~= 0 and a.provider_configured ~= 0 then
@@ -6029,31 +6056,12 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	return 0
 end
 
-// Only the local interactive client owns its ABRA1 writer. Mirror the new
-// canonical messages the server committed without running prompts twice.
-function mirror_turn(a: *AgentState, doc: *const json.JsonDoc, first: i32, prompt: *const u8, prompt_len: usize, snapshot: bool): bool
+// The server owns the journal. The terminal mirrors committed display state.
+function mirror_turn(a: *AgentState, doc: *const json.JsonDoc, first: i32): bool
 	local i = first
-	local text: buf.Buf
-	local _init = buf.buf_init(&text, 0)
-	defer buf.buf_free(&text)
-	if i >= 0 and not ensure_history(a) then return false end
 	while i >= 0 do
-		local role, n = json.json_raw_slice(doc, json.json_obj_get(doc, i, "role", 4))
 		local raw, size = json.json_raw_slice(doc, i)
-		if buf.bytes_eq(role, n, "user", 4) then
-			if prompt_len > 0 then
-				if not save_record(a, sess.REC_USER, 0, prompt, prompt_len) then return false end
-			elseif not extract_str_arg(doc, i, "content", 7, &text) or not save_record(a, sess.REC_USER, 0, text.ptr, text.len) then return false end
-		elseif buf.bytes_eq(role, n, "assistant", 9) then
-			if json.json_obj_get(doc, i, "tool_calls", 10) >= 0 then
-				if not save_record(a, sess.REC_TOOL_CALL, sess.FLAG_MESSAGE_JSON, raw, size) then return false end
-			elseif extract_str_arg(doc, i, "content", 7, &text) and text.len > 0 then
-				if not save_record(a, sess.REC_ASSISTANT, 0, text.ptr, text.len) then return false end
-			end
-		elseif buf.bytes_eq(role, n, "tool", 4) then
-			if not save_record(a, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, raw, size) then return false end
-		else return false end
-		if not snapshot and not agent_append_msg_raw(a, raw, size) then return false end
+		if not agent_append_msg_raw(a, raw, size) then return false end
 		i = doc.toks[i as usize].next_sib
 	end
 	return true
@@ -6081,7 +6089,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	if receive_activity(ctx.a, &doc, &tmp) then return 0 end
 	local appended = json.json_obj_get(&doc, 0, "append", 6)
 	if appended >= 0 and ctx.a.shared then
-		if not mirror_turn(ctx.a, &doc, json.json_arr_get(&doc, appended, 0), ctx.prompt, ctx.prompt_len, false) then ctx.saw_error = 1 end
+		if not mirror_turn(ctx.a, &doc, json.json_arr_get(&doc, appended, 0)) then ctx.saw_error = 1 end
 		return 0
 	end
 	if json.json_obj_get(&doc, 0, "sessionUpdate", 13) >= 0 then
@@ -6291,21 +6299,8 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
 	local same_prefix = len >= a.messages.len and buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, a.messages.len)
 	if not same_prefix or count ~= a.msg_count then
-		if a.shared then
-			if not same_prefix then
-				if a.automatic and a.has_session ~= 0 then
-					sess.session_close(&a.session)
-					a.has_session = 0
-					buf.buf_clear(&a.sess_path)
-				elseif a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, 0) end
-				buf.buf_clear(&a.messages)
-				a.msg_count = 0
-			end
-			if not mirror_turn(a, &doc, json.json_arr_get(&doc, arr, a.msg_count as u32), "", 0, false) then return false end
-		else
-			if not tab_buf_copy(&a.messages, ptr, len) then return false end
-			a.msg_count = count
-		end
+		if not tab_buf_copy(&a.messages, ptr, len) then return false end
+		a.msg_count = count
 		replay_history(a)
 	end
 	tabs_sync_tui(a)
@@ -6364,10 +6359,15 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 		ok = ok and json_switch(&body, ",\"ephemeral\":", a.no_session ~= 0)
 		ok = ok and json_switch(&body, ",\"trust\":", a.trust_project ~= 0) and json_switch(&body, ",\"reverse\":", a.acp_reverse ~= 0)
 		ok = ok and json_switch(&body, ",\"insecure\":", a.p_cfg.insecure_tls ~= 0)
-		if a.messages.len > 0 then
+		local from_disk = a.automatic and a.sess_path.len > 0 and host.fs_exists(a.sess_path.ptr) ~= 0
+		if a.messages.len > 0 and not from_disk then
 			ok = ok and buf.buf_push_cstr(&body, ",\"messages\":[") and buf.buf_push_bytes(&body, a.messages.ptr, a.messages.len) and buf.buf_push_byte(&body, 93)
 		end
 		ok = ok and buf.buf_push_cstr(&body, ",\"local\":{\"system\":") and buf.buf_push_json_str(&body, a.sys_override.ptr, a.sys_override.len)
+		if from_disk then
+			local file, n = history_name(a.sess_path.ptr, a.sess_path.len)
+			ok = ok and n > 5 and buf.buf_push_cstr(&body, ",\"history\":") and buf.buf_push_json_str(&body, file, n - 5)
+		end
 		if a.explicit_endpoint then
 			local wire = pstore.wire_kind_to_cstr(a.p_cfg.kind)
 			ok = ok and buf.buf_push_cstr(&body, ",\"wire\":") and buf.buf_push_json_str(&body, wire, buf.cstr_len(wire))
@@ -6375,9 +6375,12 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 			ok = ok and buf.buf_push_cstr(&body, ",\"key\":") and buf.buf_push_json_str(&body, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len)
 		end
 		if not ok or not buf.buf_push_cstr(&body, "}}") then return false end
+		if a.has_session ~= 0 then sess.session_close(&a.session); a.has_session = 0 end
 		if not client.create_json(&a.remote_cli, &body, &t.remote_id) then return false end
+		if a.automatic and not from_disk and not journal.filename(&a.home, &a.cwd, &t.remote_id, &a.sess_path, false) then return false end
 		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
 		if t.link_fd < 0 then unlink_tab(t); return false end
+		if from_disk and not refresh_transcript(a, t) then unlink_tab(t); return false end
 	end
 	return tab_buf_copy(&t.server_options, body.ptr, public_len)
 end
@@ -6431,8 +6434,6 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	else tui.tui_spinner_tick(&a.tui_st, "remote", 6, 0) end
 	local rctx: _RemoteSseCtx
 	rctx.a = a
-	rctx.prompt = prompt_ptr
-	rctx.prompt_len = prompt_len
 	rctx.to_tui = 1
 	rctx.saw_delta = 0
 	rctx.saw_done = 0
@@ -6686,7 +6687,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if mcp_mode then
 		return run_tool_server(&a)
 	end
-	if not standalone and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
+	if not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
 		if not shared_connect(&a, true) then
 			print_stderr("Could not start or discover shared Abra server. Use --standalone for a private session.\n")
 			return 1
@@ -6803,7 +6804,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local rid: buf.Buf
 			local _ri = buf.buf_init(&rid, 64)
 			defer buf.buf_free(&rid)
-			if not client.client_create_session(&a.remote_cli as *const client.RemoteClient, "oneshot", 7, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, &rid) then
+			local launch: buf.Buf
+			local _one = buf.buf_init(&launch, 0)
+			defer buf.buf_free(&launch)
+			if not buf.buf_push_cstr(&launch, "{\"title\":\"oneshot\",\"ephemeral\":true,\"model\":") or not buf.buf_push_json_str(&launch, a.p_cfg.model.ptr, a.p_cfg.model.len) or
+				not buf.buf_push_byte(&launch, 125) or not client.create_json(&a.remote_cli, &launch, &rid) then
 				print_stderr("Error: failed creating remote session\n")
 				return 1
 			end
@@ -6870,7 +6875,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	tabs_sync_tui(&a)
 	append_tui_banner(&a)
 	if a.remote_mode ~= 0 and a.tab_count > 0 then local _remote = refresh_transcript(&a, tab_at(&a, 0))
-	elseif a.has_session ~= 0 and a.msg_count > 0 then replay_history(&a) end
+	elseif a.msg_count > 0 then replay_history(&a) end
 	if prompt_arg.len > 0 then
 		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &prompt_arg) end
 		local _r0 = agent_run_prompt(&a, prompt_arg.ptr, prompt_arg.len, &final)
@@ -7059,6 +7064,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/cd ", 4) and line.len > 4 then
 			local ndir = ((line.ptr as u64) + 4) as *const u8
+			local prior: [8]u8
+			local known = sess.project_id(&a.cwd, &prior[0])
 			if host.fs_chdir(ndir) == 0 then
 				buf.buf_clear(&a.cwd)
 				local tmp_c: [4096]u8
@@ -7067,8 +7074,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					local _c2 = buf.buf_ensure_nul(&a.cwd)
 					a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
 					local project: [8]u8
-					if a.automatic and a.has_session ~= 0 and (not sess.project_id(&a.cwd, &project[0]) or
-						not buf.bytes_eq(&project[0], 8, &a.session.hdr.project_id[0], 8)) then
+					if a.automatic and (not known or not sess.project_id(&a.cwd, &project[0]) or
+						not buf.bytes_eq(&project[0], 8, &prior[0], 8)) then
 						detach_history(&a)
 						agent_reset_acp_session(&a)
 						buf.buf_clear(&a.messages)

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from test_server import api
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -24,6 +25,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             delta = dict(tool_calls=[call(0, 'write', path='one', content='done'),
                                      call(1, 'bash', command='echo once >> effect; echo ready > started; read answer < release'),
                                      call(2, 'write', path='three', content='never')])
+        elif last['role'] == 'user' and last['content'].endswith('checkpoint write'):
+            delta = dict(tool_calls=[call(0, 'write', path='survived', content='durable')])
+        elif last['role'] == 'tool' and (self.server.root / 'survived').exists():
+            self.server.waiting.set()
+            self.server.release.wait(10)
+            return
         else:
             delta = dict(content='ack')
         chunk = dict(choices=[dict(delta=delta, finish_reason='tool_calls' if 'tool_calls' in delta else 'stop')],
@@ -60,6 +67,53 @@ def check_interrupted(cmd, root, env, mock):
     assert (root / 'effect').read_text() == 'once\n' and not (root / 'three').exists()
 
 
+def check_restart(cmd, root, env, mock):
+    mock.root = root
+    mock.waiting = threading.Event()
+    mock.release = threading.Event()
+    def start():
+        p = subprocess.Popen([*cmd[:-1], 'serve', '--no-plugins', '--port', '0', '--token', 'test-only'],
+                             cwd=root, env=env, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        url = p.stderr.readline().strip().split()[-1]
+        return p, lambda *a, **kw: api(url, 'test-only', *a, **kw)
+    p, req = start()
+    try:
+        session = req('sessions', {'title': 'continuity'}, status=201)
+        path = 'sessions/' + session['id']
+        private = req('sessions', {'ephemeral': True}, status=201)
+        req('sessions/' + private['id'] + '/prompt', {'message': 'never save me'})
+        req(path + '/prompt', {'message': 'baseline'})
+        checkpoint = req(path + '/save', {})
+        file, = root.rglob(checkpoint['id'])
+        data = file.read_bytes()
+        assert req(path + '/save', {}) == checkpoint and file.read_bytes() == data
+        req(path + '/prompt', {'message': 'checkpoint write', 'async': True}, status=202)
+        assert b'checkpoint write' in file.read_bytes()
+        assert mock.waiting.wait(6) and (root / 'survived').read_text() == 'durable'
+        # Crash the entire service so no cooperative final commit is possible.
+        os.killpg(p.pid, 9)
+        p.wait(timeout=5)
+        mock.release.set()
+        p, req = start()
+        req('sessions/' + private['id'], status=404)
+        assert any(s['id'] == session['id'] and s['cold'] for s in req('sessions'))
+        restored = req(path)
+        assert restored['interrupted'] and restored['title'] == 'continuity', restored
+        assert [m['role'] for m in restored['messages']] == ['user', 'assistant', 'user', 'assistant', 'tool']
+        assert 'Wrote' in restored['messages'][-1]['content']
+        assert req(path + '/prompt', {'message': 'continue'})['text'] == 'ack'
+        assert not req(path)['interrupted'] and mock.last[:-1] == restored['messages']
+        pin = f"{checkpoint['id']}@{checkpoint['leaf']}"
+        assert req(path + '/history/' + pin)['messages'] == restored['messages'][:2]
+        req(path, method='DELETE')
+        assert file.exists()
+        assert not any(b'never save me' in f.read_bytes() for f in (root / '.abra/sessions').rglob('*.abra'))
+    finally:
+        mock.release.set()
+        p.terminate()
+        p.wait(timeout=5)
+
+
 if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve()), '--no-plugins']
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as mock:
@@ -71,6 +125,7 @@ if __name__ == '__main__':
         threading.Thread(target=mock.serve_forever, daemon=True).start()
         try:
             check_interrupted(cmd, root, env, mock)
+            check_restart(cmd, root, env, mock)
         finally:
             mock.shutdown()
     print('PASS interrupted tool reconciliation:', *cmd)

@@ -80,7 +80,7 @@ abra/session.asm: src/session.hydro src/buf.hydro asm/host.asm | abra
 abra/journal.asm: src/journal.hydro src/session.hydro src/buf.hydro src/json.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/agent.asm: src/journal.hydro
+abra/agent.asm abra/server.asm: src/journal.hydro src/session.hydro
 
 abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
