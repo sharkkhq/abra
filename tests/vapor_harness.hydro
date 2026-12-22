@@ -1,0 +1,1253 @@
+// tests/vapor_harness.hydro — Deterministic Abra x VAPOR Campaign Runner, Shrinker & Replayer
+// Zero libc, zero external runtime dependencies, bit-identical trace hashes across x86_64/aarch64.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "std/os/fs.asm" as osfs
+import "abra/buf.asm" as buf
+import "tests/vapor_cap.hydro" as vcap
+import "vapor/types.asm" as vt
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+const DEFAULT_SEED: u64 = 0x5641504F52414241 // "VAPORABA"
+const DEFAULT_STEPS: u32 = 32
+
+struct MoveSpec
+	kind:           u32
+	at_step:        u32
+	cap_id:         u32
+	target_node:    u32
+	intensity_pct:  u32
+	duration_steps: u32
+	param_u32:      u32
+	param_i64:      i64
+	move_seed:      u64
+	flags:          u32
+end
+
+struct Harness
+	eng:             veng.VaporEngine
+	caps:            *vt.VaporCapability
+	events:          *vt.VaporEvent
+	cap_state:       *vcap.AbraCapState
+	clock:           vclk.VaporClock
+	clock_node:      vclk.VaporClockNode
+	cov:             vcov.VaporCoverage
+	state_bits:      *u64
+	trans_bits:      *u64
+	cov_words:       u32
+	moves:           *vt.VaporMove
+	move_cap:        u32
+	move_count:      u32
+	shrink_out:      *vt.VaporMove
+	shrink_scratch:  *vt.VaporMove
+	cb:              *vcap.VaporCbTable
+	result:          vt.VaporResult
+	dir_buf:         buf.Buf
+	repro_buf:       buf.Buf
+	tmp_buf:         buf.Buf
+	campaign:        u32
+	plant_bug:       u32
+	seed:            u64
+	steps:           u32
+	expect_fail:     u32
+	do_shrink:       u32
+	keep_temp:       u32
+	verbose:         u32
+	repro_out:       *const u8
+	replay_path:     *const u8
+	alloc_state:     usize
+	alloc_caps:      usize
+	alloc_events:    usize
+	alloc_moves:     usize
+	alloc_out:       usize
+	alloc_scratch:   usize
+	alloc_bits:      usize
+end
+
+// ============================================================================
+// Output Helpers
+// ============================================================================
+
+region text
+
+function str_eq_lit(p: *const u8, len: usize, lit: *const u8): bool
+	local ll = buf.cstr_len(lit)
+	if len ~= ll then return false end
+	return buf.bytes_eq(p, len, lit, ll)
+end
+
+function out_write(p: *const u8, len: usize)
+	local _ = host.fd_write_all(host.STDOUT_FD, p, len)
+end
+
+function out_cstr(s: *const u8)
+	local n = buf.cstr_len(s)
+	if n > 0 then out_write(s, n) end
+end
+
+function out_char(c: u8)
+	local arr: [1]u8
+	arr[0] = c
+	out_write(&arr[0] as *const u8, 1)
+end
+
+function print_hex16(v: u64)
+	local hexchars = "0123456789ABCDEF" as *const u8
+	local buf12: [18]u8
+	buf12[0] = 48
+	buf12[1] = 120
+	local i: usize = 0
+	while i < 16 do
+		local shift = (15 - i) * 4
+		local digit = ((v >> (shift as u64)) & 15) as usize
+		buf12[2 + i] = hexchars[digit]
+		i = i + 1
+	end
+	out_write(&buf12[0] as *const u8, 18)
+end
+
+function print_kv_u64(key: *const u8, val: u64)
+	local b: buf.Buf
+	if not buf.buf_init(&b, 0) then return end
+	defer buf.buf_free(&b)
+	local _1 = buf.buf_push_cstr(&b, key)
+	local _2 = buf.buf_push_u64(&b, val)
+	local _3 = buf.buf_push_byte(&b, 10)
+	out_write(b.ptr as *const u8, b.len)
+end
+
+function print_kv_hex(key: *const u8, val: u64)
+	out_cstr(key)
+	print_hex16(val)
+	out_char(10)
+end
+
+function print_kv_str(key: *const u8, val: *const u8, vlen: usize)
+	out_cstr(key)
+	out_write(val, vlen)
+	out_char(10)
+end
+
+// ============================================================================
+// Allocation / Teardown
+// ============================================================================
+
+function page_up(n: usize): usize
+	if n == 0 then return 4096 end
+	return (n + 4095) & (~4095 as usize)
+end
+
+function alloc_zero(n: usize): *u8
+	local sz = page_up(n)
+	local p = host.vm_alloc(sz)
+	if (p as u64) ~= 0 then
+		host.mem_zero(p, sz)
+	end
+	return p
+end
+
+function campaign_name(id: u32): *const u8
+	if id == vcap.CAMP_MIXED then return "mixed" end
+	if id == vcap.CAMP_TREE then return "tree" end
+	if id == vcap.CAMP_TOOLS then return "tools" end
+	if id == vcap.CAMP_CRASH then return "crash" end
+	if id == vcap.CAMP_PARTIAL then return "partial" end
+	if id == vcap.CAMP_SYNC then return "sync" end
+	if id == vcap.CAMP_PRESSURE then return "pressure" end
+	return "unknown"
+end
+
+function parse_campaign_name(p: *const u8, len: usize): (u32, bool)
+	if len == 5 and buf.bytes_eq(p, len, "mixed", 5) then return vcap.CAMP_MIXED, true end
+	if len == 4 and buf.bytes_eq(p, len, "tree", 4) then return vcap.CAMP_TREE, true end
+	if len == 5 and buf.bytes_eq(p, len, "tools", 5) then return vcap.CAMP_TOOLS, true end
+	if len == 5 and buf.bytes_eq(p, len, "crash", 5) then return vcap.CAMP_CRASH, true end
+	if len == 7 and buf.bytes_eq(p, len, "partial", 7) then return vcap.CAMP_PARTIAL, true end
+	if len == 4 and buf.bytes_eq(p, len, "sync", 4) then return vcap.CAMP_SYNC, true end
+	if len == 8 and buf.bytes_eq(p, len, "pressure", 8) then return vcap.CAMP_PRESSURE, true end
+	return vcap.CAMP_MIXED, false
+end
+
+function write_file_exact(path: *const u8, src: *const u8, len: usize): bool
+	local fd = host.fs_open_rw_create(path)
+	if fd < 0 then return false end
+	if host.fs_ftruncate(fd, 0) < 0 then
+		local _c = host.fs_close(fd)
+		return false
+	end
+	local done: usize = 0
+	while done < len do
+		local p = ((src as u64) + (done as u64)) as *const u8
+		local n = host.fs_pwrite(fd, p, len - done, done as u64)
+		if n == -4 then continue end
+		if n <= 0 then
+			local _c2 = host.fs_close(fd)
+			return false
+		end
+		done = done + (n as usize)
+	end
+	local _c3 = host.fs_close(fd)
+	return true
+end
+
+function harness_alloc(h: *Harness, cb: *vcap.VaporCbTable, dir_ptr: *const u8, dir_len: usize, campaign: u32, plant_bug: u32, seed: u64, steps: u32, move_cap_in: u32, fixed_moves: bool): bool
+	host.mem_zero(h as *u8, sizeof(Harness))
+	h.cb = cb
+	h.campaign = campaign
+	h.plant_bug = plant_bug
+	h.seed = seed
+	h.steps = steps
+	if not buf.buf_init(&h.dir_buf, 0) then return false end
+	if not buf.buf_push_bytes(&h.dir_buf, dir_ptr, dir_len) or not buf.buf_ensure_nul(&h.dir_buf) then return false end
+	if not buf.buf_init(&h.repro_buf, 4096) then return false end
+	if not buf.buf_init(&h.tmp_buf, 0) then return false end
+
+	local mcap = move_cap_in
+	if not fixed_moves then
+		local m64 = (steps as u64) * 3 + 64
+		if m64 > 0xFFFFFFF0 then return false end
+		mcap = m64 as u32
+	end
+	if mcap < 16 then mcap = 16 end
+	h.move_cap = mcap
+
+	local csb = page_up(sizeof(vcap.AbraCapState))
+	local cpb = page_up(sizeof(vt.VaporCapability) * 2)
+	local evb = page_up((((mcap as u64) + 64) * (sizeof(vt.VaporEvent) as u64)) as usize)
+	local mvb = page_up((mcap as usize) * sizeof(vt.VaporMove))
+	local cw = 256 + (steps as usize) * 4
+	local bitb = page_up(cw * 8)
+	h.alloc_state = csb
+	h.alloc_caps = cpb
+	h.alloc_events = evb
+	h.alloc_moves = mvb
+	h.alloc_out = mvb
+	h.alloc_scratch = mvb
+	h.alloc_bits = bitb * 2
+	h.cap_state = alloc_zero(csb) as *vcap.AbraCapState
+	h.caps = alloc_zero(cpb) as *vt.VaporCapability
+	h.events = alloc_zero(evb) as *vt.VaporEvent
+	h.moves = alloc_zero(mvb) as *vt.VaporMove
+	h.shrink_out = alloc_zero(mvb) as *vt.VaporMove
+	h.shrink_scratch = alloc_zero(mvb) as *vt.VaporMove
+	h.state_bits = alloc_zero(bitb) as *u64
+	h.trans_bits = alloc_zero(bitb) as *u64
+	h.cov_words = cw as u32
+	if (h.cap_state as u64) == 0 or (h.caps as u64) == 0 or (h.events as u64) == 0 or
+		(h.moves as u64) == 0 or (h.shrink_out as u64) == 0 or (h.shrink_scratch as u64) == 0 or
+		(h.state_bits as u64) == 0 or (h.trans_bits as u64) == 0 then
+		return false
+	end
+	if not vcap.cap_prepare(h.cap_state, h.dir_buf.ptr as *const u8, dir_len, campaign, plant_bug) then
+		return false
+	end
+	local _mk = host.fs_mkdir(h.dir_buf.ptr as *const u8, 448)
+
+	// Custom capability descriptor.
+	local ca = &h.caps[0]
+	ca.id = vcap.ABRA_CAP_ID
+	ca.kind = vt.CAP_KIND_CUSTOM
+	ca.flags = 0
+	ca._pad = 0
+	ca.name_hash = vcap.ABRA_CAP_NAME
+	ca.user_ctx = h.cap_state as u64
+	ca.apply_move_fn = cb.apply_move_fn
+	ca.step_fn = cb.step_fn
+	ca.check_inv_fn = cb.check_inv_fn
+	ca.snap_hash_fn = cb.snap_hash_fn
+	ca.reset_fn = cb.reset_fn
+	ca.reserved0 = 0
+	ca.reserved1 = 0
+	vclk.clock_init(&h.clock, &h.clock_node, 1)
+	vcov.coverage_init(&h.cov, h.state_bits, h.cov_words, h.trans_bits, h.cov_words)
+	veng.engine_init(&h.eng, h.caps, 2, h.events, mcap + 64)
+	veng.engine_set_coverage(&h.eng, &h.cov)
+	veng.engine_set_step_dt(&h.eng, 1000000)
+	local r1 = veng.engine_register_cap(&h.eng, ca)
+	local r2 = veng.engine_register_clock(&h.eng, vcap.ABRA_CLOCK_ID, &h.clock)
+	if r1 ~= vt.VAPOR_OK or r2 ~= vt.VAPOR_OK then return false end
+	return true
+end
+
+function harness_cleanup(h: *Harness)
+	if (h.eng.caps as u64) ~= 0 then
+		local _f = veng.engine_reset_all(&h.eng, 0)
+	end
+	if (h.cap_state as u64) ~= 0 then
+		vcap.cap_cleanup(h.cap_state, h.keep_temp == 0)
+	end
+	if h.keep_temp == 0 then
+		local _r = osfs.rmdir(h.dir_buf.ptr as *const u8)
+	end
+	buf.buf_free(&h.dir_buf)
+	buf.buf_free(&h.repro_buf)
+	buf.buf_free(&h.tmp_buf)
+	// Memory arena frees (sizes rounded up to pages).
+	if (h.cap_state as u64) ~= 0 then
+		local _a = host.vm_free(h.cap_state as *u8, h.alloc_state)
+	end
+	if (h.caps as u64) ~= 0 then
+		local _b = host.vm_free(h.caps as *u8, h.alloc_caps)
+	end
+	if (h.events as u64) ~= 0 then
+		local _c = host.vm_free(h.events as *u8, h.alloc_events)
+	end
+	if (h.moves as u64) ~= 0 then
+		local _d = host.vm_free(h.moves as *u8, h.alloc_moves)
+	end
+	if (h.shrink_out as u64) ~= 0 then
+		local _e = host.vm_free(h.shrink_out as *u8, h.alloc_out)
+	end
+	if (h.shrink_scratch as u64) ~= 0 then
+		local _f2 = host.vm_free(h.shrink_scratch as *u8, h.alloc_scratch)
+	end
+	if (h.state_bits as u64) ~= 0 then
+		local _g = host.vm_free(h.state_bits as *u8, h.alloc_bits / 2)
+	end
+	if (h.trans_bits as u64) ~= 0 then
+		local _h = host.vm_free(h.trans_bits as *u8, h.alloc_bits / 2)
+	end
+end
+
+// ============================================================================
+// Deterministic Campaign Move Schedules
+// ============================================================================
+
+function push_move_spec(out: *vt.VaporMove, idx_ptr: *u32, cap: u32, sp: *const MoveSpec): bool
+	if idx_ptr.* >= cap then return false end
+	local i = idx_ptr.*
+	local mv = &out[i]
+	vt.move_init(mv)
+	mv.kind = sp.kind
+	mv.cap_id = sp.cap_id
+	mv.at_step = sp.at_step
+	mv.duration_steps = sp.duration_steps
+	mv.target_node = sp.target_node
+	mv.intensity_pct = sp.intensity_pct
+	mv.param_u32 = sp.param_u32
+	mv.order_idx = i
+	mv.param_i64 = sp.param_i64
+	mv.move_seed = sp.move_seed
+	mv.flags = sp.flags
+	idx_ptr.* = i + 1
+	return true
+end
+
+function spec_clear(sp: *MoveSpec)
+	sp.kind = 0
+	sp.at_step = 0
+	sp.cap_id = vt.CAP_ID_ALL
+	sp.target_node = vt.NODE_ALL
+	sp.intensity_pct = 0
+	sp.duration_steps = 0
+	sp.param_u32 = 0
+	sp.param_i64 = 0
+	sp.move_seed = 0
+	sp.flags = 0
+end
+
+function spec_for_cause(sp: *MoveSpec, kind: u32, step: u32, rng: *vt.VaporRng, seed: u64, idx: u32, explicit_mode: bool)
+	spec_clear(sp)
+	sp.kind = kind
+	sp.at_step = step
+	sp.move_seed = vt.splitmix64_mix(seed ^ vt.DOMAIN_MOVE ^ (idx as u64) ^ ((kind as u64) << 32))
+	if kind == vt.MOVE_WILL_O_WISP then
+		if explicit_mode then
+			sp.intensity_pct = (idx % 10) as u32
+			sp.param_u32 = 1
+		else
+			sp.intensity_pct = 10 + (vt.rng_range(rng, 55) as u32)
+			sp.param_u32 = 1 + (vt.rng_range(rng, 2) as u32)
+		end
+		if vt.rng_chance_pct(rng, 40) then sp.target_node = 0 end
+	elseif kind == vt.MOVE_DISABLE then
+		if explicit_mode then
+			sp.intensity_pct = (idx % 10) as u32
+		else
+			sp.intensity_pct = 10 + (vt.rng_range(rng, 65) as u32)
+		end
+		sp.param_i64 = vt.VAPOR_ERR_DISABLED as i64
+		if vt.rng_chance_pct(rng, 30) then sp.target_node = 0 end
+	elseif kind == vt.MOVE_WHIRLPOOL then
+		sp.intensity_pct = 50
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+		if vt.rng_chance_pct(rng, 50) then
+			sp.target_node = 0
+			sp.param_i64 = 0
+		else
+			sp.target_node = vt.NODE_ALL
+			sp.param_i64 = 1 + (vt.rng_range(rng, 2) as i64)
+		end
+	elseif kind == vt.MOVE_TRICK_ROOM then
+		sp.target_node = vt.NODE_ALL
+		sp.param_i64 = ((vt.rng_range(rng, 100) as i64) - 50) * 1000000
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+	elseif kind == vt.MOVE_THUNDER_WAVE then
+		sp.target_node = 0
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+	elseif kind == vt.MOVE_PERISH_SONG then
+		sp.target_node = 0
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+	elseif kind == vt.MOVE_TOXIC then
+		sp.intensity_pct = 5 + (vt.rng_range(rng, 20) as u32)
+		sp.duration_steps = 2 + (vt.rng_range(rng, 4) as u32)
+	elseif kind == vt.MOVE_DOUBLE_TEAM then
+		sp.intensity_pct = 30 + (vt.rng_range(rng, 56) as u32)
+		sp.param_u32 = 1 + (vt.rng_range(rng, 3) as u32)
+		sp.duration_steps = 1 + (vt.rng_range(rng, 3) as u32)
+	elseif kind == vt.MOVE_CONFUSE_RAY or kind == vt.MOVE_SPIKES or kind == vt.MOVE_SANDSTORM then
+		sp.intensity_pct = 20 + (vt.rng_range(rng, 66) as u32)
+		sp.param_i64 = ((vt.rng_range(rng, 5) as i64) + 1) * 1000000
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+	else
+		sp.intensity_pct = 20 + (vt.rng_range(rng, 66) as u32)
+		sp.duration_steps = 1 + (vt.rng_range(rng, 2) as u32)
+	end
+end
+
+function spec_for_cure(sp: *MoveSpec, kind: u32, step: u32, seed: u64, idx: u32, target: u32)
+	spec_clear(sp)
+	sp.kind = kind
+	sp.at_step = step
+	sp.target_node = target
+	sp.duration_steps = 2
+	sp.move_seed = vt.splitmix64_mix(seed ^ vt.DOMAIN_MOVE ^ (idx as u64) ^ ((kind as u64) << 24))
+end
+
+function cycle_cause(phase: u32, seed: u64): u32
+	local picks: [12]u32
+	picks[0] = vt.MOVE_SMOKESCREEN
+	picks[1] = vt.MOVE_CONFUSE_RAY
+	picks[2] = vt.MOVE_DOUBLE_TEAM
+	picks[3] = vt.MOVE_TRICK_ROOM
+	picks[4] = vt.MOVE_SANDSTORM
+	picks[5] = vt.MOVE_SPIKES
+	picks[6] = vt.MOVE_THUNDER_WAVE
+	picks[7] = vt.MOVE_TOXIC
+	picks[8] = vt.MOVE_WILL_O_WISP
+	picks[9] = vt.MOVE_WHIRLPOOL
+	picks[10] = vt.MOVE_DISABLE
+	picks[11] = vt.MOVE_PERISH_SONG
+	local off = (seed & 7) as u32
+	return picks[(phase + off) % 12]
+end
+
+function cycle_cure(phase: u32): u32
+	local c = phase % 6
+	if c == 0 then return vt.MOVE_REFRESH end
+	if c == 1 then return vt.MOVE_HEAL_BELL end
+	if c == 2 then return vt.MOVE_HAZE end
+	if c == 3 then return vt.MOVE_RECOVER end
+	if c == 4 then return vt.MOVE_SAFEGUARD end
+	return vt.MOVE_MIST
+end
+
+function build_campaign_moves(campaign: u32, seed: u64, steps: u32, out: *vt.VaporMove, cap: u32): u32
+	if steps == 0 or cap == 0 then return 0 end
+	local idx: u32 = 0
+	local rng: vt.VaporRng
+	vt.rng_derive(&rng, seed, vt.DOMAIN_SWARM, 0xA6A10000 + (campaign as u64))
+	local step: u32 = 0
+	local phase: u32 = 0
+	local stride: u32 = 2
+	if campaign == vcap.CAMP_CRASH or campaign == vcap.CAMP_PARTIAL or campaign == vcap.CAMP_SYNC then
+		stride = 1
+	end
+
+	local sp: MoveSpec
+	while step < steps and idx < cap do
+		local kind: u32 = vt.MOVE_NONE
+		local explicit_mode: bool = false
+		if campaign == vcap.CAMP_MIXED then
+			kind = cycle_cause(phase, seed)
+		elseif campaign == vcap.CAMP_TREE then
+			local p = phase % 6
+			if p == 0 then kind = vt.MOVE_WHIRLPOOL
+			elseif p == 1 then kind = vt.MOVE_DOUBLE_TEAM
+			elseif p == 2 then kind = vt.MOVE_CONFUSE_RAY
+			elseif p == 3 then kind = vt.MOVE_SPIKES
+			elseif p == 4 then kind = vt.MOVE_WILL_O_WISP
+			else kind = vt.MOVE_TOXIC end
+		elseif campaign == vcap.CAMP_TOOLS then
+			local p = phase % 6
+			if p == 0 then kind = vt.MOVE_DOUBLE_TEAM
+			elseif p == 1 then kind = vt.MOVE_CONFUSE_RAY
+			elseif p == 2 then kind = vt.MOVE_WILL_O_WISP
+			elseif p == 3 then kind = vt.MOVE_SPIKES
+			elseif p == 4 then kind = vt.MOVE_SANDSTORM
+			else kind = vt.MOVE_DISABLE end
+		elseif campaign == vcap.CAMP_CRASH then
+			if (phase % 5) == 4 then
+				kind = vt.MOVE_PERISH_SONG
+			elseif (phase % 11) == 10 then
+				kind = vt.MOVE_DISABLE
+				explicit_mode = true
+			elseif (phase % 13) == 12 then
+				kind = vt.MOVE_WHIRLPOOL
+			else
+				kind = vt.MOVE_WILL_O_WISP
+				explicit_mode = true
+			end
+		elseif campaign == vcap.CAMP_PARTIAL then
+			if (phase % 9) == 8 then
+				kind = vt.MOVE_DISABLE
+				explicit_mode = true
+			elseif (phase % 15) == 14 then
+				kind = vt.MOVE_PERISH_SONG
+			else
+				kind = vt.MOVE_WILL_O_WISP
+				explicit_mode = true
+			end
+		elseif campaign == vcap.CAMP_SYNC then
+			local p = phase % 5
+			if p == 0 or p == 1 then
+				kind = vt.MOVE_DISABLE
+				explicit_mode = true
+			elseif p == 2 then
+				kind = vt.MOVE_WHIRLPOOL
+			elseif p == 3 then
+				kind = vt.MOVE_WILL_O_WISP
+				explicit_mode = true
+			else
+				kind = vt.MOVE_TRICK_ROOM
+			end
+		else
+			// PRESSURE
+			local p = phase % 6
+			if p == 0 then kind = vt.MOVE_SPIKES
+			elseif p == 1 then kind = vt.MOVE_TOXIC
+			elseif p == 2 then kind = vt.MOVE_DOUBLE_TEAM
+			elseif p == 3 then kind = vt.MOVE_CONFUSE_RAY
+			elseif p == 4 then kind = vt.MOVE_SANDSTORM
+			else kind = vt.MOVE_WILL_O_WISP end
+		end
+		spec_for_cause(&sp, kind, step, &rng, seed, idx, explicit_mode)
+		if campaign == vcap.CAMP_PRESSURE then
+			if kind == vt.MOVE_SPIKES or kind == vt.MOVE_TOXIC or kind == vt.MOVE_SANDSTORM then
+				sp.intensity_pct = 70 + (vt.rng_range(&rng, 31) as u32)
+				if kind == vt.MOVE_TOXIC then sp.duration_steps = 3 + (vt.rng_range(&rng, 4) as u32) end
+			elseif kind == vt.MOVE_DOUBLE_TEAM then
+				sp.param_u32 = 2 + (vt.rng_range(&rng, 3) as u32)
+			end
+		end
+		if not push_move_spec(out, &idx, cap, &sp) then break end
+
+		// Cures / verification moves interleaved with causes.
+		local add_cure: bool = false
+		local cure_kind: u32 = vt.MOVE_NONE
+		if campaign == vcap.CAMP_MIXED then
+			if (phase % 3) == 2 then
+				add_cure = true
+				cure_kind = cycle_cure(phase / 3)
+			end
+		elseif campaign == vcap.CAMP_TREE then
+			if (phase % 3) == 1 then
+				add_cure = true
+				local cc = phase % 5
+				if cc == 0 then cure_kind = vt.MOVE_REFRESH
+				elseif cc == 1 then cure_kind = vt.MOVE_MIST
+				elseif cc == 2 then cure_kind = vt.MOVE_SAFEGUARD
+				elseif cc == 3 then cure_kind = vt.MOVE_HEAL_BELL
+				else cure_kind = vt.MOVE_RECOVER end
+			end
+		elseif campaign == vcap.CAMP_TOOLS then
+			if (phase % 4) == 3 then
+				add_cure = true
+				local cc = phase % 4
+				if cc == 0 then cure_kind = vt.MOVE_HEAL_BELL
+				elseif cc == 1 then cure_kind = vt.MOVE_SAFEGUARD
+				elseif cc == 2 then cure_kind = vt.MOVE_MIST
+				else cure_kind = vt.MOVE_REFRESH end
+			end
+		elseif campaign == vcap.CAMP_CRASH or campaign == vcap.CAMP_PARTIAL then
+			if (phase % 6) == 5 then
+				add_cure = true
+				local cc = (phase / 6) % 4
+				if cc == 0 then cure_kind = vt.MOVE_RECOVER
+				elseif cc == 1 then cure_kind = vt.MOVE_REFRESH
+				elseif cc == 2 then cure_kind = vt.MOVE_SAFEGUARD
+				else cure_kind = vt.MOVE_MIST end
+			end
+		elseif campaign == vcap.CAMP_SYNC then
+			if (phase % 5) == 4 then
+				add_cure = true
+				local cc = (phase / 5) % 5
+				if cc == 0 then cure_kind = vt.MOVE_HEAL_BELL
+				elseif cc == 1 then cure_kind = vt.MOVE_HAZE
+				elseif cc == 2 then cure_kind = vt.MOVE_REFRESH
+				elseif cc == 3 then cure_kind = vt.MOVE_RECOVER
+				else cure_kind = vt.MOVE_MIST end
+			end
+		else
+			if (phase % 4) == 3 then
+				add_cure = true
+				local cc = (phase / 4) % 4
+				if cc == 0 then cure_kind = vt.MOVE_HEAL_BELL
+				elseif cc == 1 then cure_kind = vt.MOVE_HAZE
+				elseif cc == 2 then cure_kind = vt.MOVE_SAFEGUARD
+				else cure_kind = vt.MOVE_MIST end
+			end
+		end
+		if add_cure and idx < cap then
+			local target: u32 = vt.NODE_ALL
+			if vt.rng_chance_pct(&rng, 40) then target = 0 end
+			spec_for_cure(&sp, cure_kind, step, seed, idx, target)
+			local _p = push_move_spec(out, &idx, cap, &sp)
+		end
+		step = step + stride
+		phase = phase + 1
+	end
+	return idx
+end
+
+// ============================================================================
+// Report Helpers
+// ============================================================================
+
+function print_run_summary(h: *Harness, res: *vt.VaporResult, extra_label: *const u8)
+	if extra_label ~= 0 as *const u8 then out_cstr(extra_label) end
+	print_kv_str("CAMPAIGN=" as *const u8, campaign_name(h.campaign), buf.cstr_len(campaign_name(h.campaign)))
+	print_kv_u64("SEED=" as *const u8, h.seed)
+	print_kv_u64("STEPS=" as *const u8, h.steps as u64)
+	print_kv_u64("MOVES=" as *const u8, h.move_count as u64)
+	print_kv_u64("PLANT_BUG=" as *const u8, h.plant_bug as u64)
+	if res.passed ~= 0 then
+		out_cstr("RESULT=PASS\n" as *const u8)
+	else
+		out_cstr("RESULT=FAIL\n" as *const u8)
+	end
+	print_kv_u64("FAIL_KIND=" as *const u8, res.fail_kind as u64)
+	print_kv_u64("FAIL_CAP=" as *const u8, res.fail_cap_id as u64)
+	print_kv_u64("FAIL_CODE=" as *const u8, res.fail_inv_code as u64)
+	print_kv_u64("FAIL_STEP=" as *const u8, res.fail_step as u64)
+	print_kv_hex("TRACE_HASH=" as *const u8, res.trace_hash)
+	print_kv_u64("NOW_NS=" as *const u8, res.final_now_ns)
+	print_kv_u64("MOVES_APPLIED=" as *const u8, res.moves_applied as u64)
+	print_kv_u64("EVENTS=" as *const u8, res.events_processed as u64)
+	print_kv_u64("FAULTS=" as *const u8, res.faults_injected)
+	print_kv_u64("COVERAGE_STATES=" as *const u8, h.cov.unique_states)
+	print_kv_u64("COVERAGE_TRANSITIONS=" as *const u8, h.cov.unique_transitions)
+	local st = h.cap_state
+	print_kv_u64("OPS=" as *const u8, st.ops_total)
+	print_kv_u64("APPENDS_OK=" as *const u8, st.appends_ok)
+	print_kv_u64("APPENDS_FAIL=" as *const u8, st.appends_fail)
+	print_kv_u64("OPENS_OK=" as *const u8, st.opens_ok)
+	print_kv_u64("OPENS_FAIL=" as *const u8, st.opens_fail)
+	print_kv_u64("RECOVERIES=" as *const u8, st.recoveries)
+	print_kv_u64("INJECTED=" as *const u8, st.faults_fired)
+	print_kv_u64("CUT_CHECKS=" as *const u8, st.cut_checks)
+	print_kv_u64("SEARCH_CHECKS=" as *const u8, st.search_checks)
+	print_kv_u64("JSONL_CHECKS=" as *const u8, st.jsonl_checks)
+	print_kv_u64("RELOCATE_CHECKS=" as *const u8, st.relocate_checks)
+	print_kv_u64("PAYLOAD_CHECKS=" as *const u8, st.payload_checks)
+	print_kv_hex("MODEL_LEAF=" as *const u8, st.model_leaf as u64)
+	print_kv_hex("STATE_ACCUM=" as *const u8, st.state_accum)
+end
+
+function cfg_name_for_campaign(cfg: *vscn.VaporScenarioConfig, campaign: u32)
+	vscn.scenario_config_init(cfg)
+	local nm = campaign_name(campaign)
+	local nlen = buf.cstr_len(nm)
+	local prefix = "abra-" as *const u8
+	local i: usize = 0
+	while i < 5 and i < 32 do
+		cfg.name[i] = prefix[i]
+		i = i + 1
+	end
+	local j: usize = 0
+	while j < nlen and i + j < 32 do
+		cfg.name[i + j] = nm[j]
+		j = j + 1
+	end
+	cfg.name_len = (i + j) as u32
+end
+
+function build_repro_toml(h: *Harness, moves: *const vt.VaporMove, count: u32, out_toml: *buf.Buf): bool
+	local cfg: vscn.VaporScenarioConfig
+	cfg_name_for_campaign(&cfg, h.campaign)
+	cfg.seed = h.seed
+	cfg.seeds = 1
+	cfg.steps = h.steps
+	cfg.step_ms = 1
+	cfg.shrink = 0
+	local need = 4096 + (count as usize) * 512
+	if not buf.buf_reserve(out_toml, need) then return false end
+	out_toml.len = 0
+	local n = vscn.scenario_format_toml(&cfg, moves, count, out_toml.ptr as *u8, out_toml.cap)
+	if n == 0 then return false end
+	out_toml.len = n
+	if not buf.buf_push_cstr(out_toml, "# abra_campaign = ") then return false end
+	if not buf.buf_push_cstr(out_toml, campaign_name(h.campaign)) then return false end
+	if not buf.buf_push_byte(out_toml, 10) then return false end
+	if not buf.buf_push_cstr(out_toml, "# abra_plant_bug = ") then return false end
+	if not buf.buf_push_u64(out_toml, h.plant_bug as u64) then return false end
+	if not buf.buf_push_byte(out_toml, 10) then return false end
+	return true
+end
+
+function count_substring(data: *const u8, len: usize, needle: *const u8, nlen: usize): u32
+	local count: u32 = 0
+	local pos: usize = 0
+	while pos < len do
+		local found, ok = buf.bytes_find(data, len, needle, nlen, pos)
+		if not ok then break end
+		count = count + 1
+		pos = found + nlen
+	end
+	return count
+end
+
+function parse_replay_meta(data: *const u8, len: usize, campaign_out: *u32, plant_out: *u32, have_campaign: *bool, have_plant: *bool)
+	local pos, ok = buf.bytes_find(data, len, "# abra_campaign = ", 17, 0)
+	if ok then
+		local start = pos + 17
+		local stop = start
+		while stop < len and data[stop] ~= 10 and data[stop] ~= 13 and data[stop] ~= 32 do stop = stop + 1 end
+		local cid, cok = parse_campaign_name(((data as u64) + (start as u64)) as *const u8, stop - start)
+		if cok then
+			campaign_out.* = cid
+			have_campaign.* = true
+		end
+	end
+	local pos2, ok2 = buf.bytes_find(data, len, "# abra_plant_bug = ", 19, 0)
+	if ok2 then
+		local start = pos2 + 19
+		local stop = start
+		while stop < len and data[stop] >= 48 and data[stop] <= 57 do stop = stop + 1 end
+		if stop > start then
+			local v, vok = buf.parse_u64(((data as u64) + (start as u64)) as *const u8, stop - start)
+			if vok and v <= 0xFFFFFFFF then
+				plant_out.* = v as u32
+				have_plant.* = true
+			end
+		end
+	end
+end
+
+// ============================================================================
+// Engine Run / Shrink / Replay
+// ============================================================================
+
+function run_engine_once(h: *Harness, moves: *const vt.VaporMove, move_count: u32, res: *vt.VaporResult): i32
+	return veng.engine_run_steps(&h.eng, h.seed, h.steps, moves, move_count, res)
+end
+
+function verify_repro_roundtrip(h: *Harness, toml: *const buf.Buf, expect_res: *const vt.VaporResult): i32
+	local cfg: vscn.VaporScenarioConfig
+	local rc = vscn.scenario_parse_toml(toml.ptr as *const u8, toml.len, &cfg, h.shrink_scratch, h.move_cap)
+	if rc ~= vt.VAPOR_OK then return 1 end
+	if cfg.seed ~= h.seed or cfg.steps ~= h.steps then return 2 end
+	local r1: vt.VaporResult
+	local r2: vt.VaporResult
+	if run_engine_once(h, h.shrink_scratch, cfg.move_count, &r1) ~= vt.VAPOR_OK then return 4 end
+	if run_engine_once(h, h.shrink_scratch, cfg.move_count, &r2) ~= vt.VAPOR_OK then return 5 end
+	if r1.passed ~= 0 or r2.passed ~= 0 then return 6 end
+	if r1.fail_kind ~= expect_res.fail_kind or r1.fail_cap_id ~= expect_res.fail_cap_id or r1.fail_inv_code ~= expect_res.fail_inv_code then
+		return 7
+	end
+	if r1.trace_hash ~= r2.trace_hash or r1.trace_hash ~= expect_res.trace_hash then return 8 end
+	return 0
+end
+
+function print_minimal_moves(moves: *const vt.VaporMove, count: u32)
+	local i: u32 = 0
+	while i < count do
+		local mlen: usize = 0
+		local mname = vscn.move_name(moves[i].kind, &mlen)
+		out_cstr("MIN_MOVE=" as *const u8)
+		local bb: buf.Buf
+		if buf.buf_init(&bb, 0) then
+			local _1 = buf.buf_push_u64(&bb, moves[i].at_step as u64)
+			local _2 = buf.buf_push_byte(&bb, 58)
+			local _3 = buf.buf_push_bytes(&bb, mname, mlen)
+			local _4 = buf.buf_push_byte(&bb, 58)
+			local _5 = buf.buf_push_u64(&bb, moves[i].intensity_pct as u64)
+			local _6 = buf.buf_push_byte(&bb, 58)
+			local _7 = buf.buf_push_u64(&bb, moves[i].duration_steps as u64)
+			local _8 = buf.buf_push_byte(&bb, 58)
+			local _9 = buf.buf_push_u64(&bb, moves[i].param_u32 as u64)
+			local _10 = buf.buf_push_byte(&bb, 58)
+			local _11 = buf.buf_push_u64(&bb, moves[i].param_i64 as u64)
+			out_write(bb.ptr as *const u8, bb.len)
+			out_char(10)
+			buf.buf_free(&bb)
+		end
+		i = i + 1
+	end
+end
+
+function do_shrink_flow(h: *Harness, orig_res: *const vt.VaporResult): i32
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = h.moves
+	plan.out_moves = h.shrink_out
+	plan.scratch_moves = h.shrink_scratch
+	plan.in_count = h.move_count
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+	local min_res: vt.VaporResult
+	local rc = vscn.scenario_shrink(&h.eng, h.seed, h.steps, &plan, &min_res)
+	if rc ~= vt.VAPOR_OK then
+		out_cstr("SHRINK_ERROR=engine\n" as *const u8)
+		return 3
+	end
+	if min_res.passed ~= 0 or min_res.fail_kind ~= orig_res.fail_kind or min_res.fail_cap_id ~= orig_res.fail_cap_id or min_res.fail_inv_code ~= orig_res.fail_inv_code then
+		out_cstr("SHRINK_ERROR=signature\n" as *const u8)
+		return 3
+	end
+	if not build_repro_toml(h, h.shrink_out, plan.out_count, &h.repro_buf) then
+		out_cstr("SHRINK_ERROR=toml_format\n" as *const u8)
+		return 3
+	end
+	local vrc = verify_repro_roundtrip(h, &h.repro_buf, &min_res)
+	if vrc ~= 0 then
+		out_cstr("SHRINK_ERROR=replay_roundtrip\n" as *const u8)
+		print_kv_u64("ROUNDTRIP_CODE=" as *const u8, vrc as u64)
+		return 3
+	end
+	print_kv_u64("MIN_MOVES=" as *const u8, plan.out_count as u64)
+	print_minimal_moves(h.shrink_out, plan.out_count)
+	if (h.repro_out as u64) ~= 0 then
+		if not write_file_exact(h.repro_out, h.repro_buf.ptr as *const u8, h.repro_buf.len) then
+			out_cstr("SHRINK_ERROR=write_repro\n" as *const u8)
+			return 3
+		end
+		local plen = buf.cstr_len(h.repro_out)
+		out_cstr("REPRO_PATH=" as *const u8)
+		out_write(h.repro_out, plen)
+		out_char(10)
+	else
+		out_cstr("REPRO_TOML_BEGIN\n" as *const u8)
+		out_write(h.repro_buf.ptr as *const u8, h.repro_buf.len)
+		out_cstr("REPRO_TOML_END\n" as *const u8)
+	end
+	// After roundtrip replay the capability state reflects the minimal schedule.
+	print_kv_hex("MIN_TRACE_HASH=" as *const u8, min_res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Self-Test: Failure Detection + Zeller Shrink + Double Replay Roundtrip
+// ============================================================================
+
+function self_test_shrink(h: *Harness): i32
+	// Construct a schedule with interleaved noise; only the Whirlpool -> HealBell ->
+	// Safeguard sequence triggers the planted invariant in check_inv.
+	local idx: u32 = 0
+	local sp: MoveSpec
+	local seed = h.seed
+	// Fill noise at steps 0..14, target pattern at 5, 8, 11.
+	local stp: u32 = 0
+	while stp < 16 and idx < h.move_cap do
+		local kind: u32 = vt.MOVE_SMOKESCREEN
+		if stp == 5 then kind = vt.MOVE_WHIRLPOOL
+		elseif stp == 8 then kind = vt.MOVE_HEAL_BELL
+		elseif stp == 11 then kind = vt.MOVE_SAFEGUARD
+		elseif (stp % 4) == 0 then kind = vt.MOVE_WILL_O_WISP
+		elseif (stp % 4) == 1 then kind = vt.MOVE_DOUBLE_TEAM
+		elseif (stp % 4) == 2 then kind = vt.MOVE_MIST
+		else kind = vt.MOVE_CONFUSE_RAY end
+		spec_clear(&sp)
+		sp.kind = kind
+		sp.at_step = stp
+		sp.move_seed = vt.splitmix64_mix(seed ^ vt.DOMAIN_MOVE ^ (idx as u64) ^ 0x515151)
+		if kind == vt.MOVE_WILL_O_WISP then
+			sp.intensity_pct = 2
+			sp.param_u32 = 1
+		elseif kind == vt.MOVE_DOUBLE_TEAM then
+			sp.intensity_pct = 30
+			sp.param_u32 = 1
+		elseif kind == vt.MOVE_CONFUSE_RAY then
+			sp.intensity_pct = 30
+			sp.param_i64 = 1000000
+		elseif kind == vt.MOVE_SAFEGUARD then
+			sp.duration_steps = 2
+		end
+		if not push_move_spec(h.moves, &idx, h.move_cap, &sp) then break end
+		stp = stp + 1
+	end
+	h.move_count = idx
+	local res: vt.VaporResult
+	if run_engine_once(h, h.moves, h.move_count, &res) ~= vt.VAPOR_OK then
+		out_cstr("SELFTEST=FAIL engine_run\n" as *const u8)
+		return 1
+	end
+	if res.passed ~= 0 then
+		out_cstr("SELFTEST=FAIL expected_planted_failure\n" as *const u8)
+		return 1
+	end
+	local want_code = vcap.INV_PLANTED_BASE + (h.plant_bug as i32)
+	if res.fail_inv_code ~= want_code or res.fail_kind ~= vt.FAIL_INVARIANT then
+		print_kv_u64("GOT_KIND=" as *const u8, res.fail_kind as u64)
+		print_kv_u64("GOT_CAP=" as *const u8, res.fail_cap_id as u64)
+		print_kv_u64("GOT_CODE=" as *const u8, res.fail_inv_code as u64)
+		print_kv_u64("GOT_STEP=" as *const u8, res.fail_step as u64)
+		print_kv_u64("WANT_CODE=" as *const u8, want_code as u64)
+		print_kv_u64("GOT_OP=" as *const u8, h.cap_state.debug_op as u64)
+		print_kv_u64("MODEL_COUNT=" as *const u8, (h.cap_state.model_nodes.len / vcap.MODEL_NODE_SZ) as u64)
+		print_kv_u64("SESS_OPEN=" as *const u8, h.cap_state.sess_open as u64)
+		print_kv_u64("LOCK=" as *const u8, h.cap_state.lock_active as u64)
+		print_kv_u64("SESS_NODES=" as *const u8, h.cap_state.sess.node_count as u64)
+		print_kv_u64("MODEL_LEAF=" as *const u8, h.cap_state.model_leaf as u64)
+		print_kv_u64("OPS=" as *const u8, h.cap_state.ops_total)
+		print_kv_u64("APPENDS_OK=" as *const u8, h.cap_state.appends_ok)
+		print_kv_u64("APPENDS_FAIL=" as *const u8, h.cap_state.appends_fail)
+		print_kv_u64("OPENS_OK=" as *const u8, h.cap_state.opens_ok)
+		print_kv_u64("OPENS_FAIL=" as *const u8, h.cap_state.opens_fail)
+		print_kv_u64("RECOVERIES=" as *const u8, h.cap_state.recoveries)
+		print_kv_u64("INJECTED=" as *const u8, h.cap_state.faults_fired)
+		out_cstr("SELFTEST=FAIL wrong_signature\n" as *const u8)
+		return 1
+	end
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = h.moves
+	plan.out_moves = h.shrink_out
+	plan.scratch_moves = h.shrink_scratch
+	plan.in_count = h.move_count
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+	local min_res: vt.VaporResult
+	local src = vscn.scenario_shrink(&h.eng, h.seed, h.steps, &plan, &min_res)
+	if src ~= vt.VAPOR_OK or min_res.passed ~= 0 or min_res.fail_inv_code ~= want_code then
+		out_cstr("SELFTEST=FAIL shrink\n" as *const u8)
+		return 1
+	end
+	if plan.out_count == 0 or plan.out_count > 3 then
+		print_kv_u64("SELFTEST_MIN_MOVES=" as *const u8, plan.out_count as u64)
+		out_cstr("SELFTEST=FAIL shrink_count\n" as *const u8)
+		return 1
+	end
+	if not build_repro_toml(h, h.shrink_out, plan.out_count, &h.repro_buf) then
+		out_cstr("SELFTEST=FAIL toml\n" as *const u8)
+		return 1
+	end
+	local vrc = verify_repro_roundtrip(h, &h.repro_buf, &min_res)
+	if vrc ~= 0 then
+		out_cstr("SELFTEST=FAIL roundtrip\n" as *const u8)
+		return 1
+	end
+	print_kv_u64("SELFTEST_MIN_MOVES=" as *const u8, plan.out_count as u64)
+	print_kv_hex("SELFTEST_TRACE_HASH=" as *const u8, min_res.trace_hash)
+	print_minimal_moves(h.shrink_out, plan.out_count)
+	if (h.repro_out as u64) ~= 0 then
+		if not write_file_exact(h.repro_out, h.repro_buf.ptr as *const u8, h.repro_buf.len) then
+			out_cstr("SELFTEST=FAIL write_repro\n" as *const u8)
+			return 1
+		end
+		out_cstr("REPRO_PATH=" as *const u8)
+		out_write(h.repro_out, buf.cstr_len(h.repro_out))
+		out_char(10)
+	end
+	out_cstr("SELFTEST=PASS\n" as *const u8)
+	return 0
+end
+
+// ============================================================================
+// CLI Entry
+// ============================================================================
+
+function print_usage()
+	out_cstr("Usage: vapor_harness [options]\n" as *const u8)
+	out_cstr("  --campaign NAME     mixed|tree|tools|crash|partial|sync|pressure (default mixed)\n" as *const u8)
+	out_cstr("  --seed N            decimal or 0x-prefixed seed\n" as *const u8)
+	out_cstr("  --steps N           simulation steps (default 32)\n" as *const u8)
+	out_cstr("  --plant-bug N       plant invariant failure 990+N for shrinker testing\n" as *const u8)
+	out_cstr("  --shrink            minimize failing schedule and prove double replay\n" as *const u8)
+	out_cstr("  --repro-out FILE    write minimal repro TOML\n" as *const u8)
+	out_cstr("  --replay FILE       replay a repro TOML schedule (with embedded metadata)\n" as *const u8)
+	out_cstr("  --expect-fail       exit 0 when failure is observed (for fault replays)\n" as *const u8)
+	out_cstr("  --workdir DIR       isolated temp directory (default /tmp/opencode/abra-vapor-<pid>)\n" as *const u8)
+	out_cstr("  --keep              keep workdir files for inspection\n" as *const u8)
+	out_cstr("  --verbose           extra diagnostic output\n" as *const u8)
+	out_cstr("  --self-test-shrink  run failure detection + ddmin + TOML replay self-test\n" as *const u8)
+	out_cstr("  --list-campaigns    list campaigns\n" as *const u8)
+	out_cstr("  --help              show this help\n" as *const u8)
+end
+
+function parse_num_auto(p: *const u8, len: usize): (u64, bool)
+	if len > 2 and p[0] == 48 and (p[1] == 120 or p[1] == 88) then
+		local v: u64 = 0
+		local i: usize = 2
+		while i < len do
+			local c = p[i]
+			local d: u64 = 0
+			if c >= 48 and c <= 57 then d = (c - 48) as u64
+			elseif c >= 65 and c <= 70 then d = (c - 65 + 10) as u64
+			elseif c >= 97 and c <= 102 then d = (c - 97 + 10) as u64
+			else return 0, false end
+			if v > 0x0FFFFFFFFFFFFFFF then return 0, false end
+			v = (v << 4) | d
+			i = i + 1
+		end
+		return v, true
+	end
+	local v, ok = buf.parse_u64(p, len)
+	return v, ok
+end
+
+export function vapor_main(argc: i64, argv: *const u64, envp: *const u64, cb_table: *vcap.VaporCbTable): i64
+	local _ep = envp
+	local _sp = host.proc_sigpipe_set(1)
+	local campaign: u32 = vcap.CAMP_MIXED
+	local plant_bug: u32 = 0
+	local seed: u64 = DEFAULT_SEED
+	local steps: u32 = DEFAULT_STEPS
+	local campaign_set = false
+	local plant_set = false
+	local seed_set = false
+	local steps_set = false
+	local do_shrink = false
+	local expect_fail = false
+	local keep_temp = false
+	local verbose = false
+	local self_test = false
+	local repro_out: *const u8 = 0 as *const u8
+	local replay_path: *const u8 = 0 as *const u8
+	local workdir: *const u8 = 0 as *const u8
+
+	local i: i64 = 1
+	while i < argc do
+		local a = argv[i as usize] as *const u8
+		local al = buf.cstr_len(a)
+		if str_eq_lit(a, al, "--help") or str_eq_lit(a, al, "-h") then
+			print_usage()
+			return 0
+		elseif str_eq_lit(a, al, "--list-campaigns") then
+			out_cstr("mixed\ntree\ntools\ncrash\npartial\nsync\npressure\n" as *const u8)
+			return 0
+		elseif str_eq_lit(a, al, "--campaign") or str_eq_lit(a, al, "--scenario") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_campaign\n" as *const u8); return 2 end
+			local vp = argv[i as usize] as *const u8
+			local cid, ok = parse_campaign_name(vp, buf.cstr_len(vp))
+			if not ok then out_cstr("ERR=unknown_campaign\n" as *const u8); return 2 end
+			campaign = cid
+			campaign_set = true
+		elseif str_eq_lit(a, al, "--seed") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_seed\n" as *const u8); return 2 end
+			local vp = argv[i as usize] as *const u8
+			local v, ok = parse_num_auto(vp, buf.cstr_len(vp))
+			if not ok then out_cstr("ERR=bad_seed\n" as *const u8); return 2 end
+			seed = v
+			seed_set = true
+		elseif str_eq_lit(a, al, "--steps") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_steps\n" as *const u8); return 2 end
+			local vp = argv[i as usize] as *const u8
+			local v, ok = parse_num_auto(vp, buf.cstr_len(vp))
+			if not ok or v > 0xFFFFFFFF then out_cstr("ERR=bad_steps\n" as *const u8); return 2 end
+			steps = v as u32
+			steps_set = true
+		elseif str_eq_lit(a, al, "--plant-bug") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_plant_bug\n" as *const u8); return 2 end
+			local vp = argv[i as usize] as *const u8
+			local v, ok = parse_num_auto(vp, buf.cstr_len(vp))
+			if not ok or v > 0xFFFFFFFF then out_cstr("ERR=bad_plant_bug\n" as *const u8); return 2 end
+			plant_bug = v as u32
+			plant_set = true
+		elseif str_eq_lit(a, al, "--shrink") then
+			do_shrink = true
+		elseif str_eq_lit(a, al, "--expect-fail") then
+			expect_fail = true
+		elseif str_eq_lit(a, al, "--keep") then
+			keep_temp = true
+		elseif str_eq_lit(a, al, "--verbose") then
+			verbose = true
+		elseif str_eq_lit(a, al, "--self-test-shrink") then
+			self_test = true
+		elseif str_eq_lit(a, al, "--repro-out") or str_eq_lit(a, al, "--out") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_repro_out\n" as *const u8); return 2 end
+			repro_out = argv[i as usize] as *const u8
+		elseif str_eq_lit(a, al, "--replay") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_replay\n" as *const u8); return 2 end
+			replay_path = argv[i as usize] as *const u8
+		elseif str_eq_lit(a, al, "--workdir") then
+			i = i + 1
+			if i >= argc then out_cstr("ERR=missing_workdir\n" as *const u8); return 2 end
+			workdir = argv[i as usize] as *const u8
+		else
+			out_cstr("ERR=unknown_arg\n" as *const u8)
+			print_usage()
+			return 2
+		end
+		i = i + 1
+	end
+
+	// Explicitly track replay overrides so embedded metadata wins unless flags were supplied.
+	if self_test and not plant_set then
+		plant_bug = 1
+	end
+	if self_test and not steps_set and steps < 16 then
+		steps = 16
+	end
+
+	// Build isolated work directory path.
+	local dir_buf: buf.Buf
+	if not buf.buf_init(&dir_buf, 0) then
+		out_cstr("ERR=alloc_dir\n" as *const u8)
+		return 2
+	end
+	defer buf.buf_free(&dir_buf)
+	if (workdir as u64) ~= 0 then
+		local wl = buf.cstr_len(workdir)
+		local _1 = buf.buf_push_bytes(&dir_buf, workdir, wl)
+		local _2 = buf.buf_ensure_nul(&dir_buf)
+		local _mk = host.fs_mkdir(dir_buf.ptr as *const u8, 448)
+	else
+		local _mp = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
+		local _1 = buf.buf_push_cstr(&dir_buf, "/tmp/opencode/abra-vapor-")
+		local _2 = buf.buf_push_i64(&dir_buf, host.proc_getpid())
+		local _3 = buf.buf_ensure_nul(&dir_buf)
+		local _mk = host.fs_mkdir(dir_buf.ptr as *const u8, 448)
+	end
+	if host.fs_is_dir(dir_buf.ptr as *const u8) <= 0 then
+		out_cstr("ERR=mkdir_workdir\n" as *const u8)
+		return 2
+	end
+
+	local h: Harness
+	local moves_from_replay: u32 = 0
+	local has_replay_moves: bool = false
+	local parsed_cfg: vscn.VaporScenarioConfig
+	local parsed_moves: *vt.VaporMove = 0 as *vt.VaporMove
+	local parsed_alloc: usize = 0
+	if (replay_path as u64) ~= 0 then
+		local file_buf: buf.Buf
+		if not buf.buf_init(&file_buf, 0) then
+			out_cstr("ERR=alloc_replay_buf\n" as *const u8)
+			return 2
+		end
+		defer buf.buf_free(&file_buf)
+		if not buf.read_file_all(replay_path, &file_buf) then
+			out_cstr("ERR=read_replay\n" as *const u8)
+			return 2
+		end
+		local have_c = false
+		local have_p = false
+		local mc: u32 = campaign
+		local mp: u32 = plant_bug
+		parse_replay_meta(file_buf.ptr as *const u8, file_buf.len, &mc, &mp, &have_c, &have_p)
+		if have_c and not campaign_set then campaign = mc end
+		if have_p and not plant_set then plant_bug = mp end
+		local n_move_tags = count_substring(file_buf.ptr as *const u8, file_buf.len, "[[move]]" as *const u8, 8)
+		local replay_cap: u32 = n_move_tags + 8
+		if replay_cap < 16 then replay_cap = 16 end
+		parsed_alloc = page_up((replay_cap as usize) * sizeof(vt.VaporMove))
+		parsed_moves = alloc_zero(parsed_alloc) as *vt.VaporMove
+		if (parsed_moves as u64) == 0 then
+			out_cstr("ERR=alloc_replay_moves\n" as *const u8)
+			return 2
+		end
+		local prc = vscn.scenario_parse_toml(file_buf.ptr as *const u8, file_buf.len, &parsed_cfg, parsed_moves, replay_cap)
+		if prc ~= vt.VAPOR_OK then
+			out_cstr("ERR=parse_replay\n" as *const u8)
+			return 2
+		end
+		seed = parsed_cfg.seed
+		steps = parsed_cfg.steps
+		moves_from_replay = parsed_cfg.move_count
+		has_replay_moves = true
+	end
+
+	local setup_cap: u32 = 0
+	local fixed_moves: bool = false
+	if has_replay_moves then
+		setup_cap = moves_from_replay + 8
+		fixed_moves = true
+	end
+	if not harness_alloc(&h, cb_table, dir_buf.ptr as *const u8, dir_buf.len, campaign, plant_bug, seed, steps, setup_cap, fixed_moves) then
+		out_cstr("ERR=harness_alloc\n" as *const u8)
+		return 2
+	end
+	h.repro_out = repro_out
+	h.replay_path = replay_path
+	h.expect_fail = 0
+	h.do_shrink = 0
+	h.keep_temp = 0
+	h.verbose = 0
+	if expect_fail then h.expect_fail = 1 end
+	if do_shrink then h.do_shrink = 1 end
+	if keep_temp then h.keep_temp = 1 end
+	if verbose then h.verbose = 1 end
+	local _unused_alloc = parsed_alloc
+	local _us = seed_set
+	local _ust = steps_set
+
+	if self_test then
+		local rc = self_test_shrink(&h)
+		harness_cleanup(&h)
+		if parsed_moves as u64 ~= 0 then
+			local _fr = host.vm_free(parsed_moves as *u8, parsed_alloc)
+		end
+		if rc == 0 then
+			return 0
+		end
+		return 1
+	end
+
+	if has_replay_moves then
+		// Copy parsed moves into harness's owned move array.
+		local i2: u32 = 0
+		while i2 < moves_from_replay do
+			h.moves[i2] = parsed_moves[i2]
+			i2 = i2 + 1
+		end
+		h.move_count = moves_from_replay
+		if parsed_moves as u64 ~= 0 then
+			local _fr = host.vm_free(parsed_moves as *u8, parsed_alloc)
+			parsed_moves = 0 as *vt.VaporMove
+		end
+	else
+		h.move_count = build_campaign_moves(campaign, seed, steps, h.moves, h.move_cap)
+		if parsed_moves as u64 ~= 0 then
+			local _fr = host.vm_free(parsed_moves as *u8, parsed_alloc)
+			parsed_moves = 0 as *vt.VaporMove
+		end
+	end
+
+	local res: vt.VaporResult
+	if run_engine_once(&h, h.moves, h.move_count, &res) ~= vt.VAPOR_OK then
+		out_cstr("ERR=engine_run\n" as *const u8)
+		harness_cleanup(&h)
+		return 2
+	end
+
+	local status: i32 = 0
+	if res.passed == 0 then
+		print_run_summary(&h, &res, "RUN=primary\n" as *const u8)
+		if h.do_shrink ~= 0 then
+			local src = do_shrink_flow(&h, &res)
+			if src ~= 0 then
+				harness_cleanup(&h)
+				return src as i64
+			end
+		end
+		if expect_fail then
+			status = 0
+		else
+			status = 1
+		end
+	else
+		print_run_summary(&h, &res, "RUN=primary\n" as *const u8)
+		if expect_fail then
+			out_cstr("ERR=expected_fail_not_observed\n" as *const u8)
+			status = 1
+		else
+			status = 0
+		end
+	end
+	harness_cleanup(&h)
+	return status as i64
+end
+
+end
