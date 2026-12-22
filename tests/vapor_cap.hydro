@@ -7,9 +7,11 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "std/os/fs.asm" as osfs
 import "abra/buf.asm" as buf
+import "abra/json.asm" as json
 import "abra/session.asm" as sess
 import "abra/compact.asm" as compact
 import "abra/journal.asm" as journal
+import "abra/context.asm" as context
 import "vapor/types.asm" as vt
 import "vapor/engine.asm" as veng
 
@@ -89,12 +91,10 @@ export struct AbraCapState
 	sess_open:             u32
 	_pad_session:          u32
 	lock_fd:               i64
-	dir_path:              [512]u8
-	dir_len:               usize
-	file_path:             [512]u8
-	file_len:              usize
-	scratch_path:          [512]u8
-	scratch_len:           usize
+	dir_path:              *const u8
+	file_path:             *const u8
+	scratch_path:          *const u8
+	paths:                 buf.Buf
 	project_id:            [8]u8
 	alt_id:                [8]u8
 	using_alt:             u32
@@ -299,52 +299,21 @@ end
 // Path Setup, Teardown, Episode Reset
 // ============================================================================
 
-function copy_cstr_limits(src: *const u8, src_len: usize, dst: *u8, dst_cap: usize): bool
-	if dst_cap == 0 or src_len >= dst_cap then return false end
-	local i: usize = 0
-	while i < src_len do
-		dst[i] = src[i]
-		i = i + 1
-	end
-	dst[src_len] = 0
-	return true
-end
-
-function make_child_path(dir_ptr: *const u8, dir_len: usize, name: *const u8, dst: *u8, dst_cap: usize): (bool, usize)
-	local nlen = buf.cstr_len(name)
-	if dir_len + 1 + nlen >= dst_cap then
-		return false, 0
-	end
-	local i: usize = 0
-	while i < dir_len do
-		dst[i] = dir_ptr[i]
-		i = i + 1
-	end
-	dst[dir_len] = 47
-	i = 0
-	while i < nlen do
-		dst[dir_len + 1 + i] = name[i]
-		i = i + 1
-	end
-	dst[dir_len + 1 + nlen] = 0
-	return true, dir_len + 1 + nlen
-end
-
 export function cap_prepare(st: *AbraCapState, dir_ptr: *const u8, dir_len: usize, campaign: u32, plant_bug: u32): bool
 	host.mem_zero(st as *u8, sizeof(AbraCapState))
 	st.lock_fd = -1
 	st.sess.fd = -1
 	st.campaign = campaign
 	st.plant_bug = plant_bug
-	if not copy_cstr_limits(dir_ptr, dir_len, &st.dir_path[0], 512) then
-		return false
+	st.dir_path = dir_ptr
+	local paths = &st.paths
+	local ok = buf.buf_push_bytes(paths, dir_ptr, dir_len) and buf.buf_push_cstr(paths, "/session.abra") and buf.buf_push_byte(paths, 0)
+	local off = paths.len
+	if not ok or not buf.buf_push_bytes(paths, dir_ptr, dir_len) or not buf.buf_push_cstr(paths, "/scratch.abra") or not buf.buf_ensure_nul(paths) then
+		buf.buf_free(paths); return false
 	end
-	st.dir_len = dir_len
-	local ok1, flen = make_child_path(dir_ptr, dir_len, "session.abra", &st.file_path[0], 512)
-	local ok2, slen = make_child_path(dir_ptr, dir_len, "scratch.abra", &st.scratch_path[0], 512)
-	if not ok1 or not ok2 then return false end
-	st.file_len = flen
-	st.scratch_len = slen
+	st.file_path = paths.ptr
+	st.scratch_path = ((paths.ptr as u64) + (off as u64)) as *const u8
 	return true
 end
 
@@ -387,6 +356,7 @@ export function cap_cleanup(st: *AbraCapState, remove_dir: bool)
 	buf.buf_free(&st.search_buf)
 	buf.buf_free(&st.branch_buf)
 	buf.buf_free(&st.backup_buf)
+	buf.buf_free(&st.paths)
 	if remove_dir then
 		local _r = osfs.rmdir(&st.dir_path[0] as *const u8)
 	end
@@ -2861,8 +2831,31 @@ function op_pressure(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32)
 	st.ops_total = st.ops_total + 1
 end
 
+function verify_projection(st: *AbraCapState, src: *const buf.Buf, window: u64): bool
+	local state: context.State
+	host.mem_zero(&state as *u8, sizeof(context.State))
+	defer context.free(&state)
+	local output: buf.Buf
+	if not buf.buf_init(&output, 0) then return false end
+	defer buf.buf_free(&output)
+	if not context.render(&state, src, 120, window, true, &output) or state.used > window or state.folded == 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, output.ptr, output.len) or doc.toks[0].size ~= 5 then return false end
+	local _user, user = buf.bytes_find(output.ptr, output.len, "journal replay user", 19, 0)
+	local _r1, r1 = buf.bytes_find(output.ptr, output.len, "read session:3", 14, 0)
+	local _r2, r2 = buf.bytes_find(output.ptr, output.len, "read session:4", 14, 0)
+	local _final, final = buf.bytes_find(output.ptr, output.len, "journal replay done", 19, 0)
+	if not user or not r1 or not r2 or not final then return false end
+	local crc = host.crc32c_hash(output.ptr, output.len)
+	st.state_accum = vt.hash_mix_u64(st.state_accum, crc as u64)
+	context.observe(&state, output.len + 120, state.used, state.used / 2)
+	return context.render(&state, src, 120, window, false, &output) and host.crc32c_hash(output.ptr, output.len) == crc
+end
+
 function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
-	local _r = rng
+	local window: u64 = 1024 + vt.rng_range(rng, 8192)
 	if st.lock_active ~= 0 then return end
 	local path = &st.scratch_path[0] as *const u8
 	local _u0 = host.fs_unlink(path)
@@ -2917,7 +2910,7 @@ function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
 	local stats: journal.Stats
 	if not journal.restore(&js, &restored, &mcount, &stats) or
 		restored.len ~= msgs.len or not buf.bytes_eq(restored.ptr as *const u8, restored.len, msgs.ptr as *const u8, msgs.len) or
-		mcount ~= 5 or stats.uncertain ~= false then
+		mcount ~= 5 or stats.uncertain ~= false or not verify_projection(st, &restored, window) then
 		sess.session_close(&js)
 		local _u4 = host.fs_unlink(path)
 		cap_flag_error(st, INV_JOURNAL); return
@@ -2944,7 +2937,7 @@ function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
 	local mc2: u64 = 0
 	local st2: journal.Stats
 	if not journal.restore(&r, &restored, &mc2, &st2) or
-		restored.len ~= msgs.len or not buf.bytes_eq(restored.ptr as *const u8, restored.len, msgs.ptr as *const u8, msgs.len) or mc2 ~= 5 then
+		restored.len ~= msgs.len or not buf.bytes_eq(restored.ptr as *const u8, restored.len, msgs.ptr as *const u8, msgs.len) or mc2 ~= 5 or not verify_projection(st, &restored, window) then
 		sess.session_close(&r)
 		cap_flag_error(st, INV_JOURNAL); return
 	end

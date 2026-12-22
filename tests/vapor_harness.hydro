@@ -4,6 +4,7 @@
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
+import "std/os/fs.asm" as osfs
 import "abra/buf.asm" as buf
 import "tests/vapor_cap.hydro" as vcap
 import "vapor/types.asm" as vt
@@ -287,7 +288,6 @@ function harness_alloc(h: *Harness, cb: *vcap.VaporCbTable, dir_ptr: *const u8, 
 	end
 	cap_ready = true
 	vcap.cap_set_episode_steps(h.cap_state, steps)
-	local _mk = host.fs_mkdir(h.dir_buf.ptr as *const u8, 448)
 
 	// Custom capability descriptor.
 	local ca = &h.caps[0]
@@ -1146,18 +1146,17 @@ export function vapor_main(argc: i64, argv: *const u64, envp: *const u64, cb_tab
 		local wl = buf.cstr_len(workdir)
 		local _1 = buf.buf_push_bytes(&dir_buf, workdir, wl)
 		local _2 = buf.buf_ensure_nul(&dir_buf)
-		local _mk = host.fs_mkdir(dir_buf.ptr as *const u8, 448)
 	else
 		local _mp = host.fs_mkdir("/tmp/opencode" as *const u8, 493)
 		local _1 = buf.buf_push_cstr(&dir_buf, "/tmp/opencode/abra-vapor-")
 		local _2 = buf.buf_push_i64(&dir_buf, host.proc_getpid())
 		local _3 = buf.buf_ensure_nul(&dir_buf)
-		local _mk = host.fs_mkdir(dir_buf.ptr as *const u8, 448)
 	end
-	if host.fs_is_dir(dir_buf.ptr as *const u8) <= 0 then
+	if host.fs_mkdir(dir_buf.ptr as *const u8, 448) ~= 0 then
 		out_cstr("ERR=mkdir_workdir\n" as *const u8)
 		return 2
 	end
+	defer do if not keep_temp then local _dir = osfs.rmdir(dir_buf.ptr) end end
 
 	local h: Harness
 	local moves_from_replay: u32 = 0

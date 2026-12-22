@@ -45,15 +45,6 @@ def parse_kv(text):
     return out
 
 
-def harness_run(cmd, args, check=0):
-    proc = run(cmd + args)
-    if check is not None and proc.returncode != check:
-        raise AssertionError(
-            f"harness exit {proc.returncode} != {check}: {cmd + args}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-        )
-    return proc
-
-
 def harness_run_isolated(cmd, args, check=0):
     with tempfile.TemporaryDirectory(prefix="vapor-run-") as parent:
         wd = Path(parent) / "fixture"
@@ -401,6 +392,20 @@ def main():
     assert set(campaigns) <= set(CAMPAIGNS), campaigns
     for path in (args.x64, args.a64):
         assert Path(path).is_file(), f"missing harness binary: {path}"
+
+    with tempfile.TemporaryDirectory(prefix='vapor-ownership-') as root:
+        marker = Path(root) / 'session.abra'
+        marker.write_text('already in use')
+        for cmd in ([args.x64], [args.qemu, args.a64]):
+            assert run(cmd + ['--workdir', root]).returncode != 0
+            assert marker.read_text() == 'already in use'
+            nested = Path(root)
+            while len(str(nested)) <= 512:
+                nested /= 'nested-' * 10
+                nested.mkdir(exist_ok=True)
+            wd = nested / 'fresh'
+            assert run(cmd + ['--workdir', str(wd)]).returncode == 0
+            assert not wd.exists()
 
     check_campaign_matrix(
         args.x64, args.a64, args.qemu, campaigns, seeds, args.steps, deep_steps, args.deep_seed_count

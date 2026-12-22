@@ -231,4 +231,6 @@ test-copilot: cli
 	python3 tests/test_copilot.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 clean:
-	rm -rf $(BUILD_DIR) abra/*.asm abra/bundled.hydro
+	rm -rf $(BUILD_DIR) abra/*.asm abra/bundled.hydro $(VAPOR_CAP_GEN) $(VAPOR_HARNESS_GEN)
+
+include tests/vapor.mk

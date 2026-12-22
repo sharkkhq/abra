@@ -1,22 +1,22 @@
 # VAPOR × Abra verification harness
 
-Real production `abra/{buf,json,session,compact,journal}.asm` primitives driven
+Real production `abra/{buf,json,session,compact,journal,context}.asm` primitives driven
 through VAPOR's deterministic engine/fault capabilities on isolated real files
 (default `/tmp/opencode/abra-vapor-<pid>`, removed after each run).
 
 ## Run
 
 ```sh
-make -f Makefile -f tests/vapor.mk vapor-harness   # x64 + ARM64 binaries
-make -f Makefile -f tests/vapor.mk test-vapor      # check + selftest + campaigns
-make -f Makefile -f tests/vapor.mk test-vapor-py   # 7 campaigns x seeds at 32,
-                                                   # 128 and 256 steps + replay
-make cli && make -f Makefile -f tests/vapor.mk test-vapor-prod  # real CLI faults
+make vapor-harness     # native x64 and ARM64 binaries
+make test-vapor        # contracts, matrix, shrinking/replay, production integration
+make test-vapor-py     # deterministic engine matrix only
+make test-vapor-prod   # matrix plus CLI file and lock tests
+./build/vapor_harness_x64 --campaign pressure --seed 42 --steps 256
+./build/vapor_harness_x64 --self-test-shrink --repro-out build/repro.toml
+qemu-aarch64 ./build/vapor_harness_a64 --replay build/repro.toml --expect-fail
 ```
 
-Standalone `make -f tests/vapor.mk vapor-harness` bootstraps missing `abra/*.asm`
-via the root Makefile. Generated `tests/vapor_{cap,harness}.asm` are build
-artifacts.
+Requires the sibling [VAPOR](https://github.com/sharkkhq/vapor) project at `../vapor` with its generated modules. VAPOR is a test dependency only. Work directories must be new. Generated `tests/vapor_{cap,harness}.asm` are build artifacts. The default matrix runs 35 cases: seven campaigns × three seeds at 32 steps plus 128 and 256 steps on the first seed. Each case runs twice natively and once under QEMU. Set `--seeds`, `--steps`, `--deep-steps` and `--deep-seed-count` on `python3 tests/vapor_prod.py` to change the workload.
 
 ## What is exercised
 
@@ -31,7 +31,7 @@ artifacts.
 * **Production compact + journal APIs**: cut selection, summary serialization
   (including >2000-byte tool result truncation), LCA, search, and
   `journal.seed`/`journal.restore` canonical replay with dedup refs, torn-tail
-  readonly preservation and durable head-marker branch replay.
+  readonly preservation and durable head-marker branch replay. Context checks vary the token window, project original and recovered messages, verify both parallel results remain addressable, then calibrate usage and verify stable prefix reuse.
 * **VAPOR mapping**: `WillOWisp` schedules 10 append-boundary crash/partial-write
   modes (torn header/payload, CRC bit-flip, record-header corruption, trailing
   garbage, old header/adopt or drop, corrupt header counts/leaf, bad magic,
@@ -61,9 +61,7 @@ Timestamps, paths and PIDs are never mixed into deterministic digests.
 
 ## Integration
 
-`tests/vapor.mk` defines `vapor-harness`, `vapor-check`, `vapor-selftest`,
-`vapor-campaigns`, `test-vapor`, `test-vapor-py`, `test-vapor-prod`,
-`vapor-clean`. New production modules: add their `.asm` to `VAPOR_ABRA_DEPS`,
+`make test-vapor` also runs the independent real process-kill, ephemeral client, context, recall, and storage tests. New production modules: add their `.asm` to `VAPOR_MODULES`,
 `emit_once` text/rodata in `tests/vapor_host.asm`, then add operations/campaign
 entries in `vapor_cap.hydro` / `vapor_harness.hydro`. `tests/vapor_prod.py`
 drives the real CLI/session files and asserts only the original session file
