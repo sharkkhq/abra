@@ -76,9 +76,17 @@ def composer(cmd, work):
         assert tty.redraw(108) == enlarged
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
+        title = tty.expect(b'Select Model')
+        assert b'\x1b[10;1H\x1b[2m' + b' ' * 24 + b'\x1b[0;40;97m' in title, title[-160:]
+        picker = tty.expect(b'\x1b[11;27H\x1b[?25h')
+        assert 'Search…'.encode() in picker and b'\x1b[44;97m acp/' in picker
+        termios.tcsetwinsize(tty.fd, (10, 40))
+        os.kill(tty.proc.pid, signal.SIGWINCH)
         tty.expect(b'Select Model')
+        tty.expect(b'\x1b[2;5H\x1b[?25h')
         tty.send(b'\x1b')
         tty.expect(b'Ask anything')
+        assert tty.redraw(108) == home
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
@@ -133,7 +141,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · custom/gemini-4-carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'gemini-4-hydrogen-medium')
+        tty.expect(b'\x1b[27;6H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
         tty.send(b'/model\rorchestrator-neon\r')
@@ -150,6 +158,22 @@ def model_picker(cmd, work, remote=False):
             settings = config.with_name('settings.toml')
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
+            tty.send(b'\x1b')  # leave settings
+            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            tty.send(b'/provider\rremove saved\r\r')
+            tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
+            tty.expect(b'[No]')
+            tty.send(b'\r')
+            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            assert 'name = "custom"' in config.read_text()
+            tty.send(b'/provider\radd custom\rexample\r\rhttp://localhost\rtest\r')
+            tty.expect(b'API key (masked')
+            tty.send(b'not-a-key')
+            masked = tty.expect(('•' * 9).encode())
+            assert b'not-a-key' not in masked
+            tty.send(b'\x1b')
+            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            assert 'name = "example"' not in config.read_text()
     finally:
         tty.close()
         if server:
@@ -316,8 +340,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             for word in (b'alphabet', b'important', b'documentation'):
                 assert word in output, word
             assert b'\x1b[38;' not in output and b'\x1b[48;' not in output
-            assert b'\x1b[1;96mTitle' in output and b'\x1b[1mbold' in output
-            assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
+            assert b'\x1b[1;95mTitle' in output and b'\x1b[1;33mbold' in output
+            assert b'\x1b[3mitalic' in output and b'\x1b[33m- ' in output and '│'.encode() in output
+            assert b'\x1b[4;32msrc/app.py:12' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output

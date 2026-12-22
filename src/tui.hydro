@@ -173,6 +173,10 @@ end
 
 struct RenderCtx
 	streaming: bool
+	dialog: *const FrameLines
+	dialog_row: u32
+	dialog_col: u32
+	dialog_cursor: bool
 	popup_first: usize
 	popup_rows: u32
 	scroll_off: u32
@@ -2553,48 +2557,6 @@ function frame_line_get(pool: *const buf.Buf, offs: *const buf.Buf, idx: u32): (
 	return p, ln
 end
 
-function build_border_line(line: *buf.Buf, max_w: u32, is_top: bool, more_cnt: u32)
-	buf.buf_clear(line)
-	local _c1 = push_esc(line, "[2;36m")
-	if more_cnt == 0 then
-		push_dashes(line, max_w)
-	else
-		local lbl: buf.Buf
-		if buf.buf_init(&lbl, 48) then
-			local _a = buf.buf_push_byte(&lbl, 32)
-			if is_top then
-				// '↑' (E2 86 91)
-				local _u1 = buf.buf_push_byte(&lbl, 226)
-				local _u2 = buf.buf_push_byte(&lbl, 134)
-				local _u3 = buf.buf_push_byte(&lbl, 145)
-			else
-				// '↓' (E2 86 93)
-				local _d1 = buf.buf_push_byte(&lbl, 226)
-				local _d2 = buf.buf_push_byte(&lbl, 134)
-				local _d3 = buf.buf_push_byte(&lbl, 147)
-			end
-			local _b = buf.buf_push_byte(&lbl, 32)
-			local _c = buf.buf_push_u64(&lbl, more_cnt as u64)
-			local _d = buf.buf_push_cstr(&lbl, " more ")
-			local lw = str_display_width(lbl.ptr as *const u8, lbl.len)
-			if lw + 4 <= max_w then
-				local rem = max_w - lw
-				local ldash = rem / 2
-				local rdash = rem - ldash
-				push_dashes(line, ldash)
-				local _e = buf.buf_push_bytes(line, lbl.ptr as *const u8, lbl.len)
-				push_dashes(line, rdash)
-			else
-				push_dashes(line, max_w)
-			end
-			buf.buf_free(&lbl)
-		else
-			push_dashes(line, max_w)
-		end
-	end
-	local _c2 = push_esc(line, "[0m")
-end
-
 // Shortens path to last 2 segments (or basename if 1 segment)
 function push_short_cwd(out: *buf.Buf, src: *const u8, len: usize)
 	local end_i = len
@@ -3424,12 +3386,78 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	end
 end
 
+function dialog_width(cols: u32): u32
+	if cols >= 64 then return 60 end
+	return panel_width(cols, false)
+end
+
+function dialog_row(line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32)
+	local dp, dl = frame_line_get(&dialog.pool, &dialog.offs, idx)
+	local _row = push_esc(line, "[0;40;97m") and buf.buf_push_bytes(line, dp, dl)
+	local used, _longest = measure_ansi(dp, dl, false)
+	if used < width then push_spaces(line, width - used) end
+	local _tail = push_esc(line, "[0;2m")
+end
+
+// Composite before diffing so closing or resizing a dialog restores exactly
+// the covered rows. Strip styles and links from the inactive background.
+function overlay_dialog(screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32)
+	local width = dialog_width(cols)
+	local left = (cols - width) / 2
+	local right = left + width
+	local result: FrameLines
+	if not frame_init(&result) then return end
+	defer frame_free(&result)
+	local line: buf.Buf
+	if not buf.buf_init(&line, 512) then return end
+	defer buf.buf_free(&line)
+	local r: u32 = 0
+	while r < screen.count do
+		local p, n = frame_line_get(&screen.pool, &screen.offs, r)
+		local covered = r >= top and r - top < dialog.count
+		local drawn = false
+		buf.buf_clear(&line)
+		local _dim = push_esc(&line, "[2m")
+		local i: usize = 0
+		local col: u32 = 0
+		while i < n do
+			if p[i] == 27 then i = ansi_end(p, n, i); continue end
+			local cp, size = utf8_decode_at(p, n, i)
+			if size == 0 then break end
+			local w = cp_display_width(cp)
+			if covered and not drawn and col + w > left then
+				push_spaces(&line, left - col)
+				dialog_row(&line, dialog, r - top, width)
+				drawn = true
+			end
+			if not drawn or col > right or (col == right and w > 0) then
+				local _ch = buf.buf_push_bytes(&line, ((p as u64) + (i as u64)) as *const u8, size)
+			elseif col < right and col + w > right then
+				// A wide character straddles the right edge.
+				push_spaces(&line, col + w - right)
+			end
+			col += w
+			i += size
+		end
+		if covered and not drawn then
+			push_spaces(&line, left - col)
+			dialog_row(&line, dialog, r - top, width)
+		end
+		local _reset = push_esc(&line, "[0m")
+		frame_push_line(&result, line.ptr, line.len)
+		r += 1
+	end
+	local old = screen[0]
+	screen[0] = result
+	result = old
+end
+
 function compose_and_flush_screen(
 	t: *TuiState,
 	dock: *const FrameLines,
 	dock_cur_row: u32,
 	dock_cur_col: u32,
-	show_cursor: bool
+	rc: *const RenderCtx
 )
 	local cols = t.cols
 	if cols == 0 then
@@ -3559,6 +3587,17 @@ function compose_and_flush_screen(
 		frame_push_line(&screen, dp, dl)
 		di = di + 1
 	end
+	local abs_row = top_bar_h + pane_h + dock_cur_row + 1
+	local abs_col = dock_cur_col + 1
+	local show_cursor = true
+	if (rc.dialog as u64) ~= 0 then
+		local top: u32 = 0
+		if rows > rc.dialog.count then top = (rows - rc.dialog.count) / 2 end
+		overlay_dialog(&screen, rc.dialog, cols, top)
+		abs_row = top + rc.dialog_row + 1
+		abs_col = (cols - dialog_width(cols)) / 2 + rc.dialog_col + 1
+		show_cursor = rc.dialog_cursor
+	end
 
 	local b: buf.Buf
 	if not buf.buf_init(&b, screen.pool.len + 512) then
@@ -3600,11 +3639,9 @@ function compose_and_flush_screen(
 	end
 
 	if show_cursor then
-		local abs_row = top_bar_h + pane_h + dock_cur_row + 1
 		if abs_row > rows then
 			abs_row = rows
 		end
-		local abs_col = dock_cur_col + 1
 		if abs_col > cols then
 			abs_col = cols
 		end
@@ -4076,7 +4113,17 @@ function render_composer_frame(
 		below -= 1
 	end
 	if padded then frame_push_line(&frame, "", 0) end
-	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, true)
+	compose_and_flush_screen(t, &frame, cur_row, cur_col, rc)
+end
+
+function render_dialog(t: *TuiState, dialog: *const FrameLines, row: u32, col: u32, cursor: bool)
+	local rc: RenderCtx
+	host.mem_zero(&rc as *u8, sizeof(RenderCtx))
+	rc.dialog = dialog
+	rc.dialog_row = row
+	rc.dialog_col = col
+	rc.dialog_cursor = cursor
+	render_composer_frame(t, &t.busy_draft, t.busy_cursor, 0 as *const CompList, &t.busy_wrap, &rc)
 end
 
 function scroll_chat(t: *TuiState, up: bool, step: u32)
@@ -4373,17 +4420,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 	defer buf.buf_free(&wlines)
 
 	local rc: RenderCtx
-	rc.streaming = false
-	rc.popup_first = 0
-	rc.popup_rows = 0
+	host.mem_zero(&rc as *u8, sizeof(RenderCtx))
 	local tracking = false
 	defer do
 		if tracking then send_esc_now("[?1003l"); send_esc_now("[?1000h") end
 	end
-	rc.scroll_off = 0
-	rc.max_vis = 5
-	rc.popup_dismissed = 0
-	rc.popup_top = 0
 
 	local hc = hist_count(t as *const TuiState)
 	local hist_pos = hc
@@ -5003,7 +5044,7 @@ export function tui_stream_end(t: *TuiState)
 end
 
 // ============================================================================
-// Reusable Pi-Inspired Sharkk UI Primitives
+// Dialogs and notifications
 // (tui_notify, TuiMenu + tui_select, tui_input, tui_confirm)
 // ============================================================================
 
@@ -5046,71 +5087,17 @@ export function tui_notify_cstr(level: u32, msg: *const u8)
 	tui_notify(level, msg, buf.cstr_len(msg))
 end
 
-// Shared Sharkk titled top border: "─ ◣ <title> ─────────" (with optional "↑ N more" right badge)
-function build_title_border(line: *buf.Buf, max_w: u32, title: *const u8, more_cnt: u32)
+function dialog_title(frame: *FrameLines, line: *buf.Buf, width: u32, title: *const u8)
 	buf.buf_clear(line)
-	if max_w < 8 then
-		local _s0 = push_esc(line, "[2;36m")
-		push_dashes(line, max_w)
-		local _e0 = push_esc(line, "[0m")
-		return
+	local used: u32 = 0
+	if width >= 8 then used = 2; push_spaces(line, used) end
+	local _style = push_esc(line, "[1m")
+	if (title as u64) ~= 0 then used += push_trunc_str(line, title, buf.cstr_len(title), width - used) end
+	if used + 7 <= width then
+		push_spaces(line, width - used - 5)
+		local _hint = push_esc(line, "[22;2mesc")
 	end
-
-	local _c1 = push_esc(line, "[2;36m")
-	push_dashes(line, 1)
-	local _c2 = push_esc(line, "[0m ")
-	local _c3 = push_esc(line, "[1;96m")
-	// Sharkk fin glyph '◣' (E2 97 A3)
-	local _f1 = buf.buf_push_byte(line, 226)
-	local _f2 = buf.buf_push_byte(line, 151)
-	local _f3 = buf.buf_push_byte(line, 163)
-	local _f4 = buf.buf_push_byte(line, 32)
-
-	// Used so far: 2 ("─ ") + 2 ("◣ ") = 4 cols; reserve at least 2 cols (" ─") on right
-	local title_budget = max_w - 6
-	local title_w: u32 = 0
-	if (title as u64) ~= 0 then
-		local tlen = buf.cstr_len(title)
-		if tlen > 0 and title_budget > 0 then
-			title_w = push_trunc_str(line, title, tlen, title_budget)
-		end
-	end
-	local _c4 = push_esc(line, "[0m ")
-	local used: u32 = 5 + title_w
-	local rem: u32 = 0
-	if max_w > used then
-		rem = max_w - used
-	end
-
-	local _c5 = push_esc(line, "[2;36m")
-	if more_cnt > 0 and rem >= 8 then
-		local lbl: buf.Buf
-		if buf.buf_init(&lbl, 48) then
-			local _a = buf.buf_push_byte(&lbl, 32)
-			// '↑' (E2 86 91)
-			local _u1 = buf.buf_push_byte(&lbl, 226)
-			local _u2 = buf.buf_push_byte(&lbl, 134)
-			local _u3 = buf.buf_push_byte(&lbl, 145)
-			local _b = buf.buf_push_byte(&lbl, 32)
-			local _c = buf.buf_push_u64(&lbl, more_cnt as u64)
-			local _d = buf.buf_push_cstr(&lbl, " more ")
-			local lw = str_display_width(lbl.ptr as *const u8, lbl.len)
-			if lw + 2 <= rem then
-				local ldash = rem - lw - 1
-				push_dashes(line, ldash)
-				local _e = buf.buf_push_bytes(line, lbl.ptr as *const u8, lbl.len)
-				push_dashes(line, 1)
-			else
-				push_dashes(line, rem)
-			end
-			buf.buf_free(&lbl)
-		else
-			push_dashes(line, rem)
-		end
-	else
-		push_dashes(line, rem)
-	end
-	local _c6 = push_esc(line, "[0m")
+	frame_push_line(frame, line.ptr, line.len)
 end
 
 function prepare_modal_frame(t: *TuiState)
@@ -5293,32 +5280,16 @@ function render_select_frame(
 	if rows == 0 then
 		rows = 24
 	end
-	local max_w: u32 = 1
-	if cols > 1 then
-		max_w = cols - 1
-	end
-
-	local top_h: u32 = 0
-	if t.tab_count > 0 and rows >= 6 then
-		top_h = 1
-	end
-	local eff_rows = rows - top_h
-
-	local chrome: usize = 3
-	if sc.filterable ~= 0 then
-		chrome = 4
-	end
-	local avail_rows: usize = 1
-	if (eff_rows as usize) > chrome then
-		avail_rows = (eff_rows as usize) - chrome
-	end
-	local max_vis: usize = 8
-	if avail_rows < max_vis then
-		max_vis = avail_rows
-	end
-	if max_vis < 1 then
-		max_vis = 1
-	end
+	local max_w = dialog_width(cols)
+	local padded = rows >= 12
+	local filter = sc.filterable ~= 0 and rows >= 3
+	local chrome: u32 = 0
+	if rows >= 2 then chrome += 1 end
+	if filter then chrome += 1 end
+	if rows >= 4 then chrome += 1 end
+	if padded then chrome += 4 end
+	local max_vis = (rows - chrome) as usize
+	if padded and max_vis > ((rows / 2) as usize) then max_vis = (rows / 2) as usize end
 	sc.max_vis = max_vis
 
 	local mcount = matches.len / 8
@@ -5346,8 +5317,6 @@ function render_select_frame(
 	if vis_end > mcount then
 		vis_end = mcount
 	end
-	local above_more = sc.scroll_off as u32
-	local below_more = (mcount - vis_end) as u32
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
@@ -5361,67 +5330,36 @@ function render_select_frame(
 	end
 	defer buf.buf_free(&line)
 
-	// Top Sharkk border with title
-	build_title_border(&line, max_w, title, above_more)
-	frame_push_line(&frame, line.ptr as *const u8, line.len)
+	if padded then frame_push_line(&frame, "", 0) end
+	if rows >= 2 then dialog_title(&frame, &line, max_w, title) end
 
 	local cur_row: u32 = 0
 	local cur_col: u32 = 0
 
 	// Optional filter row
-	if sc.filterable ~= 0 and frame.count < eff_rows then
+	if filter then
 		buf.buf_clear(&line)
 		cur_row = frame.count
+		if max_w >= 8 then cur_col = 2; push_spaces(&line, cur_col) end
 		if query.len == 0 then
-			local ph = "type to filter..."
-			if max_w > 2 then
-				local _sp0 = buf.buf_push_cstr(&line, "  ")
-				local _dm1 = push_esc(&line, "[2m")
-				local _pw = push_trunc_str(&line, ph, buf.cstr_len(ph), max_w - 2)
-				local _dm2 = push_esc(&line, "[0m")
-				cur_col = 2
-			else
-				local _dm1 = push_esc(&line, "[2m")
-				local _pw = push_trunc_str(&line, ph, buf.cstr_len(ph), max_w)
-				local _dm2 = push_esc(&line, "[0m")
-				cur_col = 0
-			end
+			local _dim = push_esc(&line, "[2m")
+			local _ph = push_trunc_str(&line, "Search…", 9, max_w - cur_col)
 		else
-			if max_w > 4 then
-				local _sp1 = buf.buf_push_cstr(&line, "  ")
-				local _fc1 = push_esc(&line, "[36m")
-				local _fs1 = buf.buf_push_cstr(&line, "/ ")
-				local _fc2 = push_esc(&line, "[0m")
-				local qw = push_tail_str(&line, query.ptr as *const u8, query.len, max_w - 4)
-				cur_col = 4 + qw
-			else
-				local qw = push_tail_str(&line, query.ptr as *const u8, query.len, max_w)
-				cur_col = qw
-			end
+			cur_col += push_tail_str(&line, query.ptr, query.len, max_w - cur_col - 1)
 		end
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
+	if padded then frame_push_line(&frame, "", 0) end
 
 	// Filtered list viewport
 	if mcount == 0 then
-		if frame.count < eff_rows then
-			buf.buf_clear(&line)
-			local nm_str = "(no matches)"
-			if max_w > 2 then
-				local _nm1 = buf.buf_push_cstr(&line, "  ")
-				local _nm2 = push_esc(&line, "[2m")
-				local _nm3 = push_trunc_str(&line, nm_str, buf.cstr_len(nm_str), max_w - 2)
-				local _nm4 = push_esc(&line, "[0m")
-			else
-				local _nm2 = push_esc(&line, "[2m")
-				local _nm3 = push_trunc_str(&line, nm_str, buf.cstr_len(nm_str), max_w)
-				local _nm4 = push_esc(&line, "[0m")
-			end
-			frame_push_line(&frame, line.ptr as *const u8, line.len)
-		end
+		buf.buf_clear(&line)
+		local _dim = push_esc(&line, "[2m")
+		local _nm = push_trunc_str(&line, "  No matches", 12, max_w)
+		frame_push_line(&frame, line.ptr, line.len)
 	else
 		local vi = sc.scroll_off
-		while vi < vis_end and frame.count < eff_rows do
+		while vi < vis_end do
 			buf.buf_clear(&line)
 			local orig_idx = match_get(matches, vi)
 			local lp, ll = menu_get_label(menu, orig_idx)
@@ -5429,69 +5367,41 @@ function render_select_frame(
 			local is_sel = (vi == sc.sel)
 			local used: u32 = 0
 			if is_sel then
-				if sc.filterable == 0 then
-					cur_row = frame.count
-					cur_col = 0
-				end
-				local _s1 = push_esc(&line, "[1;96m")
+				local _s1 = push_esc(&line, "[94m")
 				if max_w >= 2 then
-					// '▸ ' (E2 96 B8)
-					local _s2 = buf.buf_push_byte(&line, 226)
-					local _s3 = buf.buf_push_byte(&line, 150)
-					local _s4 = buf.buf_push_byte(&line, 184)
-					local _s5 = buf.buf_push_byte(&line, 32)
+					local _s2 = buf.buf_push_cstr(&line, "┃") and push_esc(&line, "[44;97m ")
 					used = 2
 				end
 			elseif max_w >= 2 then
 				local _s6 = buf.buf_push_cstr(&line, "  ")
 				used = 2
 			end
-			local avail_l: u32 = 0
-			if max_w > used then
-				avail_l = max_w - used
-			end
-			if ll > 0 and avail_l > 0 then
-				local lw = push_trunc_str(&line, lp, ll, avail_l)
-				used = used + lw
-			end
-			if is_sel then
-				local _sr = push_esc(&line, "[0m")
-			end
+			used += push_trunc_str(&line, lp, ll, max_w - used)
 			if dl > 0 and used + 3 <= max_w then
 				local _ds1 = buf.buf_push_cstr(&line, "  ")
-				local _ds2 = push_esc(&line, "[2m")
+				if not is_sel then local _ds2 = push_esc(&line, "[2m") end
 				local _dw = push_trunc_str(&line, dp, dl, max_w - used - 2)
-				local _ds3 = push_esc(&line, "[0m")
 			end
 			frame_push_line(&frame, line.ptr as *const u8, line.len)
 			vi = vi + 1
 		end
 	end
 
-	// Bottom border (only if within viewport rows)
-	if frame.count < eff_rows then
-		build_border_line(&line, max_w, false, below_more)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
-	end
-
-	// Dim footer hint (only if within viewport rows)
-	if frame.count < eff_rows then
+	if padded then frame_push_line(&frame, "", 0) end
+	if rows >= 4 then
 		buf.buf_clear(&line)
 		local _h1 = push_esc(&line, "[2m")
-		local hint = "↑/↓ move · Enter select · Esc cancel"
-		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
-		local _h2 = push_esc(&line, "[0m")
+		local hint = "  ↑/↓ move  Enter select  Esc cancel"
+		local used = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
+		if mcount > max_vis then
+			local before = line.len
+			local _index = buf.buf_push_cstr(&line, "  ") and buf.buf_push_u64(&line, (sc.sel + 1) as u64) and buf.buf_push_byte(&line, 47) and buf.buf_push_u64(&line, mcount as u64)
+			if line.len - before > ((max_w - used) as usize) then line.len = before end
+		end
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
-
-	if frame.count > 0 and cur_row >= frame.count then
-		cur_row = frame.count - 1
-	end
-	if cur_col > max_w then
-		cur_col = max_w
-	end
-
-	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, sc.filterable ~= 0)
+	if padded then frame_push_line(&frame, "", 0) end
+	render_dialog(t, &frame, cur_row, cur_col, filter)
 end
 
 export function tui_select(
@@ -5524,7 +5434,7 @@ export function tui_select(
 	local sc: SelectCtx
 	sc.sel = 0
 	sc.scroll_off = 0
-	sc.max_vis = 8
+	sc.max_vis = 1
 	if filterable then
 		sc.filterable = 1
 	else
@@ -5681,15 +5591,12 @@ function render_input_frame(
 	if rows == 0 then
 		rows = 24
 	end
-	local max_w: u32 = 1
-	if cols > 1 then
-		max_w = cols - 1
-	end
+	local max_w = dialog_width(cols)
 	local pfx_w: u32 = 0
 	local text_w: u32 = max_w
-	if max_w > 2 then
+	if max_w > 3 then
 		pfx_w = 2
-		text_w = max_w - 2
+		text_w = max_w - 3
 	end
 
 	local frame: FrameLines
@@ -5704,22 +5611,13 @@ function render_input_frame(
 	end
 	defer buf.buf_free(&line)
 
-	// Top Sharkk border with title (omit on 1-row terminal so input row still renders)
-	if rows >= 2 then
-		build_title_border(&line, max_w, title, 0)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
-	end
+	if rows >= 7 then frame_push_line(&frame, "", 0) end
+	if rows >= 2 then dialog_title(&frame, &line, max_w, title) end
 
-	// Input row: "❯ " + placeholder or horizontally scrolled text / bullets
+	// The dialog receives only the masked representation of secret fields.
 	buf.buf_clear(&line)
 	if pfx_w == 2 then
-		local _pg1 = push_esc(&line, "[1;96m")
-		// '❯' (E2 9D AF)
-		local _pg2 = buf.buf_push_byte(&line, 226)
-		local _pg3 = buf.buf_push_byte(&line, 157)
-		local _pg4 = buf.buf_push_byte(&line, 175)
-		local _pg5 = buf.buf_push_byte(&line, 32)
-		local _pg6 = push_esc(&line, "[0m")
+		local _edge = push_esc(&line, "[94m┃ ") and push_esc(&line, "[97m")
 	end
 
 	local cur_row: u32 = frame.count
@@ -5732,7 +5630,7 @@ function render_input_frame(
 			if plen > 0 then
 				local _d1 = push_esc(&line, "[2m")
 				local _pw = push_trunc_str(&line, placeholder, plen, text_w)
-				local _d2 = push_esc(&line, "[0m")
+				local _d2 = push_esc(&line, "[22m")
 			end
 		end
 	else
@@ -5823,26 +5721,16 @@ function render_input_frame(
 
 	frame_push_line(&frame, line.ptr as *const u8, line.len)
 
-	// Bottom border (only if within viewport rows)
-	if frame.count < rows then
-		build_border_line(&line, max_w, false, 0)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
-	end
-
-	// Dim footer hint (only if within viewport rows)
+	if rows >= 7 then frame_push_line(&frame, "", 0) end
 	if frame.count < rows then
 		buf.buf_clear(&line)
 		local _h1 = push_esc(&line, "[2m")
-		local hint = "Enter confirm · Esc cancel"
+		local hint = "  Enter confirm  Esc cancel"
 		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
-		local _h2 = push_esc(&line, "[0m")
 		frame_push_line(&frame, line.ptr as *const u8, line.len)
 	end
-
-	if frame.count > 0 and cur_row >= frame.count then
-		cur_row = frame.count - 1
-	end
-	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, cur_col, true)
+	if rows >= 7 then frame_push_line(&frame, "", 0) end
+	render_dialog(t, &frame, cur_row, cur_col, true)
 end
 
 export function tui_input(
@@ -6004,10 +5892,7 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	if rows == 0 then
 		rows = 24
 	end
-	local max_w: u32 = 1
-	if cols > 1 then
-		max_w = cols - 1
-	end
+	local max_w = dialog_width(cols)
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
@@ -6021,11 +5906,9 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	end
 	defer buf.buf_free(&line)
 
-	// Top Sharkk border with title (omit on 1-row terminal so choice row still renders)
-	if rows >= 2 then
-		build_title_border(&line, max_w, title, 0)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
-	end
+	if rows >= 6 then frame_push_line(&frame, "", 0) end
+	if rows >= 2 then dialog_title(&frame, &line, max_w, title) end
+	if rows >= 6 then frame_push_line(&frame, "", 0) end
 
 	local cur_row: u32 = frame.count
 
@@ -6034,26 +5917,24 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	if max_w >= 11 then
 		local _sp = buf.buf_push_cstr(&line, "  ")
 		if choice then
-			local _y1 = push_esc(&line, "[1;96m")
+			local _y1 = push_esc(&line, "[1;94m")
 			local _y2 = buf.buf_push_cstr(&line, "[Yes]")
-			local _y3 = push_esc(&line, "[0m  ")
+			local _y3 = push_esc(&line, "[22;97m  ")
 			local _n1 = push_esc(&line, "[2m")
 			local _n2 = buf.buf_push_cstr(&line, "No")
-			local _n3 = push_esc(&line, "[0m")
 		else
 			local _y4 = push_esc(&line, "[2m")
 			local _y5 = buf.buf_push_cstr(&line, "Yes")
-			local _y6 = push_esc(&line, "[0m  ")
-			local _n4 = push_esc(&line, "[1;96m")
+			local _y6 = push_esc(&line, "[22m  ")
+			local _n4 = push_esc(&line, "[1;94m")
 			local _n5 = buf.buf_push_cstr(&line, "[No]")
-			local _n6 = push_esc(&line, "[0m")
+			local _n6 = push_esc(&line, "[22;97m")
 		end
 		if max_w > 13 then
 			local _hs = buf.buf_push_cstr(&line, "  ")
 			local _hd1 = push_esc(&line, "[2m")
 			local hint = "(y/n · ←/→ · Enter)"
 			local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w - 13)
-			local _hd2 = push_esc(&line, "[0m")
 		end
 	else
 		local fallback = "Y/n"
@@ -6064,16 +5945,8 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 	end
 	frame_push_line(&frame, line.ptr as *const u8, line.len)
 
-	// Bottom border (only if within viewport rows)
-	if frame.count < rows then
-		build_border_line(&line, max_w, false, 0)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
-	end
-
-	if frame.count > 0 and cur_row >= frame.count then
-		cur_row = frame.count - 1
-	end
-	compose_and_flush_screen(t, &frame as *const FrameLines, cur_row, 0, false)
+	if rows >= 6 then frame_push_line(&frame, "", 0) end
+	render_dialog(t, &frame, cur_row, 0, false)
 end
 
 export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): bool
