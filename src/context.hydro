@@ -13,6 +13,7 @@ export struct State
 	original: u64
 	boundary: u64   // one-based ordinal of the last folded source message
 	coarse: bool
+	allowance: u64 // retained bytes per observation + 1; 1 means reference-only
 	revision: u64
 	rate: u64       // input tokens per KiB, including cached input
 	cached: u64
@@ -315,27 +316,33 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	local old_mode = st.coarse
 	local committed = false
 	defer do if not committed then st.coarse = old_mode end end
-	local lean = false
+	local allowance = st.allowance
 	while cut > 0 or projected > limit do
 		// If the newest exchange alone would overflow, shrink its observations
 		// too. User instructions and pairing are still non-negotiable.
 		if cut == 0 then cut = count; off = messages.len end
 		if cut == 0 then return false end
-		local budget = (room / cut / rate * 256 + ((room / cut) % rate) * 256 / rate) as usize
-		if lean then budget = 0 end
+		if allowance == 0 then
+			// Freeze this value for a projection generation. A calibration
+			// update must not change already cached excerpts on cold replay.
+			local share = room / cut
+			if share > (messages.len as u64) then share = messages.len as u64 end
+			allowance = 1 + share * 256 / rate
+		end
+		local budget = (allowance - 1) as usize
 		if not project(&doc, cut, budget, &next, st, reuse) then return false end
 		local used = estimate(st, system_len + tail_extra(st, off) + next.len + messages.len - off + 2)
 		if used <= limit then
 			if next.len < off + st.extra and used < projected and cut >= st.boundary then
 				local tmp = st.prefix; st.prefix = next; next = tmp
-				st.boundary = cut; st.consumed = off; st.revision += 1; committed = true
+				st.boundary = cut; st.consumed = off; st.revision += 1; st.allowance = allowance; committed = true
 			end
 			break
 		end
 		if cut < count then cut = count; off = messages.len
 		elseif reuse then reuse = false
-		elseif not st.coarse then st.coarse = true
-		elseif not lean then lean = true
+		elseif allowance > 1 then allowance = 1 + (allowance - 1) / 2
+		elseif not st.coarse then st.coarse = true; allowance = 0
 		else return false end
 	end
 	if not deliver(st, messages, system_len, out) or st.used > limit then buf.buf_clear(out); return false end

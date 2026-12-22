@@ -1327,6 +1327,13 @@ export function open_locked(s: *Session, fd: i64, readonly: bool): bool
 	local tail = scan == 0
 
 	local hdr_ok = session_header_checksum_valid(&s.hdr)
+	// A sealed count commits a lower bound even if the final record lost
+	// its magic, was shortened, or vanished entirely. Never trim that data.
+	if hdr_ok and (s.hdr.flags & ABRA_HDR_FLAG_CHECKSUM) ~= 0 and s.hdr.entry_count > s.node_count then
+		session_free_buffers(s)
+		local _close = host.fs_close(fd)
+		return false
+	end
 	local consistent = hdr_ok and s.hdr.entry_count == s.node_count and s.hdr.leaf_id <= s.node_count
 	local need_hdr = tail or not consistent or (s.hdr.flags & ABRA_HDR_FLAG_CHECKSUM) == 0
 	if not consistent then

@@ -18,6 +18,8 @@ export struct Stats
 	cached: u64
 	boundary: u64
 	coarse: bool
+	allowance: u64
+	rate: u64
 	interrupted: bool
 	uncertain: bool
 end
@@ -160,7 +162,15 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 				continue
 			elseif kind == sess.REC_CONTEXT_EDIT then
 				local n, ok = buf.parse_u64(pay.ptr, pay.len)
-				if ok then stats.boundary = n; stats.coarse = (flags & 4) ~= 0 end
+				if ok then stats.boundary = n
+				else
+					local doc: json.JsonDoc
+					json.json_doc_init(&doc)
+					defer json.json_doc_free(&doc)
+					if not json.json_parse(&doc, pay.ptr, pay.len) then return false end
+					stats.boundary = counter(&doc, 0); stats.allowance = counter(&doc, 1); stats.rate = counter(&doc, 2)
+				end
+				stats.coarse = (flags & 4) ~= 0
 				continue
 			elseif kind == sess.REC_USAGE then
 				local doc: json.JsonDoc

@@ -25,9 +25,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             delta = dict(tool_calls=[call(0, 'write', path='one', content='done'),
                                      call(1, 'bash', command='echo once >> effect; echo ready > started; read answer < release'),
                                      call(2, 'write', path='three', content='never')])
-        elif last['role'] == 'user' and last['content'].endswith('checkpoint write'):
+        elif last['role'] == 'user' and last['content'].endswith(('checkpoint write', 'provider fails')):
             delta = dict(tool_calls=[call(0, 'write', path='survived', content='durable')])
         elif last['role'] == 'tool' and (self.server.root / 'survived').exists():
+            if 'provider fails' in msgs[-3]['content']:
+                self.send_error(400, 'fixture failure')
+                return
             self.server.waiting.set()
             self.server.release.wait(10)
             return
@@ -65,6 +68,42 @@ def check_interrupted(cmd, root, env, mock):
     assert [m['tool_call_id'] for m in results] == ['id-0', 'id-1', 'id-2'], results
     assert 'Wrote' in results[0]['content'] and 'unknown' in results[1]['content'] and 'before dispatch' in results[2]['content']
     assert (root / 'effect').read_text() == 'once\n' and not (root / 'three').exists()
+
+
+def check_worker(cmd, root, env, mock, proc, req):
+    # A single worker dies after a completed mutation; its parent stays alive.
+    mock.waiting.clear()
+    mock.release = threading.Event()
+    tasks = Path(f'/proc/{proc.pid}/task/{proc.pid}/children')
+    existing = set(tasks.read_text().split())
+    sid = req('sessions', {'title': 'worker'}, status=201)['id']
+    path = 'sessions/' + sid
+    req(path + '/prompt', {'message': 'checkpoint write', 'async': True}, status=202)
+    assert mock.waiting.wait(6)
+    child, = set(tasks.read_text().split()) - existing
+    os.kill(int(child), 9)
+    assert 'event: error' in req(path + '/events', stream=True)
+    mock.release.set()
+    assert req(path)['messages'][-1]['role'] == 'tool'
+    assert req(path)['interrupted']
+    file, = root.rglob(sid + '.abra')
+    # GET leaves no writer behind. A second reader must see external commits.
+    subprocess.run([*cmd, '--session', str(file), '-p', 'external continuation'], cwd=root, env=env, capture_output=True, timeout=10, check=True)
+    assert req(path)['messages'][-2]['content'] == 'external continuation'
+    req(path + '/prompt', {'message': 'refresh'})
+    assert mock.last[-3]['content'] == 'external continuation'
+    other = root / 'other'
+    other.mkdir()
+    (other / '.git').mkdir()
+    req(path, {'cwd': str(other)}, method='PATCH', status=400)
+    assert req(path)['cwd'] == str(root)
+    for temp in (True, False):
+        target = 'sessions/' + req('sessions', {'ephemeral': temp}, status=201)['id']
+        req(target + '/prompt', {'message': 'provider fails'}, status=500)
+        partial = req(target)
+        assert partial['interrupted'] and 'Wrote' in partial['messages'][-1]['content']
+        req(target + '/prompt', {'message': 'verify'})
+        assert mock.last[-2]['role'] == 'tool'
 
 
 def check_restart(cmd, root, env, mock):
@@ -107,6 +146,7 @@ def check_restart(cmd, root, env, mock):
         assert req(path + '/history/' + pin)['messages'] == restored['messages'][:2]
         req(path, method='DELETE')
         assert file.exists()
+        check_worker(cmd, root, env, mock, p, req)
         assert not any(b'never save me' in f.read_bytes() for f in (root / '.abra/sessions').rglob('*.abra'))
     finally:
         mock.release.set()

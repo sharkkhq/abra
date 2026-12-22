@@ -231,6 +231,12 @@ def exercise(cmd, root, provider):
                 events = active.result()
                 assert 'event: delta' in events and 'event: done' in events and 'reply hold' in events
                 assert watcher.result() == events == request(a + '/events', stream=True)
+                frames = events.strip().split('\n\n')
+                cursor = frames[0].splitlines()[-1].removeprefix('id: ')
+                assert cursor.isdigit()
+                resume = urllib.request.Request(url + '/v1/' + a + '/events', headers={**headers, 'Last-Event-ID': cursor})
+                with urllib.request.urlopen(resume, timeout=3) as tail:
+                    assert tail.read().decode() == '\n\n'.join(frames[1:]) + '\n\n'
             assert request(a)['messages'][-1]['content'] == 'reply hold'
             assert request(b)['messages'][-1]['content'] == 'reply fast'
             text = 'quoted "line"\nnext \\ line'

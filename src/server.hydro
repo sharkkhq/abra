@@ -34,6 +34,8 @@ export struct ServerSession
 	rebind: bool
 	boundary: u64
 	coarse: bool
+	allowance: u64
+	rate: u64
 	configured_window: u64
 	cached: u64
 	window: u64
@@ -54,6 +56,7 @@ export struct ServerSession
 	listeners: u64
 	updated_ms: u64
 	events: buf.Buf
+	event_serial: u64
 	agent: buf.Buf
 	// Private local-client launch overrides are never part of session JSON.
 	endpoint: buf.Buf
@@ -154,6 +157,8 @@ struct _ReqMeta
 	has_clen:       u32
 	has_te:         u32
 	has_auth:       u32
+	cursor_off: usize
+	cursor_len: usize
 	accept_sse:     u32
 end
 
@@ -896,6 +901,7 @@ function hydrate(s: *ServerSession): bool
 	s.turns = stats.turns; s.in_tokens = stats.input; s.out_tokens = stats.output; s.cached = stats.cached
 	s.interrupted = stats.interrupted; s.uncertain = stats.uncertain; s.boundary = stats.boundary
 	s.coarse = stats.coarse
+	s.allowance = stats.allowance; s.rate = stats.rate
 	s.updated_ms = file.hdr.updated_ms
 	s.lease = file.fd; file.fd = -1
 	s.cold = false
@@ -1116,6 +1122,8 @@ function _parse_req_head(raw: *const u8, hlen: usize, meta: *_ReqMeta): bool
 				meta.has_auth = 1
 				meta.auth_off = vs
 				meta.auth_len = vlen
+			elseif buf.bytes_ieq(nptr, nlen, "Last-Event-ID", 13) then
+				meta.cursor_off = vs; meta.cursor_len = vlen
 			elseif nlen == 6 and buf.bytes_ieq(nptr, 6, "Accept" as *const u8, 6) then
 				if _contains_ci(vptr, vlen, "text/event-stream" as *const u8, 17) then
 					meta.accept_sse = 1
@@ -1378,8 +1386,8 @@ function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_
 		local _se2 = _send_error(fd, 404, "not found" as *const u8)
 		return
 	end
-	if sess.cold and not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
-	defer do if not sess.attached and sess.worker == 0 then unlock(sess) end end
+	if sess.file.len > 0 and sess.lease < 0 and not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
+	defer do if not sess.attached and sess.worker == 0 then cool(sess) end end
 	local b: buf.Buf
 	if not buf.buf_init(&b, 512) then
 		local _se3 = _send_error(fd, 500, "oom" as *const u8)
@@ -1450,7 +1458,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		end
 	end
 	if not hydrate(sess) then local _err = _send_error(fd, 409, "journal in use or unreadable"); return end
-	defer do if not sess.attached and sess.worker == 0 then unlock(sess) end end
+	defer do if not sess.attached and sess.worker == 0 then cool(sess) end end
 	local next = sess[0]
 	local agent: buf.Buf
 	local _init = buf.buf_init(&agent, 0)
@@ -1488,6 +1496,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 			end
 			sess.interrupted = false; sess.uncertain = false; sess.boundary = 0; sess.coarse = false; sess.cached = 0
 			sess.used = 0; sess.folded = 0; sess.cache_read = 0
+			sess.allowance = 0; sess.rate = 0
 			buf.buf_clear(&sess.messages)
 			buf.buf_clear(&sess.events)
 			sess.msg_count = 0
@@ -1845,8 +1854,19 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			else
 				// Replay and subscribe in the same event-loop turn: no race
 				// between retrieving the prefix and following live deltas.
+				local offset: usize = 0
+				if meta.cursor_len > 0 then
+					local cursor: buf.Buf
+					local _init = buf.buf_init(&cursor, 0)
+					defer buf.buf_free(&cursor)
+					local id = ((reqbuf.ptr as u64) + (meta.cursor_off as u64)) as *const u8
+					local _key = buf.buf_push_cstr(&cursor, "\nid: ") and buf.buf_push_bytes(&cursor, id, meta.cursor_len) and buf.buf_push_cstr(&cursor, "\n\n")
+					local at, present = buf.bytes_find(s.events.ptr, s.events.len, cursor.ptr, cursor.len, 0)
+					if not _key or not present then local _gone = _send_error(fd, 409, "event expired; refresh session"); return end
+					offset = at + cursor.len
+				end
 				local _headers = _send_sse_headers(fd)
-				local _replay = buf.buf_push_bytes(&fd.output, s.events.ptr, s.events.len)
+				local _replay = buf.buf_push_bytes(&fd.output, ((s.events.ptr as u64) + (offset as u64)) as *const u8, s.events.len - offset)
 				if s.busy ~= 0 and s.operation <= SKILL and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then
 					fd.state = WATCH
 					_subscribe(s, fd)
@@ -2047,6 +2067,9 @@ struct Commit
 	boundary: u64
 	cache_read: u64
 	coarse: u64
+	allowance: u64
+	rate: u64
+	uncertain: u64
 end
 
 function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
@@ -2095,7 +2118,10 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		c.cached = s.cached; c.used = s.used; c.window = s.window
 		c.folded = s.folded; c.boundary = s.boundary; c.cache_read = s.cache_read
 		c.coarse = 0
+		c.allowance = s.allowance; c.rate = s.rate
 		if s.coarse then c.coarse = 1 end
+		c.uncertain = 0
+		if s.uncertain then c.uncertain = 1 end
 		if host.fd_write_all(fd, &c as *const u8, sizeof(Commit)) < 0 then return end
 		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
@@ -2138,6 +2164,7 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 	s.cancelling = false
 	if s.operation <= SKILL then
 		s.updated_ms = host.time_real_ns() / 1000000
+		s.event_serial = host.time_real_ns()
 		buf.buf_clear(&s.events)
 	end
 	w.deadline = 0
@@ -2146,7 +2173,15 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 end
 
 function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: usize)
-	local _cache = buf.buf_push_bytes(&s.events, ptr, len)
+	// Sequence only replayable frames. Delivery to the live listener and
+	// replay must use exactly the same bytes, including the cursor.
+	local start = s.events.len
+	s.event_serial += 1
+	if len > 1 and buf.buf_push_bytes(&s.events, ptr, len - 1) and buf.buf_push_cstr(&s.events, "id: ") and
+		buf.buf_push_u64(&s.events, s.event_serial) and buf.buf_push_cstr(&s.events, "\n\n") then
+		ptr = ((s.events.ptr as u64) + (start as u64)) as *const u8
+		len = s.events.len - start
+	else s.events.len = start end
 	local p = s.listeners as *Peer
 	while (p as u64) ~= 0 do
 		if p.state == STREAM or p.state == WATCH then
@@ -2200,6 +2235,8 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 	defer buf.buf_free(&event)
 	if not ok then
 		local _err = buf.buf_push_cstr(&event, "event: error\ndata: {\"error\":\"") and buf.buf_push_cstr(&event, err) and buf.buf_push_cstr(&event, "\"}\n\n")
+		_broadcast(srv, s, event.ptr, event.len)
+		buf.buf_clear(&event)
 	end
 	local _done = buf.buf_push_cstr(&event, "event: done\ndata: ") and buf.buf_push_bytes(&event, result.ptr, result.len) and buf.buf_push_cstr(&event, "\n\n")
 	_broadcast(srv, s, event.ptr, event.len)
@@ -2259,6 +2296,8 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				s.cached = c.cached; s.used = c.used; s.window = c.window
 				s.folded = c.folded; s.boundary = c.boundary; s.cache_read = c.cache_read
 				s.coarse = c.coarse ~= 0
+				s.allowance = c.allowance; s.rate = c.rate
+				s.uncertain = c.uncertain ~= 0
 			end
 			if not ok then text.len = 0 end
 			if c.status < 0 and s.file.len > 0 then
