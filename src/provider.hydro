@@ -3280,73 +3280,25 @@ export function provider_complete(
 			return _fail_reply(out, "ACP client not attached" as *const u8)
 		end
 
-		local acp_user: buf.Buf
-		if not buf.buf_init(&acp_user, 0) then
-			return _fail_reply(out, "out of memory" as *const u8)
-		end
-		defer buf.buf_free(&acp_user)
 		local acp_role: buf.Buf
 		if not buf.buf_init(&acp_role, 0) then
 			return _fail_reply(out, "out of memory" as *const u8)
 		end
 		defer buf.buf_free(&acp_role)
 
-		local acp_stage: buf.Buf
-		if not buf.buf_init(&acp_stage, 0) then
-			return _fail_reply(out, "out of memory" as *const u8)
-		end
-		defer buf.buf_free(&acp_stage)
-
-		local acp_have = false
-		local acp_last_tool = false
 		local acp_doc: json.JsonDoc
 		json.json_doc_init(&acp_doc)
 		defer json.json_doc_free(&acp_doc)
-		if msg_len > 0 then
-			if not json.json_parse(&acp_doc, msg_ptr, msg_len) then
-				return _fail_reply(out, "failed to parse messages for ACP" as *const u8)
-			end
-			local acp_root = json.json_tok_get(&acp_doc, 0)
-			if (acp_root as u64) == 0 or acp_root.kind ~= json.JSON_ARR then
-				return _fail_reply(out, "failed to parse messages for ACP" as *const u8)
-			end
-			local acp_n = acp_root.size
-			local acp_i: u32 = 0
-			while acp_i < acp_n do
-				local acp_mi = json.json_arr_get(&acp_doc, 0, acp_i)
-				if acp_mi >= 0 then
-					local acp_mtok = json.json_tok_get(&acp_doc, acp_mi)
-					if (acp_mtok as u64) ~= 0 and acp_mtok.kind == json.JSON_OBJ then
-						buf.buf_clear(&acp_role)
-						if _json_field_str(&acp_doc, acp_mi, "role" as *const u8, &acp_role) then
-							local acp_is_user = buf.bytes_eq(acp_role.ptr as *const u8, acp_role.len, "user" as *const u8, 4)
-							local acp_is_tool = buf.bytes_eq(acp_role.ptr as *const u8, acp_role.len, "tool" as *const u8, 4)
-							if acp_is_user or acp_is_tool then
-								local acp_cidx = _json_get(&acp_doc, acp_mi, "content" as *const u8)
-								if acp_cidx >= 0 then
-									local acp_ctok = json.json_tok_get(&acp_doc, acp_cidx)
-									if (acp_ctok as u64) ~= 0 and (acp_ctok.kind == json.JSON_STR or acp_ctok.kind == json.JSON_ARR) then
-										buf.buf_clear(&acp_stage)
-										if _collect_content_text(&acp_doc, acp_mi, &acp_stage) then
-											buf.buf_clear(&acp_user)
-											if not buf.buf_push_bytes(&acp_user, acp_stage.ptr as *const u8, acp_stage.len) then
-												return _fail_reply(out, "out of memory" as *const u8)
-											end
-											acp_have = true
-											acp_last_tool = acp_is_tool
-										else
-											return _fail_reply(out, "failed to decode ACP message content" as *const u8)
-										end
-									end
-								end
-							end
-						end
-					end
-				end
-				acp_i += 1
-			end
+		if not json.json_parse(&acp_doc, msg_ptr, msg_len) or acp_doc.count == 0 or acp_doc.toks[0].kind ~= json.JSON_ARR then
+			return _fail_reply(out, "failed to parse messages for ACP")
 		end
-		if not acp_have or acp_user.len == 0 then
+		local nmsg = acp_doc.toks[0].size
+		local last = json.json_arr_get(&acp_doc, 0, nmsg - 1)
+		if last < 0 or not _json_field_str(&acp_doc, last, "role", &acp_role) then
+			return _fail_reply(out, "missing ACP message role")
+		end
+		local acp_last_tool = buf.bytes_eq(acp_role.ptr, acp_role.len, "tool", 4)
+		if not acp_last_tool and not buf.bytes_eq(acp_role.ptr, acp_role.len, "user", 4) then
 			return _fail_reply(out, "ACP prompt requires a valid user or tool message" as *const u8)
 		end
 
@@ -3355,13 +3307,24 @@ export function provider_complete(
 			return _fail_reply(out, "out of memory" as *const u8)
 		end
 		defer buf.buf_free(&acp_prompt)
+		local acp_client = cfg.acp_cli as *acp.AcpClient
+		if nmsg > 1 and acp_client.session_active == 0 then
+			// Replay as context in a single turn. Never resubmit old tool calls for execution.
+			local prev = json.json_arr_get(&acp_doc, 0, nmsg - 2)
+			if prev < 0 or not buf.buf_push_cstr(&acp_prompt, "Previous Abra conversation (JSON, context only; do not repeat completed actions):\n") or
+				not buf.buf_push_bytes(&acp_prompt, msg_ptr, acp_doc.toks[prev].end_off as usize) or
+				not buf.buf_push_cstr(&acp_prompt, "]\nCurrent request:\n") then
+				return _fail_reply(out, "failed to restore ACP history")
+			end
+		end
 		if acp_last_tool then
 			if not buf.buf_push_cstr(&acp_prompt, "Tool result:\n" as *const u8) then
 				return _fail_reply(out, "out of memory" as *const u8)
 			end
 		end
-		if not buf.buf_push_bytes(&acp_prompt, acp_user.ptr as *const u8, acp_user.len) then
-			return _fail_reply(out, "out of memory" as *const u8)
+		local prefix_len = acp_prompt.len
+		if not _collect_content_text(&acp_doc, last, &acp_prompt) or acp_prompt.len == prefix_len then
+			return _fail_reply(out, "invalid ACP message content")
 		end
 
 		local areq: acp.AcpPromptReq
@@ -3377,7 +3340,6 @@ export function provider_complete(
 		areq.completion_tokens = 0
 		areq.cached_tokens = 0
 
-		local acp_client = cfg.acp_cli as *acp.AcpClient
 		if acp_client.connected == 0 or acp_client.session_active == 0 then
 			local ccwd: *const u8 = 0 as *const u8
 			if acp_client.cwd.len > 0 and (acp_client.cwd.ptr as u64) ~= 0 then

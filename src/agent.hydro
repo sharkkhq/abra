@@ -120,6 +120,7 @@ export struct AgentState
 	remote_cli:         client.RemoteClient
 	settings:           cfgmod.AbraSettings
 	self_exe:           buf.Buf
+	acp_owner:          buf.Buf // stable server session ID; session storage can move
 	is_subagent:        u32
 	no_subagents:       u32
 	explicit_subagents: u32
@@ -308,6 +309,7 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.active_agent_name)
 	buf.buf_free(&a.active_agent_body)
 	buf.buf_free(&a.self_exe)
+	buf.buf_free(&a.acp_owner)
 	cfgmod.settings_free(&a.settings)
 end
 
@@ -1796,6 +1798,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		end
 		return -1
 	end
+	local previous_len = a.messages.len
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
 		return -1
 	end
@@ -1817,12 +1820,6 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			a.p_cfg.is_agent_turn = 1
 		end
 
-		// Wrap messages into JSON array `[...]`
-		buf.buf_clear(&msg_arr)
-		if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, a.messages.ptr as *const u8, a.messages.len) or not buf.buf_push_byte(&msg_arr, 93) then
-			return -1
-		end
-
 		if not sync_acp_client(a) then
 			if a.mode == MODE_TUI then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "ACP configuration failed")
@@ -1831,6 +1828,15 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			else
 				print_stderr("abra error: ACP configuration failed\n")
 			end
+			return -1
+		end
+		// A live ACP conversation already has the prefix. A fresh one needs Abra's transcript.
+		local start: usize = 0
+		if a.p_cfg.kind == prov.PROV_ACP and a.acp_cli.session_active ~= 0 and previous_len > 0 then
+			start = previous_len + 1
+		end
+		buf.buf_clear(&msg_arr)
+		if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ((a.messages.ptr as u64) + (start as u64)) as *const u8, a.messages.len - start) or not buf.buf_push_byte(&msg_arr, 93) then
 			return -1
 		end
 		local t0 = host.time_mono_ns()
@@ -1871,6 +1877,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		end
 
 		if not ok or reply.is_error ~= 0 then
+			agent_reset_acp_session(a)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
 			elseif a.mode == MODE_TUI then
@@ -3955,10 +3962,12 @@ function run_rpc_loop(a: *AgentState): i64
 			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, _rb, "reloaded")
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "set_model", 9) then
 			if extract_str_arg(&doc, 0, "model", 5, &msg_b) then
-				buf.buf_clear(&a.p_cfg.model)
-				local _pm = buf.buf_push_bytes(&a.p_cfg.model, msg_b.ptr as *const u8, msg_b.len)
-				local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
-				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, true, "ok")
+				if pstore.provider_store_resolve_model(&a.prov_store, msg_b.ptr as *const u8, msg_b.len, a.envp, &a.p_cfg) and sync_acp_client(a) then
+					a.provider_configured = 1
+					local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, true, "ok")
+				else
+					local _bad = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, false, "invalid model")
+				end
 			else
 				local _er = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "set_model", 9, false, "missing model")
 			end
@@ -4214,6 +4223,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		return false
 	end
 	if a.tab_count <= 1 then
+		agent_reset_acp_session(a)
 		buf.buf_clear(&a.messages)
 		a.msg_count = 0
 		a.turn_count = 0
@@ -4448,8 +4458,11 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	if (a as u64) == 0 or (s as u64) == 0 then
 		return -1
 	end
-	if s.messages.len == 0 then
+	if s.messages.len == 0 or not buf.bytes_eq(a.acp_owner.ptr, a.acp_owner.len, s.id.ptr, s.id.len) then
 		agent_reset_acp_session(a)
+		if not tab_buf_copy(&a.acp_owner, s.id.ptr, s.id.len) then
+			return -1
+		end
 	end
 	if not tab_buf_copy(&a.messages, s.messages.ptr as *const u8, s.messages.len) then
 		return -1
