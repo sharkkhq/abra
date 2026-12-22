@@ -17,11 +17,11 @@ import time
 
 
 class Terminal:
-    def __init__(self, cmd, cwd):
+    def __init__(self, cmd, cwd, path=None):
         self.fd, slave = os.openpty()
         termios.tcsetwinsize(slave, (32, 108))
         self.proc = subprocess.Popen(cmd, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
-                                     env=dict(HOME=str(cwd), PATH=os.environ['PATH'], TERM='xterm-256color'))
+                                     env=dict(HOME=str(cwd), PATH=path or os.environ['PATH'], TERM='xterm-256color'))
         os.close(slave)
         self.screen = b''
 

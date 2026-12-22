@@ -42,6 +42,10 @@ export struct AcpTerminal
 end
 
 export struct AcpClient
+	copilot:         bool
+	interactive:     bool
+	first_prompt:    bool
+	seat_models:     *buf.Buf // non-null only for a discovery-only session
 	child_pid:       i64
 	wr_fd:           i64
 	rd_fd:           i64
@@ -1125,10 +1129,6 @@ function _terminate_child(c: *AcpClient)
 		local _cw = host.fs_close(c.wr_fd)
 		c.wr_fd = -1
 	end
-	if c.rd_fd >= 0 then
-		local _cr = host.fs_close(c.rd_fd)
-		c.rd_fd = -1
-	end
 	if c.child_pid > 0 then
 		local _kg = host.proc_kill(0 - c.child_pid, 15)
 		local _kp = host.proc_kill(c.child_pid, 15)
@@ -1140,6 +1140,11 @@ function _terminate_child(c: *AcpClient)
 			local _ww = host.proc_wait(c.child_pid, 0)
 		end
 		c.child_pid = -1
+	end
+	// Keep the reader alive for final notifications during orderly shutdown.
+	if c.rd_fd >= 0 then
+		local _cr = host.fs_close(c.rd_fd)
+		c.rd_fd = -1
 	end
 	c.connected = 0
 	c.session_active = 0
@@ -1171,13 +1176,83 @@ export function acp_client_free(c: *AcpClient)
 	c.terms_count = 0
 end
 
+// Copilot CLI owns the OAuth application, consent screen and credential store.
+// Abra never requests the token. Login inherits the foreground terminal.
+export function copilot_login(envp: *const u64, device: bool): bool
+	local exe: [4096]u8
+	if host.proc_find_on_path("copilot", envp as **const u8, &exe[0], 4096) == 0 then return false end
+	local argv: [4]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("login" as *const u8) as u64
+	argv[2] = 0
+	if device then argv[2] = ("--device-code" as *const u8) as u64 end
+	argv[3] = 0
+	local args: [6]u64
+	host.mem_zero(&args[0] as *u8, 48)
+	args[0] = argv[0]
+	args[1] = (&argv[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	return pid > 0 and host.proc_wait(pid, 0) == 0
+end
+
+function _copilot_catalog(doc: *const json.JsonDoc, out: *buf.Buf): bool
+	local models = _get(doc, 0, "models")
+	local items = _get(doc, models, "availableModels")
+	local i = json.json_arr_get(doc, items, 0)
+	local name: buf.Buf
+	local _n = buf.buf_init(&name, 0)
+	defer buf.buf_free(&name)
+	while i >= 0 do
+		local meta = _get(doc, i, "_meta")
+		local state = _get(doc, meta, "copilotEnablement")
+		buf.buf_clear(&name)
+		if (state < 0 or _str_eq_tok(doc, state, "enabled", 7)) and json.json_unescape(doc, _get(doc, i, "modelId"), &name) and name.len > 0 then
+			local valid = true
+			local j: usize = 0
+			while j < name.len do
+				if name.ptr[j] < 33 or name.ptr[j] > 126 then valid = false end
+				j += 1
+			end
+			local pos: usize = 0
+			while valid and pos < out.len do
+				local start = pos
+				while pos < out.len and out.ptr[pos] ~= 10 do pos += 1 end
+				if buf.bytes_eq(((out.ptr as u64) + (start as u64)) as *const u8, pos - start, name.ptr, name.len) then valid = false end
+				pos += 1
+			end
+			if valid and (not buf.buf_push_bytes(out, name.ptr, name.len) or not buf.buf_push_byte(out, 10)) then return false end
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+	return out.len > 0
+end
+
+export function copilot_models(envp: *const u64, cwd: *const u8, ui: *progress.Progress, out: *buf.Buf): bool
+	local c: AcpClient
+	acp_client_init(&c, envp)
+	defer acp_client_free(&c)
+	c.copilot = true
+	c.progress = ui
+	c.seat_models = out
+	buf.buf_clear(out)
+	if not acp_client_connect(&c, cwd, 0, 0 as *const u8, 0) then
+		buf.buf_clear(out)
+		return false
+	end
+	return true
+end
+
 function _resolve_exe(c: *AcpClient): bool
 	buf.buf_clear(&c.exe_override)
+	local path_buf: [4096]u8
+	if c.copilot then
+		local n = host.proc_find_on_path("copilot", c.envp as **const u8, &path_buf[0], 4096)
+		return n > 0 and buf.buf_push_bytes(&c.exe_override, &path_buf[0], n) and buf.buf_ensure_nul(&c.exe_override)
+	end
 	local ep, en = buf.env_get(c.envp, "ABRA_ACP_CMD" as *const u8, 12)
 	if (ep as u64) ~= 0 and en > 0 then
 		return buf.buf_push_bytes(&c.exe_override, ep, en) and buf.buf_ensure_nul(&c.exe_override)
 	end
-	local path_buf: [4096]u8
 	local plen = host.proc_find_on_path("agy" as *const u8, c.envp as **const u8, &path_buf[0], 4096)
 	if plen > 0 then
 		return buf.buf_push_bytes(&c.exe_override, &path_buf[0] as *const u8, plen) and buf.buf_ensure_nul(&c.exe_override)
@@ -1239,14 +1314,24 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	end
 	buf.buf_clear(&c.err_msg)
 	if not _resolve_exe(c) then
-		_set_error_cstr(c, "out of memory resolving ACP executable" as *const u8)
+		_set_error_cstr(c, "Cannot resolve ACP executable. Check PATH and install the provider CLI.")
 		return false
 	end
-	local argv: [4]u64
+	local argv: [8]u64
 	argv[0] = c.exe_override.ptr as u64
-	argv[1] = ("acp" as *const u8) as u64
-	argv[2] = ("--include-default-customizations=false" as *const u8) as u64
-	argv[3] = 0
+	if c.copilot then
+		argv[1] = ("--acp" as *const u8) as u64
+		argv[2] = ("--disable-builtin-mcps" as *const u8) as u64
+		argv[3] = ("--no-custom-instructions" as *const u8) as u64
+		argv[4] = ("--available-tools=abra" as *const u8) as u64
+		argv[5] = ("--allow-tool=abra" as *const u8) as u64
+		argv[6] = ("--no-ask-user" as *const u8) as u64
+		argv[7] = 0
+	else
+		argv[1] = ("acp" as *const u8) as u64
+		argv[2] = ("--include-default-customizations=false" as *const u8) as u64
+		argv[3] = 0
+	end
 	local fds: [3]i64
 	fds[0] = -1
 	fds[1] = -1
@@ -1307,7 +1392,9 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	defer buf.buf_free(&params)
 	defer buf.buf_free(&result)
 	local ok = false
-	if c.reverse_tools == 0 then
+	if c.copilot and c.interactive then
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"github.com/copilot\":{\"interactive\":true}}},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}")
+	elseif c.reverse_tools == 0 then
 		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}")
 	elseif readonly_mode == 0 then
 		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8)
@@ -1322,7 +1409,15 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	buf.buf_clear(&result)
 	ok = buf.buf_push_cstr(&params, "{\"cwd\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr as *const u8, c.cwd.len)
-	// agy launches this process, so /proc/self/exe would refer to agy itself.
+	if (c.seat_models as u64) ~= 0 then
+		ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[]}")
+		if not ok or not _request_simple(c, "session/new", &params, 2, 30000, &result) then return false end
+		local catalog: json.JsonDoc
+		json.json_doc_init(&catalog)
+		defer json.json_doc_free(&catalog)
+		return json.json_parse(&catalog, result.ptr, result.len) and _get(&catalog, 0, "sessionId") >= 0 and _copilot_catalog(&catalog, c.seat_models)
+	end
+	// The provider launches this process, so /proc/self/exe would refer to the provider.
 	ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[{\"name\":\"abra\",\"command\":\"/proc/")
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
@@ -1339,7 +1434,8 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 				local model: buf.Buf
 				local _init = buf.buf_init(&model, 0)
 				defer buf.buf_free(&model)
-				ok = ok and buf.buf_push_cstr(&model, "acp/") and buf.buf_push_bytes(&model, c.parent_model.ptr, c.parent_model.len)
+				if c.copilot then ok = ok and buf.buf_push_cstr(&model, "copilot-oauth/") else ok = ok and buf.buf_push_cstr(&model, "acp/") end
+				ok = ok and buf.buf_push_bytes(&model, c.parent_model.ptr, c.parent_model.len)
 				ok = ok and buf.buf_push_cstr(&params, ",\"--model\",") and buf.buf_push_json_str(&params, model.ptr, model.len)
 			end
 			if c.trust_project ~= 0 then
@@ -1347,13 +1443,16 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 			end
 		end
 	end
-	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[]}],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":")
-	local instructions: buf.Buf
-	local built = buf.buf_init(&instructions, 0)
-	defer buf.buf_free(&instructions)
-	ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
-	ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
-	ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
+	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[]}]")
+	if not c.copilot then
+		ok = ok and buf.buf_push_cstr(&params, ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":")
+		local instructions: buf.Buf
+		local built = buf.buf_init(&instructions, 0)
+		defer buf.buf_free(&instructions)
+		ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
+		ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+		ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
+	end
 	ok = ok and buf.buf_push_byte(&params, 125)
 	if not ok or not _request_simple(c, "session/new" as *const u8, &params, 2, 30000, &result) then
 		_terminate_child(c)
@@ -1376,13 +1475,18 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		return false
 	end
 	c.session_active = 1
+	c.first_prompt = true
 	c.next_id = 3
 	if readonly_mode ~= 0 then
 		buf.buf_clear(&params)
 		buf.buf_clear(&result)
 		ok = buf.buf_push_cstr(&params, "{\"sessionId\":" as *const u8)
 		ok = ok and buf.buf_push_json_str(&params, c.session_id.ptr as *const u8, c.session_id.len)
-		ok = ok and buf.buf_push_cstr(&params, ",\"configId\":\"mode\",\"value\":\"plan\"}" as *const u8)
+		if c.copilot then
+			ok = ok and buf.buf_push_cstr(&params, ",\"configId\":\"mode\",\"value\":\"https://agentclientprotocol.com/protocol/session-modes#plan\"}")
+		else
+			ok = ok and buf.buf_push_cstr(&params, ",\"configId\":\"mode\",\"value\":\"plan\"}")
+		end
 		local roid = c.next_id
 		c.next_id += 1
 		if not ok or not _request_simple(c, "session/set_config_option" as *const u8, &params, roid, 30000, &result) then
@@ -1484,6 +1588,7 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 		return true
 	end
 	local base_len, level_len = acp_split_effort_variant(model_ptr, model_len)
+	if c.copilot then base_len = model_len; level_len = 0 end
 	local params: buf.Buf
 	local result: buf.Buf
 	local pi = buf.buf_init(&params, model_len + c.session_id.len + 128)
@@ -1678,6 +1783,11 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	ok = ok and buf.buf_push_cstr(&request, ",\"method\":\"session/prompt\",\"params\":{\"sessionId\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&request, c.session_id.ptr as *const u8, c.session_id.len)
 	ok = ok and buf.buf_push_cstr(&request, ",\"prompt\":[{\"type\":\"text\",\"text\":" as *const u8)
+	if c.copilot and c.first_prompt and c.sys_prompt.len > 0 then
+		ok = ok and buf.buf_push_json_str(&request, c.sys_prompt.ptr, c.sys_prompt.len)
+		ok = ok and buf.buf_push_cstr(&request, "},{\"type\":\"text\",\"text\":\"Use Abra MCP tools for workspace actions.\"},{\"type\":\"text\",\"text\":")
+	end
+	c.first_prompt = false
 	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len)
 	ok = ok and buf.buf_push_cstr(&request, "}]}}" as *const u8)
 	local deadline = host.time_mono_ns() + 300000000000

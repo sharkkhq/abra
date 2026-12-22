@@ -122,7 +122,7 @@ export struct AgentState
 	active_agent_body: buf.Buf
 	no_plugins:         u32
 	provider_configured: u32
-	_pad1:              u32
+	store_load_failed:  bool
 	tabs:               buf.Buf // growable array of SessionTab
 	tab_count:          usize
 	active_tab:         usize
@@ -369,7 +369,9 @@ function agent_reset_acp_session(a: *AgentState)
 end
 
 function sync_acp_client(a: *AgentState): bool
-	if a.p_cfg.kind == prov.PROV_ACP then
+	local copilot = a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	if a.p_cfg.kind == prov.PROV_ACP or copilot then
+		if a.acp_cli.copilot ~= copilot then agent_reset_acp_session(a) end
 		local subagents = a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT
 		// The MCP child receives its inherited model at session creation. A fresh
 		// session also clears any prior explicit effort when choosing Default.
@@ -380,11 +382,14 @@ function sync_acp_client(a: *AgentState): bool
 		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents then
 			agent_reset_acp_session(a)
 		end
+		a.acp_cli.copilot = copilot
+		a.acp_cli.interactive = a.tui_st.raw_active ~= 0
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.subagents = subagents
 		a.acp_cli.parent_model = &a.p_cfg.model
 		a.acp_cli.trust_project = a.trust_project
 		a.acp_cli.reverse_tools = a.acp_reverse
+		if copilot then a.acp_cli.reverse_tools = 0 end
 		a.acp_cli.on_update = acp_update
 		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
@@ -1999,7 +2004,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		end
 		// A live ACP conversation already has the prefix. A fresh one needs Abra's transcript.
 		local start: usize = 0
-		if a.p_cfg.kind == prov.PROV_ACP and a.acp_cli.session_active ~= 0 and previous_len > 0 then
+		if a.acp_cli.session_active ~= 0 and previous_len > 0 then
 			start = previous_len + 1
 		end
 		buf.buf_clear(&msg_arr)
@@ -2433,7 +2438,9 @@ function print_help()
 	print_stdout("  abra sessions relocate <file> <proj>    Relocate session to new project ID\n")
 	print_stdout("  abra sessions search <file> <query>     BM25 search over ABRA1 session\n\n")
 	print_stdout("Options:\n")
-	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot|acp>\n")
+	print_stdout("  abra copilot login [--device-code]      Authorize GitHub Copilot and load seat models\n")
+	print_stdout("  abra copilot status | models            Validate access or list enabled model IDs\n")
+	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot|copilot-oauth|acp>\n")
 	print_stdout("  --model <id>              Model ID (or acp/<gemini-model> for Gemini via ACP)\n")
 	print_stdout("  --base-url <url>          Override API base URL\n")
 	print_stdout("  --connect <url>           Connect to remote `abra serve` HTTP/SSE server\n")
@@ -2529,6 +2536,7 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		end
 	end
 	a.p_cfg.kind = wire
+	local default_model = a.p_cfg.model.len == 0
 	if a.p_cfg.base_url.len == 0 then
 		local _cdu = buf.buf_push_bytes(&a.p_cfg.base_url, d_url.ptr as *const u8, d_url.len)
 		local _cdun = buf.buf_ensure_nul(&a.p_cfg.base_url)
@@ -2551,6 +2559,15 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		end
 		if (kp as u64) ~= 0 and kl > 0 then
 			local _cdk = buf.buf_push_bytes(&a.p_cfg.api_key, kp, kl)
+		end
+	end
+	if wire == prov.PROV_GITHUB_COPILOT and a.p_cfg.api_key.len == 0 and not has_explicit then
+		a.p_cfg.kind = prov.PROV_COPILOT_OAUTH
+		buf.buf_clear(&a.p_cfg.base_url)
+		if not buf.buf_push_cstr(&a.p_cfg.base_url, "acp://copilot") or not buf.buf_ensure_nul(&a.p_cfg.base_url) then return false end
+		if default_model then
+			buf.buf_clear(&a.p_cfg.model)
+			if not buf.buf_push_cstr(&a.p_cfg.model, "auto") or not buf.buf_ensure_nul(&a.p_cfg.model) then return false end
 		end
 	end
 	a.provider_configured = 1
@@ -2619,6 +2636,7 @@ function apply_saved_provider_preserve_cli(a: *AgentState, idx: usize): bool
 end
 
 function save_provider_store(a: *AgentState): bool
+	if a.store_load_failed then return false end
 	if a.prov_store_path.len == 0 then
 		if not pstore.provider_store_default_path(a.envp, &a.prov_store_path) then
 			return false
@@ -2639,6 +2657,7 @@ function is_builtin_provider(name: *const u8, len: usize): bool
 		or buf.bytes_ieq(name, len, "google", 6)
 		or buf.bytes_ieq(name, len, "github-copilot", 14)
 		or buf.bytes_ieq(name, len, "copilot", 7)
+		or buf.bytes_ieq(name, len, "copilot-oauth", 13)
 		or buf.bytes_ieq(name, len, "acp", 3)
 		or buf.bytes_ieq(name, len, "acp-gemini", 10)
 end
@@ -2711,6 +2730,102 @@ function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize
 	tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, msg.ptr as *const u8, msg.len)
 end
 
+function copilot_refresh(a: *AgentState): bool
+	local ui: *progress.Progress = 0 as *progress.Progress
+	if a.tui_st.raw_active ~= 0 then
+		a.ui_progress.cancelled = false
+		ui = &a.ui_progress
+		tui.tui_spinner_tick(&a.tui_st, "Checking Copilot access", 23, 0)
+	end
+	local ok = acp.copilot_models(a.safe_envp.ptr as *const u64, a.cwd.ptr, ui, &a.prov_store.seat_models)
+	if a.tui_st.raw_active ~= 0 then
+		tui.tui_spinner_clear(&a.tui_st)
+		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
+	end
+	return ok
+end
+
+function copilot_activate(a: *AgentState): bool
+	if a.store_load_failed then return false end
+	local idx = pstore.ensure_copilot_oauth(&a.prov_store)
+	if idx < 0 then return false end
+	local p = pstore.provider_store_at(&a.prov_store, idx as usize)
+	if not pstore.provider_store_set_active(&a.prov_store, p.name.ptr, p.name.len) or not save_provider_store(a) then return false end
+	agent_reset_acp_session(a)
+	if not pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then return false end
+	a.provider_configured = 1
+	return sync_acp_client(a)
+end
+
+function handle_cmd_copilot(a: *AgentState)
+	if a.remote_mode ~= 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Run abra copilot login on the server host, then restart abra serve.")
+		return
+	end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local _use = tui.tui_menu_add_cstr(&menu, "Use existing sign-in", "verify access and refresh seat models")
+	local _login = tui.tui_menu_add_cstr(&menu, "Sign in with GitHub", "OAuth via GitHub Copilot CLI")
+	local _device = tui.tui_menu_add_cstr(&menu, "Use a device code", "authorize on another device")
+	local choice = tui.tui_select(&a.tui_st, "GitHub Copilot", &menu, 0, false)
+	if choice < 0 then return end
+	if choice > 0 then
+		tui.tui_leave(&a.tui_st)
+		local signed_in = acp.copilot_login(a.safe_envp.ptr as *const u64, choice == 2)
+		local _resume = tui.tui_enter(&a.tui_st)
+		if not signed_in then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Copilot sign-in failed or cancelled. Check that copilot is installed.")
+			return
+		end
+	end
+	if not copilot_refresh(a) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot verify Copilot seat. Check copilot login and your subscription.")
+	elseif not copilot_activate(a) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not save the Copilot provider. Check providers.toml.")
+	else
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Copilot access verified. Choose a seat model.")
+		handle_cmd_model(a)
+	end
+end
+
+function run_subcmd_copilot(a: *AgentState, argc: i64, argv: *const u64): i64
+	local action: *const u8 = "status"
+	if argc >= 3 then action = argv[2] as *const u8 end
+	local n = buf.cstr_len(action)
+	local login = buf.bytes_eq(action, n, "login", 5)
+	local list = buf.bytes_eq(action, n, "models", 6)
+	local device = argc == 4 and buf.bytes_eq(argv[3] as *const u8, buf.cstr_len(argv[3] as *const u8), "--device-code", 13)
+	if (not login and not list and not buf.bytes_eq(action, n, "status", 6)) or (argc > 3 and not (login and device)) then
+		print_stderr("Usage: abra copilot login [--device-code] | status | models\n")
+		return 2
+	end
+	if login then
+		if not pstore.provider_store_default_path(a.envp, &a.prov_store_path) or not pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr) then
+			print_stderr("Cannot read providers.toml; no settings changed.\n")
+			return 1
+		end
+		if not acp.copilot_login(a.safe_envp.ptr as *const u64, device) then
+			print_stderr("Copilot OAuth failed or cancelled. Check that GitHub Copilot CLI is installed.\n")
+			return 1
+		end
+	end
+	if not copilot_refresh(a) then
+		print_stderr("Cannot verify a Copilot seat. Install GitHub Copilot CLI, run abra copilot login, and check your subscription.\n")
+		return 1
+	end
+	if list then
+		local _w = host.fd_write_all(host.STDOUT_FD, a.prov_store.seat_models.ptr, a.prov_store.seat_models.len)
+	else
+		if login and not copilot_activate(a) then
+			print_stderr("Copilot access verified, but saving the provider failed.\n")
+			return 1
+		end
+		print_stdout("GitHub Copilot access verified. Run abra copilot models to list available models.\n")
+	end
+	return 0
+end
+
 function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 	local start: usize = 0
 	local end_i = len
@@ -2728,6 +2843,10 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 	local nl = end_i - start
 
 	local sidx = pstore.provider_store_find(&a.prov_store, np, nl)
+	if sidx < 0 and (buf.bytes_ieq(np, nl, "github-copilot", 14) or buf.bytes_ieq(np, nl, "copilot", 7)) then
+		handle_cmd_copilot(a)
+		return
+	end
 	if sidx >= 0 then
 		if pstore.provider_store_apply(&a.prov_store, sidx as usize, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
@@ -2990,6 +3109,8 @@ function handle_cmd_provider(a: *AgentState)
 		pi = pi + 1
 	end
 
+	local oauth_idx = menu.count as i32
+	local _oauth = tui.tui_menu_add_cstr(&menu, "GitHub Copilot · OAuth", "sign in or refresh seat models")
 	local add_idx: i32 = menu.count as i32
 	local _madd = tui.tui_menu_add_cstr(&menu, "+ Add custom provider...", "configure wire protocol, URL, model & key")
 
@@ -3025,6 +3146,8 @@ function handle_cmd_provider(a: *AgentState)
 	elseif cu < saved_cnt + preset_cnt then
 		local pid = preset_map[cu - saved_cnt]
 		run_preset_provider_wizard(a, pid)
+	elseif choice == oauth_idx then
+		handle_cmd_copilot(a)
 	elseif choice == add_idx then
 		run_custom_provider_wizard(a)
 	elseif rm_idx >= 0 and choice == rm_idx then
@@ -3086,6 +3209,12 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 		got = client.client_list_models(&a.remote_cli as *const client.RemoteClient, &mjson) and mjson.len > 0
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
+		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
+		if pstore.copilot_oauth_index(&a.prov_store) >= 0 and a.prov_store.seat_models.len == 0 then
+			if not copilot_refresh(a) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Copilot models unavailable. Use /copilot to sign in again.")
+			end
+		end
 		got = pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0
 	end
 	if not got then return true end
@@ -4875,6 +5004,10 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	if a.p_cfg.kind == prov.PROV_ACP then
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 	end
+	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
+	if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not copilot_refresh(&a) then
+		print_stderr("Warning: could not load Copilot seat models. Run abra copilot login.\n")
+	end
 	local ctx: ServerContext
 	host.mem_zero(&ctx as *u8, sizeof(ServerContext))
 	ctx.a = &a
@@ -5220,6 +5353,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer agent_free(&a)
 	resolve_self_exe(&a, argv)
 
+	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "copilot", 7) then
+		return run_subcmd_copilot(&a, argc, argv)
+	end
 	local prov_name: *const u8 = 0 as *const u8
 	local prov_len: usize = 0
 	local req_agent: *const u8 = 0 as *const u8
@@ -5367,7 +5503,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return run_tool_server(&a)
 	end
 	if pstore.provider_store_default_path(a.envp, &a.prov_store_path) and a.prov_store_path.len > 0 then
-		local _pl = pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8)
+		a.store_load_failed = not pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8)
 	end
 	local _env_n = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 
@@ -5747,6 +5883,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			else
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Error: cannot chdir")
 			end
+			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/copilot", 8) then
+			handle_cmd_copilot(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
 			handle_cmd_provider(&a)
