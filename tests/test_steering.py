@@ -107,6 +107,7 @@ def stalled_handshake(cmd, work):
 def provider(cmd, work, version=None, scenario='abort'):
     requests = queue.Queue()
     replies = queue.Queue()
+    disconnected = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -115,6 +116,11 @@ def provider(cmd, work, version=None, scenario='abort'):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.put(body['messages'])
+            if scenario == 'remote-abort':
+                self.connection.settimeout(5)
+                if self.connection.recv(1) == b'':
+                    disconnected.set()
+                return
             response = replies.get(timeout=10)
             if response is None:
                 return
@@ -136,8 +142,14 @@ def provider(cmd, work, version=None, scenario='abort'):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f'http{"s" if version else ""}://127.0.0.1:{server.server_port}/v1'
-    tty = Terminal([*cmd, '--provider', 'openai', '--base-url', url, '--api-key', 'local',
-                    '--insecure', '--no-plugins', 'original'], work)
+    flags = ['--provider', 'openai', '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
+    remote = None
+    if scenario.startswith('remote-'):
+        remote = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test', *flags],
+                                  env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
+                                  stderr=subprocess.PIPE, text=True)
+        flags = ['--connect', remote.stderr.readline().strip().split()[-1], '--token', 'local-test']
+    tty = Terminal([*cmd, *flags, 'original'], work)
     try:
         first = requests.get(timeout=8)
         assert first[-1]['content'].endswith('original')
@@ -199,15 +211,28 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert [m['role'] for m in turn[-4:]] == ['assistant', 'tool', 'tool', 'user'], turn
             assert 'running-complete' in turn[-3]['content'] and 'Skipped' in turn[-2]['content']
             assert turn[-1]['content'] == 'change direction' and not (work / 'stale').exists()
-        elif scenario == 'abort':
+        elif scenario == 'remote-queue':
+            tty.send(b'follow up\r')
+            tty.expect(b'queued 1')
+            replies.put(dict(content='first-answer'))
+            tty.expect(b'first-answer')
+            assert requests.get(timeout=5)[-1]['content'] == 'follow up'
+            replies.put(dict(content='REMOTE_DONE'))
+            tty.expect(b'REMOTE_DONE')
+        elif scenario in ('abort', 'remote-abort'):
             tty.send(b'\x1b')
             tty.expect(b'[aborted]', 3)
+            if remote:
+                assert disconnected.wait(3), 'server kept waiting for the upstream provider'
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
     finally:
         replies.put(None)
         tty.close()
+        if remote:
+            remote.terminate()
+            remote.wait(timeout=5)
         server.shutdown()
         server.server_close()
 
@@ -225,6 +250,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools', 'redirect', 'batch']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)

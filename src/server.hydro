@@ -21,7 +21,7 @@ export struct ServerSession
 	in_tokens:  u64
 	out_tokens: u64
 	busy:       u32
-	_pad:       u32
+	cancel_on_disconnect: u32
 end
 const assert(sizeof(ServerSession) == 160)
 
@@ -290,7 +290,7 @@ function _session_free_fields(s: *ServerSession)
 	s.in_tokens = 0
 	s.out_tokens = 0
 	s.busy = 0
-	s._pad = 0
+	s.cancel_on_disconnect = 0
 end
 
 function _find_session(srv: *const AbraServer, id_ptr: *const u8, id_len: usize): i32
@@ -1143,7 +1143,12 @@ function _handle_prompt(r: *const _PromptReq)
 			sess.busy = 0
 			return
 		end
+		// Only opt-in clients promise to keep the request side open for the turn.
+		local ci = json.json_obj_get(&doc, 0, "cancelOnDisconnect", 18)
+		local cancel, valid = json.json_as_bool_loose(&doc, ci)
+		if valid and cancel then sess.cancel_on_disconnect = 1 end
 		local rc = cb(srv.host_ctx, sess, msg_b.ptr as *const u8, msg_b.len, fd, &out_text)
+		sess.cancel_on_disconnect = 0
 		local rb: buf.Buf
 		if buf.buf_init(&rb, 512) then
 			defer buf.buf_free(&rb)

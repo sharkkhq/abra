@@ -226,6 +226,8 @@ alias crc32c_hash = crc32c.hash
 alias crc32c_update = crc32c.update
 
 // ---- Process & Poll ----
+// hydro: function proc_fork(): i64
+alias proc_fork = osproc.fork
 // hydro: function pipe_create(fds: *i32): i32
 alias pipe_create = osproc.pipe_create
 // hydro: function proc_kill(pid: i64, sig: i64): i64

@@ -4590,6 +4590,14 @@ end
 // Client-Server (`abra serve` & `--connect`)
 // ============================================================================
 
+// One request per connection. After the request body, a readable socket
+// means the interactive client disconnected or abandoned the response.
+function _client_disconnected(ctx: u64): bool
+	local fd = ctx as i64
+	local ready: u32 = 0
+	return host.poll_fds(&fd, 1, 0, &ready) > 0 and ready ~= 0
+end
+
 function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *const u8, text_len: usize, sse_fd: i64, out_text: *buf.Buf): i32
 	local ctx = host_ctx as *ServerContext
 	if (ctx as u64) == 0 or (s as u64) == 0 then
@@ -4646,7 +4654,13 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	end
 
 	a.sse_out_fd = sse_fd
+	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
+		a.ui_progress.on_tick = _client_disconnected
+		a.ui_progress.ctx = sse_fd as u64
+		a.p_cfg.progress = &a.ui_progress
+	end
 	local rc = agent_run_prompt(a, text_ptr, text_len, out_text)
+	a.p_cfg.progress = 0 as *progress.Progress
 	a.sse_out_fd = -1
 
 	if cwd_switched and orig_cwd.len > 0 then
