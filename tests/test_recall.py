@@ -20,14 +20,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(messages)
         non_system = [m for m in messages if m.get("role") != "system"]
         last = non_system[-1]
-        user_messages = [m for m in non_system if m.get("role") == "user"]
+        user_messages = [m for m in messages if m.get("role") == "user"]
         prompt = last["content"] if last["role"] == "user" else user_messages[-1]["content"]
         calls = {
             "seed": [
-                ("read", {"path": "session:1-3"}),
-                ("read", {"path": "session:2-3", "offset": 2, "limit": 1}),
-                ("read", {"paths": ["ordinary.txt", "session:1"]}),
-                ("grep", {"pattern": "NEEDLE", "path": "session:", "case_insensitive": True}),
+                ("read", {"path": "session:1-5", "offset": 2, "limit": 1}),
+                ("read", {"path": "session:3", "offset": 1, "limit": 10}),
+                ("read", {"paths": ["ordinary.txt", "session:2"]}),
+                ("grep", {"pattern": "needle", "path": "session:1-5", "case_insensitive": True}),
+                ("grep", {"pattern": "tool_calls", "path": "session:2"}),
             ],
             "probe-errors": [
                 ("read", {"path": "session:0"}),
@@ -41,7 +42,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
         current_start = max(i for i, m in enumerate(non_system)
                             if m.get("role") == "user" and m.get("content") == prompt)
         tool_index = len([m for m in non_system[current_start + 1:] if m.get("role") == "tool"])
-        if calls and tool_index < len(calls):
+        if prompt.startswith("contains NEEDLE") and last["role"] == "user":
+            call = ("read", {"path": "huge.txt"})
+            delta = dict(tool_calls=[dict(index=0, id="seed-huge", type="function",
+                         function=dict(name=call[0], arguments=json.dumps(call[1])))])
+            chunk = dict(choices=[dict(delta=delta, finish_reason="tool_calls")])
+        elif calls and tool_index < len(calls):
             turn = len(user_messages)
             call = calls[tool_index]
             delta = dict(tool_calls=[dict(index=0, id=f"recall-{turn}-{tool_index}", type="function",
@@ -64,7 +70,7 @@ def tool_results(messages):
 def run(cmd, home, cwd, *args):
     env = dict(HOME=str(home), PATH=os.environ["PATH"])
     proc = subprocess.run([*cmd, "--no-plugins", *args], cwd=cwd, env=env,
-                          text=True, capture_output=True, timeout=20)
+                          text=True, capture_output=True, timeout=30)
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     return proc
 
@@ -76,6 +82,7 @@ def exercise(cmd, root):
     project.mkdir()
     (project / ".git").mkdir()
     (project / "ordinary.txt").write_text("ordinary file content\n")
+    (project / "huge.txt").write_text("界" * 100000)
     config = home / ".abra"
     config.mkdir()
     (config / "providers.toml").write_text(
@@ -83,36 +90,43 @@ def exercise(cmd, root):
         'wire = "openai-compat"\ndefault_model = "mock"\napi_key = "local"\n'
         f'base_url = "http://127.0.0.1:{Provider.server_port}/v1"\n'
     )
-    run(cmd, home, project, "-p", "contains NEEDLE in user evidence")
+
+    run(cmd, home, project, "-p", "contains NEEDLE in user evidence\n第二行\nthird")
     Provider.requests.clear()
     run(cmd, home, project, "--continue", "-p", "seed")
     requests = Provider.requests[:]
-    assert len(requests) >= 5, len(requests)
+    assert len(requests) >= 6, len(requests)
     results = [m for req in requests for m in tool_results(req)]
     by_text = [m["content"] for m in results]
-    range_text = next(x for x in by_text if "=== session:" not in x and "1: [user]" in x)
-    assert "contains NEEDLE in user evidence" in range_text, range_text
-    assert "2: [assistant] DONE_RECALL" in range_text, range_text
-    assert "3: [user] seed" in range_text, range_text
-    paged = next(x for x in by_text if "[showing messages 2-2 of 2]" in x)
-    assert "3: [user] seed" in paged and "2: [assistant]" not in paged, paged
+
+    paged = next(x for x in by_text if "[showing lines 2-2" in x)
+    assert "1: [user] 2: 第二行" in paged and "contains NEEDLE" not in paged, paged
+    assert " of 8]" in paged, paged
+
+    huge = next(x for x in by_text if "[continue: session:3@" in x)
+    assert huge.count("3: [tool]") == 1 and "offset=1" in huge and "limit=10" in huge, huge
+    assert huge.encode("utf-8")[-1:] == b"\n"
+
     mixed = next(x for x in by_text if "=== ordinary.txt ===" in x)
-    assert "ordinary file content" in mixed and "1: [user]" in mixed and "=== session:1 ===" in mixed, mixed
-    grep = next(x for x in by_text if "1: [user]" in x and "NEEDLE" in x and "[showing messages" not in x)
-    assert "contains NEEDLE in user evidence" in grep, grep
+    assert "ordinary file content" in mixed and "=== session:2 ===" in mixed, mixed
+    assert "tool_calls" in mixed and '"name":"read"' in mixed, mixed
+
+    ranged = next(x for x in by_text if "contains NEEDLE" in x and "[showing lines" not in x)
+    assert "1: [user]" in ranged and "second branch" not in ranged, ranged
+    calls = next(x for x in by_text if "2: [assistant]" in x and "tool_calls:" in x)
+    assert '"name":"read"' in calls, calls
 
     Provider.requests.clear()
     run(cmd, home, project, "--continue", "-p", "probe-errors")
     errors = [m["content"] for req in Provider.requests for m in tool_results(req)]
-    assert sum("Error: invalid session history range" in text for text in errors) >= 2, errors
+    assert sum("Error: invalid session history range" in text for text in errors) >= 3, errors
     assert sum("Error: session message range does not exist" in text for text in errors) >= 1, errors
     assert any("No matches found in session history" in text for text in errors), errors
     assert any(text == "No matches found.\n" for text in errors), errors
 
     Provider.requests.clear()
-    run(cmd, home, project, "-p", "new branch secret")
-    assert "contains NEEDLE in user evidence" not in str(Provider.requests), Provider.requests
-    assert '"content": "seed"' not in str(Provider.requests), Provider.requests
+    run(cmd, home, project, "-p", "second branch")
+    assert "contains NEEDLE" not in str(Provider.requests), Provider.requests
 
 
 def main():

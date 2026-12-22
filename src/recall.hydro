@@ -28,37 +28,47 @@ function error(out: *tools.ToolOut, s: *const u8): bool
 	return false
 end
 
-function parse_path(path: *const u8, first: *u64, last: *u64): bool
+// session:<id>[-<last>][@<byte-offset>] ; byte offset is 1-based UTF-8 content bytes.
+function parse_path(path: *const u8, first: *u64, last: *u64, byte_off: *usize): bool
 	local n = buf.cstr_len(path)
 	if n <= 8 or not buf.bytes_starts_with(path, n, "session:", 8) then return false end
-	local a = n - 8
-	local dash: usize = 0
-	local dash_count: usize = 0
+	local digits = ((path as u64) + 8) as *const u8
+	local rest = n - 8
+	local dash: usize = rest
+	local at: usize = rest
 	local i: usize = 0
-	while i < a do
-		if path[8 + i] == 45 then
+	while i < rest do
+		local c = digits[i]
+		if c == 64 and at == rest then
+			at = i
+		elseif c == 45 and dash == rest and at == rest then
 			dash = i
-			dash_count += 1
-		elseif path[8 + i] < 48 or path[8 + i] > 57 then
+		elseif c < 48 or c > 57 then
 			return false
 		end
 		i += 1
 	end
-	if dash_count > 1 or (dash_count == 1 and (dash == 0 or dash == a - 1)) then return false end
-	local digits = ((path as u64) + 8) as *const u8
-	if dash_count == 0 then
-		local only, only_ok = buf.parse_u64(digits, a)
-		if not only_ok or only == 0 then return false end
-		first[0] = only
-		last[0] = only
-		return true
-	end
-	local lo, lok = buf.parse_u64(digits, dash)
-	local high_digits = ((digits as u64) + (dash as u64) + 1) as *const u8
-	local hi, hok = buf.parse_u64(high_digits, a - dash - 1)
-	if not lok or not hok or lo == 0 or hi < lo then return false end
+	local range_end = at
+	local lo_end = range_end
+	if dash < range_end then lo_end = dash end
+	local lo, lok = buf.parse_u64(digits, lo_end)
+	if not lok or lo == 0 or lo_end == 0 then return false end
 	first[0] = lo
-	last[0] = hi
+	last[0] = lo
+	if dash < range_end then
+		local hi_ptr = ((digits as u64) + (dash as u64) + 1) as *const u8
+		local hi, hok = buf.parse_u64(hi_ptr, range_end - dash - 1)
+		if not hok or hi < lo then return false end
+		last[0] = hi
+	end
+	byte_off[0] = 0
+	if at < rest then
+		if at + 1 >= rest then return false end
+		local byte_ptr = ((digits as u64) + (at as u64) + 1) as *const u8
+		local bv, bok = buf.parse_u64(byte_ptr, rest - at - 1)
+		if not bok or bv == 0 or bv > ((0 as usize) - 1) as u64 then return false end
+		byte_off[0] = (bv - 1) as usize
+	end
 	return true
 end
 
@@ -72,56 +82,114 @@ function parse_history(messages: *const buf.Buf, wrapped: *buf.Buf, doc: *json.J
 	return (root as u64) ~= 0 and root.kind == json.JSON_ARR
 end
 
+function append_raw(doc: *const json.JsonDoc, idx: i32, key: *const u8, key_len: usize,
+	out: *buf.Buf): bool
+	local val = json.json_obj_get(doc, idx, key, key_len)
+	if val < 0 then return false end
+	local raw, n = json.json_raw_slice(doc, val)
+	return n > 0 and buf.buf_push_bytes(out, raw, n)
+end
+
+// Evidence extraction deliberately keeps tool calls; assistant messages often have null content.
 function extract_message(doc: *const json.JsonDoc, idx: i32, role: *buf.Buf, content: *buf.Buf): bool
 	buf.buf_clear(role)
 	buf.buf_clear(content)
 	local role_idx = json.json_obj_get(doc, idx, "role", 4)
 	if role_idx >= 0 and json.json_unescape(doc, role_idx, role) and role.len > 0 then
-		// role is ready
+		// role ready
 	else
 		local _ = buf.buf_push_cstr(role, "unknown")
 	end
 	local cidx = json.json_obj_get(doc, idx, "content", 7)
-	if cidx < 0 then return buf.buf_push_cstr(content, "[no content]") end
-	local tok = json.json_tok_get(doc, cidx)
-	if (tok as u64) ~= 0 and tok.kind == json.JSON_STR then
-		return json.json_unescape(doc, cidx, content)
+	local ctok = json.json_tok_get(doc, cidx)
+	if cidx >= 0 and (ctok as u64) ~= 0 and ctok.kind == json.JSON_STR then
+		if not json.json_unescape(doc, cidx, content) then return false end
+	elseif cidx >= 0 and (ctok as u64) ~= 0 and ctok.kind ~= json.JSON_NULL then
+		local raw, n = json.json_raw_slice(doc, cidx)
+		if not buf.buf_push_bytes(content, raw, n) then return false end
 	end
-	local raw, n = json.json_raw_slice(doc, cidx)
-	return n > 0 and buf.buf_push_bytes(content, raw, n)
+	local calls = json.json_obj_get(doc, idx, "tool_calls", 10)
+	if calls >= 0 then
+		local ccall = json.json_tok_get(doc, calls)
+		if (ccall as u64) ~= 0 and ccall.kind ~= json.JSON_NULL then
+			if content.len > 0 and not buf.buf_push_byte(content, 10) then return false end
+			if not buf.buf_push_cstr(content, "tool_calls: ") or not append_raw(doc, idx, "tool_calls", 10, content) then return false end
+		end
+	end
+	if content.len == 0 then return buf.buf_push_cstr(content, "[no content]") end
+	return true
 end
 
-function utf8_take(ptr: *const u8, len: usize, avail: usize): usize
-	if len <= avail then return len end
-	local take = avail
-	while take > 0 and ((ptr[take] & 0xC0) == 0x80) do take -= 1 end
-	return take
+function utf8_start(ptr: *const u8, len: usize, pos: usize): usize
+	local p = pos
+	if p > len then p = len end
+	while p > 0 and p < len and (ptr[p] & 0xC0) == 0x80 do p -= 1 end
+	return p
 end
 
-function append_message(out: *tools.ToolOut, id: u64, role: *const buf.Buf, content: *const buf.Buf,
-	maxb: usize): bool
+function utf8_resume(ptr: *const u8, len: usize, pos: usize): usize
+	local p = pos
+	if p > len then p = len end
+	while p < len and (ptr[p] & 0xC0) == 0x80 do p += 1 end
+	return p
+end
+
+function utf8_end(ptr: *const u8, len: usize, end_pos: usize): usize
+	local p = end_pos
+	if p > len then p = len end
+	while p > 0 and p < len and (ptr[p] & 0xC0) == 0x80 do p -= 1 end
+	return p
+end
+
+function line_count(ptr: *const u8, len: usize): u64
+	if len == 0 then return 1 end
+	local n: u64 = 1
+	local i: usize = 0
+	while i < len do if ptr[i] == 10 then n += 1 end; i += 1 end
+	return n
+end
+
+function line_start(ptr: *const u8, len: usize, no: u64): (usize, bool)
+	if no == 0 then return 0, false end
+	if no == 1 then return 0, true end
+	local cur: u64 = 1
+	local i: usize = 0
+	while i < len do
+		if ptr[i] == 10 then
+			cur += 1
+			if cur == no then return i + 1, true end
+		end
+		i += 1
+	end
+	return 0, false
+end
+
+function line_end(ptr: *const u8, len: usize, start: usize): usize
+	local i = start
+	while i < len and ptr[i] ~= 10 do i += 1 end
+	return i
+end
+
+function append_row(out: *tools.ToolOut, id: u64, role: *const buf.Buf, line_no: u64,
+	ptr: *const u8, len: usize, maxb: usize): (usize, bool)
 	local old_len = out.text.len
 	local _ = buf.buf_push_u64(&out.text, id)
 	local _1 = buf.buf_push_cstr(&out.text, ": [")
 	local _2 = buf.buf_push_bytes(&out.text, role.ptr, role.len)
 	local _3 = buf.buf_push_cstr(&out.text, "] ")
+	local _4 = buf.buf_push_u64(&out.text, line_no)
+	local _5 = buf.buf_push_cstr(&out.text, ": ")
 	local avail = maxb
 	if out.text.len < maxb then avail = maxb - out.text.len else avail = 0 end
-	local take = utf8_take(content.ptr, content.len, avail)
-	if not buf.buf_push_bytes(&out.text, content.ptr, take) then
+	if avail > 0 then avail -= 1 end
+	local take = len
+	if take > avail then take = utf8_end(ptr, len, avail) end
+	if not buf.buf_push_bytes(&out.text, ptr, take) or not buf.buf_push_byte(&out.text, 10) then
 		out.text.len = old_len
-		return false
+		return 0, false
 	end
-	if take < content.len then
-		out.text.len = old_len
-		out.truncated = 1
-		return false
-	end
-	if not buf.buf_push_byte(&out.text, 10) then
-		out.text.len = old_len
-		return false
-	end
-	return true
+	if take < len then out.truncated = 1 end
+	return take, true
 end
 
 export function read(messages: *const buf.Buf, path: *const u8, off: u64, limit: u64,
@@ -131,8 +199,10 @@ export function read(messages: *const buf.Buf, path: *const u8, off: u64, limit:
 	reset(out)
 	local first: u64
 	local last: u64
-	if not parse_path(path, &first, &last) then
-		return error(out, "Error: invalid session history range; use session:<id> or session:<first>-<last>\n")
+	local start_byte: usize
+	if not parse_path(path, &first, &last, &start_byte) then
+		local _ = error(out, "Error: invalid session history range; use session:<id>[-<last>][@<byte>]\n")
+		return true
 	end
 	if off == 0 then off = 1 end
 	if limit == 0 then limit = 2000 end
@@ -150,48 +220,115 @@ export function read(messages: *const buf.Buf, path: *const u8, off: u64, limit:
 	defer json.json_doc_free(&doc)
 	defer buf.buf_free(&role)
 	defer buf.buf_free(&content)
-	if not iw or not ir or not ic then return error(out, "Error: out of memory reading session history\n") end
-	if not parse_history(messages, &wrapped, &doc) then return error(out, "Error: session history is empty or invalid\n") end
+	if not iw or not ir or not ic then
+		local _ = error(out, "Error: out of memory reading session history\n")
+		return true
+	end
+	if not parse_history(messages, &wrapped, &doc) then
+		local _ = error(out, "Error: session history is empty or invalid\n")
+		return true
+	end
 	local root = json.json_tok_get(&doc, 0)
 	local count = root.size as u64
 	if first > count or first > last then
-		return error(out, "Error: session message range does not exist\n")
-	end
-	if last > count then last = count end
-	local total = last - first + 1
-	if off > total then
-		push(&out.text, "[showing messages 0-0 of 0]\n")
+		local _ = error(out, "Error: session message range does not exist\n")
 		return true
 	end
-	local selected = total - off + 1
-	if selected > limit then selected = limit end
-	local target = first + off - 1
-	local shown: u64 = 0
-	local id: u64 = 1
+	if last > count then last = count end
+	local total_lines: u64 = 0
+	local count_cur: i32 = 1
+	local count_id: u64 = 1
+	while count_cur >= 0 and (count_cur as u32) < doc.count and count_id <= last do
+		if count_id >= first then
+			buf.buf_clear(&content)
+			if not extract_message(&doc, count_cur, &role, &content) then
+				local _ = error(out, "Error: invalid session message\n")
+				return true
+			end
+			total_lines += line_count(content.ptr, content.len)
+		end
+		local ct = json.json_tok_get(&doc, count_cur)
+		count_cur = ct.next_sib
+		count_id += 1
+	end
 	local cur: i32 = 1
-	while cur >= 0 and (cur as u32) < doc.count and shown < selected do
-		if id >= target and id <= last then
-			if not extract_message(&doc, cur, &role, &content) then return error(out, "Error: invalid session message\n") end
-			if not append_message(out, id, &role, &content, maxb) then break end
-			shown += 1
+	local id: u64 = 1
+	local logical_line: u64 = 1
+	local shown: u64 = 0
+	local next_message: u64 = 0
+	local next_line: u64 = 0
+	local next_byte: usize = 0
+	while cur >= 0 and (cur as u32) < doc.count and id <= last and shown < limit do
+		if id >= first then
+			if not extract_message(&doc, cur, &role, &content) then
+				local _ = error(out, "Error: invalid session message\n")
+				return true
+			end
+			local msg_lines = line_count(content.ptr, content.len)
+			local ln: u64 = 1
+			while ln <= msg_lines and shown < limit do
+				if logical_line >= off then
+					local pos, pok = line_start(content.ptr, content.len, ln)
+					if not pok then break end
+					local end_pos = line_end(content.ptr, content.len, pos)
+					if start_byte > 0 and shown == 0 then
+						pos = utf8_resume(content.ptr, content.len, pos + start_byte)
+						if pos > end_pos then pos = end_pos end
+					end
+					local seg = ((content.ptr as u64) + (pos as u64)) as *const u8
+					local took, ok = append_row(out, id, &role, ln, seg, end_pos - pos, maxb)
+					if not ok then break end
+					shown += 1
+					if took < end_pos - pos then
+						next_message = id; next_line = logical_line; next_byte = pos + took
+						break
+					end
+				end
+				logical_line += 1
+				ln += 1
+			end
+			if next_message ~= 0 or shown >= limit then break end
 		end
 		local tok = json.json_tok_get(&doc, cur)
 		cur = tok.next_sib
 		id += 1
 	end
-	if shown < selected then out.truncated = 1 end
-	push(&out.text, "[showing messages ")
-	if shown == 0 then
-		local _0 = buf.buf_push_u64(&out.text, 0)
-		push(&out.text, "-0 of 0]\n")
-	else
-		local _a = buf.buf_push_u64(&out.text, target)
-		push(&out.text, "-")
-		local _b = buf.buf_push_u64(&out.text, target + shown - 1)
-		push(&out.text, " of ")
-		local _t = buf.buf_push_u64(&out.text, total)
+	if shown == 0 and off > logical_line and next_message == 0 then
+		push(&out.text, "[showing lines 0-0 of ")
+		local _ = buf.buf_push_u64(&out.text, total_lines)
 		push(&out.text, "]\n")
+		return true
 	end
+	push(&out.text, "[showing lines ")
+	local _a = buf.buf_push_u64(&out.text, off)
+	push(&out.text, "-")
+	local last_line = off
+	if shown > 0 then last_line = off + shown - 1 end
+	local _b = buf.buf_push_u64(&out.text, last_line)
+	push(&out.text, " of ")
+	local _t = buf.buf_push_u64(&out.text, total_lines)
+	push(&out.text, "]")
+	if next_message ~= 0 or off + shown <= total_lines then
+		push(&out.text, " [continue: session:")
+		local _first = buf.buf_push_u64(&out.text, first)
+		if last > first then
+			local _dash = buf.buf_push_cstr(&out.text, "-")
+			local _last = buf.buf_push_u64(&out.text, last)
+		end
+		if next_message ~= 0 then
+			push(&out.text, "@")
+			local _bb = buf.buf_push_u64(&out.text, (next_byte + 1) as u64)
+		end
+		push(&out.text, " offset=")
+		local next_off = off + shown
+		if next_message ~= 0 then next_off = next_line end
+		local _ln = buf.buf_push_u64(&out.text, next_off)
+		push(&out.text, " limit=")
+		local _lm = buf.buf_push_u64(&out.text, limit)
+		push(&out.text, "]")
+		out.truncated = 1
+	end
+	push(&out.text, "\n")
 	return true
 end
 
@@ -221,36 +358,31 @@ end
 
 function append_snippet(out: *tools.ToolOut, id: u64, role: *const buf.Buf,
 	content: *const buf.Buf, match_at: usize, maxb: usize): bool
-	if out.text.len >= maxb then out.truncated = 1; return false end
 	local old_len = out.text.len
+	local start = match_at
+	while start > 0 and content.ptr[start - 1] ~= 10 and match_at - start < 120 do start -= 1 end
+	local end_pos = match_at
+	while end_pos < content.len and content.ptr[end_pos] ~= 10 and end_pos - match_at < 120 do end_pos += 1 end
+	start = utf8_start(content.ptr, content.len, start)
+	end_pos = utf8_end(content.ptr, content.len, end_pos)
 	local _ = buf.buf_push_u64(&out.text, id)
 	local _1 = buf.buf_push_cstr(&out.text, ": [")
 	local _2 = buf.buf_push_bytes(&out.text, role.ptr, role.len)
 	local _3 = buf.buf_push_cstr(&out.text, "] ")
-	local start: usize = match_at
-	while start > 0 and content.ptr[start - 1] ~= 10 and match_at - start < 120 do start -= 1 end
-	local end_pos: usize = match_at
-	while end_pos < content.len and content.ptr[end_pos] ~= 10 and end_pos - start < 240 do end_pos += 1 end
+	local seg = ((content.ptr as u64) + (start as u64)) as *const u8
 	local avail = 0 as usize
 	if out.text.len < maxb then avail = maxb - out.text.len end
-	local n = utf8_take(((content.ptr as u64) + (start as u64)) as *const u8, end_pos - start, avail)
-	local seg = ((content.ptr as u64) + (start as u64)) as *const u8
-	if n < end_pos - start then
-		out.text.len = old_len
-		out.truncated = 1
-		return false
-	end
-	local _4 = buf.buf_push_bytes(&out.text, seg, n)
-	if out.text.len >= maxb then
-		out.text.len = old_len
-		out.truncated = 1
-		return false
-	end
+	if avail > 0 then avail -= 1 end
+	local take = end_pos - start
+	if take > avail then take = utf8_end(seg, end_pos - start, avail) end
+	local _4 = buf.buf_push_bytes(&out.text, seg, take)
 	local _5 = buf.buf_push_byte(&out.text, 10)
+	if not (_ and _1 and _2 and _3 and _4 and _5) then out.text.len = old_len; return false end
+	if take < end_pos - start then out.truncated = 1 end
 	return true
 end
 
-function grep_history(messages: *const buf.Buf, pattern: *const u8, plen: usize,
+function grep_history(messages: *const buf.Buf, first: u64, last: u64, pattern: *const u8, plen: usize,
 	insensitive: bool, out: *tools.ToolOut): bool
 	local wrapped: buf.Buf
 	local doc: json.JsonDoc
@@ -264,18 +396,39 @@ function grep_history(messages: *const buf.Buf, pattern: *const u8, plen: usize,
 	defer json.json_doc_free(&doc)
 	defer buf.buf_free(&role)
 	defer buf.buf_free(&content)
-	if not iw or not ir or not ic then return error(out, "Error: out of memory searching session history\n") end
-	if not parse_history(messages, &wrapped, &doc) then return error(out, "Error: session history is empty or invalid\n") end
-	local maxb: usize = 65536
+	if not iw or not ir or not ic then
+		local _ = error(out, "Error: out of memory searching session history\n")
+		return true
+	end
+	if not parse_history(messages, &wrapped, &doc) then
+		local _ = error(out, "Error: session history is empty or invalid\n")
+		return true
+	end
+	local count = json.json_tok_get(&doc, 0).size as u64
+	if first > count then
+		local _ = error(out, "Error: session message range does not exist\n")
+		return true
+	end
+	if last > count then last = count end
 	local cur: i32 = 1
 	local id: u64 = 1
 	local matches: u64 = 0
-	while cur >= 0 and (cur as u32) < doc.count do
-		if not extract_message(&doc, cur, &role, &content) then return error(out, "Error: invalid session message\n") end
-		local match_at, matched = ifind(content.ptr, content.len, pattern, plen, insensitive)
-		if matched then
-			if not append_snippet(out, id, &role, &content, match_at, maxb) then break end
-			matches += 1
+	local maxb: usize = 65536
+	while cur >= 0 and (cur as u32) < doc.count and id <= last do
+		if id >= first then
+			if not extract_message(&doc, cur, &role, &content) then
+				local _ = error(out, "Error: invalid session message\n")
+				return true
+			end
+			local match_at, matched = ifind(content.ptr, content.len, pattern, plen, insensitive)
+			if matched then
+				if out.text.len >= maxb then out.truncated = 1; break end
+				if not append_snippet(out, id, &role, &content, match_at, maxb) then
+					local _ = error(out, "Error: out of memory formatting session search result\n")
+					return true
+				end
+				matches += 1
+			end
 		end
 		local tok = json.json_tok_get(&doc, cur)
 		cur = tok.next_sib
@@ -317,8 +470,17 @@ export function dispatch(messages: *const buf.Buf, name: *const u8, n: usize,
 		defer buf.buf_free(&path)
 		defer buf.buf_free(&pattern)
 		if not ip or not iq or not str_arg(doc, "path", 4, &path) then return false end
-		if not buf.buf_ensure_nul(&path) or not buf.bytes_eq(path.ptr, path.len, "session:", 8) then return false end
+		if not buf.buf_ensure_nul(&path) or not buf.bytes_starts_with(path.ptr, path.len, "session:", 8) then return false end
 		reset(out)
+		local first: u64 = 1
+		local last: u64 = (0 as u64) - 1
+		local byte_off: usize = 0
+		if path.len ~= 8 then
+			if not parse_path(path.ptr, &first, &last, &byte_off) or byte_off ~= 0 then
+				local _ = error(out, "Error: invalid session grep range; use session: or session:<id>[-<last>]\n")
+				return true
+			end
+		end
 		if not str_arg(doc, "pattern", 7, &pattern) or pattern.len == 0 then
 			local _ = error(out, "Error: grep requires valid non-empty 'pattern'\n")
 			return true
@@ -326,7 +488,7 @@ export function dispatch(messages: *const buf.Buf, name: *const u8, n: usize,
 		local insensitive = false
 		local ci = json.json_obj_get(doc, 0, "case_insensitive", 16)
 		if ci >= 0 then local v, ok = json.json_as_bool_loose(doc, ci); if ok and v then insensitive = true end end
-		local _ = grep_history(messages, pattern.ptr, pattern.len, insensitive, out)
+		local _ = grep_history(messages, first, last, pattern.ptr, pattern.len, insensitive, out)
 		return true
 	end
 	return false
