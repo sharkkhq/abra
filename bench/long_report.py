@@ -94,6 +94,10 @@ def analyze(dst, tasks, do_grade):
         writer.writerows(data)
     stats = summarize(data)
     stats['complete'] = stats['verified']==len(tasks)==len(data)
+    unscored = [r for r in calls if r['turn']>len(turns)]
+    stats['unsettled_calls'] = len(unscored)
+    stats['unsettled_usd'] = sum(map(cost,unscored))
+    calls = [r for r in calls if r['turn']<=len(turns)]
     stats['tool_names'] = collections.Counter(name for r in calls for name in r['tool_names'])
     stats['http_statuses'] = collections.Counter(r['status'] for r in calls)
     stats['transport_types'] = collections.Counter(r['transport_error'] for r in calls if 'transport_error' in r)
@@ -126,7 +130,8 @@ def report(all_stats, count):
         lines.extend(['## '+title,'','| Harness | '+headers+' |','| --- |'+' ---: |'*(headers.count('|')+1)])
         for name,s in all_stats.items():
             cells = [str(v) if v is not None else '—' for v in fn(s)]
-            lines.append(f'| {name} | '+ ' | '.join(cells)+' |')
+            label = name if s['complete'] else name+' (partial)'
+            lines.append(f'| {label} | '+ ' | '.join(cells)+' |')
         lines.append('')
     table('Completed work','Verified | Calls | HTTP errors | Transport warnings | Tools | Cases | Recall | Previous marker | USD estimate',
           lambda s: [s['verified'],s['calls'],s['http_errors'],s['transport_warnings'],s['tool_calls'],s['case'],s['recall'],s['previous'],round(s['usd'],4)])
@@ -174,6 +179,8 @@ def report(all_stats, count):
     lines.extend(['See `results.json` for per-ticket, per-task, tool and quality breakdowns; `turns.csv` for individual prompts.',
                   '', 'API time merges concurrent request intervals. First content includes text or detected tool deltas; nonstreaming responses arrive in full. Home growth includes caches. RSS, thread counts and I/O are sampled, so short-lived processes may be missed. Process counts can include recurring Rebellion children. Cost uses published Flash rates by UTC request time; the provider invoice is authoritative.'])
     for name,s in all_stats.items():
+        if not s['complete']:
+            lines.append(f"\n{name}: partial run, excluded from full-run comparisons. Grading uses the workspace at interruption. Calls outside recorded turns: {s['unsettled_calls']}. These are excluded from totals; billing is unknown when usage is absent.")
         if s['transport_types']:
             lines.append(f"\n{name}: transport diagnostics {dict(s['transport_types'])}; HTTP statuses {dict(s['http_statuses'])}. A local disconnect can occur after a successful upstream response.")
         if s['terminal_statuses']:
