@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -132,8 +133,10 @@ def composer(cmd, work):
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
-        assert '/help' in menu[7] and '/code-mode' in menu[10] and '▍  /' in menu[19], menu
-        tty.send(b'\x1b[<35;22;11M\x1b[<35;6;8M\r')  # fourth row, then outside the menu
+        commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if row.strip().removeprefix('› ').startswith('/')]
+        assert len(commands) == 29 and {'/help', '/effort', '/resume', '/quit', '/exit', '/tab close'} <= set(commands), menu
+        y = next(i + 1 for i, row in enumerate(menu) if '/code-mode' in row)
+        tty.send(f'\x1b[<35;22;{y}M\x1b[<35;6;1M\r'.encode())
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
         tty.expect(b'Chai Code Mode OFF')
@@ -151,6 +154,30 @@ def composer(cmd, work):
         tty.expect(b'\x1b[?1006l')
     finally:
         tty.close()
+
+
+def plugin_commands(cmd, work):
+    plugin = work / '.abra' / 'plugins' / 'commandtest.py'
+    plugin.parent.mkdir(parents=True, exist_ok=True)
+    plugin.write_text('COMMANDS = ["/probe%d" % i for i in range(40)]\n'
+                      'def on_command(cmd, args, ctx=None):\n    abra.ui.notify("info", "ran " + cmd)\n')
+    tty = Terminal([shutil.which(cmd[0]), *cmd[1:], '--provider', 'acp'], work, path='/nonexistent')
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'/')
+        tty.expect(b'1/69')
+        tty.send(b'\x1b[6~')
+        tty.expect(b'/probe')
+        tty.send(b'\x1b[5~probe39\r')
+        tty.expect(b'ran /probe39')
+        plugin.unlink()
+        tty.send(b'/reload\r')
+        tty.expect(b'Reloaded system prompt')
+        tty.send(b'/probe39\r')
+        tty.expect(b'Unknown or malformed command')
+    finally:
+        tty.close()
+        plugin.unlink(missing_ok=True)
 
 
 def model_picker(cmd, work, remote=False):
@@ -557,6 +584,7 @@ if __name__ == '__main__':
         palette(cmd, work)
         print('PASS light, dark and basic terminal shades', flush=True)
         composer(cmd, work)
+        plugin_commands(cmd, work)
         print('PASS slash selection and mouse scrolling', flush=True)
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)

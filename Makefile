@@ -37,7 +37,7 @@ HYDRO_MODS := \
 	abra/client.asm \
 	abra/agent.asm
 
-.PHONY: all hydro check cli test test-acp test-steering test-copilot clean
+.PHONY: all hydro check cli test test-acp test-steering test-history test-copilot clean
 
 all: hydro check cli test
 
@@ -160,6 +160,10 @@ test-acp: cli
 test-steering: cli
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
+test-history: cli
+	python3 tests/test_history.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_history.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-copilot: cli
 	python3 tests/test_copilot.py ./$(BUILD_DIR)/abra_x64

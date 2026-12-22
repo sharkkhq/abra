@@ -1,0 +1,171 @@
+"""Exercise project discovery, session locking and TUI replay against a local provider."""
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+
+from test_steering import Terminal
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        msgs = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
+        self.server.turns.append([m for m in msgs if m['role'] != 'system'])
+        last = msgs[-1]
+        if last['role'] == 'user' and last['content'].endswith('inspect notes'):
+            delta = dict(tool_calls=[dict(index=0, id='read-note', type='function',
+                         function=dict(name='read', arguments='{"path":"notes.txt"}'))])
+            reason = 'tool_calls'
+        else:
+            delta = dict(content=f'**ANSWER_{len(self.server.turns)}**')
+            reason = 'stop'
+        chunk = json.dumps(dict(choices=[dict(delta=delta, finish_reason=reason)]))
+        body = f'data: {chunk}\n\ndata: [DONE]\n\n'.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def exercise(cmd, work, srv):
+    env = dict(HOME=str(work), PATH=os.environ['PATH'])
+    (work / '.git').mkdir()
+    sub = work / 'sub'
+    sub.mkdir()
+    other = work / 'other'
+    other.mkdir()
+    (other / '.git').write_text('gitdir: elsewhere')
+    (work / 'notes.txt').write_text('original note')
+    config = work / '.abra'
+    config.mkdir()
+    (config / 'providers.toml').write_text('version = 1\nactive = "fixture"\n[[provider]]\n'
+        'name = "fixture"\nwire = "openai-compat"\ndefault_model = "example"\napi_key = "local"\n'
+        f'base_url = "http://127.0.0.1:{srv.server_port}/v1"\n')
+    base = [*cmd, '--no-plugins']
+    files = lambda: list((config / 'sessions').glob('*/*.abra'))
+
+    def run(*args, cwd=work, success=True):
+        p = subprocess.run([*base, *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=10)
+        assert (p.returncode == 0) == success, (args, p.returncode, p.stderr, p.stdout)
+        return p
+
+    assert 'No saved conversations' in run('--continue', '-p', 'absent', success=False).stderr
+    run('--no-session', '--continue', '-p', 'invalid', success=False)
+    assert not srv.turns
+    run('--no-session', '-p', 'private')
+    assert not files()
+    run('-p', 'inspect notes')
+    first, = files()
+    assert first.stat().st_mode & 0o077 == 0 and first.parent.stat().st_mode & 0o077 == 0
+    (work / 'notes.txt').write_text('changed since last run')
+    run('--continue', '-p', 'from subdirectory', cwd=sub)
+    history = srv.turns[-1]
+    assert [m['role'] for m in history] == ['user', 'assistant', 'tool', 'assistant', 'user'], history
+    assert history[0]['content'] == 'inspect notes' and history[-1]['content'] == 'from subdirectory'
+    assert 'original note' in history[2]['content'] and history[2]['tool_call_id'] == 'read-note'
+    assert 'changed since' not in str(history)
+    run('--continue', '-p', 'wrong root', cwd=other, success=False)
+    run('-p', 'independent', cwd=other)
+    assert len(srv.turns[-1]) == 1
+    run('-p', 'different topic')
+    run('--continue', '-p', 'latest')
+    assert srv.turns[-1][0]['content'] == 'different topic'
+    assert len(files()) == 3
+
+    tty = Terminal([*base, '--continue'], work)
+    try:
+        tty.expect(b'different topic')
+        assert 'in use' in run('--continue', '-p', 'locked', success=False).stderr
+        tty.send(b'/resume\r')
+        tty.expect(b'Resume conversation')
+        options = tty.expect(b'Esc cancel')
+        assert b'inspect notes' in options and b'independent' not in options and b'private' not in options
+        tty.send(b'inspect\r')
+        tty.expect(b'1 tool call')
+        tty.expect(b'from subdirectory')
+        rows = '\n'.join(tty.redraw(108))
+        assert 'inspect notes' in rows and 'different topic' not in rows and 'ANSWER_3' in rows and '**ANSWER' not in rows, rows
+        tty.send(b'\x0f')
+        tty.expect(b'original note')
+        next_turn = len(srv.turns) + 1
+        tty.send(b'continued in picker\r')
+        tty.expect(f'ANSWER_{next_turn}'.encode())
+        assert srv.turns[-1][0]['content'] == 'inspect notes', srv.turns[-1]
+        assert srv.turns[-1][-1]['content'] == 'continued in picker'
+        tty.send(b'\x14')
+        tty.expect(b'What would you like')
+        tty.send(b'new tab only\r')
+        tty.expect(f'ANSWER_{next_turn + 1}'.encode())
+        assert len(srv.turns[-1]) == 1
+        tty.send(b'\x1b1')
+        tty.expect(b'continued in picker')
+        tty.send(b'back on main\r')
+        tty.expect(f'ANSWER_{next_turn + 2}'.encode())
+        assert 'new tab only' not in str(srv.turns[-1])
+        tty.send(b'/quit\r')
+        tty.expect(b'\x1b[?1006l')
+        assert tty.proc.wait(timeout=5) == 0
+    finally:
+        tty.close()
+    run('--continue', '-p', 'again')
+    assert 'back on main' in str(srv.turns[-1]) and 'new tab only' not in str(srv.turns[-1])
+    assert len(files()) == 4
+    # A damaged final record must be repaired without losing the earlier branch.
+    with first.open('ab') as stream:
+        stream.write(b'partial')
+    run('--continue', '-p', 'after recovery')
+    assert 'back on main' in str(srv.turns[-1])
+    # A fresh TUI should not create a session, and switching project roots
+    # must detach the old file and reset the model context together.
+    tty = Terminal(base, work)
+    try:
+        tty.expect(b'What would you like')
+        assert len(files()) == 4
+        tty.send(b'/resume\rinspect\r')
+        tty.expect(b'after recovery')
+        tty.send(b'/cd other\r')
+        tty.expect(b'Switched project directory')
+        tty.send(b'/resume\r')
+        tty.expect(b'Resume conversation')
+        labels = tty.expect(b'Esc cancel')
+        assert b'independent' in labels and b'inspect notes' not in labels, labels
+        tty.send(b'\x03')
+        tty.expect(b'Follow up')
+        next_turn = len(srv.turns) + 1
+        tty.send(b'new project\r')
+        tty.expect(f'ANSWER_{next_turn}'.encode())
+        assert len(srv.turns[-1]) == 1 and 'inspect notes' not in str(srv.turns[-1])
+    finally:
+        tty.close()
+    run('--continue', '-p', 'stay in original project')
+    assert 'after recovery' in str(srv.turns[-1]) and 'new project' not in str(srv.turns[-1])
+    # No Git root in this separate workspace. Long first messages exercise
+    # compressed payload discovery and UTF-8 replay.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        (path / 'child').mkdir()
+        prompt = 'Résumé 日本語 ' * 100
+        run('-p', prompt, cwd=path)
+        run('--continue', '-p', 'different cwd', cwd=path / 'child', success=False)
+        run('--continue', '-p', 'same cwd', cwd=path)
+        assert srv.turns[-1][0]['content'] == prompt
+
+
+if __name__ == '__main__':
+    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 0), Provider) as server:
+        server.turns = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            exercise(cmd, Path(tmp), server)
+        finally:
+            server.shutdown()
+    print('PASS project session history:', *cmd)

@@ -74,6 +74,7 @@ export struct TuiState
 	modify_other_keys: u32
 	progress_active: u32
 	force_full_redraw: u32
+	replaying: bool
 	prev_rows: u32
 	prev_cols: u32
 	prev_cur_row: u32
@@ -145,12 +146,16 @@ struct ToolGroup
 	visible: bool
 end
 
-const SLASH_COUNT = 22
+struct Completion
+	off: usize
+	len: usize
+	desc: u32
+end
+
 struct CompList
 	items: buf.Buf
-	offs: [SLASH_COUNT]usize
-	lens: [SLASH_COUNT]usize
-	descs: [SLASH_COUNT]u32
+	entries: buf.Buf
+	plugins: *const buf.Buf
 	count: usize
 	selected: usize
 	mode: u32
@@ -1202,6 +1207,7 @@ end
 
 function comp_clear(cl: *CompList)
 	buf.buf_clear(&cl.items)
+	buf.buf_clear(&cl.entries)
 	cl.count = 0
 	cl.selected = 0
 	cl.mode = 0
@@ -1209,24 +1215,21 @@ function comp_clear(cl: *CompList)
 end
 
 function comp_add(cl: *CompList, p: *const u8, ln: usize, desc_idx: u32)
-	if cl.count >= SLASH_COUNT or ln == 0 then
-		return
-	end
+	if ln == 0 then return end
+	local entries = cl.entries.ptr as *const Completion
 	local k: usize = 0
 	while k < cl.count do
-		local ep = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
-		if buf.bytes_eq(ep, cl.lens[k], p, ln) then
+		local ep = ((cl.items.ptr as u64) + (entries[k].off as u64)) as *const u8
+		if buf.bytes_eq(ep, entries[k].len, p, ln) then
 			return
 		end
 		k = k + 1
 	end
-	local off = cl.items.len
-	if not buf.buf_push_bytes(&cl.items, p, ln) then
-		return
-	end
-	cl.offs[cl.count] = off
-	cl.lens[cl.count] = ln
-	cl.descs[cl.count] = desc_idx
+	local item: Completion
+	item.off = cl.items.len
+	item.len = ln
+	item.desc = desc_idx
+	if not buf.buf_push_bytes(&cl.items, p, ln) or not buf.buf_push_bytes(&cl.entries, &item as *const u8, sizeof(Completion)) then return end
 	cl.count = cl.count + 1
 end
 
@@ -1252,7 +1255,15 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 18 then return "/plugins" end
 	if idx == 19 then return "/copilot" end
 	if idx == 20 then return "/effort" end
-	return "/quit"
+	if idx == 21 then return "/resume" end
+	if idx == 22 then return "/quit" end
+	if idx == 23 then return "/exit" end
+	if idx == 24 then return "/tab new" end
+	if idx == 25 then return "/tab next" end
+	if idx == 26 then return "/tab prev" end
+	if idx == 27 then return "/tab rename" end
+	if idx == 28 then return "/tab close" end
+	return ""
 end
 
 function slash_desc_at(idx: u32): *const u8
@@ -1277,29 +1288,39 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 18 then return "list plugins" end
 	if idx == 19 then return "GitHub sign-in and seat models" end
 	if idx == 20 then return "change reasoning effort" end
-	return "exit abra"
+	if idx == 21 then return "resume a project conversation" end
+	if idx == 22 or idx == 23 then return "exit Abra" end
+	if idx == 24 then return "start a new tab" end
+	if idx == 25 then return "switch to next tab" end
+	if idx == 26 then return "switch to previous tab" end
+	if idx == 27 then return "rename current tab" end
+	if idx == 28 then return "close current tab" end
+	return "plugin command"
 end
 
 function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 	cl.mode = 1
 	cl.tok_start = 0
 	local i: usize = 0
-	while i < SLASH_COUNT do
+	while true do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
+		if clen == 0 then break end
 		if bytes_istarts_with(cmd, clen, q, qlen) then
 			comp_add(cl, cmd, clen, i as u32)
 		end
 		i = i + 1
 	end
+	// Plugin registrations are validated slash-prefixed tokens; '/' cannot
+	// occur inside a token. Borrow the current pool so reloads are reflected.
+	local pool = cl.plugins
 	i = 0
-	while i < SLASH_COUNT and cl.count < SLASH_COUNT do
-		local cmd = slash_cmd_at(i)
-		local clen = buf.cstr_len(cmd)
-		if bytes_icontains(cmd, clen, q, qlen) then
-			comp_add(cl, cmd, clen, i as u32)
-		end
-		i = i + 1
+	while i < pool.len do
+		local start = i
+		i += 1
+		while i < pool.len and pool.ptr[i] ~= 47 do i += 1 end
+		local p = ((pool.ptr as u64) + (start as u64)) as *const u8
+		if bytes_istarts_with(p, i - start, q, qlen) then comp_add(cl, p, i - start, 4294967294) end
 	end
 end
 
@@ -3865,6 +3886,7 @@ function compose_and_flush_screen(
 end
 
 function render_busy_screen(t: *TuiState, is_streaming: bool)
+	if t.replaying then return end
 	local _sc = handle_sigcont_if_needed(t)
 	if t.raw_active == 0 then
 		return
@@ -4122,18 +4144,19 @@ function choice_end(t: *const TuiState, line: *buf.Buf, used: u32, width: u32)
 end
 
 function suggestions(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, cl: *const CompList, rc: *const RenderCtx)
+	local entries = cl.entries.ptr as *const Completion
 	local k = rc.popup_first
 	local last = k + (rc.popup_rows as usize)
 	while k < last do
 		local used = choice_start(t, line, k == cl.selected, width)
-		local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
-		used += push_trunc_str(line, ip, cl.lens[k], width - used - 2)
-		if cl.descs[k] ~= 4294967295 and used + 4 < width then
+		local ip = ((cl.items.ptr as u64) + (entries[k].off as u64)) as *const u8
+		used += push_trunc_str(line, ip, entries[k].len, width - used - 2)
+		if entries[k].desc ~= 4294967295 and used + 4 < width then
 			local next = used + 2
 			if next < 16 and width > 24 then next = 16 end
 			push_spaces(line, next - used)
 			if k ~= cl.selected then shade.paint(&t.palette, line, shade.SECONDARY) end
-			local desc = slash_desc_at(cl.descs[k])
+			local desc = slash_desc_at(entries[k].desc)
 			used = next + push_trunc_str(line, desc, buf.cstr_len(desc), width - next - 2)
 		end
 		choice_end(t, line, used, width)
@@ -4170,6 +4193,8 @@ function render_composer_frame(
 	if show_activity then eff_rows -= 1 end
 	// Collapse decorative rows first on short terminals.
 	local padded = rows - top_h >= 14 and width >= 28
+	local commands = (cl as u64) ~= 0 and cl.mode == 1 and rc.popup_dismissed == 0 and cl.count > 0
+	if commands and cl.count + 7 > (eff_rows as usize) then padded = false end
 	local metadata = eff_rows >= 3 and width >= 10
 	local chrome: u32 = 0
 	if metadata then chrome += 1 end
@@ -4222,8 +4247,14 @@ function render_composer_frame(
 	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 and width >= 6 and above > 0 then
 		local gap: u32 = 0
 		if padded and above > 1 then gap = 1 end
+		// Use the empty space below the home composer before scrolling.
+		if cl.count > ((above - gap) as usize) then
+			local extra = cl.count - ((above - gap) as usize)
+			if extra > (below as usize) then extra = below as usize end
+			above += extra as u32
+			below -= extra as u32
+		end
 		local show = (above - gap) as usize
-		if show > 10 then show = 10 end
 		if show > cl.count then show = cl.count end
 		if rc.popup_first + show > cl.count then rc.popup_first = cl.count - show end
 		if cl.selected < rc.popup_first then rc.popup_first = cl.selected end
@@ -4274,7 +4305,18 @@ function render_composer_frame(
 		editor_pad(t, &frame, &line, width)
 		frame_push_line(&frame, "", 0)
 	end
-	if metadata then model_row(t, &frame, &line, width) end
+	if metadata then
+		if commands and (rc.popup_rows as usize) < cl.count then
+			buf.buf_clear(&line)
+			shade.paint(&t.palette, &line, shade.SECONDARY)
+			local _pos = buf.buf_push_u64(&line, (cl.selected + 1) as u64) and buf.buf_push_byte(&line, 47) and buf.buf_push_u64(&line, cl.count as u64)
+			if width >= 32 then local _hint = buf.buf_push_cstr(&line, "   ↑↓ move   PgUp/PgDn page") end
+			local _end = push_esc(&line, "[0m")
+			frame_push_line(&frame, line.ptr, line.len)
+		else
+			model_row(t, &frame, &line, width)
+		end
+	end
 	while below > 0 do
 		frame_push_line(&frame, "", 0)
 		below -= 1
@@ -4557,7 +4599,7 @@ end
 // Ultra-Reactive Raw-Mode Multi-Line Composer
 // ============================================================================
 
-export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
+export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: *const buf.Buf): u32
 	if t.raw_active == 0 then
 		local rr = tui_read_prompt(out)
 		if rr <= 0 then
@@ -4593,6 +4635,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 	local cl: CompList
 	local _ci = buf.buf_init(&cl.items, 256)
 	defer buf.buf_free(&cl.items)
+	local _ce = buf.buf_init(&cl.entries, 0)
+	defer buf.buf_free(&cl.entries)
+	cl.plugins = plugin_commands
 	cl.count = 0
 	cl.selected = 0
 	cl.mode = 0
@@ -4643,6 +4688,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
+			if hover then
+				if ev.kind == KEY_WHEEL_UP and cl.selected > 0 then cl.selected -= 1
+				elseif ev.kind == KEY_WHEEL_DOWN and cl.selected + 1 < cl.count then cl.selected += 1 end
+				continue
+			end
 			scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
 			continue
 		elseif ev.kind == KEY_PASTE then
@@ -4671,12 +4721,14 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 				continue
 			end
 			if hover and cl.selected < cl.count then
-				local idx = cl.descs[cl.selected]
-				local cmd = slash_cmd_at(idx as usize)
-				if not buf.buf_reserve(out, buf.cstr_len(cmd) + 2) then continue end
+				local entries = cl.entries.ptr as *const Completion
+				local item = &entries[cl.selected]
+				local idx = item.desc
+				local cmd = ((cl.items.ptr as u64) + (item.off as u64)) as *const u8
+				if not buf.buf_reserve(out, item.len + 2) then continue end
 				buf.buf_clear(out)
-				local _cmd = buf.buf_push_cstr(out, cmd)
-				if idx == 3 or idx == 7 or idx == 12 or idx == 15 then
+				local _cmd = buf.buf_push_bytes(out, cmd, item.len)
+				if idx == 3 or idx == 7 or idx == 12 or idx == 15 or idx == 27 then
 					local _space = buf.buf_push_byte(out, 32)
 					cursor = out.len
 					continue
@@ -4699,8 +4751,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 					if sel >= cl.count then
 						sel = 0
 					end
-					local mp = ((cl.items.ptr as u64) + (cl.offs[sel] as u64)) as *const u8
-					local ml = cl.lens[sel]
+					local entries = cl.entries.ptr as *const Completion
+					local mp = ((cl.items.ptr as u64) + (entries[sel].off as u64)) as *const u8
+					local ml = entries[sel].len
 					buf_delete_range(out, cl.tok_start, cursor)
 					local _im = buf_insert_bytes(out, cl.tok_start, mp, ml)
 					cursor = cl.tok_start + ml
@@ -4802,6 +4855,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_PGUP then
+			if hover and ev.mod_mask == 0 then
+				if cl.selected > (rc.popup_rows as usize) then cl.selected -= rc.popup_rows as usize else cl.selected = 0 end
+				continue
+			end
 			if t.tab_count > 0 and (ev.mod_mask & MOD_CTRL) ~= 0 and (ev.mod_mask & MOD_ALT) == 0 then
 				t._pad = t._pad | 1
 				return TUI_ACT_TAB_PREV
@@ -4826,6 +4883,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf): u32
 			end
 			continue
 		elseif ev.kind == KEY_PGDN then
+			if hover and ev.mod_mask == 0 then
+				cl.selected += rc.popup_rows as usize
+				if cl.selected >= cl.count then cl.selected = cl.count - 1 end
+				continue
+			end
 			if t.tab_count > 0 and (ev.mod_mask & MOD_CTRL) ~= 0 and (ev.mod_mask & MOD_ALT) == 0 then
 				t._pad = t._pad | 1
 				return TUI_ACT_TAB_NEXT

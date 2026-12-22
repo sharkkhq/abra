@@ -34,7 +34,7 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 ## Interactive controls
 
 - **Home:** start in the centered composer. Your first prompt opens a full-width conversation with the composer at the bottom. Ctrl+T opens a new tab. `/clear` returns to the start screen without discarding the model's context.
-- **Commands:** type `/`, then hover or use ↑/↓ to highlight a command above the input. Enter runs it or fills in a trailing space for commands that take parameters. Tab completes without submitting. Unknown and malformed slash commands stay local. For a prompt about an absolute path, start with a verb such as `Read /tmp/example`.
+- **Commands:** type `/` for built-ins, aliases, tab actions and loaded plugin commands. Type to filter, hover or use ↑/↓ to highlight a command, and use the mouse wheel or PgUp/PgDn to scroll a long list. Enter runs the command or fills in a trailing space for commands that take parameters. Tab completes without submitting. Unknown and malformed slash commands stay local. For a prompt about an absolute path, start with a verb such as `Read /tmp/example`.
 - **Scroll:** the mouse wheel, PgUp/PgDn and Shift+↑/↓ move through the conversation. Plain ↑/↓ still navigate the composer, suggestions and history. Hold Shift for native text selection in terminals that reserve mouse events for the application.
 - **Composer:** the input starts at one row and grows as you type, wrap or paste multiple lines. The line below it shows the model, provider and any custom agent. Completed replies show the agent, model and elapsed time.
 - **Tool calls:** consecutive calls share a foldable row until the next assistant message. It shows the count, the latest tool and target, output length, elapsed time when available, and failures. Click a row to toggle it or press Ctrl+O for the last visible group, even during a turn. Expanded groups show each call and its sanitized result. With `--connect`, Abra streams tool results to the connected client.
@@ -48,6 +48,23 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 - **Interrupt:** Esc or Ctrl+C stops the active turn and returns unsent messages to the composer as one editable draft. Nothing from that draft is sent until you submit it.
 
 `make test-steering` runs local terminal tests for both architectures, including HTTP and TLS streaming, using Python 3.11+, OpenSSL and QEMU. It requires no provider credentials.
+
+## Project history
+
+```bash
+abra                              # start a new conversation
+abra --continue                   # open the most recently updated conversation
+abra --continue -p "What next?"    # append a follow-up and print the reply
+abra --no-session                 # do not save this conversation
+```
+
+In the TUI, `/resume` lists this project's conversations newest first. Type part of the opening prompt to filter, press Enter to resume, or Esc to cancel. Selecting a session open in another tab switches to that tab. Each new tab starts its own history. `/clear` only clears the display; `/pivot` or `/compact` starts fresh context and leaves the old conversation available in `/resume`.
+
+Local TUI, print and JSON conversations are saved on the first prompt in `~/.abra/sessions/<project-id>/`. The nearest Git worktree root defines the project, including for subdirectories. Outside Git, Abra uses the exact physical working directory. A different checkout, nested repository or moved directory has its own history. Crossing projects with `/cd` starts fresh context.
+
+Session files contain prompts, replies and native tool exchanges, which can include sensitive file contents. Files are private to your account and unencrypted. Use `--no-session` for ephemeral work. `--session <file>` opens a specific file independently of project history. `--connect` uses server sessions (`/tabs`); RPC and child agents do not auto-save. `--continue` reports an error if the latest conversation is missing, unreadable or already open in another process.
+
+Resuming restores the saved conversation using the current provider, model, working directory and permissions. It does not execute saved commands or rerun tools. `make test-history` exercises local project history and terminal replay on both architectures using a mock provider.
 
 ## GitHub Copilot OAuth
 
