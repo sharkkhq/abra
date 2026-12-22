@@ -11,6 +11,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from test_steering import Terminal
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -54,6 +55,48 @@ def api(url, token, path, body=None, method=None, status=200, stream=False, time
         data = res.read()
         assert res.status == status, (path, res.status, data[:160])
         return data.decode() if stream else json.loads(data)
+
+
+def shared_clients(cmd, root, provider):
+    env = dict(PATH=os.environ['PATH'], HOME=str(root))
+    def manage(action):
+        return subprocess.run([*cmd, 'server', action], cwd=root, env=env, timeout=10, capture_output=True, text=True)
+
+    args = [*cmd, '--no-plugins', '--readonly', '--provider', 'openai', '--base-url',
+            f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only']
+    clients = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            def launch(i):
+                tty = Terminal(args, root)
+                clients.append(tty)
+                tty.expect(b'What would you like', 12)
+            list(pool.map(launch, range(12)))
+        state = root / '.abra/server.json'
+        assert state.stat().st_mode & 0o077 == 0
+        info = json.loads(state.read_text())
+        url = manage('status').stdout.strip()
+        assert url == f'http://127.0.0.1:{info["port"]}'
+        def request(*a, **kwargs):
+            return api(url, info['token'], *a, **kwargs)
+        assert request('health')['pid'] == info['pid']
+        sessions = request('sessions')
+        assert len(sessions) == 12 and len({s['id'] for s in sessions}) == 12, len(sessions)
+        assert all(s['cwd'] == str(root) and s['readOnly'] for s in sessions)
+        assert 'fake-local-only' not in json.dumps(sessions)
+        for i, tty in enumerate(clients):
+            tty.send(f'client-{i:02}\r'.encode())
+        for i, tty in enumerate(clients):
+            tty.expect(f'reply client-{i:02}'.encode(), 12)
+            tty.expect(b'Follow up')
+        saved = [request('sessions/' + s['id']) for s in sessions]
+        assert {m['messages'][-1]['content'] for m in saved} == {f'reply client-{i:02}' for i in range(12)}
+        assert all(m['msg_count'] == 2 for m in saved)
+        assert 'fake-local-only' not in json.dumps(saved)
+    finally:
+        for tty in clients:
+            tty.close()
+        manage('stop')
 
 
 def exercise(cmd, root, provider):
@@ -126,6 +169,7 @@ if __name__ == '__main__':
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             exercise(cmd, Path(tmp), server)
+            shared_clients(cmd, Path(tmp), server)
         finally:
             server.shutdown()
     print('PASS concurrent HTTP/SSE sessions and port fallback:', *cmd)

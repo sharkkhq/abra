@@ -98,17 +98,20 @@ def exercise(cmd, work, srv):
         next_turn = len(srv.turns) + 1
         tty.send(b'continued in picker\r')
         tty.expect(f'ANSWER_{next_turn}'.encode())
+        tty.expect(' · example · '.encode())
         assert srv.turns[-1][0]['content'] == 'inspect notes', srv.turns[-1]
         assert srv.turns[-1][-1]['content'] == 'continued in picker'
         tty.send(b'\x14')
         tty.expect(b'What would you like')
         tty.send(b'new tab only\r')
         tty.expect(f'ANSWER_{next_turn + 1}'.encode())
+        tty.expect(' · example · '.encode())
         assert len(srv.turns[-1]) == 1
         tty.send(b'\x1b1')
         tty.expect(b'continued in picker')
         tty.send(b'back on main\r')
         tty.expect(f'ANSWER_{next_turn + 2}'.encode())
+        tty.expect(' · example · '.encode())
         assert 'new tab only' not in str(srv.turns[-1])
         tty.send(b'/quit\r')
         tty.expect(b'\x1b[?1006l')

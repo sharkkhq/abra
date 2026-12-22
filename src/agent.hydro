@@ -32,6 +32,7 @@ export const MODE_RPC:   u32 = 3
 export struct SessionTab
 	title:      buf.Buf
 	remote_id:  buf.Buf
+	server_options: buf.Buf
 	cwd:        buf.Buf
 	model_spec: buf.Buf
 	messages:   buf.Buf
@@ -64,6 +65,8 @@ struct _RemoteSseCtx
 	saw_done:  u32
 	saw_error: u32
 	out_final: *buf.Buf
+	prompt: *const u8
+	prompt_len: usize
 end
 
 struct _SubTaskMeta
@@ -135,7 +138,11 @@ export struct AgentState
 	active_tab:         usize
 	sse_out_fd:         i64
 	remote_mode:        u32
-	_pad2:              u32
+	shared:             bool
+	explicit_endpoint:  bool
+	steering:           bool
+	aborting:          bool
+	shared_worker:      bool
 	remote_cli:         client.RemoteClient
 	settings:           cfgmod.AbraSettings
 	self_exe:           buf.Buf
@@ -219,6 +226,7 @@ function tab_free_fields(t: *SessionTab)
 	end
 	buf.buf_free(&t.title)
 	buf.buf_free(&t.remote_id)
+	buf.buf_free(&t.server_options)
 	buf.buf_free(&t.cwd)
 	buf.buf_free(&t.model_spec)
 	buf.buf_free(&t.messages)
@@ -299,7 +307,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 end
 
 function agent_free(a: *AgentState)
-	if a.remote_mode ~= 0 then
+	if a.remote_mode ~= 0 or a.shared then
 		client.client_free(&a.remote_cli)
 		a.remote_mode = 0
 	end
@@ -401,7 +409,7 @@ function sync_acp_client(a: *AgentState): bool
 			agent_reset_acp_session(a)
 		end
 		a.acp_cli.copilot = copilot
-		a.acp_cli.interactive = a.tui_st.raw_active ~= 0
+		a.acp_cli.interactive = a.tui_st.raw_active ~= 0 or a.shared_worker
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.subagents = subagents
 		a.acp_cli.parent_model = &a.p_cfg.model
@@ -570,6 +578,7 @@ function open_history(a: *AgentState, path: *const u8): bool
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	agent_reset_acp_session(a)
 	a.session = next
+	if a.shared and a.tab_count > 0 then buf.buf_clear(&tab_at(a, a.active_tab).remote_id) end
 	a.has_session = 1
 	accepted = true
 	local old = a.messages
@@ -716,6 +725,12 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 	if not buf.buf_push_byte(&obj, 125) then
 		return false
 	end
+	ensure_history(a)
+	if not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
+	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+function ensure_history(a: *AgentState)
 	if a.automatic and a.has_session == 0 and a.msg_count == 0 then
 		if sess.history_create(&a.session, &a.home, &a.cwd, &a.sess_path) then
 			a.has_session = 1
@@ -724,8 +739,6 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 			else print_stderr("abra: could not create project history; continuing without saving.\n") end
 		end
 	end
-	if not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
-	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
 end
 
 function agent_append_assistant_msg(a: *AgentState, reply: *const prov.LlmReply): bool
@@ -1870,6 +1883,12 @@ function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const
 	local label: buf.Buf
 	if not buf.buf_init(&label, 0) then return end
 	defer buf.buf_free(&label)
+	if a.sse_out_fd >= 0 then
+		local ok = buf.buf_push_cstr(&label, "{\"sessionUpdate\":\"tool_call\",\"status\":\"in_progress\",\"name\":") and buf.buf_push_json_str(&label, name, n)
+		ok = ok and buf.buf_push_cstr(&label, ",\"target\":") and buf.buf_push_json_str(&label, target, len) and buf.buf_push_byte(&label, 125)
+		if ok then local _sent = server.server_sse_send(a.sse_out_fd, "tool_call", label.ptr, label.len) end
+		return
+	end
 	local _name = tui.tui_sanitize_into(&label, name, n, false)
 	if len > 0 then
 		local _detail = buf.buf_push_cstr(&label, "  ") and tui.tui_sanitize_into(&label, target, len, false)
@@ -2241,6 +2260,7 @@ end
 
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	if a.shared and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
 	defer clear_pending_calls(a)
 	a.ui_progress.cancelled = false
 	local settled = false
@@ -2409,7 +2429,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		while i < tc_cnt do
 			// Finish a running batch, but don't start stale work after a correction.
 			// Every advertised tool ID still needs a result before another user turn.
-			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or tui.tui_queue_count(&a.tui_st) > 0 then
+			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_count(&a.tui_st) > 0 then
 				local skipped: *const u8 = "Skipped: user supplied new instructions."
 				if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then skipped = "Skipped: user interrupted." end
 				while i < tc_cnt do
@@ -2575,7 +2595,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 								bb_mk = bb_mk + 1
 							end
 
-							if a.mode == MODE_TUI and bb_task_cnt > 0 then
+							if (a.mode == MODE_TUI or a.sse_out_fd >= 0) and bb_task_cnt > 0 then
 								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len)
 							end
 							if bb_task_cnt > 0 then
@@ -2652,10 +2672,10 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local targ: buf.Buf
 			local _ti = buf.buf_init(&targ, 128)
 
-			if a.mode == MODE_TUI or a.sse_out_fd >= 0 then extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ) end
-			if a.mode == MODE_TUI then
+			if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
+				extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ)
 				tool_activity(a, nm_p, tc.name_len, targ.ptr, targ.len)
-				tui.tui_set_progress(&a.tui_st, true)
+				if a.mode == MODE_TUI then tui.tui_set_progress(&a.tui_st, true) end
 			end
 
 			local tout: tools.ToolOut
@@ -2681,7 +2701,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			end
 			return 0
 		end
-		if tui.tui_queue_count(&a.tui_st) > 0 then
+		if a.steering or tui.tui_queue_count(&a.tui_st) > 0 then
 			settled = true
 			return 0
 		end
@@ -2698,6 +2718,7 @@ function print_help()
 	print_stdout("  abra --mode rpc                         Bidirectional JSONL RPC on stdin/stdout\n")
 	print_stdout("  abra mcp [--readonly] [--subagents]     Serve Abra tools over MCP stdio\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
+	print_stdout("  abra server start|status|stop          Manage the shared per-user server\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
@@ -2711,6 +2732,7 @@ function print_help()
 	print_stdout("  --model <id>              Model ID (or acp/<gemini-model> for Gemini via ACP)\n")
 	print_stdout("  --base-url <url>          Override API base URL\n")
 	print_stdout("  --connect <url>           Connect to remote `abra serve` HTTP/SSE server\n")
+	print_stdout("  --standalone              Run this terminal without the shared server\n")
 	print_stdout("  --token <secret>          Bearer token for serve/--connect (or ABRA_SERVER_TOKEN)\n")
 	print_stdout("  --code-mode <off|hybrid>  Enable/disable embedded Chai Code Mode (default: off)\n")
 	print_stdout("  --continue                Continue the latest conversation in this project\n")
@@ -4887,6 +4909,7 @@ function swap_tab_history(a: *AgentState, t: *SessionTab)
 end
 
 function detach_history(a: *AgentState)
+	if a.shared and a.tab_count > 0 then buf.buf_clear(&tab_at(a, a.active_tab).remote_id) end
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	a.has_session = 0
 	buf.buf_clear(&a.sess_path)
@@ -5273,9 +5296,14 @@ end
 // One request per connection. After the request body, a readable socket
 // means the interactive client disconnected or abandoned the response.
 function _client_disconnected(ctx: u64): bool
-	local fd = ctx as i64
+	local a = ctx as *AgentState
+	local fd = a.sse_out_fd
 	local ready: u32 = 0
-	return host.poll_fds(&fd, 1, 0, &ready) > 0 and ready ~= 0
+	if host.poll_fds(&fd, 1, 0, &ready) <= 0 or ready == 0 then return false end
+	local signal: u64 = 0
+	if host.fd_read(fd, &signal as *u8, 8) ~= 8 or signal ~= 0 then return true end
+	a.steering = true
+	return false
 end
 
 function _worker_cleanup(host_ctx: u64)
@@ -5297,15 +5325,39 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			if not tab_buf_copy(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
 			a.cm_ctx.cwd_cstr = a.cwd.ptr
 		end
-		if not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1 end
-		if s.model.len > 0 and not buf.bytes_eq(s.model.ptr, s.model.len, ctx.baseline.name.ptr, ctx.baseline.name.len) then
+		a.shared_worker = s.local_client
+		if s.local_client then
+			if s.no_plugins then a.no_plugins = 1 end
+			if s.no_context then a.no_context_files = 1 end
+			if s.trust then a.trust_project = 1 end
+			if s.reverse then a.acp_reverse = 1 end
+			if s.insecure then a.p_cfg.insecure_tls = 1 end
+			if s.system.len > 0 then local _sys = tab_buf_copy(&a.sys_override, s.system.ptr, s.system.len) end
+			load_user_settings(a)
+			if a.prov_store_path.len > 0 then
+				local _load = pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr)
+				local _env = pstore.provider_store_populate_env(&a.prov_store, a.envp)
+			end
+		end
+		if s.endpoint.len > 0 then
+			// A per-client endpoint can only use the key supplied with it.
+			// Never redirect a credential from the server's provider store.
+			local slash, found = buf.bytes_find(s.model.ptr, s.model.len, "/", 1, 0)
+			local start: usize = 0
+			if found then start = slash + 1 end
+			a.p_cfg.kind = pstore.wire_cstr_to_kind(s.wire.ptr, s.wire.len)
+			if not tab_buf_copy(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
+				not tab_buf_copy(&a.p_cfg.api_key, s.key.ptr, s.key.len) or not buf.buf_ensure_nul(&a.p_cfg.api_key) or
+				not tab_buf_copy(&a.p_cfg.model, ((s.model.ptr as u64) + (start as u64)) as *const u8, s.model.len - start) or not buf.buf_ensure_nul(&a.p_cfg.model) then return -1 end
+		elseif s.model.len > 0 and (s.local_client or not buf.bytes_eq(s.model.ptr, s.model.len, ctx.baseline.name.ptr, ctx.baseline.name.len)) then
 			if not pstore.provider_store_resolve_model(&a.prov_store, s.model.ptr, s.model.len, a.envp, &a.p_cfg) then return -1 end
+		elseif not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1
 		end
 		if a.p_cfg.base_url.len == 0 then return -1 end
 		a.provider_configured = 1
 		if s.readonly then a.readonly_mode = 1 end
-		if not s.subagents then a.no_subagents = 1 end
-		if not s.code_mode then a.p_cfg.enable_chai = 0 end
+		if not s.subagents then a.no_subagents = 1 else a.explicit_subagents = 1 end
+		if not s.code_mode then a.p_cfg.enable_chai = 0 else a.p_cfg.enable_chai = 1 end
 		if a.no_plugins == 0 then
 			local _load = plugins.plugins_load(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0)
 		end
@@ -5319,17 +5371,18 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		ctx.initialized = true
 	end
 	local old = a.messages.len
+	a.steering = false
 	a.sse_out_fd = sse_fd
 	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
 		a.ui_progress.on_tick = _client_disconnected
-		a.ui_progress.ctx = sse_fd as u64
+		a.ui_progress.ctx = a as u64
 		a.p_cfg.progress = &a.ui_progress
 	end
 	local rc = agent_run_prompt(a, text_ptr, text_len, out_text)
 	a.p_cfg.progress = 0 as *progress.Progress
 	a.sse_out_fd = -1
 
-	if rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0 or a.messages.len < old then return -1 end
+	if (rc ~= 0 and not a.ui_progress.cancelled and a.p_cfg.aborted == 0) or a.messages.len < old then return -1 end
 	if not buf.buf_push_bytes(&s.messages, ((a.messages.ptr as u64) + (old as u64)) as *const u8, a.messages.len - old) then return -1 end
 	s.msg_count = a.msg_count
 	s.turns = a.turn_count
@@ -5389,7 +5442,110 @@ function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 	return ok and buf.buf_push_byte(providers, 93) and prov.provider_build_tools_mcp(&srv.tools, srv.code_mode, a.p_cfg.tool_flags)
 end
 
-function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
+struct Startup
+	lock: i64
+	ready: i64
+	path: *const u8
+end
+
+function state_path(a: *const AgentState, out: *buf.Buf, file: *const u8): bool
+	buf.buf_clear(out)
+	return a.home.len > 0 and a.home.ptr[0] == 47 and buf.buf_push_bytes(out, a.home.ptr, a.home.len) and
+		buf.buf_push_cstr(out, "/.abra/") and buf.buf_push_cstr(out, file) and buf.buf_ensure_nul(out)
+end
+
+function publish_server(srv: *server.AbraServer, boot: *const Startup): bool
+	local info: buf.Buf
+	if not buf.buf_init(&info, 0) then return false end
+	defer buf.buf_free(&info)
+	if not buf.buf_push_cstr(&info, "{\"pid\":") or not buf.buf_push_i64(&info, host.proc_getpid()) or
+		not buf.buf_push_cstr(&info, ",\"port\":") or not buf.buf_push_u64(&info, srv.port as u64) or
+		not buf.buf_push_cstr(&info, ",\"token\":") or not buf.buf_push_json_str(&info, srv.token.ptr, srv.token.len) or
+		not buf.buf_push_cstr(&info, "}\n") or not pstore.save_private(boot.path, &info) then return false end
+	srv.lock_fd = boot.lock
+	srv.managed = true
+	srv.state_path = boot.path
+	local ready: u8 = 1
+	local ok = host.fd_write_all(boot.ready, &ready, 1) == 1
+	local _close = host.fs_close(boot.ready)
+	return ok
+end
+
+// Serialize startup separately from the server lifetime lock. A stale JSON
+// file never establishes ownership and a port conflict never means reuse.
+function shared_connect(a: *AgentState, launch: bool): bool
+	if not pstore.provider_store_ensure_dir(a.envp) then return false end
+	local path: buf.Buf
+	local info: buf.Buf
+	local token: buf.Buf
+	local _p = buf.buf_init(&path, 0)
+	local _i = buf.buf_init(&info, 0)
+	local _t = buf.buf_init(&token, 0)
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&info)
+	defer buf.buf_free(&token)
+	if not state_path(a, &path, "server.start") then return false end
+	local gate = host.fs_open_rw_create(path.ptr)
+	if gate < 0 then return false end
+	defer do local _g = host.fs_close(gate) end
+	if host.fs_flock(gate, 2) < 0 or not state_path(a, &path, "server.lock") then return false end
+	local lock = host.fs_open_rw_create(path.ptr)
+	if lock < 0 then return false end
+	defer do local _l = host.fs_close(lock) end
+	if not state_path(a, &path, "server.json") then return false end
+	local acquired = host.fs_flock(lock, 6)
+	if acquired == 0 then
+		if not launch then return false end
+		local fds: [2]i32
+		if host.pipe_create(&fds[0]) < 0 then return false end
+		local pid = host.proc_fork()
+		if pid == 0 then
+			local _close = host.fs_close(fds[0] as i64)
+			local _gate = host.fs_close(gate)
+			if host.proc_setsid() < 0 then host.proc_exit(1) end
+			local null = host.fs_open_rw_create("/dev/null")
+			if null < 0 then host.proc_exit(1) end
+			local i: i32 = 0
+			while i < 3 do
+				if host.proc_dup2(null as i32, i) < 0 then host.proc_exit(1) end
+				i += 1
+			end
+			local _null = host.fs_close(null)
+			local boot: Startup
+			boot.lock = lock; boot.ready = fds[1] as i64; boot.path = path.ptr
+			local args: [2]u64
+			args[0] = a.self_exe.ptr as u64
+			args[1] = ("serve" as *const u8) as u64
+			local rc = run_subcmd_serve(2, &args[0], a.envp, &boot)
+			host.proc_exit(rc)
+		end
+		local _writer = host.fs_close(fds[1] as i64)
+		local ready: u8 = 0
+		local n = host.fd_read(fds[0] as i64, &ready, 1)
+		local _reader = host.fs_close(fds[0] as i64)
+		if pid < 0 or n ~= 1 or ready ~= 1 then return false end
+	elseif acquired ~= -11 then return false end
+	if not buf.read_file_all(path.ptr, &info) then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, info.ptr, info.len) or not extract_str_arg(&doc, 0, "token", 5, &token) or token.len == 0 then return false end
+	local port, valid = json.json_as_i64_loose(&doc, json.json_obj_get(&doc, 0, "port", 4))
+	if not valid or port <= 0 or port > 65535 then return false end
+	if acquired == 0 and port ~= 7742 then
+		print_stderr("Warning: port 7742 is already in use. Shared Abra server selected port ")
+		buf.buf_clear(&info)
+		local _port = buf.buf_push_i64(&info, port) and buf.buf_push_byte(&info, 10)
+		local _print = host.fd_write_all(host.STDERR_FD, info.ptr, info.len)
+	end
+	buf.buf_clear(&path)
+	if not buf.buf_push_cstr(&path, "http://127.0.0.1:") or not buf.buf_push_i64(&path, port) then return false end
+	if not client.client_init(&a.remote_cli, path.ptr, path.len, token.ptr, token.len, 0) then return false end
+	a.shared = true
+	return true
+end
+
+function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *const Startup): i64
 	local a: AgentState
 	if not agent_init(&a, envp) then
 		print_stderr("Error: out of memory initializing abra serve\n")
@@ -5495,7 +5651,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		i = i + 1
 	end
 
-	if tok_buf.len == 0 then
+	if tok_buf.len == 0 and (boot as u64) == 0 then
 		local ep, el = buf.env_get(envp, "ABRA_SERVER_TOKEN", 17)
 		if (ep as u64) ~= 0 and el > 0 then
 			local _et = buf.buf_push_bytes(&tok_buf, ep, el)
@@ -5545,7 +5701,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 	end
 	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
-	if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not pstore.load_seat_models(&a.prov_store, a.envp) and not copilot_refresh(&a) then
+	if pstore.copilot_oauth_index(&a.prov_store) >= 0 and not pstore.load_seat_models(&a.prov_store, a.envp) and (boot as u64) == 0 and not copilot_refresh(&a) then
 		print_stderr("Warning: could not load Copilot seat models. Run abra copilot login.\n")
 	end
 	local ctx: ServerContext
@@ -5599,6 +5755,13 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		print_stderr("\n")
 	end
 
+	if (boot as u64) ~= 0 then
+		if not publish_server(&srv, boot) then return 1 end
+		local rc = server.server_run(&srv)
+		local _delete = host.fs_unlink(boot.path)
+		if rc < 0 then return 1 end
+		return 0
+	end
 	local sidx0 = server.server_session_create(&srv, "main", 4, a.cwd.ptr as *const u8, a.cwd.len)
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
@@ -5612,6 +5775,35 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 		return 1
 	end
 	return 0
+end
+
+// Only the local interactive client owns its ABRA1 writer. Mirror the new
+// canonical messages the server committed without running prompts twice.
+function mirror_turn(ctx: *_RemoteSseCtx, doc: *const json.JsonDoc, array: i32): bool
+	local a = ctx.a
+	local i = json.json_arr_get(doc, array, 0)
+	local text: buf.Buf
+	local _init = buf.buf_init(&text, 0)
+	defer buf.buf_free(&text)
+	ensure_history(a)
+	while i >= 0 do
+		local role, n = json.json_raw_slice(doc, json.json_obj_get(doc, i, "role", 4))
+		local raw, size = json.json_raw_slice(doc, i)
+		if buf.bytes_eq(role, n, "user", 4) then
+			if not save_record(a, sess.REC_USER, 0, ctx.prompt, ctx.prompt_len) then return false end
+		elseif buf.bytes_eq(role, n, "assistant", 9) then
+			if json.json_obj_get(doc, i, "tool_calls", 10) >= 0 then
+				if not save_record(a, sess.REC_TOOL_CALL, sess.FLAG_MESSAGE_JSON, raw, size) then return false end
+			elseif extract_str_arg(doc, i, "content", 7, &text) and text.len > 0 then
+				if not save_record(a, sess.REC_ASSISTANT, 0, text.ptr, text.len) then return false end
+			end
+		elseif buf.bytes_eq(role, n, "tool", 4) then
+			if not save_record(a, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, raw, size) then return false end
+		else return false end
+		if not agent_append_msg_raw(a, raw, size) then return false end
+		i = doc.toks[i as usize].next_sib
+	end
+	return true
 end
 
 function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
@@ -5633,6 +5825,11 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 	defer buf.buf_free(&tmp)
 
+	local appended = json.json_obj_get(&doc, 0, "append", 6)
+	if appended >= 0 and ctx.a.shared then
+		if not mirror_turn(ctx, &doc, appended) then ctx.saw_error = 1 end
+		return 0
+	end
 	if json.json_obj_get(&doc, 0, "sessionUpdate", 13) >= 0 then
 		if ctx.to_tui ~= 0 then acp_update(ctx.a as u64, &doc, 0) end
 		return 0
@@ -5811,6 +6008,66 @@ function remote_populate_tabs(a: *AgentState)
 	end
 end
 
+function json_switch(out: *buf.Buf, field: *const u8, on: bool): bool
+	if not buf.buf_push_cstr(out, field) then return false end
+	if on then return buf.buf_push_cstr(out, "true") end
+	return buf.buf_push_cstr(out, "false")
+end
+
+function shared_session(a: *AgentState, t: *SessionTab): bool
+	local body: buf.Buf
+	local label: buf.Buf
+	local _b = buf.buf_init(&body, 0)
+	local _l = buf.buf_init(&label, 0)
+	defer buf.buf_free(&body)
+	defer buf.buf_free(&label)
+	if a.provider_configured ~= 0 then local _model = provider_status_label(a, &label) end
+	local ok = buf.buf_push_cstr(&body, "{\"title\":") and buf.buf_push_json_str(&body, t.title.ptr, t.title.len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"cwd\":") and buf.buf_push_json_str(&body, a.cwd.ptr, a.cwd.len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"model\":") and buf.buf_push_json_str(&body, label.ptr, label.len)
+	ok = ok and buf.buf_push_cstr(&body, ",\"agent\":") and buf.buf_push_json_str(&body, a.active_agent_name.ptr, a.active_agent_name.len)
+	ok = ok and json_switch(&body, ",\"readOnly\":", a.readonly_mode ~= 0) and json_switch(&body, ",\"codeMode\":", a.p_cfg.enable_chai ~= 0)
+	ok = ok and json_switch(&body, ",\"subagents\":", (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0)
+	if not ok then return false end
+	local public_len = body.len
+	if t.remote_id.len > 0 then
+		if buf.bytes_eq(t.server_options.ptr, t.server_options.len, body.ptr, body.len) then return true end
+		if not buf.buf_push_byte(&body, 125) or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then return false end
+	else
+		ok = json_switch(&body, ",\"noPlugins\":", a.no_plugins ~= 0) and json_switch(&body, ",\"noContext\":", a.no_context_files ~= 0)
+		ok = ok and json_switch(&body, ",\"trust\":", a.trust_project ~= 0) and json_switch(&body, ",\"reverse\":", a.acp_reverse ~= 0)
+		ok = ok and json_switch(&body, ",\"insecure\":", a.p_cfg.insecure_tls ~= 0)
+		if a.messages.len > 0 then
+			ok = ok and buf.buf_push_cstr(&body, ",\"messages\":[") and buf.buf_push_bytes(&body, a.messages.ptr, a.messages.len) and buf.buf_push_byte(&body, 93)
+		end
+		ok = ok and buf.buf_push_cstr(&body, ",\"local\":{\"system\":") and buf.buf_push_json_str(&body, a.sys_override.ptr, a.sys_override.len)
+		if a.explicit_endpoint then
+			local wire = pstore.wire_kind_to_cstr(a.p_cfg.kind)
+			ok = ok and buf.buf_push_cstr(&body, ",\"wire\":") and buf.buf_push_json_str(&body, wire, buf.cstr_len(wire))
+			ok = ok and buf.buf_push_cstr(&body, ",\"endpoint\":") and buf.buf_push_json_str(&body, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len)
+			ok = ok and buf.buf_push_cstr(&body, ",\"key\":") and buf.buf_push_json_str(&body, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len)
+		end
+		if not ok or not buf.buf_push_cstr(&body, "}}") or not client.create_json(&a.remote_cli, &body, &t.remote_id) then return false end
+	end
+	return tab_buf_copy(&t.server_options, body.ptr, public_len)
+end
+
+function _shared_tick(ctx: u64): bool
+	local a = ctx as *AgentState
+	if tui.tui_poll_abort(&a.tui_st) then
+		if a.aborting then return true end
+		a.aborting = true
+		local active = tab_at(a, a.active_tab)
+		return not client.control(&a.remote_cli, &active.remote_id, "/abort")
+	end
+	if not a.steering and tui.tui_queue_count(&a.tui_st) > 0 then
+		local t = tab_at(a, a.active_tab)
+		a.steering = true
+		local _stop = client.control(&a.remote_cli, &t.remote_id, "/steer")
+	end
+	return false
+end
+
 function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	defer clear_pending_calls(a)
 	a.ui_progress.cancelled = false
@@ -5818,7 +6075,16 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if (t as u64) == 0 then
 		return -1
 	end
-	if t.remote_id.len == 0 then
+	if a.shared then
+		if not shared_session(a, t) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server unavailable. Restart Abra to reconnect.")
+			return -1
+		end
+		a.steering = false
+		a.aborting = false
+		a.ui_progress.on_tick = _shared_tick
+		a.ui_progress.ctx = a as u64
+	elseif t.remote_id.len == 0 then
 		if not client.client_create_session(&a.remote_cli as *const client.RemoteClient, t.title.ptr as *const u8, t.title.len, t.model_spec.ptr as *const u8, t.model_spec.len, &t.remote_id) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to allocate remote session.")
 			return -1
@@ -5830,9 +6096,12 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 
 	local started_ns = host.time_mono_ns()
 	tui.tui_stream_begin(&a.tui_st)
-	tui.tui_spinner_tick(&a.tui_st, "remote", 6, 0)
+	if a.shared then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
+	else tui.tui_spinner_tick(&a.tui_st, "remote", 6, 0) end
 	local rctx: _RemoteSseCtx
 	rctx.a = a
+	rctx.prompt = prompt_ptr
+	rctx.prompt_len = prompt_len
 	rctx.to_tui = 1
 	rctx.saw_delta = 0
 	rctx.saw_done = 0
@@ -5848,6 +6117,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	tui.tui_set_progress(&a.tui_st, false)
 	tui.tui_spinner_clear(&a.tui_st)
 	tui.tui_stream_end(&a.tui_st)
+	if a.shared then
+		if a.aborting then a.ui_progress.cancelled = true end
+		a.ui_progress.on_tick = _tui_tick
+		a.ui_progress.ctx = (&a.tui_st) as u64
+	end
 
 	t.flags = t.flags & (~1 as u32) // clear busy
 	sync_tui_status(a)
@@ -5884,7 +6158,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(a1, l1, "sessions", 8) then
 			return run_subcmd_sessions(argc, argv)
 		elseif buf.bytes_eq(a1, l1, "serve", 5) then
-			return run_subcmd_serve(argc, argv, envp)
+			return run_subcmd_serve(argc, argv, envp, 0 as *const Startup)
 		elseif buf.bytes_eq(a1, l1, "mcp", 3) then
 			mcp_mode = true
 			first_arg = 2
@@ -5903,6 +6177,23 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	defer agent_free(&a)
 	resolve_self_exe(&a, argv)
 
+	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "server", 6) then
+		local action: *const u8 = "status"
+		if argc > 2 then action = argv[2] as *const u8 end
+		local n = buf.cstr_len(action)
+		local start = buf.bytes_eq(action, n, "start", 5)
+		local stop = buf.bytes_eq(action, n, "stop", 4)
+		if not start and not stop and not buf.bytes_eq(action, n, "status", 6) then print_stderr("Usage: abra server start|status|stop\n"); return 2 end
+		if not shared_connect(&a, start) then print_stderr("No shared Abra server available.\n"); return 1 end
+		if stop then
+			if not client.control(&a.remote_cli, 0 as *const buf.Buf, "/v1/shutdown") then return 1 end
+			return 0
+		end
+		local _url = host.fd_write_all(host.STDOUT_FD, a.remote_cli.base_url.ptr, a.remote_cli.base_url.len)
+		print_stdout("\n")
+		return 0
+	end
+
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "copilot", 7) then
 		return run_subcmd_copilot(&a, argc, argv)
 	end
@@ -5914,6 +6205,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local connect_url_len: usize = 0
 	local explicit_model = false
 	local resume_latest = false
+	local standalone = false
 	local explicit_code_mode = false
 	local cli_base_url_forced = false
 	local cli_api_key_forced = false
@@ -5993,6 +6285,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			else
 				a.mode = MODE_TUI
 			end
+		elseif buf.bytes_eq(arg, alen, "--standalone", 12) then
+			standalone = true
 		elseif buf.bytes_eq(arg, alen, "--continue", 10) then
 			resume_latest = true
 		elseif buf.bytes_eq(arg, alen, "--session", 9) and i + 1 < argc then
@@ -6054,6 +6348,14 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	if mcp_mode then
 		return run_tool_server(&a)
+	end
+	if not standalone and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
+		if not shared_connect(&a, true) then
+			print_stderr("Could not start or discover shared Abra server. Use --standalone for a private session.\n")
+			return 1
+		end
+		a.explicit_endpoint = cli_api_key_forced or cli_base_url_forced
+		a.remote_cli.include_messages = 1
 	end
 	if pstore.provider_store_default_path(a.envp, &a.prov_store_path) and a.prov_store_path.len > 0 then
 		a.store_load_failed = not pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8)
@@ -6211,6 +6513,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	else
 		local _t0 = tab_append_empty(&a, "main", 4)
 		a.active_tab = 0
+		if a.shared and (_t0 < 0 or not shared_session(&a, tab_at(&a, 0))) then
+			print_stderr("Failed to register shared Abra session.\n")
+			return 1
+		end
 	end
 	shade.init(&a.tui_st.palette, envp)
 	local _te = tui.tui_enter(&a.tui_st)
@@ -6218,7 +6524,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.ctx = (&a.tui_st) as u64
 		a.p_cfg.progress = &a.ui_progress
-		if a.remote_mode ~= 0 then a.remote_cli.progress = &a.ui_progress end
+		if a.remote_mode ~= 0 or a.shared then a.remote_cli.progress = &a.ui_progress end
 	end
 	sync_tui_status(&a)
 	tabs_sync_tui(&a)
