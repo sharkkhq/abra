@@ -128,6 +128,7 @@ export struct AgentState
 	journal_failed: bool
 	uncertain: bool
 	view: context.State
+	prompt_single: bool
 	window: u64
 	schema_bytes: usize
 	msg_count:        u64
@@ -473,6 +474,7 @@ end
 
 function agent_rebuild_system_prompt(a: *AgentState): bool
 	buf.buf_clear(&a.sys_prompt)
+	a.prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
 	if a.sys_override.len > 0 then
 		if not buf.buf_push_bytes(&a.sys_prompt, a.sys_override.ptr as *const u8, a.sys_override.len) then
 			return false
@@ -488,6 +490,8 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 		if a.no_context_files ~= 0 then
 			flags = flags | 4
 		end
+		if a.readonly_mode ~= 0 then flags = flags | 8 end
+		if a.prompt_single then flags = flags | 16 end
 		if not cfgmod.build_system_prompt(
 			a.home.ptr as *const u8, a.home.len,
 			a.cwd.ptr as *const u8, a.cwd.len,
@@ -2073,6 +2077,13 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		return
 	end
 	local usage = buf.bytes_eq(kind.ptr, kind.len, "usage_update", 12)
+	if usage then
+		local size, known = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "size", 4))
+		if known and size > 0 then
+			a.p_cfg.model_window = size as u64
+			a.view.window = window_size(a)
+		end
+	end
 	local start = buf.bytes_eq(kind.ptr, kind.len, "tool_call", 9)
 	if not usage and not start and not buf.bytes_eq(kind.ptr, kind.len, "tool_call_update", 16) then return end
 	if a.sse_out_fd >= 0 then
@@ -2370,7 +2381,18 @@ end
 
 function window_size(a: *AgentState): u64
 	if a.window > 0 then return a.window end
+	if a.p_cfg.model_window > 0 then return a.p_cfg.model_window end
 	return context.default_window(&a.p_cfg.model)
+end
+
+function prepare_model(a: *AgentState): bool
+	if not a.p_cfg.model_checked and a.p_cfg.kind == prov.PROV_COPILOT_OAUTH and pstore.load_seat_models(&a.prov_store, a.envp) then
+		a.p_cfg.model_window = pstore.seat_window(&a.prov_store, &a.p_cfg.model)
+	end
+	prov.discover_model(&a.p_cfg)
+	if (a.p_cfg.progress as u64) ~= 0 and a.p_cfg.progress.cancelled then return false end
+	if a.prompt_single ~= (a.p_cfg.calls_mode == prov.CALLS_SINGLE) then return agent_rebuild_system_prompt(a) end
+	return true
 end
 
 function parse_window(a: *AgentState, value: *const u8): bool
@@ -2424,6 +2446,7 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 end
 
 function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
+	if not prepare_model(a) then return false end
 	local projected: buf.Buf
 	if not buf.buf_init(&projected, 0) then return false end
 	defer buf.buf_free(&projected)
@@ -2442,7 +2465,12 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		a.view.original = preview.original; a.view.used = preview.used; a.view.window = preview.window; a.view.folded = preview.folded
 		if not _fits then a.view.used = preview.original end
 	end
+	local parallel: *const u8 = "null"
+	if a.p_cfg.calls_mode == prov.CALLS_SINGLE then parallel = "false"
+	elseif a.p_cfg.calls_mode == prov.CALLS_MULTI then parallel = "true" end
 	return buf.buf_push_cstr(report, "{\"contextUsed\":") and buf.buf_push_u64(report, a.view.used) and
+		buf.buf_push_cstr(report, ",\"advertisedWindow\":") and buf.buf_push_u64(report, a.p_cfg.model_window) and
+		buf.buf_push_cstr(report, ",\"parallelToolCalls\":") and buf.buf_push_cstr(report, parallel) and
 		buf.buf_push_cstr(report, ",\"contextWindow\":") and buf.buf_push_u64(report, a.view.window) and
 		buf.buf_push_cstr(report, ",\"original\":") and buf.buf_push_u64(report, a.view.original) and
 		buf.buf_push_cstr(report, ",\"folded\":") and buf.buf_push_u64(report, a.view.folded) and
@@ -2539,6 +2567,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
 		return -1
 	end
+	if not prepare_model(a) then return -1 end
 	a.repeat_count = 0
 
 	local msg_arr: buf.Buf
@@ -2653,6 +2682,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
+		a.view.window = window_size(a)
 		if not warm then context.observe(&a.view, fixed_context(a) + msg_arr.len, reply.prompt_tokens, reply.cached_tokens)
 		elseif reply.prompt_tokens > 0 then a.view.used = reply.prompt_tokens; a.view.cached = reply.cached_tokens end
 		a.total_out_tok = a.total_out_tok + reply.completion_tokens
@@ -2710,8 +2740,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		while i < tc_cnt do
 			// Finish a running batch, but don't start stale work after a correction.
 			// Every advertised tool ID still needs a result before another user turn.
-			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_count(&a.tui_st) > 0 then
+			local single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
+			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_count(&a.tui_st) > 0 or (single and i > 0) then
 				local skipped: *const u8 = "Skipped: user supplied new instructions."
+				if single and i > 0 then skipped = "Skipped: one tool per response. Check the first result before continuing." end
 				if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then skipped = "Skipped: user interrupted." end
 				while i < tc_cnt do
 					local pending = prov.llm_reply_tc_get(&reply, i)
@@ -2724,7 +2756,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				end
 				break
 			end
-			if a.readonly_mode == 0 and i + 1 < tc_cnt then
+			if not single and a.readonly_mode == 0 and i + 1 < tc_cnt then
 				// Count contiguous valid bash/shell calls starting at i
 				local run_end: usize = i
 				while run_end < tc_cnt do
@@ -3113,6 +3145,7 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		end
 	end
 	a.p_cfg.kind = wire
+	prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
 	local default_model = a.p_cfg.model.len == 0
 	if a.p_cfg.base_url.len == 0 then
 		local _cdu = buf.buf_push_bytes(&a.p_cfg.base_url, d_url.ptr as *const u8, d_url.len)
@@ -3183,6 +3216,7 @@ function apply_saved_provider_preserve_cli(a: *AgentState, idx: usize): bool
 	end
 
 	if ov_url.len > 0 then
+		if not buf.bytes_eq(ov_url.ptr, ov_url.len, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) then prov.reset_model(&a.p_cfg, prov.CALLS_AUTO) end
 		buf.buf_clear(&a.p_cfg.base_url)
 		local _u1 = buf.buf_push_bytes(&a.p_cfg.base_url, ov_url.ptr as *const u8, ov_url.len)
 		local _u2 = buf.buf_ensure_nul(&a.p_cfg.base_url)
@@ -3260,7 +3294,7 @@ function preset_fill(preset_id: u32, p: *pstore.SavedProvider)
 		p.wire = prov.PROV_OPENAI_COMPAT
 		local _n0 = buf.buf_push_cstr(&p.name, "deepseek")
 		local _u0 = buf.buf_push_cstr(&p.base_url, "https://api.deepseek.com/v1")
-		local _m0 = buf.buf_push_cstr(&p.default_model, "deepseek-chat")
+		local _m0 = buf.buf_push_cstr(&p.default_model, "deepseek-flash")
 		local _e0 = buf.buf_push_cstr(&p.api_key_env, "DEEPSEEK_API_KEY")
 	elseif preset_id == 1 then
 		p.wire = prov.PROV_OPENAI_COMPAT
@@ -3595,7 +3629,7 @@ function run_custom_provider_wizard(a: *AgentState)
 	if not tui.tui_input(&a.tui_st, "Base URL", "https://api.example.com/v1", false, &entry.base_url) then
 		return
 	end
-	if not tui.tui_input(&a.tui_st, "Default model", "e.g. deepseek-chat", false, &entry.default_model) then
+	if not tui.tui_input(&a.tui_st, "Default model", "e.g. deepseek-flash", false, &entry.default_model) then
 		return
 	end
 	if not tui.tui_input(&a.tui_st, "API key (masked · empty = use env var)", "sk-...", true, &entry.api_key) then
@@ -4531,6 +4565,7 @@ function apply_agent_entry(a: *AgentState, cat: *const prompts.ExtCatalog, idx: 
 	end
 	local _bn = buf.buf_ensure_nul(&a.active_agent_body)
 	if allow_model_override and e.model_len > 0 then
+		prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
 		local mptr = ((cat.pool.ptr as u64) + (e.model_off as u64)) as *const u8
 		buf.buf_clear(&a.p_cfg.model)
 		local _mp = buf.buf_push_bytes(&a.p_cfg.model, mptr, e.model_len)
@@ -5785,6 +5820,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			local start: usize = 0
 			if found then start = slash + 1 end
 			a.p_cfg.kind = pstore.wire_cstr_to_kind(s.wire.ptr, s.wire.len)
+			prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
 			if not tab_buf_copy(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
 				not tab_buf_copy(&a.p_cfg.api_key, s.key.ptr, s.key.len) or not buf.buf_ensure_nul(&a.p_cfg.api_key) or
 				not tab_buf_copy(&a.p_cfg.model, ((s.model.ptr as u64) + (start as u64)) as *const u8, s.model.len - start) or not buf.buf_ensure_nul(&a.p_cfg.model) then return -1 end
@@ -6229,6 +6265,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	pstore.saved_provider_init(&ctx.baseline)
 	defer pstore.saved_provider_free(&ctx.baseline)
 	ctx.baseline.wire = a.p_cfg.kind
+	ctx.baseline.parallel_tool_calls = a.p_cfg.calls_setting
 	if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
 		not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
 		not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
@@ -7242,6 +7279,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			append_tui_banner(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
 			if a.shared then buf.buf_clear(&tab_at(&a, a.active_tab).server_options) end
 			buf.buf_clear(&a.model_options)
 			buf.buf_clear(&a.prov_store.seat_models)

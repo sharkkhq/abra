@@ -198,6 +198,8 @@ test-storage: cli
 	python3 tests/test_storage.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-context: cli
+	python3 tests/test_capabilities.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_capabilities.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 	$(HYDRO) compile $(HYDRO_FLAGS) tests/context_test.hydro -o abra/context_test.asm
 	$(SAPPHIRE) build --target sysv_x64 -o $(BUILD_DIR)/context_x64 tests/context_test.asm
 	$(SAPPHIRE) build --target aapcs64 -o $(BUILD_DIR)/context_a64 tests/context_test.asm

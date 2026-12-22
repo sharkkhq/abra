@@ -113,6 +113,8 @@ def peer():
             result = {'sessionId': sid}
         elif method == 'session/prompt':
             text = params['prompt'][-1]['text']
+            if text.endswith('first A'):
+                send(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate='usage_update', used=100, size=333333)))
             if os.environ.get('ABRA_TEST_RECALL') and mcp_server is not None:
                 recall_mcp(mcp_server, text)
             permission(sid, 'read', True)
@@ -223,7 +225,10 @@ def history(cmd, work, env):
 
         a, b = post()['id'], post(model='acp/gemini-4-hydrogen-high')['id']
         for owner, text in [(a, 'first A'), (a, 'second A'), (b, 'first B'), (a, 'third A')]:
-            assert post(f'/{owner}/prompt', message=text)['text'] == 'ack'
+            reply = post(f'/{owner}/prompt', message=text)
+            assert reply['text'] == 'ack'
+            if owner == a:
+                assert reply['contextWindow'] == 333333, reply
         # A crash at any boundary before the answer sync must leave START open.
         wire = next(work.rglob(a + '.abra')).read_bytes()
         offset, records = 64, []

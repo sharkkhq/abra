@@ -31,24 +31,23 @@ export function append_subagent_hint(out: *buf.Buf): bool
 	return buf.buf_push_cstr(out, "- subagent: Spawn isolated child agents in parallel via tasks[] (optional model '<provider>/<model>', agent persona, readonly: true for explorers/reviewers).\n" as *const u8)
 end
 
-export function append_default_system_prompt(out: *buf.Buf, enable_chai: bool): bool
-	if not buf.buf_push_cstr(out, "You are an expert coding assistant.\n\nTools:\n- read: Files (`path`/`paths[]`; `outline: true` = symbol signatures + line numbers for large files) or dirs.\n- edit: Replace in one file (`path` + `old_text`/`new_text` or `edits[]`) or many (`files[]`).\n- write: Create/overwrite a file.\n- bash: Run shell commands.\n- grep: Ripgrep search (regex, glob, path).\n") then
+function append_default_system_prompt(out: *buf.Buf, flags: u32): bool
+	if not buf.buf_push_cstr(out, "You are an expert coding assistant. Match project conventions.\n") then
 		return false
 	end
-	if enable_chai then
-		if not buf.buf_push_cstr(out, "- chai: Embedded Python 3.12 sandbox with `tools.*` / `api(...)`.\n") then
-			return false
-		end
-	end
-	if not buf.buf_push_cstr(out, "\nGuidelines:\n- First user message has the workspace repo map (files+key symbols); never waste turns on `bash` find/ls/cat/nl/head/sed.\n- Read all relevant docs, source, and test files in 1-2 batched `read(paths=[...])` calls (up to ~15 files per call) instead of reading piecemeal.\n- Apply all planned edits/writes across multiple files in 1 turn using `edit(files=[...])` (each item supports `edits[]`, `old_text`/`new_text`, or full `content`).\n- Verify ONCE after all edits in a single `bash` command (test suite + any quick CLI/git check with `&&`). Once tests pass and requirements are met, respond concisely immediately with no redundant checks.\n") then
+	if not buf.buf_push_cstr(out, "Use read(paths=[\"a\",\"b\"]) for multiple files and grep for searches.\n") then return false end
+	if (flags & 16) ~= 0 then
+		if not buf.buf_push_cstr(out, "Use one tool call per response. Wait for results before dependent steps.\n") then return false end
+	elseif not buf.buf_push_cstr(out, "Only call tools with known arguments. For independent tasks, return multiple tool calls in one response. For conditional or dependent steps, return only the first call and wait for its result. Never invent a path or file content.\n") then
 		return false
 	end
-	if enable_chai then
-		if not buf.buf_push_cstr(out, "- Only use chai for multi-step loops over many files, heavy computation, or >100-line output filtering; never for simple reads, edits, or tests.\n") then
-			return false
-		end
+	if (flags & 8) ~= 0 then
+		if not buf.buf_push_cstr(out, "Read-only: inspect and report without changes.\n") then return false end
+	else
+		if not buf.buf_push_cstr(out, "Use edit(edits=[...]) for replacements in one file, edit(files=[...]) for independent files. Adjacent bash calls run concurrently. Verify after changes; avoid repeating successful checks.\n") then return false end
+		if (flags & 1) ~= 0 and not buf.buf_push_cstr(out, "Use chai (Python 3.12, tools.*, api) for loops or filtering large outputs.\n") then return false end
 	end
-	return buf.buf_push_cstr(out, "- Match project conventions; cite exact file paths.\n")
+	return buf.buf_push_cstr(out, "Answer concisely and cite exact paths.\n")
 end
 
 function join_path(base: *const u8, base_len: usize, name: *const u8, out: *buf.Buf): bool
@@ -191,7 +190,7 @@ export function build_system_prompt(
 	home_len: usize,
 	cwd_ptr: *const u8,
 	cwd_len: usize,
-	flags: u32, // bit0: enable_chai, bit1: trust_project, bit2: no_context_files
+	flags: u32, // chai, trust_project, no_context_files, readonly, single call
 	out: *buf.Buf
 ): bool
 	local path_buf: buf.Buf
@@ -226,7 +225,6 @@ export function build_system_prompt(
 		return false
 	end
 
-	local enable_chai = (flags & 1) ~= 0
 	local trust_project = (flags & 2) ~= 0
 	local no_context = (flags & 4) ~= 0
 
@@ -255,7 +253,7 @@ export function build_system_prompt(
 		end
 	end
 	if not loaded_system then
-		if not append_default_system_prompt(out, enable_chai) then
+		if not append_default_system_prompt(out, flags) then
 			return false
 		end
 	end

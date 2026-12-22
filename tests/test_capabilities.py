@@ -1,0 +1,152 @@
+"""Exercise model metadata, request policy, and ordered results with real Abra workers."""
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from test_server import api
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.lookups.append(self.path)
+        if self.server.catalog is None:
+            self.send_error(404)
+            return
+        data = json.dumps(self.server.catalog).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        obj = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append(obj)
+        last = obj['messages'][-1]
+        if last['role']=='user' and last['content'].endswith('batch please'):
+            def call(index, name, **args):
+                return dict(index=index,id=f'job-{index}',type='function',
+                            function=dict(name=name,arguments=json.dumps(args)))
+            # Out-of-order stream indexes, including a packed read and a failed lookup.
+            calls = [call(2,'read',path='missing'),call(0,'read',paths=['a.txt','b.txt']),
+                     call(1,'write',path='made',content='ok')]
+            delta = dict(tool_calls=calls)
+        elif last['role']=='user' and last['content'].endswith('two shells'):
+            delta = dict(tool_calls=[dict(index=i,id=f'sh-{i}',type='function',
+                         function=dict(name='bash',arguments=json.dumps({'command':f'touch effect-{i}'}))) for i in (0,1)])
+        else:
+            delta = dict(content='done')
+        chunk = dict(choices=[dict(delta=delta,finish_reason='tool_calls' if 'tool_calls' in delta else 'stop')])
+        data = ('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def run(cmd, root, mock):
+    env = dict(HOME=str(root),PATH=os.environ['PATH'])
+    (root/'a.txt').write_text('alfa')
+    (root/'b.txt').write_text('bravo')
+    (root/'.abra').mkdir()
+    config = root/'.abra/providers.toml'
+    base = f'http://127.0.0.1:{mock.server_port}/v1'
+    settings = ('version = 1\nactive = "demo"\n[[provider]]\nname = "demo"\nwire = "openai-compat"\n'
+                f'base_url = "{base}"\napi_key = "test"\ndefault_model = "family/large"\n')
+    config.write_text(settings)
+    mock.catalog = {'data': [dict(id='family/large-other',context_length=999),
+                             dict(id='family/large',context_length=1000000,supported_parameters=['tools','parallel_tool_calls']),
+                             dict(id='small',max_model_len=4096,context_length=32768,supports_parallel_tool_calls=False),
+                             dict(id='local',meta=dict(n_ctx=8192,n_ctx_train=40960)),
+                             dict(id='opaque',context_window=-3,max_tokens=17,capabilities=dict(tools=True)),
+                             dict(id='deepseek-flash',context_window=512000,max_output_tokens=393216)]}
+    mock.requests, mock.lookups = [], []
+    p = subprocess.Popen([*cmd,'serve','--port','0','--token','fixture','--no-plugins'],env=env,cwd=root,
+                         stderr=subprocess.PIPE,text=True)
+    try:
+        url = p.stderr.readline().split()[-1]
+        def req(*args, **kwargs):
+            return api(url,'fixture',*args,**kwargs)
+        path = 'sessions/'+req('sessions',{},status=201)['id']
+        # Lazy lookup: no model traffic at launch or empty session creation.
+        assert not mock.lookups
+        info = req(path+'/context')
+        assert info['contextWindow']==info['advertisedWindow']==1000000 and info['parallelToolCalls'] is True, info
+        reply = req(path+'/prompt',{'message':'batch please'})
+        assert reply['text']=='done' and reply['contextWindow']==1000000
+        assert mock.lookups==['/v1/models'] and len(mock.requests)==2, mock.lookups
+        first, follow = mock.requests
+        assert first['parallel_tool_calls'] is True and first['messages'][0]==follow['messages'][0]
+        assert 'independent' in first['messages'][0]['content']
+        assert (root/'made').read_text()=='ok'
+        results = follow['messages'][-3:]
+        assert [r['tool_call_id'] for r in results]==['job-0','job-1','job-2']
+        assert 'alfa' in results[0]['content'] and 'bravo' in results[0]['content']
+        assert 'Wrote' in results[1]['content'] and 'Error' in results[2]['content']
+
+        def switch(model, **options):
+            req(path,dict(model='demo/'+model,**options),method='PATCH')
+            return req(path+'/context')
+        # A model switch must not depend on how quickly the idle worker exits.
+        old, = Path(f'/proc/{p.pid}/task/{p.pid}/children').read_text().split()
+        os.kill(int(old),signal.SIGSTOP)
+        try:
+            info = switch('small')
+        finally:
+            os.kill(int(old),signal.SIGCONT)
+        assert info['contextWindow']==4096 and info['parallelToolCalls'] is False, info
+        req(path+'/prompt',{'message':'two shells'})
+        assert 'one tool call per response' in mock.requests[-1]['messages'][0]['content']
+        assert 'parallel_tool_calls' not in mock.requests[-1]
+        assert (root/'effect-0').exists() and not (root/'effect-1').exists()
+        assert 'Skipped:' in mock.requests[-1]['messages'][-1]['content']
+        assert switch('local')['contextWindow']==8192
+        info = switch('opaque',readOnly=True)
+        assert info['contextWindow']==128000 and info['parallelToolCalls'] is None
+        req(path+'/prompt',{'message':'brief'})
+        assert {t['function']['name'] for t in mock.requests[-1]['tools']}=={'read','grep'}
+        assert 'edit(' not in mock.requests[-1]['messages'][0]['content']
+        assert 'parallel_tool_calls' not in mock.requests[-1]
+        assert switch('deepseek-flash')['contextWindow']==512000
+        mock.catalog = None
+        assert switch('deepseek-flash',reload=True)['contextWindow']==1048576
+        assert switch('deepseek-flash-other')['contextWindow']==128000
+        mock.catalog = {'data':[dict(id='small',context_window=4096,parallel_tool_calls=True)]}
+        info = switch('small',contextWindow=64000)
+        assert (info['contextWindow'],info['advertisedWindow'])==(64000,4096), info
+        assert len(mock.lookups)==8, mock.lookups
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+
+    # Per-provider overrides control both the wire and default prompt, even
+    # when metadata disagrees. A full system override stays byte-exact.
+    for setting in (True,False):
+        config.write_text(settings+f'parallel_tool_calls = {str(setting).lower()}\n')
+        mock.catalog = {'data':[dict(id='family/large',parallel_tool_calls=not setting)]}
+        subprocess.run([*cmd,'--no-session','--no-plugins','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+        assert mock.requests[-1]['parallel_tool_calls'] is setting
+        assert ('one tool call per response' in mock.requests[-1]['messages'][0]['content']) != setting
+    (root/'system').write_text('Custom only')
+    subprocess.run([*cmd,'--no-session','--no-plugins','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    assert mock.requests[-1]['messages'][0]['content']=='Custom only'
+
+
+if __name__=='__main__':
+    cmd = [*sys.argv[1:-1],str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            run(cmd,Path(tmp),server)
+        finally:
+            server.shutdown()
+    print('PASS model capabilities and ordered batches:',*cmd)

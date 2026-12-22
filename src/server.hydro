@@ -2029,7 +2029,13 @@ end
 
 function cool(s: *ServerSession)
 	if s.file.len == 0 then return end
-	if not s.attached then unlock(s) end
+	if not s.attached then
+		// A retired, idle worker may still be waiting to observe socket EOF.
+		// Release its shared open-file lock before a new model reopens the
+		// journal. Never do this from unlock(): forked siblings also call it.
+		if s.lease >= 0 and s.worker == 0 and s.busy == 0 then local _release = host.fs_flock(s.lease, 8) end
+		unlock(s)
+	end
 	if s.lease < 0 then
 		buf.buf_free(&s.messages)
 		s.cold = true

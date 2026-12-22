@@ -2080,6 +2080,7 @@ function test_providers_store(envp: *const u64): i64
 
 	// Provider 2: custom-anthropic (explicit api_key)
 	e.wire = prov.PROV_ANTHROPIC
+	e.parallel_tool_calls = prov.CALLS_SINGLE
 	buf.buf_clear(&e.name)
 	local _p2n = buf.buf_push_cstr(&e.name, "custom-anthropic")
 	buf.buf_clear(&e.base_url)
@@ -2107,6 +2108,7 @@ function test_providers_store(envp: *const u64): i64
 	// Upsert update in place (same slot pointer, count unchanged)
 	local slot_before = pstore.provider_store_at(&s, 0)
 	e.wire = prov.PROV_OPENAI_COMPAT
+	e.parallel_tool_calls = prov.CALLS_MULTI
 	buf.buf_clear(&e.name)
 	local _u1n = buf.buf_push_cstr(&e.name, "deepseek")
 	buf.buf_clear(&e.base_url)
@@ -2159,6 +2161,9 @@ function test_providers_store(envp: *const u64): i64
 	end
 	if s2.count ~= 2 then
 		return fail(name, "reloaded count != 2")
+	end
+	if pstore.provider_store_at(&s2, 0).parallel_tool_calls ~= prov.CALLS_MULTI or pstore.provider_store_at(&s2, 1).parallel_tool_calls ~= prov.CALLS_SINGLE then
+		return fail(name, "parallel_tool_calls did not round trip")
 	end
 	if s2.active_name.len ~= 16 or not buf.bytes_eq(s2.active_name.ptr as *const u8, s2.active_name.len, "custom-anthropic", 16) then
 		return fail(name, "reloaded active_name mismatch")
@@ -2373,8 +2378,8 @@ function test_providers_store(envp: *const u64): i64
 		return fail(name, "builtin models_json did not parse")
 	end
 	json.json_doc_free(&bdoc)
-	if not has_sub(&bjson, "\"deepseek/deepseek-chat\"") then
-		return fail(name, "builtin models_json missing deepseek/deepseek-chat")
+	if not has_sub(&bjson, "\"deepseek/deepseek-flash\"") or not has_sub(&bjson, "\"deepseek/deepseek-v4-pro\"") then
+		return fail(name, "builtin models_json missing DeepSeek Flash or Pro")
 	end
 	if not has_sub(&bjson, "\"github-copilot/claude-sonnet-4-5\"") then
 		return fail(name, "builtin models_json missing github-copilot/claude-sonnet-4-5")
@@ -3477,11 +3482,11 @@ function test_tabs_server_client(envp: *const u64): i64
 		return fail(name, "GET /v1/models without auth did not return 401")
 	end
 
-	// c. GET /v1/models with auth -> 200 + deepseek/deepseek-chat
+	// c. GET /v1/models with auth -> 200 + deepseek/deepseek-flash
 	if not srv_http_call(&s, "GET", "/v1/models", true, 0 as *const u8, 0, &resp) then
 		return fail(name, "GET /v1/models auth transport failed")
 	end
-	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "deepseek/deepseek-chat") then
+	if not has_sub(&resp, "HTTP/1.1 200 OK") or not has_sub(&resp, "deepseek/deepseek-flash") then
 		return fail(name, "GET /v1/models auth response mismatch")
 	end
 

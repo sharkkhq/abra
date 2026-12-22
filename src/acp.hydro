@@ -67,6 +67,7 @@ export struct AcpClient
 	sys_prompt:      buf.Buf
 	session_id:      buf.Buf
 	current_model:   buf.Buf
+	model_window:    u64
 	rx:              buf.Buf
 	err_msg:         buf.Buf
 	envp:            *const u64
@@ -1303,6 +1304,16 @@ function _copilot_levels(c: *AcpClient, model: *const buf.Buf): (u32, bool)
 	return effort_options(&doc, _get(&doc, effort, "options")), true
 end
 
+function _model_window(doc: *const json.JsonDoc, item: i32): u64
+	local meta = _get(doc, item, "_meta")
+	local n = _get_num(doc, item, "contextWindow")
+	if n == 0 then n = _get_num(doc, item, "maxContextWindowTokens") end
+	if n == 0 then n = _get_num(doc, meta, "contextWindow") end
+	if n == 0 then n = _get_num(doc, meta, "maxContextWindowTokens") end
+	if n == 0 then n = _get_num(doc, meta, "copilotMaxContextWindowTokens") end
+	return n
+end
+
 function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf): bool
 	if not json.json_unescape(doc, _get(doc, 0, "sessionId"), &c.session_id) or c.session_id.len == 0 then return false end
 	local configurable = _config_option(doc, "model") >= 0
@@ -1338,8 +1349,11 @@ function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf
 					if not ok then return false end
 					levels = bits
 				end
+				local window = _model_window(doc, i)
 				if not buf.buf_push_bytes(out, name.ptr, name.len) or not buf.buf_push_byte(out, 9) or
-					not buf.buf_push_u64(out, levels as u64) or not buf.buf_push_byte(out, 10) then return false end
+					not buf.buf_push_u64(out, levels as u64) then return false end
+				if window > 0 and (not buf.buf_push_byte(out, 9) or not buf.buf_push_u64(out, window)) then return false end
+				if not buf.buf_push_byte(out, 10) then return false end
 			end
 		end
 		i = doc.toks[i as usize].next_sib
@@ -1592,6 +1606,17 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	local sid = _get(&doc, 0, "sessionId" as *const u8)
 	buf.buf_clear(&c.session_id)
 	ok = sid >= 0 and json.json_unescape(&doc, sid, &c.session_id)
+	c.model_window = 0
+	if (c.parent_model as u64) ~= 0 then
+		local id = c.parent_model
+		local n, _level = acp_split_effort_variant(id.ptr, id.len)
+		if c.copilot then local base, _rank = copilot_split_effort(id.ptr, id.len); n = base end
+		local i = json.json_arr_get(&doc, _get(&doc, _get(&doc, 0, "models"), "availableModels"), 0)
+		while i >= 0 do
+			if _str_eq_tok(&doc, _get(&doc, i, "modelId"), id.ptr, n) then c.model_window = _model_window(&doc, i); break end
+			i = doc.toks[i as usize].next_sib
+		end
+	end
 	json.json_doc_free(&doc)
 	if not ok or c.session_id.len == 0 then
 		_terminate_child(c)

@@ -35,6 +35,7 @@ def copilot():
             assert 'antigravity' not in params.get('_meta', {})
             ids = ['auto', 'auto', 'seat-only-high', 'mai-code-2', 'disabled', 'bad\nmodel']
             models = [dict(modelId=m, _meta={'copilotEnablement': 'disabled' if m == 'disabled' else 'enabled'}) for m in ids]
+            models[3]['_meta']['maxContextWindowTokens'] = 262144
             result = dict(sessionId='copilot-session', models=dict(availableModels=models),
                           configOptions=[dict(id='model', currentValue='auto')])
             if params['mcpServers']:
@@ -101,7 +102,7 @@ def test(cmd, work):
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'
     cache = config.with_name('copilot-models')
-    cached = ['auto\t0', 'seat-only-high\t0', 'mai-code-2\t84']
+    cached = ['auto\t0', 'seat-only-high\t0', 'mai-code-2\t84\t262144']
     assert cache.read_text().splitlines() == cached
     assert cache.stat().st_mode & 0o077 == 0
     (work / 'discovery').unlink()
