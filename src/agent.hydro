@@ -42,6 +42,14 @@ export struct SessionTab
 	turns:      u64
 	in_tokens:  u64
 	out_tokens: u64
+	leaf_id:    u32
+end
+
+struct ServerContext
+	a: *AgentState
+	baseline: pstore.SavedProvider
+	owner: buf.Buf
+	model: buf.Buf
 end
 
 struct _RemoteSseCtx
@@ -121,7 +129,6 @@ export struct AgentState
 	remote_cli:         client.RemoteClient
 	settings:           cfgmod.AbraSettings
 	self_exe:           buf.Buf
-	acp_owner:          buf.Buf // stable server session ID; session storage can move
 	is_subagent:        u32
 	no_subagents:       u32
 	explicit_subagents: u32
@@ -310,7 +317,6 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.active_agent_name)
 	buf.buf_free(&a.active_agent_body)
 	buf.buf_free(&a.self_exe)
-	buf.buf_free(&a.acp_owner)
 	cfgmod.settings_free(&a.settings)
 end
 
@@ -3033,33 +3039,25 @@ function models_json_parse_entry(doc: *const json.JsonDoc, idx: i32, out: *buf.B
 	return json.json_unescape(doc, sidx, out)
 end
 
-function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usize)
-	if a.remote_mode == 0 or model_len == 0 then
-		return
-	end
-	buf.buf_clear(&a.p_cfg.model)
-	local _pm = buf.buf_push_bytes(&a.p_cfg.model, model_ptr, model_len)
-	local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
+function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usize): bool
 	local t = tab_at(a, a.active_tab)
-	if (t as u64) == 0 then
-		return
-	end
-	buf.buf_clear(&t.model_spec)
-	local _tm = buf.buf_push_bytes(&t.model_spec, model_ptr, model_len)
-	if t.remote_id.len == 0 then
-		return
-	end
+	if (t as u64) == 0 or t.remote_id.len == 0 or model_len == 0 then return false end
 	local jb: buf.Buf
 	if not buf.buf_init(&jb, model_len + 32) then
-		return
+		return false
 	end
 	defer buf.buf_free(&jb)
 	local ok = buf.buf_push_cstr(&jb, "{\"model\":")
 	ok = ok and buf.buf_push_json_str(&jb, model_ptr, model_len)
 	ok = ok and buf.buf_push_byte(&jb, 125)
-	if ok then
-		local _ps = client.client_patch_session(&a.remote_cli as *const client.RemoteClient, t.remote_id.ptr as *const u8, t.remote_id.len, jb.ptr as *const u8, jb.len)
+	if not ok or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, jb.ptr, jb.len) or
+		not tab_buf_copy(&a.p_cfg.model, model_ptr, model_len) or not buf.buf_ensure_nul(&a.p_cfg.model) or
+		not tab_buf_copy(&t.model_spec, model_ptr, model_len) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote model update failed.")
+		return false
 	end
+	notify_model_switched(a)
+	return true
 end
 
 function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): bool
@@ -3098,9 +3096,7 @@ function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): boo
 	end
 	local _han = buf.buf_ensure_nul(&spec)
 	if a.remote_mode ~= 0 then
-		remote_sync_model(a, spec.ptr as *const u8, spec.len)
-		notify_model_switched(a)
-		return true
+		return remote_sync_model(a, spec.ptr, spec.len)
 	end
 	local _eacp = pstore.provider_store_ensure_acp(&a.prov_store)
 	if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, spec.ptr as *const u8, spec.len, a.envp, &a.p_cfg) then
@@ -3248,7 +3244,6 @@ function handle_cmd_model(a: *AgentState)
 		end
 		if a.remote_mode ~= 0 then
 			remote_sync_model(a, custom_m.ptr as *const u8, custom_m.len)
-			notify_model_switched(a)
 		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, custom_m.ptr as *const u8, custom_m.len, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
 			sync_acp_client(a)
@@ -3260,7 +3255,6 @@ function handle_cmd_model(a: *AgentState)
 		local mp_sel, ml_sel = model_opt_get(&pool as *const buf.Buf, &offs as *const buf.Buf, choice as usize)
 		if a.remote_mode ~= 0 then
 			remote_sync_model(a, mp_sel, ml_sel)
-			notify_model_switched(a)
 		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mp_sel, ml_sel, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
 			sync_acp_client(a)
@@ -4201,6 +4195,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	end
 	local _sm = tab_buf_copy(&t.messages, a.messages.ptr as *const u8, a.messages.len)
 	t.msg_count = a.msg_count
+	if a.has_session ~= 0 then t.leaf_id = a.session.hdr.leaf_id end
 	tui.tui_transcript_export(&a.tui_st as *const tui.TuiState, &t.tx_pool, &t.tx_offs, &t.tx_count)
 	if a.provider_configured ~= 0 or a.remote_mode ~= 0 then
 		local _sp = provider_status_label(a, &t.model_spec)
@@ -4229,6 +4224,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 		return
 	end
 	local _lm = tab_buf_copy(&a.messages, t.messages.ptr as *const u8, t.messages.len)
+	if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, t.leaf_id) end
 	a.msg_count = t.msg_count
 	a.turn_count = t.turns
 	a.total_in_tok = t.in_tokens
@@ -4301,6 +4297,7 @@ function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draf
 		end
 	end
 	a.active_tab = idx as usize
+	if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, 0) end
 	agent_reset_acp_session(a)
 	buf.buf_clear(&a.messages)
 	a.msg_count = 0
@@ -4322,6 +4319,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		return false
 	end
 	if a.tab_count <= 1 then
+		if a.has_session ~= 0 then local _leaf = sess.session_set_leaf(&a.session, 0) end
 		agent_reset_acp_session(a)
 		buf.buf_clear(&a.messages)
 		a.msg_count = 0
@@ -4553,15 +4551,26 @@ end
 // ============================================================================
 
 function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *const u8, text_len: usize, sse_fd: i64, out_text: *buf.Buf): i32
-	local a = host_ctx as *AgentState
-	if (a as u64) == 0 or (s as u64) == 0 then
+	local ctx = host_ctx as *ServerContext
+	if (ctx as u64) == 0 or (s as u64) == 0 then
 		return -1
 	end
-	if s.messages.len == 0 or not buf.bytes_eq(a.acp_owner.ptr, a.acp_owner.len, s.id.ptr, s.id.len) then
+	local a = ctx.a
+	// A bare model inherits the server's startup endpoint, never the last session's.
+	if not buf.bytes_eq(ctx.model.ptr, ctx.model.len, s.model.ptr, s.model.len) then
+		buf.buf_clear(&ctx.owner)
+	end
+	if s.messages.len == 0 or not buf.bytes_eq(ctx.owner.ptr, ctx.owner.len, s.id.ptr, s.id.len) then
 		agent_reset_acp_session(a)
-		if not tab_buf_copy(&a.acp_owner, s.id.ptr, s.id.len) then
+		buf.buf_clear(&ctx.owner)
+		if not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1 end
+		if s.model.len > 0 and not buf.bytes_eq(s.model.ptr, s.model.len, ctx.baseline.name.ptr, ctx.baseline.name.len) then
+			if not pstore.provider_store_resolve_model(&a.prov_store, s.model.ptr, s.model.len, a.envp, &a.p_cfg) then return -1 end
+		end
+		if a.p_cfg.base_url.len == 0 or not tab_buf_copy(&ctx.model, s.model.ptr, s.model.len) or not tab_buf_copy(&ctx.owner, s.id.ptr, s.id.len) then
 			return -1
 		end
+		a.provider_configured = 1
 	end
 	if not tab_buf_copy(&a.messages, s.messages.ptr as *const u8, s.messages.len) then
 		return -1
@@ -4593,11 +4602,6 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 				end
 			end
 			buf.buf_free(&scwd)
-		end
-	end
-	if s.model.len > 0 then
-		if pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, s.model.ptr as *const u8, s.model.len, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
 		end
 	end
 
@@ -4795,7 +4799,19 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 
 	local srv: server.AbraServer
-	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&a as *AgentState) as u64)
+	local ctx: ServerContext
+	host.mem_zero(&ctx as *u8, sizeof(ServerContext))
+	ctx.a = &a
+	defer buf.buf_free(&ctx.owner)
+	defer buf.buf_free(&ctx.model)
+	pstore.saved_provider_init(&ctx.baseline)
+	defer pstore.saved_provider_free(&ctx.baseline)
+	ctx.baseline.wire = a.p_cfg.kind
+	if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
+		not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
+		not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
+		not provider_status_label(&a, &ctx.baseline.name) then return 1 end
+	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&ctx as *ServerContext) as u64)
 	defer server.server_free(&srv)
 
 	local had_tok = tok_buf.len > 0
@@ -4831,7 +4847,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64): i64
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
 		if (s0 as u64) ~= 0 and a.provider_configured ~= 0 then
-			local _pl0 = provider_status_label(&a, &s0.model)
+			local _pl0 = tab_buf_copy(&s0.model, ctx.baseline.name.ptr, ctx.baseline.name.len)
 		end
 	end
 
@@ -5546,10 +5562,24 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local _rb = agent_rebuild_system_prompt(&a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt & project context.")
 			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/pivot", 6) then
+		elseif buf.bytes_eq(line.ptr, line.len, "/pivot", 6) or buf.bytes_eq(line.ptr, line.len, "/compact", 8) then
+			if a.remote_mode ~= 0 then
+				local t = tab_at(&a, a.active_tab)
+				if (t as u64) == 0 or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, "{\"reset\":true}", 14) then
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote conversation reset failed.")
+					continue
+				end
+			elseif a.has_session ~= 0 and not sess.session_set_leaf(&a.session, 0) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to reset saved conversation.")
+				continue
+			end
 			buf.buf_clear(&a.messages)
 			a.msg_count = 0
 			agent_reset_acp_session(&a)
+			if line.len == 8 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Cleared conversation context.")
+				continue
+			end
 			// Rotate session prompt_cache_key for the fresh pivoted conversation
 			local prnd: [16]u8
 			if host.rand_fill(&prnd[0], 16) == 0 then
@@ -5558,12 +5588,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			local _rb = agent_rebuild_system_prompt(&a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Pivoted cleanly: fresh conversation context.")
-			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/compact", 8) then
-			buf.buf_clear(&a.messages)
-			a.msg_count = 0
-			agent_reset_acp_session(&a)
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Compacted conversation buffer cleanly.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tree", 5) then
 			if a.has_session ~= 0 then
@@ -5646,7 +5670,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				local mlen = me - ms
 				if a.remote_mode ~= 0 then
 					remote_sync_model(&a, mspec, mlen)
-					notify_model_switched(&a)
 				elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mspec, mlen, a.envp, &a.p_cfg) then
 					a.provider_configured = 1
 					sync_acp_client(&a)

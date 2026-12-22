@@ -101,8 +101,11 @@ def peer():
             send(method='session/update', params=dict(sessionId=sid, update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text='ack'))))
             result = {'stopReason': 'end_turn'}
+        elif method == 'session/set_model':
+            with open('models', 'a') as f:
+                print(params['modelId'], file=f)
         else:
-            assert method in ('session/set_model', 'session/set_config_option'), method
+            assert method == 'session/set_config_option', method
         send(id=req['id'], result=result)
 
 
@@ -140,14 +143,14 @@ def history(cmd, work, env):
     try:
         url = proc.stderr.readline().strip().split()[-1] + '/v1/sessions'
 
-        def post(suffix='', **fields):
+        def post(suffix='', method='POST', **fields):
             req = urllib.request.Request(url + suffix, json.dumps(fields).encode(),
                                          {'Authorization': 'Bearer local-test',
-                                          'Content-Type': 'application/json'})
+                                          'Content-Type': 'application/json'}, method=method)
             with urllib.request.urlopen(req, timeout=10) as response:
                 return json.load(response)
 
-        a, b = [post(model='acp/gemini-4-neon-high')['id'] for _ in range(2)]
+        a, b = post()['id'], post(model='acp/gemini-4-hydrogen-high')['id']
         for owner, text in [(a, 'first A'), (a, 'second A'), (b, 'first B'), (a, 'third A')]:
             assert post(f'/{owner}/prompt', message=text)['text'] == 'ack'
         turns = [json.loads(s) for s in (work / 'requests').read_text().splitlines()]
@@ -159,6 +162,12 @@ def history(cmd, work, env):
         prior = json.loads(context.split('\n', 1)[1])
         assert current == 'third A' and prior[0]['content'].endswith('first A')
         assert [m['content'] for m in prior[1:]] == ['ack', 'second A', 'ack']
+        models = (work / 'models').read_text().splitlines()
+        assert models == ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-neon'], models
+        post(f'/{a}', method='PATCH', reset=True)
+        post(f'/{a}/prompt', message='after pivot')
+        fresh = json.loads((work / 'requests').read_text().splitlines()[-1])
+        assert fresh[0] != turns[-1][0] and 'first A' not in fresh[1]
     finally:
         proc.terminate()
         proc.wait(timeout=5)
