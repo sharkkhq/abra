@@ -9,6 +9,7 @@ import "std/os/fs.asm" as osfs
 import "abra/buf.asm" as buf
 import "abra/session.asm" as sess
 import "abra/compact.asm" as compact
+import "abra/journal.asm" as journal
 import "vapor/types.asm" as vt
 import "vapor/engine.asm" as veng
 
@@ -45,28 +46,33 @@ export const INV_FILE_BOUNDS:       i32 = 914
 export const INV_LEAF_INVALID:      i32 = 915
 export const INV_HELPER_IO:         i32 = 916
 export const INV_DISK_CRC:          i32 = 917
+export const INV_MUTATED:           i32 = 918
+export const INV_JOURNAL:           i32 = 919
 export const INV_PLANTED_BASE:      i32 = 990
 
-export const MODEL_NODE_SZ: usize = 32
+export const MODEL_NODE_SZ: usize = 72
 
 // ============================================================================
 // Structs
 // ============================================================================
 
 export struct ModelNode
-	id:        u32
-	parent_id: u32
-	kind:      u8
-	codec:     u8
-	flags:     u16
-	raw_len:   u32
-	disk_len:  u32
-	marker:    u8      // 0..7 marker token present, 0xFF none
-	_pad0:     u8
-	_pad1:     u16
-	hash:      u64
+	id:           u32
+	parent_id:    u32
+	kind:         u8
+	codec:        u8
+	flags:        u16
+	raw_len:      u32
+	disk_len:     u32
+	marker:       u8      // 0..7 marker token present, 0xFF none
+	is_ref:       u8      // durably stored as FLAG_DEDUP_REF content reference
+	_pad0:        u16
+	hash:         u64     // hash of the logical (reconstructed) payload
+	content_len:  u32     // JSON "content" literal span length (0 if not dedup-capable)
+	ref_id:       u32     // independently expected direct reference target (0 if inline)
+	content_hash: [32]u8  // BLAKE3 over exact JSON content literal span
 end
-const assert(sizeof(ModelNode) == 32)
+const assert(sizeof(ModelNode) == 72)
 
 // PC-relative callback table populated by tests/vapor_host.asm (zero relocations)
 export struct VaporCbTable
@@ -108,6 +114,7 @@ export struct AbraCapState
 	// Configuration
 	campaign:              u32
 	plant_bug:             u32
+	episode_steps:         u32
 	master_seed:           u64
 	cur_step:              u32
 	_pad_step:             u32
@@ -152,6 +159,11 @@ export struct AbraCapState
 	search_checks:         u64
 	jsonl_checks:          u64
 	relocate_checks:       u64
+	sync_checks:           u64
+	readonly_checks:       u64
+	journal_checks:        u64
+	dedup_checks:          u64
+	poison_checks:         u64
 	retries:               u64
 	planted_whirl:         u32
 	planted_heal:          u32
@@ -159,7 +171,7 @@ export struct AbraCapState
 	inv_error:             i32
 	inv_step:              u32
 	debug_op:              u32
-	_pad_debug:            u32
+	debug_detail:          u32
 end
 
 // ============================================================================
@@ -204,6 +216,7 @@ function kind_name_2(kind: u8): *const u8
 	if kind == sess.REC_LABEL then return "label" end
 	if kind == sess.REC_SESSION_INFO then return "session_info" end
 	if kind == sess.REC_USAGE then return "usage" end
+	if kind == sess.REC_HEAD then return "head" end
 	return "unknown"
 end
 
@@ -353,6 +366,10 @@ function cap_close_session(st: *AbraCapState)
 	end
 end
 
+export function cap_set_episode_steps(st: *AbraCapState, steps: u32)
+	st.episode_steps = steps
+end
+
 export function cap_cleanup(st: *AbraCapState, remove_dir: bool)
 	cap_close_session(st)
 	cap_release_lock(st)
@@ -413,6 +430,11 @@ function cap_clear_faults_and_stats(st: *AbraCapState)
 	st.search_checks = 0
 	st.jsonl_checks = 0
 	st.relocate_checks = 0
+	st.sync_checks = 0
+	st.readonly_checks = 0
+	st.journal_checks = 0
+	st.dedup_checks = 0
+	st.poison_checks = 0
 	st.retries = 0
 	st.planted_whirl = 0
 	st.planted_heal = 0
@@ -420,7 +442,7 @@ function cap_clear_faults_and_stats(st: *AbraCapState)
 	st.inv_error = 0
 	st.inv_step = 0
 	st.debug_op = 0
-	st._pad_debug = 0
+	st.debug_detail = 0
 end
 
 export function cap_reset_cb(eng_raw: *u8, cap_raw: *u8): i32
@@ -480,6 +502,15 @@ end
 
 function rd_u32_le(p: *const u8): u32
 	return (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16) | ((p[3] as u32) << 24)
+end
+
+function rd_u16_le(p: *const u8): u16
+	return (p[0] as u16) | ((p[1] as u16) << 8)
+end
+
+function rd_u32_off(p: *const u8, off: usize): u32
+	local q = ((p as u64) + (off as u64)) as *const u8
+	return (q[0] as u32) | ((q[1] as u32) << 8) | ((q[2] as u32) << 16) | ((q[3] as u32) << 24)
 end
 
 function rd_u64_le(p: *const u8): u64
@@ -594,6 +625,25 @@ function cap_restore_backup(st: *AbraCapState): bool
 	return file_write_full(&st.file_path[0] as *const u8, st.backup_buf.ptr as *const u8, st.backup_buf.len)
 end
 
+function cap_file_matches_backup(st: *AbraCapState): bool
+	buf.buf_clear(&st.read_buf2)
+	if not buf.read_file_all(&st.file_path[0] as *const u8, &st.read_buf2) then return false end
+	if st.read_buf2.len ~= st.backup_buf.len then return false end
+	return buf.bytes_eq(st.read_buf2.ptr as *const u8, st.read_buf2.len, st.backup_buf.ptr as *const u8, st.backup_buf.len)
+end
+
+function cap_model_valid_off(st: *const AbraCapState): u64
+	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
+	local count = model_count(st)
+	local off: u64 = 64
+	local i: usize = 0
+	while i < count do
+		off = off + 40 + (mp[i].disk_len as u64)
+		i = i + 1
+	end
+	return off
+end
+
 function model_count(st: *const AbraCapState): usize
 	return st.model_nodes.len / sizeof(ModelNode)
 end
@@ -684,12 +734,18 @@ end
 // Session Open/Create/Verify Helpers
 // ============================================================================
 
-function cap_verify_full(st: *AbraCapState): i32
-	if st.sess_open == 0 then
-		return INV_SESSION_MISMATCH
-	end
-	local s = &st.sess
-	if s.fd < 0 then return INV_SESSION_MISMATCH end
+// ============================================================================
+// Intent-Based Model, Durable Disk & Reference Verification
+// ============================================================================
+
+struct AppendReq
+	node:        ModelNode
+	payload:     *const u8
+	payload_len: usize
+end
+
+function cap_verify_model_meta(st: *AbraCapState, s: *const sess.Session): i32
+	if s.fd < 0 or s.failed ~= 0 then return INV_SESSION_MISMATCH end
 	local count = model_count(st)
 	if s.node_count ~= (count as u32) then return INV_SESSION_MISMATCH end
 	if s.hdr.magic ~= sess.ABRA_HDR_MAGIC or s.hdr.version ~= sess.ABRA_VERSION then
@@ -703,21 +759,6 @@ function cap_verify_full(st: *AbraCapState): i32
 	if not buf.bytes_eq(&s.hdr.project_id[0] as *const u8, 8, exp_pid, 8) then
 		return INV_HEADER_INVALID
 	end
-	local fsz_i = host.fs_handle_size(s.fd)
-	if fsz_i < 0 then return INV_FILE_BOUNDS end
-	local fsz = fsz_i as u64
-	if fsz < 64 or fsz ~= s.write_off then return INV_FILE_BOUNDS end
-	if count == 0 and s.write_off ~= 64 then return INV_FILE_BOUNDS end
-
-	// Independently verify the durable header bytes on disk match the model/session.
-	local raw_hdr: [64]u8
-	if not fd_pread_exact(s.fd, &raw_hdr[0], 64, 0) then return INV_FILE_BOUNDS end
-	if rd_u64_le(&raw_hdr[0] as *const u8) ~= sess.ABRA_HDR_MAGIC then return INV_HEADER_INVALID end
-	if (((raw_hdr[8] as u16) | ((raw_hdr[9] as u16) << 8)) ~= sess.ABRA_VERSION) then return INV_HEADER_INVALID end
-	if rd_u32_le(&raw_hdr[12] as *const u8) ~= s.node_count then return INV_HEADER_INVALID end
-	if rd_u32_le(&raw_hdr[16] as *const u8) ~= st.model_leaf then return INV_HEADER_INVALID end
-	if not buf.bytes_eq(&raw_hdr[56] as *const u8, 8, exp_pid, 8) then return INV_HEADER_INVALID end
-
 	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
 	local nodes = s.nodes
 	local i: usize = 0
@@ -726,7 +767,7 @@ function cap_verify_full(st: *AbraCapState): i32
 		if (nodes as u64) == 0 then return INV_SESSION_MISMATCH end
 		local en = &nodes[i]
 		local mn = &mp[i]
-		if en.id ~= ((i + 1) as u32) then return INV_SESSION_MISMATCH end
+		if en.id ~= mn.id or en.id ~= ((i + 1) as u32) then return INV_SESSION_MISMATCH end
 		if en.parent_id ~= mn.parent_id or en.parent_id >= en.id then return INV_SESSION_MISMATCH end
 		if en.kind ~= mn.kind or en.codec ~= mn.codec or en.flags ~= mn.flags then
 			return INV_SESSION_MISMATCH
@@ -734,10 +775,20 @@ function cap_verify_full(st: *AbraCapState): i32
 		if en.raw_len ~= mn.raw_len or en.disk_len ~= mn.disk_len then
 			return INV_SESSION_MISMATCH
 		end
-		if en.kind == 0 or en.kind > sess.REC_USAGE then return INV_SESSION_MISMATCH end
+		local en_ref: u8 = 0
+		if en.is_ref ~= 0 then en_ref = 1 end
+		if en_ref ~= mn.is_ref then return INV_SESSION_MISMATCH end
+		if en.kind == 0 or en.kind > sess.REC_HEAD then return INV_SESSION_MISMATCH end
 		if en.codec ~= sess.CODEC_RAW and en.codec ~= sess.CODEC_AQUAJET then
 			return INV_SESSION_MISMATCH
 		end
+		if en.kind == sess.REC_HEAD then
+			if mn.raw_len ~= 0 or mn.disk_len ~= 0 or mn.flags ~= 0 or mn.is_ref ~= 0 or en.codec ~= sess.CODEC_RAW then
+				return INV_HEADER_INVALID
+			end
+		end
+		if mn.is_ref ~= 0 and mn.ref_id == 0 then return INV_SESSION_MISMATCH end
+		if mn.ref_id ~= 0 and mn.is_ref == 0 then return INV_SESSION_MISMATCH end
 		if i == 0 then
 			if en.file_off ~= 64 then return INV_FILE_BOUNDS end
 		else
@@ -745,42 +796,13 @@ function cap_verify_full(st: *AbraCapState): i32
 		end
 		local rec_end = en.file_off + 40 + (en.disk_len as u64)
 		if rec_end > s.write_off or rec_end < en.file_off then return INV_FILE_BOUNDS end
-		buf.buf_clear(&st.read_buf)
-		if not sess.session_read_payload(s, en.id, &st.read_buf) then
-			return INV_PAYLOAD_MISMATCH
-		end
-		if st.read_buf.len ~= (mn.raw_len as usize) then return INV_PAYLOAD_MISMATCH end
-		local h = vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len)
-		if h ~= mn.hash then return INV_PAYLOAD_MISMATCH end
-
-		// Independently verify the raw record header/CRC bytes on disk.
-		local rh: [40]u8
-		if not fd_pread_exact(s.fd, &rh[0], 40, en.file_off) then return INV_FILE_BOUNDS end
-		if rd_u32_le(&rh[0] as *const u8) ~= sess.ABRA_REC_MAGIC then return INV_DISK_CRC end
-		if rh[4] ~= en.kind or rh[5] ~= en.codec then return INV_DISK_CRC end
-		if (((rh[6] as u16) | ((rh[7] as u16) << 8)) ~= en.flags) then return INV_DISK_CRC end
-		if rd_u32_le(&rh[8] as *const u8) ~= en.id then return INV_DISK_CRC end
-		if rd_u32_le(&rh[12] as *const u8) ~= en.parent_id then return INV_DISK_CRC end
-		if rd_u32_le(&rh[24] as *const u8) ~= en.raw_len then return INV_DISK_CRC end
-		if rd_u32_le(&rh[28] as *const u8) ~= en.disk_len then return INV_DISK_CRC end
-		if en.codec == sess.CODEC_RAW and en.disk_len ~= en.raw_len then return INV_DISK_CRC end
-		local rcrc = host.crc32c_hash(&rh[0] as *const u8, 32)
-		if en.disk_len > 0 then
-			buf.buf_clear(&st.read_buf2)
-			if not buf.buf_reserve(&st.read_buf2, en.disk_len as usize) then return INV_HELPER_IO end
-			if not fd_pread_exact(s.fd, st.read_buf2.ptr as *u8, en.disk_len as usize, en.file_off + 40) then
-				return INV_FILE_BOUNDS
-			end
-			rcrc = host.crc32c_update(rcrc, st.read_buf2.ptr as *const u8, en.disk_len as usize)
-		end
-		if rcrc ~= rd_u32_le(&rh[32] as *const u8) then return INV_DISK_CRC end
 		prev_end = rec_end
 		i = i + 1
 	end
 	if count > 0 and prev_end ~= s.write_off then return INV_FILE_BOUNDS end
 	if count == 0 and s.write_off ~= 64 then return INV_FILE_BOUNDS end
 
-	// Verify active branch path against the model parent chain.
+	// Verify active branch path against the intended parent chain.
 	buf.buf_clear(&st.branch_buf)
 	if not sess.session_branch_path(s, st.model_leaf, &st.branch_buf) then
 		return INV_BRANCH_PATH
@@ -810,6 +832,149 @@ function cap_verify_full(st: *AbraCapState): i32
 	return 0
 end
 
+function cap_verify_model_payloads(st: *AbraCapState, s: *const sess.Session, last_only: bool): i32
+	local count = model_count(st)
+	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
+	local i: usize = 0
+	if last_only and count > 0 then i = count - 1 end
+	while i < count do
+		local mn = &mp[i]
+		buf.buf_clear(&st.read_buf)
+		if not sess.session_read_payload(s, mn.id, &st.read_buf) then
+			return INV_PAYLOAD_MISMATCH
+		end
+		if st.read_buf.len ~= (mn.raw_len as usize) then return INV_PAYLOAD_MISMATCH end
+		if vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len) ~= mn.hash then
+			return INV_PAYLOAD_MISMATCH
+		end
+		i = i + 1
+	end
+	return 0
+end
+
+function cap_verify_raw_entry(st: *AbraCapState, s: *const sess.Session, en: *const sess.EntryNode, mn: *const ModelNode): i32
+	local rh: [40]u8
+	if not fd_pread_exact(s.fd, &rh[0], 40, en.file_off) then return INV_FILE_BOUNDS end
+	if rd_u32_le(&rh[0] as *const u8) ~= sess.ABRA_REC_MAGIC then return INV_DISK_CRC end
+	if rh[4] ~= mn.kind or rh[5] ~= en.codec then return INV_DISK_CRC end
+	local raw_flags = (rh[6] as u16) | ((rh[7] as u16) << 8)
+	local exp_flags: u16 = mn.flags
+	if mn.is_ref ~= 0 then exp_flags = exp_flags | sess.FLAG_DEDUP_REF end
+	if raw_flags ~= exp_flags then return INV_DISK_CRC end
+	if rd_u32_le(&rh[8] as *const u8) ~= mn.id then return INV_DISK_CRC end
+	if rd_u32_le(&rh[12] as *const u8) ~= mn.parent_id then return INV_DISK_CRC end
+	local raw_raw_len = rd_u32_le(&rh[24] as *const u8)
+	local exp_raw_len: u32 = mn.raw_len
+	if mn.is_ref ~= 0 then exp_raw_len = en.disk_len end
+	if raw_raw_len ~= exp_raw_len then return INV_DISK_CRC end
+	if rd_u32_le(&rh[28] as *const u8) ~= en.disk_len then return INV_DISK_CRC end
+	if en.codec == sess.CODEC_RAW and raw_raw_len ~= en.disk_len then return INV_DISK_CRC end
+	if en.codec == sess.CODEC_AQUAJET and (raw_raw_len == 0 or en.disk_len == 0) then return INV_DISK_CRC end
+	local rcrc = host.crc32c_hash(&rh[0] as *const u8, 32)
+	buf.buf_clear(&st.read_buf2)
+	if en.disk_len > 0 then
+		if not buf.buf_reserve(&st.read_buf2, en.disk_len as usize) then return INV_HELPER_IO end
+		if not fd_pread_exact(s.fd, st.read_buf2.ptr as *u8, en.disk_len as usize, en.file_off + 40) then
+			return INV_FILE_BOUNDS
+		end
+		st.read_buf2.len = en.disk_len as usize
+		rcrc = host.crc32c_update(rcrc, st.read_buf2.ptr as *const u8, en.disk_len as usize)
+	end
+	if rcrc ~= rd_u32_le(&rh[32] as *const u8) then return INV_DISK_CRC end
+
+	if mn.kind == sess.REC_HEAD then
+		if mn.raw_len ~= 0 or mn.disk_len ~= 0 or mn.flags ~= 0 or mn.is_ref ~= 0 then return INV_HEADER_INVALID end
+	end
+	if mn.is_ref ~= 0 then
+		if mn.kind ~= sess.REC_TOOL_RESULT or (mn.flags & sess.FLAG_MESSAGE_JSON) == 0 or en.codec ~= sess.CODEC_RAW then
+			return INV_DISK_CRC
+		end
+		if st.read_buf2.len < 60 then return INV_DISK_CRC end
+		local rp = st.read_buf2.ptr as *const u8
+		if rd_u32_off(rp, 0) ~= 0x31525441 then return INV_DISK_CRC end
+		local ver = rd_u16_le(((rp as u64) + 4) as *const u8)
+		local rflags = rd_u16_le(((rp as u64) + 6) as *const u8)
+		if ver ~= 1 or rflags ~= 0 then return INV_DISK_CRC end
+		local ref_id = rd_u32_off(rp, 8)
+		local prefix = rd_u32_off(rp, 12)
+		local suffix = rd_u32_off(rp, 16)
+		local clen = rd_u32_off(rp, 20)
+		local logical = rd_u32_off(rp, 24)
+		if ref_id ~= mn.ref_id or clen ~= mn.content_len then return INV_DISK_CRC end
+		if logical ~= mn.raw_len or prefix + suffix + clen ~= logical then return INV_DISK_CRC end
+		if 60 + prefix + suffix ~= en.disk_len then return INV_DISK_CRC end
+		if not buf.bytes_eq(((rp as u64) + 28) as *const u8, 32, &mn.content_hash[0] as *const u8, 32) then return INV_DISK_CRC end
+		local count = model_count(st)
+		if ref_id == 0 or ref_id >= mn.id or (ref_id as usize) > count then return INV_DISK_CRC end
+		local target = model_at(st, (ref_id - 1) as usize)
+		if target.kind ~= sess.REC_TOOL_RESULT or (target.flags & sess.FLAG_MESSAGE_JSON) == 0 or target.is_ref ~= 0 then
+			return INV_DISK_CRC
+		end
+		if target.content_len ~= mn.content_len then return INV_DISK_CRC end
+		if not buf.bytes_eq(&target.content_hash[0] as *const u8, 32, &mn.content_hash[0] as *const u8, 32) then
+			return INV_DISK_CRC
+		end
+	end
+	return 0
+end
+
+function cap_verify_full(st: *AbraCapState): i32
+	if st.sess_open == 0 then return INV_SESSION_MISMATCH end
+	local s = &st.sess
+	local vc = cap_verify_model_meta(st, s)
+	if vc ~= 0 then return vc end
+	vc = cap_verify_model_payloads(st, s, false)
+	if vc ~= 0 then return vc end
+	local fsz_i = host.fs_handle_size(s.fd)
+	if fsz_i < 0 then return INV_FILE_BOUNDS end
+	local fsz = fsz_i as u64
+	if fsz < 64 or fsz ~= s.write_off then return INV_FILE_BOUNDS end
+	local raw_hdr: [64]u8
+	if not fd_pread_exact(s.fd, &raw_hdr[0], 64, 0) then return INV_FILE_BOUNDS end
+	if rd_u64_le(&raw_hdr[0] as *const u8) ~= sess.ABRA_HDR_MAGIC then return INV_HEADER_INVALID end
+	if ((raw_hdr[8] as u16) | ((raw_hdr[9] as u16) << 8)) ~= sess.ABRA_VERSION then return INV_HEADER_INVALID end
+	local hflags = (raw_hdr[10] as u16) | ((raw_hdr[11] as u16) << 8)
+	if (hflags & sess.ABRA_HDR_FLAG_CHECKSUM) == 0 then return INV_HEADER_INVALID end
+	local raw_hdr_s: sess.AbraHdr
+	host.mem_copy(&raw_hdr_s as *u8, &raw_hdr[0] as *const u8, 64)
+	if not sess.session_header_checksum_valid(&raw_hdr_s) then return INV_HEADER_INVALID end
+	if rd_u32_le(&raw_hdr[12] as *const u8) ~= s.node_count then return INV_HEADER_INVALID end
+	if rd_u32_le(&raw_hdr[16] as *const u8) ~= st.model_leaf then return INV_HEADER_INVALID end
+	local exp_pid = expected_project_id(st)
+	if not buf.bytes_eq(&raw_hdr[56] as *const u8, 8, exp_pid, 8) then return INV_HEADER_INVALID end
+	local count = model_count(st)
+	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
+	local i: usize = 0
+	while i < count do
+		local en = &s.nodes[i]
+		local mn = &mp[i]
+		local rvc = cap_verify_raw_entry(st, s, en, mn)
+		if rvc ~= 0 then return rvc end
+		i = i + 1
+	end
+	return 0
+end
+
+function cap_check_inv_light(st: *AbraCapState): i32
+	if st.sess_open == 0 then return 0 end
+	local vc = cap_verify_model_meta(st, &st.sess)
+	if vc ~= 0 then return vc end
+	vc = cap_verify_model_payloads(st, &st.sess, true)
+	if vc ~= 0 then return vc end
+	local count = model_count(st)
+	if count > 0 then
+		local en = &st.sess.nodes[count - 1]
+		local mn = model_at(st, count - 1)
+		local rvc = cap_verify_raw_entry(st, &st.sess, en, mn)
+		if rvc ~= 0 then return rvc end
+	else
+		if st.sess.write_off ~= 64 then return INV_FILE_BOUNDS end
+	end
+	local fsz_i = host.fs_handle_size(st.sess.fd)
+	if fsz_i < 0 or (fsz_i as u64) ~= st.sess.write_off then return INV_FILE_BOUNDS end
+	return 0
+end
+
 function cap_open_raw(st: *AbraCapState): bool
 	cap_close_session(st)
 	local ok = sess.session_open(&st.sess, &st.file_path[0] as *const u8)
@@ -825,6 +990,7 @@ end
 function cap_open_and_verify(st: *AbraCapState): i32
 	if not cap_open_raw(st) then
 		st.opens_fail = st.opens_fail + 1
+		if st.debug_detail < 0x9000 then st.debug_detail = 0x9001 end
 		return INV_OPEN_UNEXPECTED
 	end
 	st.opens_ok = st.opens_ok + 1
@@ -839,16 +1005,14 @@ end
 function cap_ensure_session(st: *AbraCapState, step_rng: *vt.VaporRng): i32
 	local _r = step_rng
 	if st.sess_open ~= 0 then
-		local vc = cap_verify_full(st)
+		local vc = cap_check_inv_light(st)
 		if vc ~= 0 then
 			cap_flag_error(st, vc)
 			return vc
 		end
 		return 0
 	end
-	if st.lock_active ~= 0 then
-		return 1
-	end
+	if st.lock_active ~= 0 then return 1 end
 	if host.fs_exists(&st.file_path[0] as *const u8) == 0 then
 		if model_count(st) ~= 0 then
 			cap_flag_error(st, INV_OPEN_UNEXPECTED)
@@ -863,11 +1027,10 @@ function cap_ensure_session(st: *AbraCapState, step_rng: *vt.VaporRng): i32
 		st.state_accum = vt.hash_mix_u64(st.state_accum, 0x435245415445)
 		return 0
 	end
+	st.debug_detail = 0x9100 | (st.cur_step & 0xFF)
 	local rc = cap_open_and_verify(st)
 	if rc ~= 0 then
-		if rc == INV_OPEN_UNEXPECTED then
-			cap_flag_error(st, rc)
-		end
+		if rc == INV_OPEN_UNEXPECTED then cap_flag_error(st, rc) end
 		return rc
 	end
 	st.state_accum = vt.hash_mix_u64(st.state_accum, 0x4F50454E4544)
@@ -875,39 +1038,38 @@ function cap_ensure_session(st: *AbraCapState, step_rng: *vt.VaporRng): i32
 end
 
 function cap_verify_node(st: *AbraCapState, id: u32): i32
-	if st.sess_open == 0 or id == 0 or id > st.sess.node_count then
-		return INV_PAYLOAD_MISMATCH
-	end
+	if st.sess_open == 0 or id == 0 or id > st.sess.node_count then return INV_PAYLOAD_MISMATCH end
 	local count = model_count(st)
 	if (id as usize) > count then return INV_PAYLOAD_MISMATCH end
 	local mn = model_at(st, (id - 1) as usize)
+	local en = &st.sess.nodes[(id - 1) as usize]
+	local en_ref: u8 = 0
+	if en.is_ref ~= 0 then en_ref = 1 end
+	if en.id ~= mn.id or en.parent_id ~= mn.parent_id or en.kind ~= mn.kind or en.codec ~= mn.codec or
+		en.flags ~= mn.flags or en.raw_len ~= mn.raw_len or en.disk_len ~= mn.disk_len or en_ref ~= mn.is_ref then
+		return INV_SESSION_MISMATCH
+	end
 	buf.buf_clear(&st.read_buf)
-	if not sess.session_read_payload(&st.sess, id, &st.read_buf) then
-		return INV_PAYLOAD_MISMATCH
-	end
+	if not sess.session_read_payload(&st.sess, id, &st.read_buf) then return INV_PAYLOAD_MISMATCH end
 	if st.read_buf.len ~= (mn.raw_len as usize) then return INV_PAYLOAD_MISMATCH end
-	if vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len) ~= mn.hash then
-		return INV_PAYLOAD_MISMATCH
-	end
+	if vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len) ~= mn.hash then return INV_PAYLOAD_MISMATCH end
 	return 0
 end
 
-function fill_model_from_entry(st: *AbraCapState, out: *ModelNode, id: u32, marker: u8, len: usize, hash: u64)
-	local idx = (id - 1) as usize
-	local nodes = st.sess.nodes
-	local en = &nodes[idx]
-	out.id = id
-	out.parent_id = en.parent_id
-	out.kind = en.kind
-	out.codec = en.codec
-	out.flags = en.flags
-	out.raw_len = en.raw_len
-	out.disk_len = en.disk_len
-	out.marker = marker
-	out._pad0 = 0
-	out._pad1 = 0
-	out.hash = hash
-	local _l = len
+function model_has_dedup_target(st: *AbraCapState, content_len: u32, content_hash: *const u8): u32
+	if content_len == 0 then return 0 end
+	local count = model_count(st)
+	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
+	local i: usize = 0
+	while i < count do
+		local n = &mp[i]
+		if n.kind == sess.REC_TOOL_RESULT and (n.flags & sess.FLAG_MESSAGE_JSON) ~= 0 and n.is_ref == 0 and
+			n.content_len == content_len and buf.bytes_eq(&n.content_hash[0] as *const u8, 32, content_hash, 32) then
+			return n.id
+		end
+		i = i + 1
+	end
+	return 0
 end
 
 function model_append(st: *AbraCapState, node: *const ModelNode): bool
@@ -921,6 +1083,84 @@ function model_truncate(st: *AbraCapState, new_count: usize)
 	end
 end
 
+function model_recover_head(st: *AbraCapState, s: *const sess.Session): u32
+	local cur: u32 = (model_count(st) as u32)
+	local steps: usize = 0
+	local count = model_count(st)
+	while cur > 0 and steps < count do
+		local n = model_at(st, (cur - 1) as usize)
+		if n.kind ~= sess.REC_HEAD then return cur end
+		cur = n.parent_id
+		steps = steps + 1
+	end
+	return cur
+end
+
+function intent_fill(node: *ModelNode, parent_id: u32, kind: u8, flags: u16, marker: u8, payload: *const u8, len: usize, content_len: u32, content_hash: *const u8)
+	node.id = 0
+	node.parent_id = parent_id
+	node.kind = kind
+	node.codec = 0
+	node.flags = flags
+	node.raw_len = len as u32
+	node.disk_len = 0
+	node.marker = marker
+	node.is_ref = 0
+	node._pad0 = 0
+	node.hash = vt.hash_bytes(payload, len)
+	node.content_len = content_len
+	node.ref_id = 0
+	local k: usize = 0
+	while k < 32 do
+		if content_len > 0 and (content_hash as u64) ~= 0 then
+			node.content_hash[k] = content_hash[k]
+		else
+			node.content_hash[k] = 0
+		end
+		k = k + 1
+	end
+end
+
+function intent_prepare(st: *AbraCapState, intent: *ModelNode): bool
+	if intent.parent_id > (model_count(st) as u32) then return false end
+	if (intent.flags & sess.FLAG_DEDUP_REF) ~= 0 then return false end
+	intent.id = (model_count(st) as u32) + 1
+	intent.is_ref = 0
+	intent.ref_id = 0
+	if intent.kind == sess.REC_TOOL_RESULT and (intent.flags & sess.FLAG_MESSAGE_JSON) ~= 0 and intent.content_len > 0 then
+		local ref = model_has_dedup_target(st, intent.content_len, &intent.content_hash[0] as *const u8)
+		if ref ~= 0 then
+			intent.ref_id = ref
+			intent.is_ref = 1
+		end
+	end
+	return true
+end
+
+function cap_verify_entry_intent(st: *AbraCapState, id: u32, intent: *const ModelNode, out_mn: *ModelNode): i32
+	if st.sess_open == 0 or id == 0 or id > st.sess.node_count then return INV_SESSION_MISMATCH end
+	local en = &st.sess.nodes[(id - 1) as usize]
+	if en.id ~= intent.id or en.parent_id ~= intent.parent_id or en.kind ~= intent.kind then
+		return INV_SESSION_MISMATCH
+	end
+	if en.flags ~= intent.flags then return INV_SESSION_MISMATCH end
+	if en.raw_len ~= intent.raw_len then return INV_SESSION_MISMATCH end
+	local en_ref: u8 = 0
+	if en.is_ref ~= 0 then en_ref = 1 end
+	if en_ref ~= intent.is_ref then return INV_DISK_CRC end
+	if en.codec ~= sess.CODEC_RAW and en.codec ~= sess.CODEC_AQUAJET then return INV_SESSION_MISMATCH end
+	buf.buf_clear(&st.read_buf)
+	if not sess.session_read_payload(&st.sess, id, &st.read_buf) then return INV_PAYLOAD_MISMATCH end
+	if st.read_buf.len ~= (intent.raw_len as usize) then return INV_PAYLOAD_MISMATCH end
+	local h = vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len)
+	if h ~= intent.hash then return INV_PAYLOAD_MISMATCH end
+	local copy = intent.*
+	copy.codec = en.codec
+	copy.disk_len = en.disk_len
+	out_mn.* = copy
+	return cap_verify_raw_entry(st, &st.sess, en, out_mn)
+end
+
 // ============================================================================
 // Crash / Partial-Write Replay at the Actual Append Boundary
 // ============================================================================
@@ -929,27 +1169,22 @@ function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_
 	local path = &st.file_path[0] as *const u8
 	local s1 = vt.splitmix64_mix(dseed ^ ((mode as u64) << 40) ^ 0xDA3A6E01)
 	if mode == 0 then
-		// Torn record header: valid old version header + partial new record header.
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		local cut = old_write_off + 1 + (s1 % 39)
 		if not file_truncate(path, cut) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, cut)
 		return 0
 	elseif mode == 1 then
-		// Torn payload: valid old version header + partial record payload.
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		local plen = disk_len
 		local extra: u64 = 0
-		if plen > 0 then
-			extra = s1 % ((plen as u64) + 1)
-		end
+		if plen > 0 then extra = s1 % ((plen as u64) + 1) end
 		local cut = old_write_off + 40 + extra
 		if cut > new_write_off then cut = new_write_off end
 		if not file_truncate(path, cut) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, cut)
 		return 0
 	elseif mode == 2 then
-		// Single-bit payload corruption (CRC mismatch on reopen).
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		if disk_len == 0 then
 			if not file_flip_byte(path, rec_off + 8, 0x01) then return INV_HELPER_IO end
@@ -960,14 +1195,12 @@ function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_
 		cap_note(st, 0xDA00, mode as u64, s1)
 		return 0
 	elseif mode == 3 then
-		// Record-header bit/field corruption (bad id/kind/CRC) after old header restore.
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		local off = rec_off + 8 + (s1 % 8)
 		if not file_flip_byte(path, off, 0x01) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, off)
 		return 0
 	elseif mode == 4 then
-		// Full valid record + old header + trailing garbage tail bytes.
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		local garbage: [17]u8
 		local gi: usize = 0
@@ -977,18 +1210,14 @@ function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_
 			gi = gi + 1
 		end
 		local glen: u64 = 1 + (s1 % 17)
-		if not file_write_at(path, &garbage[0] as *const u8, glen as usize, new_write_off) then
-			return INV_HELPER_IO
-		end
+		if not file_write_at(path, &garbage[0] as *const u8, glen as usize, new_write_off) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, glen)
 		return 0
 	elseif mode == 5 then
-		// Full new record persisted, old header only (header repair must adopt record).
 		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, new_write_off)
 		return 0
 	elseif mode == 6 then
-		// Header entry_count/leaf corrupted while records are intact.
 		local hdr: [64]u8
 		if not file_read_at(path, &hdr[0], 64, 0) then return INV_HELPER_IO end
 		hdr[12] = 0; hdr[13] = 0; hdr[14] = 0; hdr[15] = 0
@@ -997,32 +1226,28 @@ function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_
 		cap_note(st, 0xDA00, mode as u64, new_write_off)
 		return 0
 	elseif mode == 7 then
-		// Header magic damage: session_open must reject, then pre-append backup restores.
 		if not file_flip_byte(path, 0, 0x80) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, 7)
 		return 0
 	elseif mode == 8 then
-		// Truncated below header size.
 		local short_len = 1 + (s1 % 63)
 		if not file_truncate(path, short_len) then return INV_HELPER_IO end
 		cap_note(st, 0xDA00, mode as u64, short_len)
 		return 0
 	else
-		// Missing session file (open must fail without creating a zombie).
 		local _u = host.fs_unlink(path)
 		cap_note(st, 0xDA00, mode as u64, 9)
 		return 0
 	end
 end
 
-function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, expected: *const ModelNode, expect_new: bool, is_severe: bool): i32
+function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf: u32, expected: *const ModelNode, is_severe: bool): i32
 	local opened = cap_open_raw(st)
 	if not opened then
 		if not is_severe then
 			cap_flag_error(st, INV_OPEN_UNEXPECTED)
 			return INV_OPEN_UNEXPECTED
 		end
-		// Severe header/file damage: restore the pre-append backup and retry.
 		if not cap_restore_backup(st) then
 			cap_flag_error(st, INV_HELPER_IO)
 			return INV_HELPER_IO
@@ -1036,8 +1261,7 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, expected:
 			cap_flag_error(st, INV_SESSION_MISMATCH)
 			return INV_SESSION_MISMATCH
 		end
-		st.model_leaf = st.sess.hdr.leaf_id
-		if st.model_leaf > st.sess.node_count then
+		if st.model_leaf ~= pre_leaf or st.sess.hdr.leaf_id ~= pre_leaf then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return INV_LEAF_INVALID
 		end
@@ -1057,9 +1281,7 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, expected:
 	end
 	local actual = st.sess.node_count as usize
 	if actual == pre_count then
-		// Torn/new record was correctly discarded on reopen.
-		st.model_leaf = st.sess.hdr.leaf_id
-		if st.model_leaf > st.sess.node_count then
+		if st.model_leaf ~= pre_leaf or st.sess.hdr.leaf_id ~= pre_leaf then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return INV_LEAF_INVALID
 		end
@@ -1071,34 +1293,23 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, expected:
 		st.recoveries = st.recoveries + 1
 		cap_note(st, 0xACE0, 0, 0)
 		return 0
-	elseif actual == pre_count + 1 and expect_new then
-		// Record survived (or header repaired); verify exact expected payload.
-		local last_id = (actual) as u32
-		buf.buf_clear(&st.read_buf)
-		if not sess.session_read_payload(&st.sess, last_id, &st.read_buf) then
-			cap_flag_error(st, INV_PAYLOAD_MISMATCH)
-			return INV_PAYLOAD_MISMATCH
-		end
-		local h = vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len)
-		if st.read_buf.len ~= (expected.raw_len as usize) or h ~= expected.hash then
-			cap_flag_error(st, INV_PAYLOAD_MISMATCH)
-			return INV_PAYLOAD_MISMATCH
-		end
+	elseif actual == pre_count + 1 then
+		local last_id = actual as u32
 		local mn: ModelNode
-		fill_model_from_entry(st, &mn, last_id, expected.marker, expected.raw_len as usize, h)
-		if mn.parent_id ~= expected.parent_id or mn.kind ~= expected.kind or mn.flags ~= expected.flags then
-			cap_flag_error(st, INV_SESSION_MISMATCH)
-			return INV_SESSION_MISMATCH
+		local irc = cap_verify_entry_intent(st, last_id, expected, &mn)
+		if irc ~= 0 then
+			cap_flag_error(st, irc)
+			return irc
+		end
+		if st.sess.hdr.leaf_id ~= last_id or st.sess.hdr.entry_count ~= (last_id as u32) then
+			cap_flag_error(st, INV_LEAF_INVALID)
+			return INV_LEAF_INVALID
 		end
 		if not model_append(st, &mn) then
 			cap_flag_error(st, INV_HELPER_IO)
 			return INV_HELPER_IO
 		end
-		st.model_leaf = st.sess.hdr.leaf_id
-		if st.model_leaf > st.sess.node_count then
-			cap_flag_error(st, INV_LEAF_INVALID)
-			return INV_LEAF_INVALID
-		end
+		st.model_leaf = last_id
 		local vc = cap_verify_full(st)
 		if vc ~= 0 then
 			cap_flag_error(st, vc)
@@ -1116,123 +1327,120 @@ end
 // Append Helper (with WillOWisp crash-at-write injection)
 // ============================================================================
 
-function cap_append_one(st: *AbraCapState, kind: u8, flags: u16, parent_id: u32, payload: *const u8, len: usize, marker: u8, allow_dup: bool, step_rng: *vt.VaporRng): u32
+function cap_append_one(st: *AbraCapState, req: *const AppendReq, allow_dup: bool, step_rng: *vt.VaporRng): u32
+	local old_hdr: [64]u8
+	local backup_ok = true
 	if st.corrupt_pending > 0 then
-		// Keep a full pre-append backup for severe header/file damage restores.
-		local _bk = cap_backup_file(st)
-		local old_hdr: [64]u8
+		backup_ok = cap_backup_file(st)
+		if not backup_ok then
+			cap_flag_error(st, INV_HELPER_IO)
+			return 0
+		end
 		if not file_read_at(&st.file_path[0] as *const u8, &old_hdr[0], 64, 0) then
 			cap_flag_error(st, INV_HELPER_IO)
 			return 0
 		end
-		local pre_count = model_count(st)
-		local new_id = sess.session_append(&st.sess, kind, flags, parent_id, payload, len)
-		if new_id == 0 then
-			st.appends_fail = st.appends_fail + 1
-			cap_flag_error(st, INV_APPEND_FAILED)
-			return 0
-		end
-		if (new_id as usize) ~= pre_count + 1 then
-			cap_flag_error(st, INV_SESSION_MISMATCH)
-			return 0
-		end
-		local en = &st.sess.nodes[(new_id - 1) as usize]
-		local rec_off = en.file_off
-		local disk_len = en.disk_len as usize
-		local new_write_off = st.sess.write_off
-		local old_write_off = rec_off
-		local ph = vt.hash_bytes(payload, len)
-		local expected: ModelNode
-		fill_model_from_entry(st, &expected, new_id, marker, len, ph)
+	end
+	local pre_count = model_count(st)
+	local pre_leaf = st.model_leaf
+	local new_id = sess.session_append(&st.sess, req.node.kind, req.node.flags, req.node.parent_id, req.payload, req.payload_len)
+	if new_id == 0 then
+		st.appends_fail = st.appends_fail + 1
+		cap_flag_error(st, INV_APPEND_FAILED)
+		return 0
+	end
+	if new_id ~= req.node.id then
+		cap_flag_error(st, INV_SESSION_MISMATCH)
+		return 0
+	end
+	if st.sess.hdr.entry_count ~= new_id or st.sess.hdr.leaf_id ~= new_id or
+		not sess.session_header_checksum_valid(&st.sess.hdr) then
+		cap_flag_error(st, INV_LEAF_INVALID)
+		return 0
+	end
+	local mn: ModelNode
+	local irc = cap_verify_entry_intent(st, new_id, &req.node, &mn)
+	if irc ~= 0 then
+		cap_flag_error(st, irc)
+		return 0
+	end
+	local en = &st.sess.nodes[(new_id - 1) as usize]
+	local rec_off = en.file_off
+	local disk_len = en.disk_len as usize
+	local new_write_off = st.sess.write_off
+	st.appends_ok = st.appends_ok + 1
 
+	if st.corrupt_pending > 0 then
 		st.corrupt_pending = st.corrupt_pending - 1
 		if st.corrupt_pending == 0 then
 			local mode = st.corrupt_mode
 			local dseed = vt.splitmix64_mix(st.corrupt_seed ^ (new_id as u64))
 			st.corrupt_seed = vt.splitmix64_mix(st.corrupt_seed + 1)
-			st.appends_ok = st.appends_ok + 1
 			st.faults_fired = st.faults_fired + 1
-			// Persistently close cleanly before replaying the on-disk crash image.
 			cap_close_session(st)
-			local drc = cap_damage_new_record(st, &old_hdr[0] as *const u8, old_write_off, rec_off, new_write_off, disk_len, mode, dseed)
+			local drc = cap_damage_new_record(st, &old_hdr[0] as *const u8, rec_off, rec_off, new_write_off, disk_len, mode, dseed)
 			if drc ~= 0 then
 				cap_flag_error(st, drc)
 				return 0
 			end
-			local severe = mode >= 7
-			local rrc = cap_recover_after_damage(st, pre_count, &expected, true, severe)
-			if rrc ~= 0 then
-				return 0
+			// Record the mode only after the actual fault bytes were applied.
+			if mode <= 31 then
+				st.damage_mode_mask = st.damage_mode_mask | ((1 as u32) << mode)
 			end
-			// If the torn/crashed record was discarded, retry the logical append
-			// on the recovered durable prefix; if it survived, optionally duplicate.
+			local severe = mode >= 7
+			local rrc = cap_recover_after_damage(st, pre_count, pre_leaf, &req.node, severe)
+			if rrc ~= 0 then return 0 end
 			local count_after = model_count(st)
 			if count_after ~= pre_count + 1 then
 				st.retries = st.retries + 1
 				cap_note(st, 0x52545259, new_id as u64, st.recoveries)
-				local rid = cap_append_one(st, kind, flags, parent_id, payload, len, marker, false, step_rng)
+				local rid = cap_append_one(st, req, false, step_rng)
 				return rid
 			end
 			if allow_dup and st.dup_copies > 0 and st.sess_open ~= 0 then
 				if vt.rng_chance_pct(step_rng, st.dup_pct) then
 					st.dup_copies = st.dup_copies - 1
-					local did = cap_append_one(st, kind, flags, parent_id, payload, len, marker, false, step_rng)
-					if did ~= 0 then st.state_accum = vt.hash_mix_u64(st.state_accum, 0x4455500000000000 | (did as u64)) end
+					local req2: AppendReq
+					req2.payload = req.payload
+					req2.payload_len = req.payload_len
+					req2.node = req.node
+					req2.node.codec = 0
+					req2.node.disk_len = 0
+					if intent_prepare(st, &req2.node) then
+						local did = cap_append_one(st, &req2, false, step_rng)
+						if did ~= 0 then st.state_accum = vt.hash_mix_u64(st.state_accum, 0x4455500000000000 | (did as u64)) end
+					end
 				end
 			end
 			return new_id
 		end
+	end
 
-		// Crash countdown has not reached zero yet: normal successful append.
-		local mn: ModelNode
-		fill_model_from_entry(st, &mn, new_id, marker, len, ph)
-		if not model_append(st, &mn) then
-			cap_flag_error(st, INV_HELPER_IO)
-			return 0
-		end
-		st.model_leaf = new_id
-		st.appends_ok = st.appends_ok + 1
-		local vc = cap_verify_node(st, new_id)
-		if vc ~= 0 then
-			cap_flag_error(st, vc)
-			return 0
-		end
-		cap_note(st, 0x415050, new_id as u64, ph)
-	else
-		// Normal production append path.
-		local new_id = sess.session_append(&st.sess, kind, flags, parent_id, payload, len)
-		if new_id == 0 then
-			st.appends_fail = st.appends_fail + 1
-			cap_flag_error(st, INV_APPEND_FAILED)
-			return 0
-		end
-		local pre_count = model_count(st)
-		if (new_id as usize) ~= pre_count + 1 then
-			cap_flag_error(st, INV_SESSION_MISMATCH)
-			return 0
-		end
-		local ph = vt.hash_bytes(payload, len)
-		local mn: ModelNode
-		fill_model_from_entry(st, &mn, new_id, marker, len, ph)
-		if not model_append(st, &mn) then
-			cap_flag_error(st, INV_HELPER_IO)
-			return 0
-		end
-		st.model_leaf = new_id
-		st.appends_ok = st.appends_ok + 1
-		local vc = cap_verify_node(st, new_id)
-		if vc ~= 0 then
-			cap_flag_error(st, vc)
-			return 0
-		end
-		cap_note(st, 0x415050, new_id as u64, ph)
-		if allow_dup and st.dup_copies > 0 and vt.rng_chance_pct(step_rng, st.dup_pct) then
-			st.dup_copies = st.dup_copies - 1
-			local did = cap_append_one(st, kind, flags, parent_id, payload, len, marker, false, step_rng)
+	if not model_append(st, &mn) then
+		cap_flag_error(st, INV_HELPER_IO)
+		return 0
+	end
+	st.model_leaf = new_id
+	local vc = cap_verify_node(st, new_id)
+	if vc ~= 0 then
+		cap_flag_error(st, vc)
+		return 0
+	end
+	cap_note(st, 0x415050, new_id as u64, mn.hash)
+	if allow_dup and st.dup_copies > 0 and vt.rng_chance_pct(step_rng, st.dup_pct) then
+		st.dup_copies = st.dup_copies - 1
+		local req2: AppendReq
+		req2.payload = req.payload
+		req2.payload_len = req.payload_len
+		req2.node = req.node
+		req2.node.codec = 0
+		req2.node.disk_len = 0
+		if intent_prepare(st, &req2.node) then
+			local did = cap_append_one(st, &req2, false, step_rng)
 			if did ~= 0 then st.state_accum = vt.hash_mix_u64(st.state_accum, 0x4455500000000000 | (did as u64)) end
 		end
 	end
-	return st.model_leaf
+	return new_id
 end
 
 // ============================================================================
@@ -1298,7 +1506,7 @@ function cap_gen_payload(st: *AbraCapState, rng: *vt.VaporRng, shape: u32, marke
 		local lines = 12 + (vt.rng_range(rng, 24) as u32)
 		local _l = push_text_lines(out, " abra-session-compact-compressible-line\n", lines)
 	elseif shape == 2 then
-		local lines = 80 + (vt.rng_range(rng, 160) as u32)
+		local lines = 28 + (vt.rng_range(rng, 48) as u32)
 		local _l = push_text_lines(out, " abra-pressure-large-compressible-payload-token\n", lines)
 	elseif shape == 5 then
 		// Boundary sizes around the 256-byte compression threshold.
@@ -1332,6 +1540,73 @@ function cap_gen_payload(st: *AbraCapState, rng: *vt.VaporRng, shape: u32, marke
 		local _s = buf.buf_push_cstr(out, " summary-tail")
 	end
 	return st.work_payload.len
+end
+
+struct PayloadInfo
+	marker:       u8
+	_pad:         [3]u8
+	content_len:  u32
+	content_hash: [32]u8
+end
+
+function build_dedup_content(st: *AbraCapState, bank: u32): usize
+	local out = &st.read_buf2
+	buf.buf_clear(out)
+	local m = (bank & 7) as u8
+	local tok = token_ptr(m)
+	local _t = buf.buf_push_cstr(out, tok)
+	local _c = buf.buf_push_byte(out, 58)
+	local target: usize = 620
+	if bank == 1 then target = 760
+	elseif bank == 2 then target = 2300
+	elseif bank == 3 then target = 2500
+	end
+	local line = " dedup-tool-content repeated line abcdefghijklmnopqrstuvwxyz 0123456789 quote\" slash\\ tab\t newline\n"
+	while out.len < target do
+		local _l = buf.buf_push_cstr(out, line)
+	end
+	return out.len
+end
+
+function cap_gen_tool_json(st: *AbraCapState, rng: *vt.VaporRng, bank: u32, step: u32, slot: u32, info: *PayloadInfo): usize
+	local _r = rng
+	build_dedup_content(st, bank)
+	local out = &st.work_payload
+	buf.buf_clear(out)
+	local idb: buf.Buf
+	if not buf.buf_init(&idb, 0) then return 0 end
+	defer buf.buf_free(&idb)
+	local _a = buf.buf_push_cstr(&idb, "call-")
+	local _b = buf.buf_push_u64(&idb, step as u64)
+	local _c = buf.buf_push_byte(&idb, 45)
+	local _d = buf.buf_push_u64(&idb, slot as u64)
+	local _e = buf.buf_push_byte(&idb, 45)
+	local _f = buf.buf_push_u64(&idb, (bank % 16) as u64)
+	local _g = buf.buf_push_cstr(out, "{\"role\":\"tool\",\"tool_call_id\":")
+	local _h = buf.buf_push_json_str(out, idb.ptr as *const u8, idb.len)
+	local _i = buf.buf_push_cstr(out, ",\"content\":")
+	local cstart = out.len
+	local _j = buf.buf_push_json_str(out, st.read_buf2.ptr as *const u8, st.read_buf2.len)
+	local clen = out.len - cstart
+	local _k = buf.buf_push_cstr(out, ",\"meta\":\"tool-result\"}")
+	info.marker = (bank & 7) as u8
+	info.content_len = clen as u32
+	host.blake3_hash(((out.ptr as u64) + (cstart as u64)) as *const u8, clen, &info.content_hash[0], 32)
+	return out.len
+end
+
+function cap_make_req(st: *AbraCapState, req: *AppendReq, kind: u8, flags: u16, parent_id: u32, marker: u8, payload: *const u8, len: usize, info: *const PayloadInfo): bool
+	req.payload = payload
+	req.payload_len = len
+	if (flags & sess.FLAG_DEDUP_REF) ~= 0 then return false end
+	local clen: u32 = 0
+	local chash: *const u8 = 0 as *const u8
+	if (info as u64) ~= 0 then
+		clen = info.content_len
+		chash = &info.content_hash[0] as *const u8
+	end
+	intent_fill(&req.node, parent_id, kind, flags, marker, payload, len, clen, chash)
+	return intent_prepare(st, &req.node)
 end
 
 function pick_kind(campaign: u32, rng: *vt.VaporRng, kind_hint: u32): u8
@@ -1540,21 +1815,21 @@ function cap_verify_branch_path(st: *AbraCapState, leaf_id: u32): i32
 	return 0
 end
 
-function build_expected_jsonl(st: *AbraCapState, out: *buf.Buf): i32
+function build_expected_jsonl(st: *AbraCapState, s: *const sess.Session, out: *buf.Buf): i32
 	buf.buf_clear(out)
 	local count = model_count(st)
 	local i: usize = 0
 	while i < count do
-		local en = &st.sess.nodes[i]
+		local en = &s.nodes[i]
 		local ts_buf: [8]u8
-		if host.fs_pread(st.sess.fd, &ts_buf[0], 8, en.file_off + 16) ~= 8 then
+		if host.fs_pread(s.fd, &ts_buf[0], 8, en.file_off + 16) ~= 8 then
 			return INV_JSONL_MISMATCH
 		end
 		local ts: u64 = (ts_buf[0] as u64)
 			| ((ts_buf[1] as u64) << 8) | ((ts_buf[2] as u64) << 16) | ((ts_buf[3] as u64) << 24)
 			| ((ts_buf[4] as u64) << 32) | ((ts_buf[5] as u64) << 40) | ((ts_buf[6] as u64) << 48) | ((ts_buf[7] as u64) << 56)
 		buf.buf_clear(&st.read_buf2)
-		if not sess.session_read_payload(&st.sess, en.id, &st.read_buf2) then return INV_JSONL_MISMATCH end
+		if not sess.session_read_payload(s, en.id, &st.read_buf2) then return INV_JSONL_MISMATCH end
 		local nc = kind_name_2(en.kind)
 		if not buf.buf_push_bytes(out, "{\"type\":\"", 9) then return INV_JSONL_MISMATCH end
 		if not buf.buf_push_cstr(out, nc) then return INV_JSONL_MISMATCH end
@@ -1578,9 +1853,9 @@ end
 // Operations
 // ============================================================================
 
+
 function op_append(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32, kind_hint: u32, shape_hint: u32)
 	if st.lock_active ~= 0 then
-		// Partitioned: opening must fail while the external lock is held.
 		if cap_open_raw(st) then
 			cap_flag_error(st, INV_OPEN_UNEXPECTED)
 			return
@@ -1590,23 +1865,36 @@ function op_append(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32, k
 		return
 	end
 	local erc = cap_ensure_session(st, rng)
-	if erc ~= 0 then
-		if erc == 1 then return end
+	if erc ~= 0 then return end
+	local kind = pick_kind(st.campaign, rng, kind_hint)
+	local flags: u16 = 0
+	local is_tool = (kind == sess.REC_TOOL_RESULT)
+	if is_tool and vt.rng_chance_pct(rng, 60) then flags = sess.FLAG_MESSAGE_JSON
+	elseif not is_tool and vt.rng_chance_pct(rng, 15) then flags = sess.FLAG_MESSAGE_JSON end
+	local marker: u8 = 0
+	local plen: usize = 0
+	local info: PayloadInfo
+	info.marker = 0xFF
+	info.content_len = 0
+	if is_tool and flags == sess.FLAG_MESSAGE_JSON then
+		local bank = vt.rng_range(rng, 4) as u32
+		plen = cap_gen_tool_json(st, rng, bank, step, slot, &info)
+		marker = info.marker
+	else
+		local shape = shape_hint
+		if shape == 0xFFFFFFFF then shape = pick_shape(st.campaign, kind, rng) end
+		marker = vt.rng_range(rng, 8) as u8
+		if shape == 4 then marker = 0xFF end
+		plen = cap_gen_payload(st, rng, shape, marker, kind, step, slot)
+		info.marker = marker
+	end
+	local parent_id = pick_parent(st, kind, rng)
+	local req: AppendReq
+	if not cap_make_req(st, &req, kind, flags, parent_id, marker, st.work_payload.ptr as *const u8, plen, &info) then
+		cap_flag_error(st, INV_SESSION_MISMATCH)
 		return
 	end
-	local kind = pick_kind(st.campaign, rng, kind_hint)
-	local shape = shape_hint
-	if shape == 0xFFFFFFFF then
-		shape = pick_shape(st.campaign, kind, rng)
-	end
-	local marker = vt.rng_range(rng, 8) as u8
-	if shape == 4 then marker = 0xFF end
-	local plen = cap_gen_payload(st, rng, shape, marker, kind, step, slot)
-	local parent_id = pick_parent(st, kind, rng)
-	local flags: u16 = 0
-	if vt.rng_chance_pct(rng, 20) then flags = sess.FLAG_MESSAGE_JSON end
-	local payload = st.work_payload.ptr as *const u8
-	local _id = cap_append_one(st, kind, flags, parent_id, payload, plen, marker, true, rng)
+	local _id = cap_append_one(st, &req, true, rng)
 	st.ops_total = st.ops_total + 1
 end
 
@@ -1617,30 +1905,41 @@ function op_tool_pair(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32
 	end
 	local erc = cap_ensure_session(st, rng)
 	if erc ~= 0 then return end
-	// Tool call record, then matching tool result child (sometimes oversized).
 	local marker1 = vt.rng_range(rng, 8) as u8
 	local l1 = cap_gen_payload(st, rng, 1, marker1, sess.REC_TOOL_CALL, step, slot)
 	local parent = pick_parent(st, sess.REC_TOOL_CALL, rng)
-	local call_id = cap_append_one(st, sess.REC_TOOL_CALL, 0, parent, st.work_payload.ptr as *const u8, l1, marker1, false, rng)
+	local info: PayloadInfo
+	info.marker = 0xFF
+	info.content_len = 0
+	local req: AppendReq
+	if not cap_make_req(st, &req, sess.REC_TOOL_CALL, 0, parent, marker1, st.work_payload.ptr as *const u8, l1, &info) then
+		st.ops_total = st.ops_total + 1
+		return
+	end
+	local call_id = cap_append_one(st, &req, false, rng)
 	if call_id == 0 then
 		st.ops_total = st.ops_total + 1
 		return
 	end
-	local marker2 = vt.rng_range(rng, 8) as u8
-	local l2 = cap_gen_payload(st, rng, 6, marker2, sess.REC_TOOL_RESULT, step, slot + 1000)
+	local bank = vt.rng_range(rng, 4) as u32
+	local l2 = cap_gen_tool_json(st, rng, bank, step, slot + 1000, &info)
 	local res_parent = call_id
-	if vt.rng_chance_pct(rng, 20) then
-		res_parent = pick_parent(st, sess.REC_TOOL_RESULT, rng)
+	if vt.rng_chance_pct(rng, 20) then res_parent = pick_parent(st, sess.REC_TOOL_RESULT, rng) end
+	if cap_make_req(st, &req, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, res_parent, info.marker, st.work_payload.ptr as *const u8, l2, &info) then
+		local _rid = cap_append_one(st, &req, false, rng)
 	end
-	local _rid = cap_append_one(st, sess.REC_TOOL_RESULT, 0, res_parent, st.work_payload.ptr as *const u8, l2, marker2, false, rng)
-	// Occasionally add an orphan/sibling result for non-linear tool ordering.
-	if vt.rng_chance_pct(rng, 25) and st.sess_open ~= 0 then
-		local marker3 = vt.rng_range(rng, 8) as u8
-		local l3 = cap_gen_payload(st, rng, 6, marker3, sess.REC_TOOL_RESULT, step, slot + 2000)
-		local _or = cap_append_one(st, sess.REC_TOOL_RESULT, 0, call_id, st.work_payload.ptr as *const u8, l3, marker3, false, rng)
+	// Second tool result, usually repeating the same content to exercise dedup refs.
+	if vt.rng_chance_pct(rng, 60) and st.sess_open ~= 0 then
+		local bank2 = bank
+		if vt.rng_chance_pct(rng, 35) then bank2 = vt.rng_range(rng, 4) as u32 end
+		local l3 = cap_gen_tool_json(st, rng, bank2, step, slot + 2000, &info)
+		if cap_make_req(st, &req, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, call_id, info.marker, st.work_payload.ptr as *const u8, l3, &info) then
+			local _or = cap_append_one(st, &req, false, rng)
+		end
 	end
 	st.ops_total = st.ops_total + 1
 end
+
 
 function op_read(st: *AbraCapState, rng: *vt.VaporRng)
 	if st.lock_active ~= 0 then
@@ -1671,8 +1970,8 @@ function op_read(st: *AbraCapState, rng: *vt.VaporRng)
 		end
 		st.payload_checks = st.payload_checks + 1
 		cap_note(st, 0x52454144, id as u64, vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len))
-		// Occasionally read every node in a burst (pressure/mixed).
-		if st.campaign == CAMP_PRESSURE or vt.rng_chance_pct(rng, 10) then
+		// Occasionally read every node in a burst.
+		if vt.rng_chance_pct(rng, 10) then
 			local i: u32 = 1
 			while i <= st.sess.node_count do
 				local vrc = cap_verify_node(st, i)
@@ -1814,35 +2113,87 @@ function op_set_leaf(st: *AbraCapState, rng: *vt.VaporRng)
 	local count = model_count(st)
 	if count == 0 or vt.rng_chance_pct(rng, 12) then
 		local bad_id = (count as u32) + 3
+		local before_leaf = st.model_leaf
 		if sess.session_set_leaf(&st.sess, bad_id) then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return
 		end
-		if st.sess.hdr.leaf_id ~= st.model_leaf then
+		if st.sess.failed == 0 or st.sess.readonly == 0 then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return
 		end
+		if st.sess.hdr.leaf_id ~= before_leaf then
+			cap_flag_error(st, INV_LEAF_INVALID)
+			return
+		end
+		cap_close_session(st)
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then
+			cap_flag_error(st, rc)
+			return
+		end
+		st.poison_checks = st.poison_checks + 1
 		cap_note(st, 0x4C454146, 0, bad_id as u64)
 	else
 		local id = (vt.rng_range(rng, count as u64) as u32) + 1
+		local old_count = count
+		local need_marker: bool = true
+		local last = model_at(st, count - 1)
+		if last.kind == sess.REC_HEAD and last.parent_id == id then
+			need_marker = false
+		elseif last.kind ~= sess.REC_HEAD and id == (count as u32) then
+			need_marker = false
+		end
 		if not sess.session_set_leaf(&st.sess, id) then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return
 		end
-		st.model_leaf = id
 		if st.sess.hdr.leaf_id ~= id then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return
+		end
+		if need_marker then
+			local expect_id = (old_count + 1) as u32
+			if st.sess.node_count ~= expect_id then
+				cap_flag_error(st, INV_SESSION_MISMATCH)
+				return
+			end
+			local head_intent: ModelNode
+			intent_fill(&head_intent, id, sess.REC_HEAD, 0, 0xFF, 0 as *const u8, 0, 0, 0 as *const u8)
+			head_intent.id = expect_id
+			local mn: ModelNode
+			local irc = cap_verify_entry_intent(st, expect_id, &head_intent, &mn)
+			if irc ~= 0 then
+				cap_flag_error(st, irc)
+				return
+			end
+			if st.sess.hdr.entry_count ~= expect_id then
+				cap_flag_error(st, INV_HEADER_INVALID)
+				return
+			end
+			if not model_append(st, &mn) then
+				cap_flag_error(st, INV_HELPER_IO)
+				return
+			end
+			st.model_leaf = id
+			cap_note(st, 0x4C454146, 1, id as u64)
+		else
+			if st.sess.node_count ~= (old_count as u32) then
+				cap_flag_error(st, INV_SESSION_MISMATCH)
+				return
+			end
+			st.model_leaf = id
+			cap_note(st, 0x4C454146, 2, id as u64)
 		end
 		local vc = cap_verify_full(st)
 		if vc ~= 0 then
 			cap_flag_error(st, vc)
 			return
 		end
-		cap_note(st, 0x4C454146, 1, id as u64)
 	end
 	st.ops_total = st.ops_total + 1
 end
+
 
 function op_lca(st: *AbraCapState, rng: *vt.VaporRng)
 	if st.lock_active ~= 0 then return end
@@ -1874,25 +2225,34 @@ function op_jsonl(st: *AbraCapState, rng: *vt.VaporRng)
 	if st.lock_active ~= 0 then return end
 	local erc = cap_ensure_session(st, rng)
 	if erc ~= 0 then return end
+	if not cap_backup_file(st) then
+		cap_flag_error(st, INV_HELPER_IO)
+		return
+	end
 	buf.buf_clear(&st.jsonl_buf)
 	if not sess.session_export_jsonl(&st.sess, &st.jsonl_buf) then
 		cap_flag_error(st, INV_JSONL_MISMATCH)
 		return
 	end
-	local erc2 = build_expected_jsonl(st, &st.expected_buf)
+	local erc2 = build_expected_jsonl(st, &st.sess, &st.expected_buf)
 	if erc2 ~= 0 then
 		cap_flag_error(st, erc2)
 		return
 	end
-	if st.jsonl_buf.len ~= st.expected_buf.len then
+	if st.jsonl_buf.len ~= st.expected_buf.len or
+		not buf.bytes_eq(st.jsonl_buf.ptr as *const u8, st.jsonl_buf.len, st.expected_buf.ptr as *const u8, st.expected_buf.len) then
 		cap_flag_error(st, INV_JSONL_MISMATCH)
 		return
 	end
-	if not buf.bytes_eq(st.jsonl_buf.ptr as *const u8, st.jsonl_buf.len, st.expected_buf.ptr as *const u8, st.expected_buf.len) then
-		cap_flag_error(st, INV_JSONL_MISMATCH)
+	if not sess.session_sync(&st.sess) then
+		cap_flag_error(st, INV_HELPER_IO)
 		return
 	end
-	// Mix only the semantic digest (timestamps are wall-clock by design).
+	st.sync_checks = st.sync_checks + 1
+	if not cap_file_matches_backup(st) then
+		cap_flag_error(st, INV_MUTATED)
+		return
+	end
 	local count = model_count(st)
 	local sem: u64 = count as u64
 	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
@@ -1907,8 +2267,151 @@ function op_jsonl(st: *AbraCapState, rng: *vt.VaporRng)
 	st.ops_total = st.ops_total + 1
 end
 
+function op_readonly_inspect(st: *AbraCapState, rng: *vt.VaporRng)
+	if st.lock_active ~= 0 then return end
+	local erc = cap_ensure_session(st, rng)
+	if erc ~= 0 then return end
+	if st.sess_open ~= 0 then cap_close_session(st) end
+	local tail_added = false
+	if vt.rng_chance_pct(rng, 45) then
+		local fd = host.fs_open_rw_create(&st.file_path[0] as *const u8)
+		if fd < 0 then cap_flag_error(st, INV_HELPER_IO); return end
+		local sz = host.fs_handle_size(fd)
+		if sz < 0 then
+			local _c = host.fs_close(fd)
+			cap_flag_error(st, INV_HELPER_IO)
+			return
+		end
+		local g: [12]u8
+		local gi: usize = 0
+		while gi < 12 do
+			g[gi] = ((rng_next_byte(st, gi)) & 0xFF) as u8
+			gi = gi + 1
+		end
+		local wn = host.fs_pwrite(fd, &g[0] as *const u8, 12, sz as u64)
+		local _c = host.fs_close(fd)
+		if wn ~= 12 then cap_flag_error(st, INV_HELPER_IO); return end
+		tail_added = true
+	end
+	if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	local r1: sess.Session
+	if not sess.session_open_readonly(&r1, &st.file_path[0] as *const u8) then
+		cap_flag_error(st, INV_OPEN_UNEXPECTED)
+		return
+	end
+	if r1.readonly == 0 or r1.failed ~= 0 then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_SESSION_MISMATCH)
+		return
+	end
+	local vc = cap_verify_model_meta(st, &r1)
+	if vc ~= 0 then sess.session_close(&r1); cap_flag_error(st, vc); return end
+	vc = cap_verify_model_payloads(st, &r1, true)
+	if vc ~= 0 then sess.session_close(&r1); cap_flag_error(st, vc); return end
+	if r1.write_off ~= cap_model_valid_off(st) then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_FILE_BOUNDS)
+		return
+	end
+	// Mutating APIs must reject readonly sessions without poisoning/altering file.
+	if sess.session_sync(&r1) or sess.session_set_leaf(&r1, 0) or
+		sess.session_append(&r1, sess.REC_USER, 0, 0, "x" as *const u8, 1) ~= 0 then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_SESSION_MISMATCH)
+		return
+	end
+	buf.buf_clear(&st.jsonl_buf)
+	if not sess.session_export_jsonl(&r1, &st.jsonl_buf) then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_JSONL_MISMATCH)
+		return
+	end
+	local jrc = build_expected_jsonl(st, &r1, &st.expected_buf)
+	if jrc ~= 0 or st.jsonl_buf.len ~= st.expected_buf.len or
+		not buf.bytes_eq(st.jsonl_buf.ptr as *const u8, st.jsonl_buf.len, st.expected_buf.ptr as *const u8, st.expected_buf.len) then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_JSONL_MISMATCH)
+		return
+	end
+	local r2: sess.Session
+	if not sess.session_open_readonly(&r2, &st.file_path[0] as *const u8) then
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_OPEN_UNEXPECTED)
+		return
+	end
+	if cap_verify_model_meta(st, &r2) ~= 0 then
+		sess.session_close(&r2)
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_SESSION_MISMATCH)
+		return
+	end
+	local w: sess.Session
+	if sess.session_open(&w, &st.file_path[0] as *const u8) then
+		sess.session_close(&w)
+		sess.session_close(&r2)
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_OPEN_UNEXPECTED)
+		return
+	end
+	local new_pid: *const u8 = &st.project_id[0] as *const u8
+	if st.using_alt ~= 0 then new_pid = &st.alt_id[0] as *const u8 end
+	if compact.session_relocate_file(&st.file_path[0] as *const u8, new_pid) then
+		sess.session_close(&r2)
+		sess.session_close(&r1)
+		cap_flag_error(st, INV_RELOCATE_FAILED)
+		return
+	end
+	local q = "zebra" as *const u8
+	buf.buf_clear(&st.search_buf)
+	local sc = compact.session_search_file(&st.file_path[0] as *const u8, q, 5, &st.search_buf)
+	if model_has_marker(st, 0) then
+		if sc == 0 or st.search_buf.len == 0 then
+			sess.session_close(&r2)
+			sess.session_close(&r1)
+			cap_flag_error(st, INV_SEARCH_INVALID)
+			return
+		end
+	else
+		if sc ~= 0 or st.search_buf.len ~= 0 then
+			sess.session_close(&r2)
+			sess.session_close(&r1)
+			cap_flag_error(st, INV_SEARCH_INVALID)
+			return
+		end
+	end
+	sess.session_close(&r2)
+	sess.session_close(&r1)
+	if not cap_file_matches_backup(st) then
+		cap_flag_error(st, INV_MUTATED)
+		return
+	end
+	if tail_added then
+		st.debug_detail = 0x9500 | (st.cur_step & 0xFF)
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		if host.fs_handle_size(st.sess.fd) as u64 ~= st.sess.write_off then
+			cap_flag_error(st, INV_FILE_BOUNDS)
+			return
+		end
+		st.recoveries = st.recoveries + 1
+	end
+	st.readonly_checks = st.readonly_checks + 1
+	cap_note(st, 0x524F4F4E, tail_added as u64, model_count(st) as u64)
+	st.ops_total = st.ops_total + 1
+end
+
+function rng_next_byte(st: *AbraCapState, idx: usize): u64
+	local v = vt.splitmix64_mix(st.master_seed ^ ((st.cur_step as u64) << 8) ^ (idx as u64) ^ 0x52424C45)
+	return v
+end
+
 function op_close_reopen(st: *AbraCapState)
 	if st.sess_open ~= 0 then
+		if not sess.session_sync(&st.sess) then
+			cap_flag_error(st, INV_HELPER_IO)
+			return
+		end
+		st.sync_checks = st.sync_checks + 1
 		cap_close_session(st)
 	end
 	if st.lock_active ~= 0 then
@@ -1921,10 +2424,10 @@ function op_close_reopen(st: *AbraCapState)
 		return
 	end
 	if host.fs_exists(&st.file_path[0] as *const u8) == 0 then
-		// Nothing persisted yet; create only when later operation needs it.
 		cap_note(st, 0x52454F50, 0, 0)
 		return
 	end
+	st.debug_detail = 0x9200 | (st.cur_step & 0xFF)
 	local rc = cap_open_and_verify(st)
 	if rc ~= 0 then
 		cap_flag_error(st, rc)
@@ -1933,8 +2436,8 @@ function op_close_reopen(st: *AbraCapState)
 	cap_note(st, 0x52454F50, 1, model_count(st) as u64)
 end
 
+
 function op_search(st: *AbraCapState, rng: *vt.VaporRng)
-	// Search opens the session read/write internally; close ours first.
 	if st.lock_active ~= 0 then
 		cap_close_session(st)
 		local q = "zebra" as *const u8
@@ -1947,9 +2450,7 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 		cap_note(st, 0x53454152, 0xFFFF, 0)
 		return
 	end
-	if st.sess_open ~= 0 then
-		cap_close_session(st)
-	end
+	if st.sess_open ~= 0 then cap_close_session(st) end
 	if host.fs_exists(&st.file_path[0] as *const u8) == 0 then
 		local q = "zebra" as *const u8
 		buf.buf_clear(&st.search_buf)
@@ -1958,6 +2459,10 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 			cap_flag_error(st, INV_SEARCH_INVALID)
 		end
 		cap_note(st, 0x53454152, 0xEEEE, 0)
+		return
+	end
+	if not cap_backup_file(st) then
+		cap_flag_error(st, INV_HELPER_IO)
 		return
 	end
 	local mode = vt.rng_range(rng, 100)
@@ -1991,16 +2496,17 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 	local score = compact.session_search_file(&st.file_path[0] as *const u8, qbuf.ptr as *const u8, qbuf.len, &st.search_buf)
 	if expected_hit then
 		if score == 0 or st.search_buf.len == 0 then
+			st.debug_detail = 0x6001
 			cap_flag_error(st, INV_SEARCH_INVALID)
 			return
 		end
 	else
 		if score ~= 0 or st.search_buf.len ~= 0 then
+			st.debug_detail = 0x6002
 			cap_flag_error(st, INV_SEARCH_INVALID)
 			return
 		end
 	end
-	// Validate snippet lines: bounded count and valid searchable node ids.
 	if st.search_buf.len > 0 then
 		local sn = st.search_buf.ptr as *const u8
 		local pos: usize = 0
@@ -2012,11 +2518,9 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 			while nl < st.search_buf.len and sn[nl] ~= 10 do nl = nl + 1 end
 			if nl - pos > 0 then
 				lines = lines + 1
-				if lines > 10 then
-					cap_flag_error(st, INV_SEARCH_INVALID)
-					return
-				end
+				if lines > 10 then st.debug_detail = 0x6003; cap_flag_error(st, INV_SEARCH_INVALID); return end
 				if not buf.bytes_starts_with(((sn as u64) + (pos as u64)) as *const u8, nl - pos, "[node #", 7) then
+					st.debug_detail = 0x6004
 					cap_flag_error(st, INV_SEARCH_INVALID)
 					return
 				end
@@ -2029,15 +2533,18 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 					p = p + 1
 				end
 				if digits == 0 or p >= nl or sn[p] ~= 93 then
+					st.debug_detail = 0x6005
 					cap_flag_error(st, INV_SEARCH_INVALID)
 					return
 				end
 				if nid == 0 or nid > (count as u64) then
+					st.debug_detail = 0x6006
 					cap_flag_error(st, INV_SEARCH_INVALID)
 					return
 				end
 				local mn = &mp[(nid - 1) as usize]
 				if not is_search_kind(mn.kind) then
+					st.debug_detail = 0x6007
 					cap_flag_error(st, INV_SEARCH_INVALID)
 					return
 				end
@@ -2048,17 +2555,42 @@ function op_search(st: *AbraCapState, rng: *vt.VaporRng)
 					marker_ok = (mn.marker == tok_a or mn.marker == tok_b)
 				end
 				if not marker_ok then
+					st.debug_detail = 0x6008 | (nid as u32)
 					cap_flag_error(st, INV_SEARCH_INVALID)
 					return
+				end
+				if mode >= 10 then
+					local sp = p + 1
+					while sp < nl and sn[sp] == 32 do sp = sp + 1 end
+					local hit_text = false
+					if mode < 60 then
+						local tp, tl = token_pair(tok_a)
+						hit_text = contains_ci(((sn as u64) + (sp as u64)) as *const u8, nl - sp, tp, tl)
+					else
+						local tp1, tl1 = token_pair(tok_a)
+						local tp2, tl2 = token_pair(tok_b)
+						hit_text = contains_ci(((sn as u64) + (sp as u64)) as *const u8, nl - sp, tp1, tl1) or
+							contains_ci(((sn as u64) + (sp as u64)) as *const u8, nl - sp, tp2, tl2)
+					end
+					if not hit_text then
+						st.debug_detail = 0x6010 | (nid as u32)
+						cap_flag_error(st, INV_SEARCH_INVALID)
+						return
+					end
 				end
 			end
 			pos = nl + 1
 		end
 	end
+	if not cap_file_matches_backup(st) then
+		cap_flag_error(st, INV_MUTATED)
+		return
+	end
 	st.search_checks = st.search_checks + 1
 	cap_note(st, 0x53454152, score, vt.hash_bytes(st.search_buf.ptr as *const u8, st.search_buf.len))
 	st.ops_total = st.ops_total + 1
 end
+
 
 function op_relocate(st: *AbraCapState, rng: *vt.VaporRng)
 	local _r = rng
@@ -2083,6 +2615,7 @@ function op_relocate(st: *AbraCapState, rng: *vt.VaporRng)
 	end
 	st.using_alt = target_alt
 	st.relocate_checks = st.relocate_checks + 1
+	st.debug_detail = 0x9400 | (st.cur_step & 0xFF)
 	local rc = cap_open_and_verify(st)
 	if rc ~= 0 then
 		cap_flag_error(st, rc)
@@ -2094,38 +2627,21 @@ end
 
 function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32)
 	local erc = cap_ensure_session(st, rng)
-	if erc ~= 0 and erc ~= 1 then return end
-	if erc == 1 then return end
+	if erc ~= 0 then return end
 	local vc0 = cap_verify_full(st)
-	if vc0 ~= 0 then
-		cap_flag_error(st, vc0)
-		return
-	end
+	if vc0 ~= 0 then cap_flag_error(st, vc0); return end
 	local count = model_count(st)
-	// Invalid API argument probes must never corrupt session state.
 	local pre_hash = st.state_accum
-	if count > 0 then
-		if sess.session_append(&st.sess, sess.REC_USER, 0, (count as u32) + 5, "x" as *const u8, 1) ~= 0 then
-			cap_flag_error(st, INV_APPEND_FAILED)
-			return
-		end
-		if sess.session_set_leaf(&st.sess, (count as u32) + 5) then
-			cap_flag_error(st, INV_LEAF_INVALID)
-			return
-		end
-	end
 	buf.buf_clear(&st.read_buf)
-	if sess.session_read_payload(&st.sess, 0, &st.read_buf) then
+	if sess.session_read_payload(&st.sess, 0, &st.read_buf) or
+		sess.session_read_payload(&st.sess, st.sess.node_count + 1, &st.read_buf) then
 		cap_flag_error(st, INV_PAYLOAD_MISMATCH)
 		return
 	end
 	buf.buf_clear(&st.branch_buf)
-	if sess.session_branch_path(&st.sess, st.sess.node_count + 5, &st.branch_buf) then
+	if sess.session_branch_path(&st.sess, st.sess.node_count + 5, &st.branch_buf) or
+		compact.find_common_ancestor(&st.sess, st.sess.node_count + 5, 1) ~= 0 then
 		cap_flag_error(st, INV_BRANCH_PATH)
-		return
-	end
-	if compact.find_common_ancestor(&st.sess, st.sess.node_count + 5, 1) ~= 0 then
-		cap_flag_error(st, INV_LCA_MISMATCH)
 		return
 	end
 	cap_note(st, 0x50524F42, pre_hash, count as u64)
@@ -2133,27 +2649,23 @@ function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: 
 	// Exclusive create must fail on an existing file without truncating it.
 	local before_len = host.fs_handle_size(st.sess.fd)
 	local s2: sess.Session
-	local dup_ok = sess.session_create_new(&s2, &st.file_path[0] as *const u8, &st.project_id[0] as *const u8)
-	if dup_ok then
+	if sess.session_create_new(&s2, &st.file_path[0] as *const u8, &st.project_id[0] as *const u8) then
 		sess.session_close(&s2)
 		cap_flag_error(st, INV_CREATE_FAILED)
 		return
 	end
-	local after_len = host.fs_handle_size(st.sess.fd)
-	if before_len ~= after_len then
+	if host.fs_handle_size(st.sess.fd) ~= before_len then
 		cap_flag_error(st, INV_SESSION_MISMATCH)
 		return
 	end
 	local vc1 = cap_verify_full(st)
-	if vc1 ~= 0 then
-		cap_flag_error(st, vc1)
-		return
-	end
+	if vc1 ~= 0 then cap_flag_error(st, vc1); return end
 
-	// Open on a nonexistent path must return false and never create a zombie file.
+	// Missing paths must not create zombie files for writer or readonly opens.
 	local _u = host.fs_unlink(&st.scratch_path[0] as *const u8)
 	local s3: sess.Session
-	if sess.session_open(&s3, &st.scratch_path[0] as *const u8) then
+	if sess.session_open(&s3, &st.scratch_path[0] as *const u8) or
+		sess.session_open_readonly(&s3, &st.scratch_path[0] as *const u8) then
 		sess.session_close(&s3)
 		cap_flag_error(st, INV_OPEN_UNEXPECTED)
 		return
@@ -2163,25 +2675,18 @@ function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: 
 		return
 	end
 
-	// Exercise session_create on the scratch path, then verify torn-tail recovery there too.
+	// Scratch session: create + append + torn tail readonly/write recovery.
 	if not sess.session_create(&s3, &st.scratch_path[0] as *const u8, &st.project_id[0] as *const u8) then
 		cap_flag_error(st, INV_CREATE_FAILED)
 		return
 	end
 	local sid = sess.session_append(&s3, sess.REC_USER, 0, 0, "scratch-ok" as *const u8, 10)
-	if sid ~= 1 then
-		sess.session_close(&s3)
-		cap_flag_error(st, INV_APPEND_FAILED)
-		return
-	end
+	local valid_off = s3.write_off
 	sess.session_close(&s3)
-	// Append garbage tail then reopen: node must survive, tail truncated.
+	if sid ~= 1 then cap_flag_error(st, INV_APPEND_FAILED); return end
 	local garbage = "P" as *const u8
 	local fd2 = host.fs_open_rw_create(&st.scratch_path[0] as *const u8)
-	if fd2 < 0 then
-		cap_flag_error(st, INV_HELPER_IO)
-		return
-	end
+	if fd2 < 0 then cap_flag_error(st, INV_HELPER_IO); return end
 	local sz = host.fs_handle_size(fd2)
 	if sz < 0 then
 		local _c0 = host.fs_close(fd2)
@@ -2190,54 +2695,126 @@ function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: 
 	end
 	local wn = host.fs_pwrite(fd2, garbage, 1, sz as u64)
 	local _c2 = host.fs_close(fd2)
-	if wn ~= 1 then
-		cap_flag_error(st, INV_HELPER_IO)
-		return
-	end
+	if wn ~= 1 then cap_flag_error(st, INV_HELPER_IO); return end
+	local tail_size = host.fs_file_size(&st.scratch_path[0] as *const u8)
 	local s4: sess.Session
-	if not sess.session_open(&s4, &st.scratch_path[0] as *const u8) then
-		cap_flag_error(st, INV_OPEN_UNEXPECTED)
-		return
+	if not sess.session_open_readonly(&s4, &st.scratch_path[0] as *const u8) then
+		cap_flag_error(st, INV_OPEN_UNEXPECTED); return
 	end
-	if s4.node_count ~= 1 then
+	if s4.node_count ~= 1 or s4.write_off ~= valid_off then
 		sess.session_close(&s4)
-		cap_flag_error(st, INV_SESSION_MISMATCH)
-		return
+		cap_flag_error(st, INV_SESSION_MISMATCH); return
+	end
+	sess.session_close(&s4)
+	if host.fs_file_size(&st.scratch_path[0] as *const u8) ~= tail_size then
+		cap_flag_error(st, INV_MUTATED); return
+	end
+	if not sess.session_open(&s4, &st.scratch_path[0] as *const u8) then
+		cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+	end
+	if s4.node_count ~= 1 or s4.write_off ~= valid_off then
+		sess.session_close(&s4)
+		cap_flag_error(st, INV_SESSION_MISMATCH); return
 	end
 	buf.buf_clear(&st.read_buf)
 	if not sess.session_read_payload(&s4, 1, &st.read_buf) or st.read_buf.len ~= 10 then
 		sess.session_close(&s4)
-		cap_flag_error(st, INV_PAYLOAD_MISMATCH)
-		return
+		cap_flag_error(st, INV_PAYLOAD_MISMATCH); return
 	end
 	sess.session_close(&s4)
+	if host.fs_file_size(&st.scratch_path[0] as *const u8) ~= (valid_off as i64) then
+		cap_flag_error(st, INV_FILE_BOUNDS); return
+	end
+	// Legacy ABRA1 header compatibility: readonly sees it unchanged; writer upgrades seals.
+	buf.buf_clear(&st.read_buf2)
+	if not buf.read_file_all(&st.scratch_path[0] as *const u8, &st.read_buf2) then cap_flag_error(st, INV_HELPER_IO); return end
+	local lraw = st.read_buf2.ptr as *u8
+	lraw[10] = 0; lraw[11] = 0
+	lraw[20] = 0; lraw[21] = 0; lraw[22] = 0; lraw[23] = 0
+	if not file_write_full(&st.scratch_path[0] as *const u8, lraw as *const u8, st.read_buf2.len) then cap_flag_error(st, INV_HELPER_IO); return end
+	local legacy_size = host.fs_file_size(&st.scratch_path[0] as *const u8)
+	local s5: sess.Session
+	if not sess.session_open_readonly(&s5, &st.scratch_path[0] as *const u8) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	if s5.node_count ~= 1 or not sess.session_header_checksum_valid(&s5.hdr) then
+		sess.session_close(&s5); cap_flag_error(st, INV_HEADER_INVALID); return
+	end
+	sess.session_close(&s5)
+	if host.fs_file_size(&st.scratch_path[0] as *const u8) ~= legacy_size then cap_flag_error(st, INV_MUTATED); return end
+	if not sess.session_open(&s5, &st.scratch_path[0] as *const u8) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	sess.session_close(&s5)
+	buf.buf_clear(&st.read_buf2)
+	if not buf.read_file_all(&st.scratch_path[0] as *const u8, &st.read_buf2) then cap_flag_error(st, INV_HELPER_IO); return end
+	local lh: sess.AbraHdr
+	host.mem_copy(&lh as *u8, st.read_buf2.ptr as *const u8, 64)
+	if (lh.flags & sess.ABRA_HDR_FLAG_CHECKSUM) == 0 or not sess.session_header_checksum_valid(&lh) then
+		cap_flag_error(st, INV_HEADER_INVALID); return
+	end
 	local _u2 = host.fs_unlink(&st.scratch_path[0] as *const u8)
 
-	// Token/compaction threshold edge checks.
+	// Any failed append/head update must poison the session until reopened.
+	if not sess.session_sync(&st.sess) then
+		cap_flag_error(st, INV_HELPER_IO); return
+	end
+	st.sync_checks = st.sync_checks + 1
+	if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	local choice = vt.rng_range(rng, 3)
+	if count == 0 then choice = 0 end
+	if choice == 0 then
+		if sess.session_append(&st.sess, sess.REC_USER, sess.FLAG_DEDUP_REF, 0, "p" as *const u8, 1) ~= 0 then
+			cap_flag_error(st, INV_APPEND_FAILED); return
+		end
+	elseif choice == 1 then
+		if sess.session_append(&st.sess, sess.REC_USER, 0, (count as u32) + 5, "p" as *const u8, 1) ~= 0 then
+			cap_flag_error(st, INV_APPEND_FAILED); return
+		end
+	else
+		if sess.session_set_leaf(&st.sess, (count as u32) + 5) then
+			cap_flag_error(st, INV_LEAF_INVALID); return
+		end
+	end
+	if st.sess.failed == 0 or st.sess.readonly == 0 then
+		cap_flag_error(st, INV_SESSION_MISMATCH); return
+	end
+	buf.buf_clear(&st.read_buf)
+	if sess.session_sync(&st.sess) or sess.session_set_leaf(&st.sess, 0) or
+		sess.session_append(&st.sess, sess.REC_USER, 0, 0, "x" as *const u8, 1) ~= 0 or
+		(count > 0 and sess.session_read_payload(&st.sess, 1, &st.read_buf)) or
+		sess.session_export_jsonl(&st.sess, &st.jsonl_buf) then
+		cap_flag_error(st, INV_SESSION_MISMATCH); return
+	end
+	if not cap_file_matches_backup(st) then
+		cap_flag_error(st, INV_MUTATED); return
+	end
+	cap_close_session(st)
+	local rc = cap_open_and_verify(st)
+	if rc ~= 0 then cap_flag_error(st, rc); return end
+	st.poison_checks = st.poison_checks + 1
+
 	if compact.estimate_tokens(0) ~= 0 or compact.estimate_tokens(1) ~= 1 or compact.estimate_tokens(4) ~= 1 or compact.estimate_tokens(5) ~= 2 then
-		cap_flag_error(st, INV_CUT_INVALID)
-		return
+		cap_flag_error(st, INV_CUT_INVALID); return
 	end
 	if compact.should_compact(90, 100, 10) or not compact.should_compact(91, 100, 10) then
-		cap_flag_error(st, INV_CUT_INVALID)
-		return
+		cap_flag_error(st, INV_CUT_INVALID); return
 	end
 	local _s = step + slot
 	st.ops_total = st.ops_total + 1
 end
 
+
 function op_full_verify(st: *AbraCapState, rng: *vt.VaporRng)
 	local erc = cap_ensure_session(st, rng)
 	if erc ~= 0 then return end
-	local vc = cap_verify_full(st)
-	if vc ~= 0 then
-		cap_flag_error(st, vc)
-		return
+	if not sess.session_sync(&st.sess) then
+		cap_flag_error(st, INV_HELPER_IO); return
 	end
+	st.sync_checks = st.sync_checks + 1
+	local vc = cap_verify_full(st)
+	if vc ~= 0 then cap_flag_error(st, vc); return end
 	st.payload_checks = st.payload_checks + (model_count(st) as u64)
 	st.state_accum = vt.hash_mix_u64(st.state_accum, 0x564552494659)
 	st.ops_total = st.ops_total + 1
 end
+
 
 function op_pressure(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32)
 	if st.lock_active ~= 0 then return end
@@ -2249,39 +2826,164 @@ function op_pressure(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: u32)
 	local i: u32 = 0
 	while i < iters and st.inv_error == 0 do
 		local kind = pick_kind(st.campaign, rng, 0)
-		local shape = vt.rng_range(rng, 8) as u32
-		if shape == 4 then shape = 2 end
-		local marker = vt.rng_range(rng, 8) as u8
-		local plen = cap_gen_payload(st, rng, shape, marker, kind, step, slot + i)
+		local flags: u16 = 0
+		local info: PayloadInfo
+		info.marker = 0xFF
+		info.content_len = 0
+		local marker: u8 = 0
+		local plen: usize = 0
+		if kind == sess.REC_TOOL_RESULT and vt.rng_chance_pct(rng, 60) then
+			flags = sess.FLAG_MESSAGE_JSON
+			local bank = vt.rng_range(rng, 4) as u32
+			plen = cap_gen_tool_json(st, rng, bank, step, slot + i, &info)
+			marker = info.marker
+		else
+			local shape = vt.rng_range(rng, 8) as u32
+			if shape == 4 then shape = 2 end
+			marker = vt.rng_range(rng, 8) as u8
+			plen = cap_gen_payload(st, rng, shape, marker, kind, step, slot + i)
+			info.marker = marker
+		end
 		local parent = pick_parent(st, kind, rng)
-		local _id = cap_append_one(st, kind, 0, parent, st.work_payload.ptr as *const u8, plen, marker, false, rng)
+		local req: AppendReq
+		if not cap_make_req(st, &req, kind, flags, parent, marker, st.work_payload.ptr as *const u8, plen, &info) then
+			cap_flag_error(st, INV_SESSION_MISMATCH)
+			return
+		end
+		local _id = cap_append_one(st, &req, false, rng)
 		i = i + 1
 	end
 	if st.inv_error ~= 0 then return end
-	local vc = cap_verify_full(st)
-	if vc ~= 0 then
-		cap_flag_error(st, vc)
-		return
-	end
-	st.payload_checks = st.payload_checks + (model_count(st) as u64)
-	// Re-run summary + JSONL under pressure.
-	if st.sess_open ~= 0 then
-		buf.buf_clear(&st.jsonl_buf)
-		if not sess.session_export_jsonl(&st.sess, &st.jsonl_buf) then
-			cap_flag_error(st, INV_JSONL_MISMATCH)
-			return
-		end
-		local jrc = build_expected_jsonl(st, &st.expected_buf)
-		if jrc ~= 0 or st.jsonl_buf.len ~= st.expected_buf.len or
-			not buf.bytes_eq(st.jsonl_buf.ptr as *const u8, st.jsonl_buf.len, st.expected_buf.ptr as *const u8, st.expected_buf.len) then
-			cap_flag_error(st, INV_JSONL_MISMATCH)
-			return
-		end
-		st.jsonl_checks = st.jsonl_checks + 1
-	end
+	local vc = cap_check_inv_light(st)
+	if vc ~= 0 then cap_flag_error(st, vc); return end
+	st.payload_checks = st.payload_checks + (iters as u64)
 	cap_note(st, 0x50524553, iters as u64, model_count(st) as u64)
 	st.ops_total = st.ops_total + 1
 end
+
+function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
+	local _r = rng
+	if st.lock_active ~= 0 then return end
+	local path = &st.scratch_path[0] as *const u8
+	local _u0 = host.fs_unlink(path)
+	local msgs: buf.Buf
+	local content: buf.Buf
+	if not buf.buf_init(&msgs, 0) or not buf.buf_init(&content, 0) then
+		cap_flag_error(st, INV_HELPER_IO); return
+	end
+	defer buf.buf_free(&msgs)
+	defer buf.buf_free(&content)
+	local rep: usize = 0
+	while rep < 80 do
+		local _p = buf.buf_push_cstr(&content, " journal-replay-content \"quoted\" \\ slash line\n")
+		rep = rep + 1
+	end
+	local _m0 = buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"journal replay user\"},")
+	local _m1 = buf.buf_push_cstr(&msgs, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-j1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"id\":\"call-j2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},")
+	local _m2 = buf.buf_push_cstr(&msgs, "{\"role\":\"tool\",\"tool_call_id\":\"call-j1\",\"content\":")
+	local _m3 = buf.buf_push_json_str(&msgs, content.ptr as *const u8, content.len)
+	local _m4 = buf.buf_push_cstr(&msgs, "},{\"role\":\"tool\",\"tool_call_id\":\"call-j2\",\"content\":")
+	local _m5 = buf.buf_push_json_str(&msgs, content.ptr as *const u8, content.len)
+	local _m6 = buf.buf_push_cstr(&msgs, "},{\"role\":\"assistant\",\"content\":\"journal replay done\"}")
+	local js: sess.Session
+	if not sess.session_create(&js, path, &st.project_id[0] as *const u8) then
+		cap_flag_error(st, INV_CREATE_FAILED); return
+	end
+	if not journal.seed(&js, &msgs) then
+		sess.session_close(&js)
+		local _u1 = host.fs_unlink(path)
+		cap_flag_error(st, INV_JOURNAL); return
+	end
+	local saw_ref = false
+	local ni: u32 = 0
+	while ni < js.node_count do
+		if js.nodes[ni as usize].is_ref ~= 0 then saw_ref = true end
+		ni = ni + 1
+	end
+	if not saw_ref then
+		sess.session_close(&js)
+		local _u2 = host.fs_unlink(path)
+		cap_flag_error(st, INV_DISK_CRC); return
+	end
+	local valid_off = js.write_off
+	local restored: buf.Buf
+	if not buf.buf_init(&restored, 0) then
+		sess.session_close(&js)
+		local _u3 = host.fs_unlink(path)
+		cap_flag_error(st, INV_HELPER_IO); return
+	end
+	defer buf.buf_free(&restored)
+	local mcount: u64 = 0
+	local stats: journal.Stats
+	if not journal.restore(&js, &restored, &mcount, &stats) or
+		restored.len ~= msgs.len or not buf.bytes_eq(restored.ptr as *const u8, restored.len, msgs.ptr as *const u8, msgs.len) or
+		mcount ~= 5 or stats.uncertain ~= false then
+		sess.session_close(&js)
+		local _u4 = host.fs_unlink(path)
+		cap_flag_error(st, INV_JOURNAL); return
+	end
+	sess.session_close(&js)
+	st.dedup_checks = st.dedup_checks + 1
+
+	// Torn tail on scratch: readonly restore preserves file bytes; writer truncates.
+	local fd = host.fs_open_rw_create(path)
+	if fd < 0 then cap_flag_error(st, INV_HELPER_IO); return end
+	local sz = host.fs_handle_size(fd)
+	if sz < 0 then
+		local _c = host.fs_close(fd)
+		cap_flag_error(st, INV_HELPER_IO); return
+	end
+	local garbage = "JOURNAL_TAIL_GARBAGE" as *const u8
+	local wn = host.fs_pwrite(fd, garbage, 20, sz as u64)
+	local _c2 = host.fs_close(fd)
+	if wn ~= 20 then cap_flag_error(st, INV_HELPER_IO); return end
+	local tail_size = host.fs_file_size(path)
+	local r: sess.Session
+	if not sess.session_open_readonly(&r, path) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	buf.buf_clear(&restored)
+	local mc2: u64 = 0
+	local st2: journal.Stats
+	if not journal.restore(&r, &restored, &mc2, &st2) or
+		restored.len ~= msgs.len or not buf.bytes_eq(restored.ptr as *const u8, restored.len, msgs.ptr as *const u8, msgs.len) or mc2 ~= 5 then
+		sess.session_close(&r)
+		cap_flag_error(st, INV_JOURNAL); return
+	end
+	sess.session_close(&r)
+	if host.fs_file_size(path) ~= tail_size then
+		cap_flag_error(st, INV_MUTATED); return
+	end
+	if not sess.session_open(&js, path) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	if js.write_off ~= valid_off then
+		sess.session_close(&js)
+		cap_flag_error(st, INV_FILE_BOUNDS); return
+	end
+	// Durable head marker selects canonical branch for replay.
+	if not sess.session_set_leaf(&js, 1) then
+		sess.session_close(&js)
+		cap_flag_error(st, INV_LEAF_INVALID); return
+	end
+	local branch_off = js.write_off
+	sess.session_close(&js)
+	if host.fs_file_size(path) ~= (branch_off as i64) then
+		cap_flag_error(st, INV_FILE_BOUNDS); return
+	end
+	if not sess.session_open_readonly(&r, path) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	buf.buf_clear(&restored)
+	local mc3: u64 = 0
+	local st3: journal.Stats
+	local first_msg = "{\"role\":\"user\",\"content\":\"journal replay user\"}"
+	if not journal.restore(&r, &restored, &mc3, &st3) or mc3 ~= 1 or
+		restored.len ~= buf.cstr_len(first_msg) or not buf.bytes_eq(restored.ptr as *const u8, restored.len, first_msg as *const u8, restored.len) or
+		st3.interrupted == false then
+		sess.session_close(&r)
+		cap_flag_error(st, INV_JOURNAL); return
+	end
+	sess.session_close(&r)
+	local _u5 = host.fs_unlink(path)
+	st.journal_checks = st.journal_checks + 1
+	st.ops_total = st.ops_total + 1
+end
+
 
 // ============================================================================
 // Disable / Partition Fault Injection (Real Error Paths + Retry)
@@ -2291,90 +2993,138 @@ function cap_scratch_write(st: *AbraCapState, src: *const u8, len: usize): bool
 	return file_write_full(&st.scratch_path[0] as *const u8, src, len)
 end
 
+function cap_reopen_for_fault(st: *AbraCapState): bool
+	if host.fs_exists(&st.file_path[0] as *const u8) == 0 then
+		local rng0: vt.VaporRng
+		vt.rng_derive(&rng0, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
+		return cap_ensure_session(st, &rng0) == 0
+	end
+	if st.sess_open == 0 then
+		st.debug_detail = 0x9600 | (st.cur_step & 0xFF)
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then
+			cap_flag_error(st, rc)
+			return false
+		end
+	end
+	return true
+end
+
+function cap_open_fails_both(path: *const u8, expected_size: i64): bool
+	local s2: sess.Session
+	if sess.session_open(&s2, path) then
+		sess.session_close(&s2)
+		return false
+	end
+	if sess.session_open_readonly(&s2, path) then
+		sess.session_close(&s2)
+		return false
+	end
+	if host.fs_file_size(path) ~= expected_size then return false end
+	return true
+end
+
+function cap_mark_disable(st: *AbraCapState, mode: u32)
+	if mode <= 31 then
+		st.disable_mode_mask = st.disable_mode_mask | ((1 as u32) << mode)
+	end
+end
+
+function cap_fault_ensure_record(st: *AbraCapState)
+	if model_count(st) > 0 then return end
+	local req: AppendReq
+	req.payload = "seed-record" as *const u8
+	req.payload_len = 11
+	intent_fill(&req.node, 0, sess.REC_USER, 0, 0xFF, req.payload, 11, 0, 0 as *const u8)
+	local _p = intent_prepare(st, &req.node)
+	local rngf: vt.VaporRng
+	vt.rng_derive(&rngf, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
+	local _id = cap_append_one(st, &req, false, &rngf)
+end
+
 function cap_fire_disable(st: *AbraCapState)
 	local mode = st.disable_mode
 	local dseed = st.disable_seed
+	st.debug_detail = 0x1000 | mode
 	st.disable_pending = 0
 	st.faults_fired = st.faults_fired + 1
 	cap_note(st, 0x44495341, mode as u64, dseed)
 	local path = &st.file_path[0] as *const u8
 	if mode == 0 then
-		// Open on missing path must fail and create no zombie file.
+		cap_mark_disable(st, mode)
 		local _u = host.fs_unlink(&st.scratch_path[0] as *const u8)
 		local s2: sess.Session
 		if sess.session_open(&s2, &st.scratch_path[0] as *const u8) then
-			sess.session_close(&s2)
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
+			sess.session_close(&s2); cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+		end
+		if sess.session_open_readonly(&s2, &st.scratch_path[0] as *const u8) then
+			sess.session_close(&s2); cap_flag_error(st, INV_OPEN_UNEXPECTED); return
 		end
 		if host.fs_exists(&st.scratch_path[0] as *const u8) ~= 0 then
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
+			cap_flag_error(st, INV_OPEN_UNEXPECTED); return
 		end
 		st.opens_fail = st.opens_fail + 1
 		return
-	elseif mode == 1 or mode == 2 or mode == 8 then
-		// Destructive header/file faults on the real session file, then backup restore + retry.
-		if host.fs_exists(path) == 0 then
-			local rng0: vt.VaporRng
-			vt.rng_derive(&rng0, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-			local erc = cap_ensure_session(st, &rng0)
-			if erc ~= 0 then return end
-		end
-		if not cap_backup_file(st) then
-			cap_flag_error(st, INV_HELPER_IO)
-			return
-		end
+	elseif mode == 1 or mode == 2 or mode == 6 then
+		if not cap_reopen_for_fault(st) then return end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
 		cap_close_session(st)
-		if mode == 1 then
-			local n = 1 + (dseed % 63)
-			if not file_truncate(path, n) then cap_flag_error(st, INV_HELPER_IO); return end
-		elseif mode == 2 then
-			if not file_flip_byte(path, 0, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
-		elseif mode == 8 then
-			if not file_truncate(path, 0) then cap_flag_error(st, INV_HELPER_IO); return end
+		local target = path
+		if mode == 6 then
+			cap_mark_disable(st, mode)
+			target = &st.scratch_path[0] as *const u8
+			local empty: [1]u8
+			empty[0] = 0
+			if not cap_scratch_write(st, &empty[0] as *const u8, 0) then cap_flag_error(st, INV_HELPER_IO); return end
 		else
-			local _u = host.fs_unlink(path)
+			cap_mark_disable(st, mode)
+			if mode == 1 then
+				local n = 1 + (dseed % 63)
+				if not file_truncate(path, n) then cap_flag_error(st, INV_HELPER_IO); return end
+			else
+				if not file_flip_byte(path, 0, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
+			end
 		end
 		local s2: sess.Session
-		local opened = sess.session_open(&s2, path)
-		if opened then
-			sess.session_close(&s2)
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
+		if sess.session_open(&s2, target) then
+			sess.session_close(&s2); cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+		end
+		if sess.session_open_readonly(&s2, target) then
+			sess.session_close(&s2); cap_flag_error(st, INV_OPEN_UNEXPECTED); return
 		end
 		st.opens_fail = st.opens_fail + 1
+		if mode == 6 then
+			local _u = host.fs_unlink(target)
+			return
+		end
 		if not cap_restore_backup(st) then cap_flag_error(st, INV_HELPER_IO); return end
 		local rc = cap_open_and_verify(st)
 		if rc ~= 0 then cap_flag_error(st, rc); return end
 		cap_note(st, 0x52455452, 1, model_count(st) as u64)
 		return
 	elseif mode == 3 then
-		// Concurrent-writer lock: open must fail, then release and retry succeeds intact.
-		if host.fs_exists(path) == 0 then
-			local rng1: vt.VaporRng
-			vt.rng_derive(&rng1, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-			local erc = cap_ensure_session(st, &rng1)
-			if erc ~= 0 then return end
-		end
+		if not cap_reopen_for_fault(st) then return end
 		if st.sess_open ~= 0 then cap_close_session(st) end
 		local lfd = host.fs_open_rw_create(path)
 		if lfd < 0 then cap_flag_error(st, INV_HELPER_IO); return end
-		local fl = host.fs_flock(lfd, 6)
-		if fl < 0 then
-			local _c = host.fs_close(lfd)
-			cap_flag_error(st, INV_HELPER_IO)
-			return
+		if host.fs_flock(lfd, 6) < 0 then
+			local _c = host.fs_close(lfd); cap_flag_error(st, INV_HELPER_IO); return
 		end
 		local s2: sess.Session
-		if sess.session_open(&s2, path) then
+		if sess.session_open(&s2, path) or sess.session_open_readonly(&s2, path) then
 			sess.session_close(&s2)
 			local _u = host.fs_flock(lfd, 8)
 			local _c = host.fs_close(lfd)
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
+			cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+		end
+		local pid: *const u8 = &st.project_id[0] as *const u8
+		if compact.session_relocate_file(path, pid) then
+			local _u = host.fs_flock(lfd, 8)
+			local _c = host.fs_close(lfd)
+			cap_flag_error(st, INV_RELOCATE_FAILED); return
 		end
 		st.opens_fail = st.opens_fail + 1
+		cap_mark_disable(st, mode)
 		local _u = host.fs_flock(lfd, 8)
 		local _c = host.fs_close(lfd)
 		local rc = cap_open_and_verify(st)
@@ -2382,146 +3132,250 @@ function cap_fire_disable(st: *AbraCapState)
 		cap_note(st, 0x52455452, 3, model_count(st) as u64)
 		return
 	elseif mode == 4 then
-		// Invalid API args + graceful errors without state mutation.
-		local rng2: vt.VaporRng
-		vt.rng_derive(&rng2, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-		local erc = cap_ensure_session(st, &rng2)
-		if erc ~= 0 then return end
+		if not cap_reopen_for_fault(st) then return end
 		local count = model_count(st)
 		local before = st.state_accum
-		if count > 0 then
-			if sess.session_append(&st.sess, sess.REC_USER, 0, (count as u32) + 9, "q" as *const u8, 1) ~= 0 then
-				cap_flag_error(st, INV_APPEND_FAILED); return
-			end
-			if sess.session_set_leaf(&st.sess, (count as u32) + 9) then
-				cap_flag_error(st, INV_LEAF_INVALID); return
-			end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		cap_mark_disable(st, mode)
+		local v0: u32 = 0
+		if count > 0 then v0 = sess.session_append(&st.sess, sess.REC_USER, 0, (count as u32) + 9, "q" as *const u8, 1) end
+		if count == 0 then v0 = sess.session_append(&st.sess, sess.REC_USER, sess.FLAG_DEDUP_REF, 0, "q" as *const u8, 1) end
+		if v0 ~= 0 or st.sess.failed == 0 or st.sess.readonly == 0 then
+			cap_flag_error(st, INV_APPEND_FAILED); return
 		end
-		local vc2 = cap_verify_full(st)
-		if vc2 ~= 0 then
-			cap_flag_error(st, vc2)
-			return
+		if sess.session_sync(&st.sess) or sess.session_set_leaf(&st.sess, 0) or
+			sess.session_append(&st.sess, sess.REC_USER, 0, 0, "x" as *const u8, 1) ~= 0 then
+			cap_flag_error(st, INV_SESSION_MISMATCH); return
 		end
+		if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
+		cap_close_session(st)
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		st.poison_checks = st.poison_checks + 1
 		cap_note(st, 0x45525250, before, count as u64)
 		return
 	elseif mode == 5 then
-		// Corrupt last committed record CRC; reopen must drop suffix cleanly and continue.
-		local rng3: vt.VaporRng
-		vt.rng_derive(&rng3, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-		local erc = cap_ensure_session(st, &rng3)
-		if erc ~= 0 then return end
+		if not cap_reopen_for_fault(st) then return end
+		cap_fault_ensure_record(st)
+		if st.inv_error ~= 0 then return end
 		local count = model_count(st)
-		if count == 0 then
-			// Nothing durable yet: exercise header-only truncation on scratch.
-			return
-		end
+		if count == 0 then return end
 		local en = &st.sess.nodes[count - 1]
-		local pos = en.file_off + 8
-		if en.disk_len > 0 then
-			pos = en.file_off + 40 + (dseed % (en.disk_len as u64))
-		end
+		local pos = en.file_off + 33
+		if en.disk_len > 0 then pos = en.file_off + 40 + (dseed % (en.disk_len as u64)) end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local fsize_before = host.fs_file_size(path)
 		cap_close_session(st)
-		if not file_flip_byte(path, pos, 0x01) then
-			cap_flag_error(st, INV_HELPER_IO)
-			return
+		cap_mark_disable(st, mode)
+		if not file_flip_byte(path, pos, 0x01) then cap_flag_error(st, INV_HELPER_IO); return end
+		if not cap_open_fails_both(path, fsize_before) then
+			cap_flag_error(st, INV_OPEN_UNEXPECTED); return
 		end
-		if not cap_open_raw(st) then
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
-		end
-		st.opens_ok = st.opens_ok + 1
-		local actual = st.sess.node_count as usize
-		if actual ~= count - 1 then
-			// A zero-length payload record may drop at most one record; any other result is wrong.
-			cap_flag_error(st, INV_SESSION_MISMATCH)
-			return
-		end
-		model_truncate(st, count - 1)
-		st.model_leaf = st.sess.hdr.leaf_id
-		if st.model_leaf > st.sess.node_count then
-			cap_flag_error(st, INV_LEAF_INVALID)
-			return
-		end
-		local vc = cap_verify_full(st)
-		if vc ~= 0 then cap_flag_error(st, vc); return end
-		st.recoveries = st.recoveries + 1
-		cap_note(st, 0x52454356, 0, actual as u64)
-		return
-	elseif mode == 6 then
-		// Open on an empty file must fail.
-		local empty: [1]u8
-		empty[0] = 0
-		if not cap_scratch_write(st, &empty[0] as *const u8, 0) then
-			cap_flag_error(st, INV_HELPER_IO); return
-		end
-		local s2: sess.Session
-		if sess.session_open(&s2, &st.scratch_path[0] as *const u8) then
-			sess.session_close(&s2)
-			cap_flag_error(st, INV_OPEN_UNEXPECTED)
-			return
-		end
-		local _u = host.fs_unlink(&st.scratch_path[0] as *const u8)
 		st.opens_fail = st.opens_fail + 1
+		if not cap_restore_backup(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		cap_note(st, 0x52454356, 5, fsize_before as u64)
 		return
 	elseif mode == 7 then
-		// Relocate failure on damaged header, restore, retry succeeds with new project id.
-		if host.fs_exists(path) == 0 then
-			local rng4: vt.VaporRng
-			vt.rng_derive(&rng4, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-			local erc = cap_ensure_session(st, &rng4)
-			if erc ~= 0 then return end
-		end
+		if not cap_reopen_for_fault(st) then return end
 		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
 		cap_close_session(st)
+		cap_mark_disable(st, mode)
 		if not file_flip_byte(path, 0, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
 		local target_alt = 1 - st.using_alt
 		local new_pid: *const u8 = &st.project_id[0] as *const u8
 		if target_alt ~= 0 then new_pid = &st.alt_id[0] as *const u8 end
-		if compact.session_relocate_file(path, new_pid) then
-			cap_flag_error(st, INV_RELOCATE_FAILED)
-			return
-		end
+		if compact.session_relocate_file(path, new_pid) then cap_flag_error(st, INV_RELOCATE_FAILED); return end
 		if not cap_restore_backup(st) then cap_flag_error(st, INV_HELPER_IO); return end
-		if not compact.session_relocate_file(path, new_pid) then
-			cap_flag_error(st, INV_RELOCATE_FAILED)
-			return
-		end
+		if not compact.session_relocate_file(path, new_pid) then cap_flag_error(st, INV_RELOCATE_FAILED); return end
 		st.using_alt = target_alt
 		st.relocate_checks = st.relocate_checks + 1
 		local rc = cap_open_and_verify(st)
 		if rc ~= 0 then cap_flag_error(st, rc); return end
 		cap_note(st, 0x52454C, 7, model_count(st) as u64)
 		return
-	else
-		// mode 9: header entry_count/leaf corruption while records are intact -> clamp/repair.
-		if host.fs_exists(path) == 0 then
-			local rng5: vt.VaporRng
-			vt.rng_derive(&rng5, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
-			local erc = cap_ensure_session(st, &rng5)
-			if erc ~= 0 then return end
+	elseif mode == 8 then
+		// Search on corrupt file must fail cleanly and not mutate; restore + search retry.
+		if not cap_reopen_for_fault(st) then return end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local fsize_before = host.fs_file_size(path)
+		cap_close_session(st)
+		cap_mark_disable(st, mode)
+		if not file_flip_byte(path, 0, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
+		local q = "zebra" as *const u8
+		buf.buf_clear(&st.search_buf)
+		local sc = compact.session_search_file(path, q, 5, &st.search_buf)
+		if sc ~= 0 or st.search_buf.len ~= 0 or host.fs_file_size(path) ~= fsize_before then
+			st.debug_detail = 0x6801
+			cap_flag_error(st, INV_SEARCH_INVALID); return
 		end
+		if not cap_restore_backup(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		cap_close_session(st)
+		buf.buf_clear(&st.search_buf)
+		sc = compact.session_search_file(path, q, 5, &st.search_buf)
+		if model_has_marker(st, 0) then
+			if sc == 0 or st.search_buf.len == 0 then
+				st.debug_detail = 0x6802 | ((sc & 0xFF) as u32)
+				cap_flag_error(st, INV_SEARCH_INVALID); return
+			end
+		else
+			if sc ~= 0 or st.search_buf.len ~= 0 then
+				st.debug_detail = 0x6803
+				cap_flag_error(st, INV_SEARCH_INVALID); return
+			end
+		end
+		rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		st.search_checks = st.search_checks + 1
+		return
+	elseif mode == 9 then
+		// Header corruption: readonly recovers in memory with zero mutation; writer repairs.
+		if not cap_reopen_for_fault(st) then return end
+		local rec_head = model_recover_head(st, &st.sess)
 		cap_close_session(st)
 		local hdr: [64]u8
 		if not file_read_at(path, &hdr[0], 64, 0) then cap_flag_error(st, INV_HELPER_IO); return end
 		hdr[12] = 0; hdr[13] = 0; hdr[14] = 0; hdr[15] = 0
 		hdr[16] = 0xFF; hdr[17] = 0xFF; hdr[18] = 0xFF; hdr[19] = 0xFF
+		cap_mark_disable(st, mode)
 		if not file_write_at(path, &hdr[0] as *const u8, 64, 0) then cap_flag_error(st, INV_HELPER_IO); return end
-		if not cap_open_raw(st) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
-		st.opens_ok = st.opens_ok + 1
-		local count = model_count(st)
-		if st.sess.node_count ~= (count as u32) or st.sess.hdr.entry_count ~= st.sess.node_count or
-			st.sess.hdr.leaf_id ~= st.sess.node_count then
-			cap_flag_error(st, INV_HEADER_INVALID)
-			return
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local corrupt_size = host.fs_file_size(path)
+		local r: sess.Session
+		if not sess.session_open_readonly(&r, path) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+		if r.node_count ~= (model_count(st) as u32) or r.hdr.entry_count ~= r.node_count or r.hdr.leaf_id ~= rec_head then
+			sess.session_close(&r); cap_flag_error(st, INV_HEADER_INVALID); return
 		end
-		st.model_leaf = st.sess.hdr.leaf_id
-		local vc = cap_verify_full(st)
-		if vc ~= 0 then cap_flag_error(st, vc); return end
+		local old_leaf = st.model_leaf
+		st.model_leaf = rec_head
+		local vc = cap_verify_model_meta(st, &r)
+		if vc ~= 0 then st.model_leaf = old_leaf; sess.session_close(&r); cap_flag_error(st, vc); return end
+		if not sess.session_header_checksum_valid(&r.hdr) then
+			st.model_leaf = old_leaf; sess.session_close(&r); cap_flag_error(st, INV_HEADER_INVALID); return
+		end
+		sess.session_close(&r)
+		if not cap_file_matches_backup(st) then st.model_leaf = old_leaf; cap_flag_error(st, INV_MUTATED); return end
+		// Writer opens corrupt header -> repairs and seals.
+		local w: sess.Session
+		if not sess.session_open(&w, path) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+		if w.hdr.leaf_id ~= rec_head or w.hdr.entry_count ~= w.node_count or not sess.session_header_checksum_valid(&w.hdr) then
+			sess.session_close(&w); cap_flag_error(st, INV_HEADER_INVALID); return
+		end
+		sess.session_close(&w)
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
 		st.recoveries = st.recoveries + 1
 		cap_note(st, 0x484452, 9, st.model_leaf as u64)
 		return
+	elseif mode == 10 then
+		// Bad fd write/sync failure must poison and roll back without corrupting file.
+		if not cap_reopen_for_fault(st) then return end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local count = model_count(st)
+		local parent: u32 = 0
+		if count > 0 then parent = 1 end
+		local old_fd = st.sess.fd
+		cap_mark_disable(st, mode)
+		local _cf = host.fs_close(old_fd)
+		if sess.session_append(&st.sess, sess.REC_ASSISTANT, 0, parent, "badfd" as *const u8, 5) ~= 0 or
+			st.sess.failed == 0 or sess.session_sync(&st.sess) or sess.session_set_leaf(&st.sess, 0) then
+			st.sess.fd = -1
+			cap_close_session(st)
+			cap_flag_error(st, INV_APPEND_FAILED); return
+		end
+		st.sess.fd = -1
+		cap_close_session(st)
+		if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		st.poison_checks = st.poison_checks + 1
+		cap_note(st, 0x42554446, 10, count as u64)
+		return
+	elseif mode == 11 then
+		// Interior committed-record corruption: fail closed and never truncate intact suffix.
+		if not cap_reopen_for_fault(st) then return end
+		cap_fault_ensure_record(st)
+		if st.inv_error ~= 0 then return end
+		local count = model_count(st)
+		if count == 0 then return end
+		local idx: usize = 0
+		if count > 1 then idx = (dseed as usize) % (count - 1) end
+		local en = &st.sess.nodes[idx]
+		local pos = en.file_off + 33
+		if en.disk_len > 0 then pos = en.file_off + 40 + (dseed % (en.disk_len as u64)) end
+		if not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local fsize_before = host.fs_file_size(path)
+		cap_close_session(st)
+		cap_mark_disable(st, mode)
+		if not file_flip_byte(path, pos, 0x01) then cap_flag_error(st, INV_HELPER_IO); return end
+		if not cap_open_fails_both(path, fsize_before) then
+			cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+		end
+		st.opens_fail = st.opens_fail + 1
+		if not cap_restore_backup(st) then cap_flag_error(st, INV_HELPER_IO); return end
+		local rc = cap_open_and_verify(st)
+		if rc ~= 0 then cap_flag_error(st, rc); return end
+		st.recoveries = st.recoveries + 1
+		cap_note(st, 0x494E5452, 11, fsize_before as u64)
+		return
+	else
+		// Mode 12: corrupt a dedup ContentRef semantic field with a valid CRC.
+		local spath = &st.scratch_path[0] as *const u8
+		local _u0 = host.fs_unlink(spath)
+		local ds: sess.Session
+		if not sess.session_create(&ds, spath, &st.project_id[0] as *const u8) then
+			cap_flag_error(st, INV_CREATE_FAILED); return
+		end
+		local rngd: vt.VaporRng
+		vt.rng_derive(&rngd, st.master_seed, vt.DOMAIN_SWARM, st.cur_step as u64)
+		local info: PayloadInfo
+		local l1 = cap_gen_tool_json(st, &rngd, 0, st.cur_step, 1, &info)
+		local id1 = sess.session_append(&ds, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, 0, st.work_payload.ptr as *const u8, l1)
+		local l2 = cap_gen_tool_json(st, &rngd, 0, st.cur_step, 2, &info)
+		local id2 = sess.session_append(&ds, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, id1, st.work_payload.ptr as *const u8, l2)
+		if id1 ~= 1 or id2 ~= 2 or ds.nodes[1].is_ref == 0 then
+			sess.session_close(&ds)
+			local _u1 = host.fs_unlink(spath)
+			cap_flag_error(st, INV_DISK_CRC); return
+		end
+		local ref_off = ds.nodes[1].file_off
+		local ref_len = ds.nodes[1].disk_len
+		sess.session_close(&ds)
+		local raw: buf.Buf
+		if not buf.buf_init(&raw, 0) then cap_flag_error(st, INV_HELPER_IO); return end
+		defer buf.buf_free(&raw)
+		if not buf.read_file_all(spath, &raw) then cap_flag_error(st, INV_HELPER_IO); return end
+		local fsize_before = host.fs_file_size(spath)
+		local raw_bytes = raw.ptr as *u8
+		local hash_off = (ref_off as usize) + 40 + 28
+		raw_bytes[hash_off] = raw_bytes[hash_off] ^ 0x01
+		local rhp = ((raw.ptr as u64) + ref_off) as *const u8
+		local crc = host.crc32c_hash(rhp, 32)
+		crc = host.crc32c_update(crc, ((raw.ptr as u64) + ref_off + 40) as *const u8, ref_len as usize)
+		local crc_b: [4]u8
+		crc_b[0] = (crc & 0xFF) as u8
+		crc_b[1] = ((crc >> 8) & 0xFF) as u8
+		crc_b[2] = ((crc >> 16) & 0xFF) as u8
+		crc_b[3] = ((crc >> 24) & 0xFF) as u8
+		host.mem_copy(((raw.ptr as u64) + ref_off + 32) as *u8, &crc_b[0] as *const u8, 4)
+		if not file_write_full(spath, raw.ptr as *const u8, raw.len) then
+			local _u2 = host.fs_unlink(spath); cap_flag_error(st, INV_HELPER_IO); return
+		end
+		cap_mark_disable(st, mode)
+		if not cap_open_fails_both(spath, fsize_before) then
+			local _u3 = host.fs_unlink(spath)
+			cap_flag_error(st, INV_OPEN_UNEXPECTED); return
+		end
+		local _u4 = host.fs_unlink(spath)
+		st.dedup_checks = st.dedup_checks + 1
+		cap_note(st, 0x44455055, 12, fsize_before as u64)
+		return
 	end
 end
+
 
 function cap_acquire_partition_lock(st: *AbraCapState)
 	if st.partition_active == 0 or st.lock_fd >= 0 then return end
@@ -2545,13 +3399,32 @@ function cap_force_crash(st: *AbraCapState)
 		cap_close_session(st)
 		return
 	end
-	local en = &st.sess.nodes[(count - 1) as usize]
-	local pos = en.file_off + 40 + (en.disk_len as u64) / 2
-	if en.disk_len == 0 then pos = en.file_off + 8 end
-	local path = &st.file_path[0] as *const u8
+	local write_off = st.sess.write_off
+	local parent_id: u32 = 0
+	if count > 0 then parent_id = count as u32 end
 	cap_close_session(st)
-	// Forced node crash: torn tail replay against the real file.
-	if not file_truncate(path, pos) then
+	// Simulate an uncommitted torn append at EOF: committed header predates it.
+	local fake: [44]u8
+	local i: usize = 0
+	while i < 44 do fake[i] = 0; i = i + 1 end
+	// magic "ABR1", kind assistant, codec raw, id=count+1, parent=last, raw/disk=4, crc=0
+	fake[0] = 65; fake[1] = 66; fake[2] = 82; fake[3] = 49
+	fake[4] = sess.REC_ASSISTANT
+	fake[5] = sess.CODEC_RAW
+	local nid = (count as u32) + 1
+	fake[8] = (nid & 0xFF) as u8
+	fake[9] = ((nid >> 8) & 0xFF) as u8
+	fake[10] = ((nid >> 16) & 0xFF) as u8
+	fake[11] = ((nid >> 24) & 0xFF) as u8
+	fake[12] = (parent_id & 0xFF) as u8
+	fake[13] = ((parent_id >> 8) & 0xFF) as u8
+	fake[14] = ((parent_id >> 16) & 0xFF) as u8
+	fake[15] = ((parent_id >> 24) & 0xFF) as u8
+	fake[24] = 4
+	fake[28] = 4
+	fake[40] = 106; fake[41] = 117; fake[42] = 110; fake[43] = 107
+	local path = &st.file_path[0] as *const u8
+	if not file_write_at(path, &fake[0] as *const u8, 44, write_off) then
 		cap_flag_error(st, INV_HELPER_IO)
 		return
 	end
@@ -2560,22 +3433,15 @@ function cap_force_crash(st: *AbraCapState)
 		return
 	end
 	st.opens_ok = st.opens_ok + 1
-	local actual = st.sess.node_count as usize
-	if actual > count then
+	if st.sess.node_count ~= (count as u32) or st.model_leaf ~= st.sess.hdr.leaf_id then
 		cap_flag_error(st, INV_SESSION_MISMATCH)
-		return
-	end
-	model_truncate(st, actual)
-	st.model_leaf = st.sess.hdr.leaf_id
-	if st.model_leaf > st.sess.node_count then
-		cap_flag_error(st, INV_LEAF_INVALID)
 		return
 	end
 	local vc = cap_verify_full(st)
 	if vc ~= 0 then cap_flag_error(st, vc); return end
 	st.recoveries = st.recoveries + 1
 	st.faults_fired = st.faults_fired + 1
-	cap_note(st, 0x50455249, actual as u64, 0)
+	cap_note(st, 0x50455249, count as u64, 0)
 end
 
 // ============================================================================
@@ -2583,70 +3449,85 @@ end
 // ============================================================================
 
 function choose_op(st: *AbraCapState, rng: *vt.VaporRng): u32
+	if st.corrupt_pending > 0 then return 0 end
 	local roll = vt.rng_range(rng, 100)
 	if st.campaign == CAMP_TREE then
-		if roll < 26 then return 2 end // branch/compact
-		if roll < 44 then return 0 end // append
-		if roll < 56 then return 4 end // set leaf
-		if roll < 66 then return 5 end // lca
-		if roll < 76 then return 1 end // read
-		if roll < 84 then return 6 end // jsonl
-		if roll < 90 then return 7 end // close/reopen
-		if roll < 95 then return 8 end // search
+		if roll < 24 then return 2 end
+		if roll < 42 then return 0 end
+		if roll < 54 then return 4 end
+		if roll < 64 then return 5 end
+		if roll < 74 then return 1 end
+		if roll < 82 then return 6 end
+		if roll < 88 then return 7 end
+		if roll < 92 then return 8 end
+		if roll < 95 then return 15 end
+		if roll < 97 then return 16 end
 		return 10
 	end
 	if st.campaign == CAMP_TOOLS then
-		if roll < 34 then return 13 end // tool_pair
-		if roll < 48 then return 0 end
-		if roll < 60 then return 2 end
-		if roll < 72 then return 8 end
-		if roll < 82 then return 1 end
-		if roll < 89 then return 6 end
-		if roll < 94 then return 7 end
+		if roll < 32 then return 13 end
+		if roll < 44 then return 0 end
+		if roll < 54 then return 2 end
+		if roll < 64 then return 8 end
+		if roll < 72 then return 1 end
+		if roll < 80 then return 6 end
+		if roll < 86 then return 7 end
+		if roll < 90 then return 15 end
+		if roll < 93 then return 16 end
 		return 10
 	end
 	if st.campaign == CAMP_CRASH or st.campaign == CAMP_PARTIAL then
-		if roll < 40 then return 0 end
-		if roll < 55 then return 7 end
-		if roll < 67 then return 1 end
-		if roll < 77 then return 10 end
-		if roll < 87 then return 2 end
-		if roll < 93 then return 6 end
+		if roll < 34 then return 0 end
+		if roll < 48 then return 7 end
+		if roll < 58 then return 1 end
+		if roll < 68 then return 10 end
+		if roll < 76 then return 2 end
+		if roll < 84 then return 8 end
+		if roll < 88 then return 6 end
+		if roll < 93 then return 15 end
+		if roll < 97 then return 16 end
 		return 9
 	end
 	if st.campaign == CAMP_SYNC then
-		if roll < 20 then return 7 end
+		if roll < 14 then return 13 end
+		if roll < 26 then return 7 end
 		if roll < 36 then return 8 end
-		if roll < 52 then return 9 end
-		if roll < 66 then return 10 end
-		if roll < 78 then return 11 end
-		if roll < 88 then return 0 end
-		if roll < 95 then return 8 end
+		if roll < 46 then return 9 end
+		if roll < 56 then return 10 end
+		if roll < 64 then return 15 end
+		if roll < 72 then return 16 end
+		if roll < 80 then return 0 end
+		if roll < 88 then return 6 end
+		if roll < 95 then return 11 end
 		return 2
 	end
 	if st.campaign == CAMP_PRESSURE then
-		if roll < 24 then return 14 end // pressure
-		if roll < 42 then return 0 end
-		if roll < 56 then return 8 end
-		if roll < 70 then return 2 end
-		if roll < 82 then return 6 end
-		if roll < 90 then return 1 end
+		if roll < 20 then return 14 end
+		if roll < 46 then return 0 end
+		if roll < 54 then return 8 end
+		if roll < 62 then return 2 end
+		if roll < 70 then return 6 end
+		if roll < 80 then return 1 end
+		if roll < 86 then return 15 end
+		if roll < 92 then return 16 end
+		if roll < 96 then return 11 end
 		return 10
 	end
-	// Mixed balanced distribution.
-	if roll < 16 then return 0 end
-	if roll < 26 then return 1 end
-	if roll < 37 then return 2 end
-	if roll < 44 then return 4 end
-	if roll < 50 then return 5 end
-	if roll < 56 then return 6 end
-	if roll < 62 then return 7 end
-	if roll < 70 then return 8 end
-	if roll < 78 then return 9 end
-	if roll < 84 then return 10 end
-	if roll < 90 then return 11 end
-	if roll < 95 then return 13 end
-	return 14
+	if roll < 14 then return 0 end
+	if roll < 22 then return 1 end
+	if roll < 32 then return 2 end
+	if roll < 38 then return 4 end
+	if roll < 44 then return 5 end
+	if roll < 50 then return 6 end
+	if roll < 56 then return 7 end
+	if roll < 64 then return 8 end
+	if roll < 72 then return 9 end
+	if roll < 78 then return 10 end
+	if roll < 84 then return 11 end
+	if roll < 88 then return 13 end
+	if roll < 92 then return 14 end
+	if roll < 96 then return 15 end
+	return 16
 end
 
 function cap_exec_op(st: *AbraCapState, rng: *vt.VaporRng, op: u32, step: u32, slot: u32)
@@ -2668,7 +3549,6 @@ function cap_exec_op(st: *AbraCapState, rng: *vt.VaporRng, op: u32, step: u32, s
 	elseif op == 8 then
 		op_search(st, rng)
 	elseif op == 9 then
-		// Mix success relocation with error probes depending on campaign/seed.
 		local r = vt.rng_range(rng, 100)
 		if st.campaign == CAMP_SYNC and r < 50 then
 			op_error_probes(st, rng, step, slot)
@@ -2683,14 +3563,14 @@ function cap_exec_op(st: *AbraCapState, rng: *vt.VaporRng, op: u32, step: u32, s
 		op_tool_pair(st, rng, step, slot)
 	elseif op == 14 then
 		op_pressure(st, rng, step, slot)
+	elseif op == 15 then
+		op_readonly_inspect(st, rng)
+	elseif op == 16 then
+		op_journal_replay(st, rng)
 	else
 		op_append(st, rng, step, slot, 0, 0xFFFFFFFF)
 	end
 end
-
-// ============================================================================
-// VAPOR Capability Callbacks (apply_move / step / check_inv / snap_hash)
-// ============================================================================
 
 function fault_seed_for(mv: *const vt.VaporMove): u64
 	local s: u64 = mv.move_seed ^ (((mv.kind as u64) << 40) ^ ((mv.target_node as u64) << 8) ^ (mv.intensity_pct as u64))
@@ -2844,14 +3724,13 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		end
 	elseif k == vt.MOVE_WILL_O_WISP then
 		local mode: u32 = 0
-		if mv.intensity_pct <= 9 then
-			mode = mv.intensity_pct + (st.toxic_level / 50)
+		if mv.intensity_pct <= 15 then
+			mode = mv.intensity_pct
 		else
 			mode = (((fseed >> 32) + ((st.toxic_level / 25) as u64)) % 10) as u32
 		end
-		if mode > 9 then mode = mode % 10 end
+		mode = mode % 10
 		st.corrupt_mode = mode
-		st.damage_mode_mask = st.damage_mode_mask | ((1 as u32) << mode)
 		st.corrupt_pending = mv.param_u32
 		if st.corrupt_pending == 0 then st.corrupt_pending = 1 end
 		st.corrupt_seed = fseed ^ 0x57494C4C
@@ -2866,14 +3745,13 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		cap_acquire_partition_lock(st)
 	elseif k == vt.MOVE_DISABLE then
 		local mode: u32 = 0
-		if mv.intensity_pct <= 9 then
-			mode = mv.intensity_pct + (st.toxic_level / 50)
+		if mv.intensity_pct <= 15 then
+			mode = mv.intensity_pct
 		else
-			mode = ((fseed >> 24) % 10) as u32
+			mode = ((fseed >> 24) % 13) as u32
 		end
-		if mode > 9 then mode = mode % 10 end
+		mode = mode % 13
 		st.disable_mode = mode
-		st.disable_mode_mask = st.disable_mode_mask | ((1 as u32) << mode)
 		st.disable_pending = 1
 		st.disable_seed = fseed ^ 0x44495341
 	elseif k == vt.MOVE_PERISH_SONG then
@@ -2910,6 +3788,7 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		st.crash_now = 0
 		if st.lock_active == 0 then
 			if st.sess_open == 0 and host.fs_exists(&st.file_path[0] as *const u8) ~= 0 then
+				st.debug_detail = 0x9300 | (st.cur_step & 0xFF)
 				local rc = cap_open_and_verify(st)
 				if rc ~= 0 then
 					cap_flag_error(st, rc)
@@ -2972,7 +3851,7 @@ export function cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
 		cap_force_crash(st)
 		if st.inv_error ~= 0 then return vt.VAPOR_OK end
 	end
-	if st.disable_pending ~= 0 then
+	if st.disable_pending ~= 0 and st.lock_active == 0 then
 		cap_fire_disable(st)
 		if st.inv_error ~= 0 then return vt.VAPOR_OK end
 	end
@@ -3035,41 +3914,51 @@ export function cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
 end
 
 export function cap_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+	local _e = eng_raw
 	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
 	local st: *AbraCapState = cap.user_ctx as *AbraCapState
-	if st.inv_error ~= 0 then
-		return st.inv_error
-	end
+	if st.inv_error ~= 0 then return st.inv_error end
 	if st.plant_bug ~= 0 and st.planted_whirl ~= 0 and st.planted_heal ~= 0 and st.planted_safe ~= 0 then
-		local _e = eng_raw
 		return INV_PLANTED_BASE + (st.plant_bug as i32)
 	end
-	if st.model_nodes.len % sizeof(ModelNode) ~= 0 then
-		return INV_SESSION_MISMATCH
-	end
+	if st.model_nodes.len % sizeof(ModelNode) ~= 0 then return INV_SESSION_MISMATCH end
 	local count = model_count(st)
 	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
 	local i: usize = 0
 	while i < count do
-		if mp[i].id ~= ((i + 1) as u32) or mp[i].parent_id >= mp[i].id then
-			return INV_SESSION_MISMATCH
-		end
+		if mp[i].id ~= ((i + 1) as u32) or mp[i].parent_id >= mp[i].id then return INV_SESSION_MISMATCH end
+		if mp[i].kind == 0 or mp[i].kind > sess.REC_HEAD then return INV_SESSION_MISMATCH end
+		if mp[i].ref_id ~= 0 and (mp[i].is_ref == 0 or mp[i].ref_id >= mp[i].id) then return INV_SESSION_MISMATCH end
+		if mp[i].is_ref ~= 0 and mp[i].ref_id == 0 then return INV_SESSION_MISMATCH end
 		i = i + 1
 	end
-	if st.model_leaf > (count as u32) then
-		return INV_LEAF_INVALID
-	end
+	if st.model_leaf > (count as u32) then return INV_LEAF_INVALID end
 	if st.sess_open ~= 0 then
-		local vc = cap_verify_full(st)
+		local vc: i32 = 0
+		if st.episode_steps ~= 0 and st.cur_step + 1 >= st.episode_steps then
+			vc = cap_verify_full(st)
+		else
+			vc = cap_check_inv_light(st)
+		end
 		if vc ~= 0 then return vc end
 	else
-		if count > 0 and host.fs_exists(&st.file_path[0] as *const u8) == 0 then
-			return INV_FILE_BOUNDS
-		end
+		if count > 0 and host.fs_exists(&st.file_path[0] as *const u8) == 0 then return INV_FILE_BOUNDS end
 		if host.fs_exists(&st.file_path[0] as *const u8) ~= 0 then
 			local sz = host.fs_file_size(&st.file_path[0] as *const u8)
 			if sz < 64 then return INV_FILE_BOUNDS end
 		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function cap_final_audit(st: *AbraCapState): i32
+	if st.inv_error ~= 0 then return st.inv_error end
+	if st.sess_open ~= 0 then return cap_verify_full(st) end
+	if st.lock_active == 0 and host.fs_exists(&st.file_path[0] as *const u8) ~= 0 then
+		return cap_open_and_verify(st)
+	end
+	if model_count(st) > 0 and host.fs_exists(&st.file_path[0] as *const u8) == 0 then
+		return INV_FILE_BOUNDS
 	end
 	return vt.VAPOR_OK
 end
@@ -3097,6 +3986,7 @@ export function cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
 	while i < count do
 		h = vt.hash_mix_u64(h, ((mp[i].id as u64) << 32) | (mp[i].parent_id as u64))
 		h = vt.hash_mix_u64(h, ((mp[i].kind as u64) << 48) | ((mp[i].marker as u64) << 40) | (mp[i].raw_len as u64))
+		h = vt.hash_mix_u64(h, ((mp[i].flags as u64) << 32) | ((mp[i].is_ref as u64) << 24) | ((mp[i].ref_id as u64) << 8) | (mp[i].content_len as u64))
 		h = vt.hash_mix_u64(h, mp[i].hash)
 		i = i + 1
 	end

@@ -1,8 +1,4 @@
-# tests/vapor.mk — VAPOR x Abra Verification Harness Rules
-# Include from the main Makefile (`include tests/vapor.mk`) or run with
-#   make -f Makefile -f tests/vapor.mk test-vapor
-# (also works standalone: `make -f tests/vapor.mk test-vapor` after bootstrap).
-
+# tests/vapor.mk — VAPOR x Abra verification harness rules (includeable from root Makefile).
 SAPPHIRE        ?= $(HOME)/Sharkk/sapphire/sapphire
 HYDRO           ?= $(HOME)/Sharkk/sapphire/hydro
 SAPPHIRE_STD    ?= $(HOME)/Sharkk/sapphire/std
@@ -17,9 +13,12 @@ VAPOR_CAP_GEN     := tests/vapor_cap.asm
 VAPOR_HARNESS_GEN := tests/vapor_harness.asm
 VAPOR_HARNESS_X64 := $(BUILD_DIR)/vapor_harness_x64
 VAPOR_HARNESS_A64 := $(BUILD_DIR)/vapor_harness_a64
-VAPOR_HARNESS_SRC := tests/vapor_harness.hydro tests/vapor_cap.hydro
-VAPOR_ABRA_DEPS   := abra/buf.asm abra/session.asm abra/compact.asm
+VAPOR_ABRA_DEPS   := abra/buf.asm abra/json.asm abra/session.asm abra/compact.asm abra/journal.asm
+VAPOR_BOOTSTRAP   := for f in $(VAPOR_ABRA_DEPS); do [ -f "$$f" ] || { $(MAKE) -f Makefile hydro || exit 1; break; }; done
 
+# Keep generated artifacts fresh with source split dependencies the root Makefile predates.
+abra/session.asm: src/json.hydro
+abra/compact.asm: src/session.hydro
 ifdef HYDRO_MODS
 VAPOR_HYDRO_DEPS := $(VAPOR_ABRA_DEPS)
 else
@@ -29,16 +28,12 @@ endif
 .PHONY: vapor-harness vapor-check test-vapor test-vapor-py test-vapor-prod vapor-selftest vapor-campaigns vapor-clean
 
 $(VAPOR_CAP_GEN): tests/vapor_cap.hydro asm/host.asm $(VAPOR_HYDRO_DEPS)
-	@if [ ! -f abra/session.asm ] || [ ! -f abra/compact.asm ] || [ ! -f abra/buf.asm ]; then \
-		$(MAKE) -f Makefile hydro || exit 1; \
-	fi
+	@$(VAPOR_BOOTSTRAP)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile $(HYDRO_FLAGS) -I $(VAPOR_DIR) tests/vapor_cap.hydro -o $@
 
-$(VAPOR_HARNESS_GEN): tests/vapor_harness.hydro $(VAPOR_CAP_GEN) $(VAPOR_HARNESS_SRC) asm/host.asm $(VAPOR_HYDRO_DEPS)
-	@if [ ! -f abra/session.asm ] || [ ! -f abra/compact.asm ] || [ ! -f abra/buf.asm ]; then \
-		$(MAKE) -f Makefile hydro || exit 1; \
-	fi
+$(VAPOR_HARNESS_GEN): tests/vapor_harness.hydro $(VAPOR_CAP_GEN) asm/host.asm $(VAPOR_HYDRO_DEPS)
+	@$(VAPOR_BOOTSTRAP)
 	@mkdir -p $(dir $@)
 	$(HYDRO) compile $(HYDRO_FLAGS) -I $(VAPOR_DIR) tests/vapor_harness.hydro -o $@
 
@@ -75,7 +70,7 @@ vapor-selftest: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
 	test -n "$$XTH" && test "$$XTH" = "$$ATH"; \
 	RH=$$(printf '%s\n' "$$XH" | sed 's/^SELFTEST_TRACE_HASH=/TRACE_HASH=/'); \
 	test "$$RH" = "$$XTH"; \
-	echo "[PASS] VAPOR harness shrink + dual-arch minimal replay parity ($$RH)"
+	echo "[PASS] VAPOR shrink + dual-arch replay parity ($$RH)"
 
 vapor-campaigns: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
 	@set -e; \
@@ -83,12 +78,11 @@ vapor-campaigns: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
 		X1=$$(./$(VAPOR_HARNESS_X64) --campaign $$c --seed 0x5641504f52414241 --steps 32); \
 		X2=$$(./$(VAPOR_HARNESS_X64) --campaign $$c --seed 0x5641504f52414241 --steps 32); \
 		A1=$$($(QEMU_A64) ./$(VAPOR_HARNESS_A64) --campaign $$c --seed 0x5641504f52414241 --steps 32); \
-		printf '%s\n' "$$X1" | grep -q '^RESULT=PASS$$' || { printf '%s\n' "$$X1"; exit 1; }; \
-		printf '%s\n' "$$A1" | grep -q '^RESULT=PASS$$' || { printf '%s\n' "$$A1"; exit 1; }; \
-		test "$$X1" = "$$X2" || { echo "FAIL: x64 nondeterminism campaign $$c"; exit 1; }; \
+		printf '%s\n' "$$X1" | grep -q '^RESULT=PASS$$'; \
+		printf '%s\n' "$$A1" | grep -q '^RESULT=PASS$$'; \
+		test "$$X1" = "$$X2"; \
 		XH=$$(printf '%s\n' "$$X1" | grep '^TRACE_HASH='); \
-		AH=$$(printf '%s\n' "$$A1" | grep '^TRACE_HASH='); \
-		test -n "$$XH" && test "$$XH" = "$$AH" || { echo "FAIL: cross-arch mismatch campaign $$c $$XH vs $$AH"; exit 1; }; \
+		test -n "$$XH" && test "$$XH" = "$$(printf '%s\n' "$$A1" | grep '^TRACE_HASH=')"; \
 		echo "[PASS] vapor campaign $$c ($$XH)"; \
 	done
 
@@ -99,9 +93,7 @@ test-vapor-py: vapor-harness
 	python3 tests/vapor_prod.py --x64 $(VAPOR_HARNESS_X64) --a64 $(VAPOR_HARNESS_A64) --qemu $(QEMU_A64)
 
 test-vapor-prod: vapor-harness
-	@if [ ! -x $(BUILD_DIR)/abra_x64 ]; then \
-		echo "ERR: production CLI missing; build it first (e.g. make cli)"; exit 1; \
-	fi
+	@test -x $(BUILD_DIR)/abra_x64 || { echo "ERR: build the production CLI first (e.g. make cli)"; exit 1; }
 	python3 tests/vapor_prod.py --x64 $(VAPOR_HARNESS_X64) --a64 $(VAPOR_HARNESS_A64) --qemu $(QEMU_A64) \
 		--abra $(BUILD_DIR)/abra_x64 --require-prod
 

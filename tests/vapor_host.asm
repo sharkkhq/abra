@@ -5,8 +5,10 @@ import "std/host_exe.asm" as host_exe
 import "asm/host.asm" as host
 import "std/toml.asm" as toml_std
 import "abra/buf.asm" as abuf
+import "abra/json.asm" as ajson
 import "abra/session.asm" as asess
 import "abra/compact.asm" as acompact
+import "abra/journal.asm" as ajournal
 import "vapor/types.asm" as vt
 import "vapor/dispatch.asm" as vdisp
 import "vapor/net.asm" as vnet
@@ -58,8 +60,10 @@ main:
 
 emit_once host.text
 emit_once abuf.text
+emit_once ajson.text
 emit_once asess.text
 emit_once acompact.text
+emit_once ajournal.text
 emit_once toml_std.text
 emit_once vdisp.text
 emit_once vt.text
@@ -76,6 +80,7 @@ align 8
 emit_once host.rodata
 emit_once asess.rodata
 emit_once acompact.rodata
+emit_once ajournal.rodata
 emit_once vscn.rodata
 emit_once vcap.rodata
 emit_once vh.rodata
