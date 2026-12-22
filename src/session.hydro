@@ -904,7 +904,11 @@ end
 function private_dir(path: *buf.Buf): bool
 	if not buf.buf_ensure_nul(path) then return false end
 	local rc = host.fs_mkdir(path.ptr, 448)
-	return (rc == 0 and sync_parent(path.ptr)) or (rc == -17 and host.fs_is_dir(path.ptr) > 0)
+	if rc == 0 then return sync_parent(path.ptr) end
+	if rc ~= -17 then return false end
+	local fd = host.fs_open_existing(-100, path.ptr, 1)
+	if fd < 0 then return false end
+	return host.fs_close(fd as i64) == 0
 end
 
 export function history_dir(home: *const buf.Buf, id: *const u8, create: bool, path: *buf.Buf): bool
@@ -1264,17 +1268,11 @@ function open_impl(s: *Session, path_cstr: *const u8, readonly: bool): bool
 	s.fd = -1
 	s.readonly = 0
 
-	// Never create a zombie empty file when opening a nonexistent session.
-	if not readonly and host.fs_exists(path_cstr) == 0 then
-		return false
-	end
-
-	local fd: i64 = -1
-	if readonly then
-		fd = host.fs_open_ro(path_cstr)
-	else
-		fd = host.fs_open_rw_create(path_cstr)
-	end
+	// Open existing files only. A concurrent unlink must not recreate a
+	// zero-length journal and tools must never inherit the writer lock.
+	local flags: i32 = 0
+	if not readonly then flags += 2 end
+	local fd = host.fs_open_existing(-100, path_cstr, flags) as i64
 	if fd < 0 then
 		return false
 	end

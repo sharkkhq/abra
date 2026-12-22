@@ -134,6 +134,15 @@ alias fd_write_all = osio.write_all
 alias fd_isatty = osio.isatty
 
 // ---- Filesystem ----
+// Existing file (0 read, 1 directory, 2 read/write). Linux flag values
+// differ on x64 and ARM64, so keep those constants at the ABI boundary.
+// hydro: function fs_open_existing(dir: i32, path: *const u8, kind: i32): i32
+contract fs_open_existing
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function fs_open_ro(path: *const u8): i64
 alias fs_open_ro = osfs.open_ro
 // hydro: function fs_open_rw_create(path: *const u8): i64
@@ -620,6 +629,29 @@ mem_zero:
 			i += 1
 		end
 		ret
+	end
+
+align 16
+fs_open_existing:
+	if_abi linux
+	do
+		let kind @ abi.arg2, mode @ abi.arg3
+		if kind == 1 then
+			movi @kind, sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC
+		elseif kind == 2 then
+			movi @kind, sys.O_RDWR | sys.O_NOFOLLOW | sys.O_CLOEXEC
+		else
+			movi @kind, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC
+		end
+		mode = 0
+		tail_invoke osfs.openat
+	end
+	else
+	do
+		let r0 @ abi.ret0
+		r0 = -38
+		ret
+	end
 	end
 
 align 16

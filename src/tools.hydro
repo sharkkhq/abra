@@ -1223,11 +1223,18 @@ function _spill_private_dir(path: *buf.Buf, envp: *const u64): bool
 	if not buf.buf_ensure_nul(path) then return false end
 	local rc1 = host.fs_mkdir(path.ptr, 448)
 	if rc1 ~= 0 and rc1 ~= -17 then return false end
+	local base = host.fs_open_existing(-100, path.ptr, 1)
+	if base < 0 then return false end
+	defer do local _close = host.fs_close(base as i64) end
 	buf.buf_clear(path)
 	if not buf.buf_push_bytes(path, home, home_len) or not buf.buf_push_cstr(path, "/.abra/artifacts") then return false end
 	if not buf.buf_ensure_nul(path) then return false end
 	local rc2 = host.fs_mkdir(path.ptr, 448)
 	if rc2 ~= 0 and rc2 ~= -17 then return false end
+	local dir = host.fs_open_existing(base, "artifacts", 1)
+	if dir < 0 then return false end
+	local _dir = host.fs_close(dir as i64)
+	if rc2 == 0 and host.fs_fsync(base as i64) < 0 then return false end
 	return buf.buf_push_byte(path, 47)
 end
 
@@ -1258,20 +1265,16 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	// Spill full output into the private, manifest-owned artifact directory.
 	local spill_ok = false
 	local srnd: [8]u8
-	local _srf = host.rand_fill(&srnd[0], 8)
-	if _spill_private_dir(&out.spill_path, envp) then
+	if host.rand_fill(&srnd[0], 8) == 0 and _spill_private_dir(&out.spill_path, envp) then
 		_p_str(&out.spill_path, "bash-" as *const u8)
 		_p_i64(&out.spill_path, host.proc_getpid())
 		_p_ch(&out.spill_path, 45)
 		local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 8)
 		_p_str(&out.spill_path, ".log" as *const u8)
 		if buf.buf_ensure_nul(&out.spill_path) and out.spill_path.ptr ~= (0 as *u8) then
-			spill_ok = _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
-			if spill_ok and not _write_spill_manifest(&out.spill_path, total_len) then
-				local _rm_unowned = host.fs_unlink(out.spill_path.ptr)
-				local _sync_unowned = sess.sync_parent(out.spill_path.ptr)
-				spill_ok = false
-			end
+			// A crash before the data rename leaves a recognizable orphan
+			// manifest, never a complete log with no owner.
+			spill_ok = _write_spill_manifest(&out.spill_path, total_len) and _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
 		end
 	end
 	if not spill_ok then

@@ -9,7 +9,7 @@ import "buf.hydro" as buf
 import "session.hydro" as sess
 
 const ESRCH: i64 = -3
-const MAX_I64_U: u64 = 9223372036854775807
+const PID_MAX: u64 = 2147483647 // signed pid_t
 
 region text
 
@@ -151,7 +151,7 @@ function valid_artifact_name(name: *const u8, name_len: usize, out_pid: *u64): b
 	local dash: usize = name_len - 21
 	if dash <= 5 or name[dash] ~= 45 then return false end
 	local pid, ok = buf.parse_u64(((name as u64) + 5) as *const u8, dash - 5)
-	if not ok or pid == 0 or pid > MAX_I64_U then return false end
+	if not ok or pid == 0 or pid > PID_MAX then return false end
 	local h: usize = 0
 	while h < 16 do
 		local c = name[dash + 1 + h]
@@ -159,12 +159,43 @@ function valid_artifact_name(name: *const u8, name_len: usize, out_pid: *u64): b
 		h += 1
 	end
 	out_pid[0] = pid
-	return name[dash + 17] == 46 and name[dash + 18] == 108 and name[dash + 19] == 111 and name[dash + 20] == 103
+	return true
 end
 
 function process_alive(pid: i64): bool
 	if pid <= 0 then return true end
 	return host.proc_kill(pid, 0) ~= ESRCH
+end
+
+function set_pin(dir: i32, name: *const u8, value: bool): i64
+	local pid: u64 = 0
+	if not valid_artifact_name(name, buf.cstr_len(name), &pid) then return 64 end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return 1 end
+	defer buf.buf_free(&path)
+	if not buf.buf_push_cstr(&path, name) or not buf.buf_push_cstr(&path, ".manifest") or not buf.buf_ensure_nul(&path) then return 1 end
+	local fd = host.fs_open_existing(dir, path.ptr, 2) as i64
+	if fd < 0 then return 1 end
+	defer do local _close = host.fs_close(fd) end
+	// Three decimal u64s, separators, one flag and a newline.
+	local data: [65]u8
+	local size = host.fs_handle_size(fd)
+	if size < 8 or size > 65 or host.fs_pread(fd, &data[0], size as usize, 0) ~= (size as isize) then return 1 end
+	local pos: usize = 0
+	local field: usize = 0
+	while field < 3 do
+		local start = pos
+		while pos < (size as usize) and data[pos] >= 48 and data[pos] <= 57 do pos += 1 end
+		if pos >= (size as usize) or data[pos] ~= 32 then return 1 end
+		local num, valid = buf.parse_u64(&data[start], pos - start)
+		if not valid or (field == 0 and num ~= pid) then return 1 end
+		pos += 1; field += 1
+	end
+	if pos + 2 ~= (size as usize) or (data[pos] ~= 48 and data[pos] ~= 49) or data[pos + 1] ~= 10 then return 1 end
+	data[pos] = 48
+	if value then data[pos] = 49 end
+	if host.fs_pwrite(fd, &data[pos], 1, pos as u64) ~= 1 or host.fs_fsync(fd) < 0 then return 1 end
+	return 0
 end
 
 // Manifest format: pid born_ns bytes flags. Flags 0 is ordinary; 1 is pinned.
@@ -226,14 +257,14 @@ function account_artifacts(home: *const buf.Buf, older_ns: u64, dry: bool, autho
 				end
 				if parse == man.len and valid and field == 4 then
 					pid = vals[0]; born = vals[1]; bytes = vals[2]; flags = vals[3]
-					if pid ~= name_pid or flags > 1 or pid == 0 or pid > MAX_I64_U then valid = false end
+					if pid ~= name_pid or flags > 1 or pid == 0 or pid > PID_MAX then valid = false end
 				end
 				if valid and field == 4 and parse == man.len then
 					local file_path: buf.Buf
 					if buf.buf_init(&file_path, 0) and artifact_path(home, ((ent as u64) + 19) as *const u8, stem_len, &file_path) then
 						local actual = host.fs_file_size(file_path.ptr)
 						local exists = actual >= 0
-						if not exists and not dry then
+						if not exists and not dry and flags == 0 and not process_alive(pid as i64) then
 							if host.fs_unlink(mpath.ptr) ~= 0 then buf.buf_free(&file_path); buf.buf_free(&mpath); buf.buf_free(&man); return false end
 						end
 						if exists and (actual as u64) == bytes then
@@ -270,7 +301,23 @@ function parse_bytes_arg(argv: *const u64, argc: i64, i: *i64, out: *u64): bool
 end
 
 export function run(home: *const buf.Buf, argc: i64, argv: *const u64): i64
-	if argc < 2 or (home as u64) == 0 or home.len == 0 or (argv as u64) == 0 or not arg_eq(argv, 1, "storage") then return 64 end
+	if argc < 2 or (home as u64) == 0 or home.len == 0 or home.ptr[0] ~= 47 or (argv as u64) == 0 or not arg_eq(argv, 1, "storage") then return 64 end
+	local base: buf.Buf
+	if not buf.buf_init(&base, 0) then return 1 end
+	defer buf.buf_free(&base)
+	if not push_path(&base, home, "/.abra") or not buf.buf_ensure_nul(&base) then return 1 end
+	local parent = host.fs_open_existing(-100, base.ptr, 1)
+	if parent < 0 and parent ~= -2 then return 1 end
+	defer do if parent >= 0 then local _p = host.fs_close(parent as i64) end end
+	local dir: i32 = -2
+	if parent >= 0 then dir = host.fs_open_existing(parent, "artifacts", 1) end
+	if dir < 0 and dir ~= -2 then return 1 end
+	defer do if dir >= 0 then local _d = host.fs_close(dir as i64) end end
+	if dir >= 0 and host.fs_flock(dir as i64, 2) < 0 then return 1 end
+	if argc == 4 and (arg_eq(argv, 2, "pin") or arg_eq(argv, 2, "unpin")) then
+		if dir < 0 then return 1 end
+		return set_pin(dir, argv[3] as *const u8, arg_eq(argv, 2, "pin"))
+	end
 	local gc = false
 	local dry = false
 	local max_bytes: u64 = 0

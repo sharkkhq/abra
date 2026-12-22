@@ -1,4 +1,5 @@
 """Isolated storage accounting and artifact-GC contract tests."""
+import json
 import os
 from pathlib import Path
 import struct
@@ -104,6 +105,12 @@ def exercise(command):
         assert not keep.exists() and unique.exists()
         assert all(p.exists() for p in [pinned, live, invented, pid_mismatch, junk, bad_flags, malformed])
         assert {p: p.read_bytes() for p in sessions.iterdir() if p.is_file()} == before
+        run(command, home, 'storage', 'pin', unique.name)
+        assert run(command, home, 'storage', 'gc', '--max-bytes', '0')['artifacts.removed_bytes'] == '0'
+        run(command, home, 'storage', 'unpin', unique.name)
+        run(command, home, 'storage', 'pin', '../' + pinned.name, ok=64)
+        assert run(command, home, 'storage', 'gc', '--max-bytes', '0')['artifacts.removed_bytes'] == '6'
+        assert not unique.exists() and pinned.exists()
 
         run(command, home, "storage", "gc", "--nonsense", ok=64)
         run(command, home, "storage", "--dry-run", ok=64)
@@ -117,6 +124,21 @@ def main():
         raise SystemExit("usage: test_storage.py <command...> /path/to/binary")
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     exercise(command)
+    with tempfile.TemporaryDirectory(prefix='abra-real-spill-') as tmp:
+        home = Path(tmp)
+        wire = json.dumps(dict(jsonrpc='2.0', id=0, method='initialize', params=dict(protocolVersion='2025-06-18'))) + '\n'
+        wire += json.dumps(dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name='bash', arguments=dict(command='seq 1 5000')))) + '\n'
+        out = subprocess.run([*command, 'mcp'], input=wire, env={'HOME': tmp, 'PATH': os.environ['PATH']},
+                             cwd=tmp, text=True, capture_output=True, timeout=10, check=True)
+        artifact, = list((home / '.abra/artifacts').glob('*.log'))
+        assert artifact.name in out.stdout and artifact.stat().st_mode & 0o077 == 0
+        assert artifact.read_text().endswith('4999\n5000\n')
+        run(command, home, 'storage', 'pin', artifact.name)
+        run(command, home, 'storage', 'gc', '--max-bytes', '0')
+        assert artifact.exists()
+        run(command, home, 'storage', 'unpin', artifact.name)
+        run(command, home, 'storage', 'gc', '--max-bytes', '0')
+        assert not list(artifact.parent.iterdir())
     print("PASS storage accounting and artifact GC:", *command)
 
 
