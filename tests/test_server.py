@@ -95,6 +95,7 @@ def shared_clients(cmd, root, provider):
         assert 'fake-local-only' not in json.dumps(saved)
         first = next(m for m in saved if m['messages'][-1]['content'] == 'reply client-00')
         path = 'sessions/' + first['id']
+        request(path, {'readOnly': False}, method='PATCH', status=400)
         clients[0].send(b'draft')
         clients[0].expect(b'draft')
         assert request(path + '/prompt', {'message': 'from-web'})['text'] == 'reply from-web'
@@ -120,6 +121,10 @@ def shared_clients(cmd, root, provider):
 
 def exercise(cmd, root, provider):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
+    skill = root / 'project/.abra/skills/example'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: example\ndescription: test skill\n---\nexpanded $ARGUMENTS')
+    (root / 'project/sample.txt').write_text('session relative read')
     with socket.create_server(('127.0.0.1', 0)) as occupied:
         port = occupied.getsockname()[1]
         proc = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--readonly', '--port', str(port),
@@ -141,6 +146,24 @@ def exercise(cmd, root, provider):
             assert 'mock-value' not in json.dumps(request('providers'))
             request('sessions', {'readOnly': False}, status=400)
             request('sessions', {'cwd': '/does-not-exist'}, status=400)
+            request('sessions', {'messages': [123]}, status=400)
+            project = 'sessions/' + request('sessions', {'cwd': str(root / 'project')}, status=201)['id']
+            caps = request(project + '/capabilities')
+            assert {t['name'] for t in caps['tools']} == {'read', 'grep'}
+            assert 'example' in {s['name'] for s in caps['skills']}, caps
+            read = request(project + '/tool', {'name': 'read', 'arguments': {'path': 'sample.txt'}})
+            assert not read['isError'] and 'session relative read' in read['text'], read
+            assert request(project + '/tool', {'name': 'bash', 'arguments': {'command': 'true'}})['isError']
+            request(project + '/command', {'line': '/example'}, status=403)
+            assert request(project + '/prompt', {'skill': 'example', 'message': 'ok'})['text'] == 'reply expanded ok'
+            saved = request(project + '/save', {})['id']
+            assert request(project + '/history')[0]['id'] == saved
+            messages = request(project + '/history/' + saved)['messages']
+            assert messages == request(project)['messages'] and len(messages) == 2
+            branch = request('sessions', {'messages': messages}, status=201)
+            assert branch['msg_count'] == 2
+            assert 'reply expanded ok' in request(project + '/events', stream=True)
+            request(project, {'reload': True}, method='PATCH')
             headers = {'Authorization': 'Bearer test-only'}
             with urllib.request.urlopen(urllib.request.Request(url + '/v1/events', headers=headers), timeout=3) as feed:
                 assert feed.readline() == b': ready\n' and feed.readline() == b'\n'

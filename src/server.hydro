@@ -10,6 +10,14 @@ import "providers_store.hydro" as pstore
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
 
+export const TURN: u8 = 0
+export const SKILL: u8 = 1
+export const TOOL: u8 = 2
+export const COMMAND: u8 = 3
+export const CATALOG: u8 = 4
+export const HISTORY: u8 = 5
+export const SAVE: u8 = 6
+
 export struct ServerSession
 	id:         buf.Buf
 	title:      buf.Buf
@@ -40,6 +48,8 @@ export struct ServerSession
 	ephemeral: bool
 	attached: bool
 	owner_turn: bool
+	operation: u8
+	readonly_floor: bool
 	readonly: bool
 	code_mode: bool
 	subagents: bool
@@ -100,6 +110,7 @@ struct Peer
 	head: usize
 	need: usize
 	deadline: u64
+	session_idx: usize
 end
 
 const SRV_MAX_HEADER_BYTES: usize = 16384
@@ -193,6 +204,7 @@ function _status_reason(code: u32): *const u8
 		return "Created"
 	elseif code == 202 then return "Accepted"
 	elseif code == 409 then return "Conflict"
+	elseif code == 403 then return "Forbidden"
 	elseif code == 503 then return "Service Unavailable"
 	elseif code == 400 then
 		return "Bad Request"
@@ -667,7 +679,7 @@ function _configure(srv: *const AbraServer, s: *ServerSession, doc: *const json.
 	local present: u32 = 0
 	if not _option(doc, "readOnly", &ro) or not _option(doc, "codeMode", &code) or not _option(doc, "subagents", &subs) or
 		not _json_str_field(doc, 0, "agent", 5, &agent, &present) then return false end
-	if (srv.readonly and not ro) or (not srv.managed and ((code and not srv.code_mode) or (subs and not srv.subagents))) then return false end
+	if ((srv.readonly or s.readonly_floor) and not ro) or (not srv.managed and ((code and not srv.code_mode) or (subs and not srv.subagents))) then return false end
 	if present ~= 0 and not _buf_assign(&s.agent, agent.ptr, agent.len) then return false end
 	s.readonly = ro
 	s.code_mode = code and not ro
@@ -680,6 +692,12 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 	if idx >= 0 then
 		local tok = &doc.toks[idx as usize]
 		if tok.kind ~= json.JSON_ARR then return false end
+		local i = json.json_arr_get(doc, idx, 0)
+		while i >= 0 do
+			local role, size = json.json_raw_slice(doc, json.json_obj_get(doc, i, "role", 4))
+			if not buf.bytes_eq(role, size, "user", 4) and not buf.bytes_eq(role, size, "assistant", 9) and not buf.bytes_eq(role, size, "tool", 4) then return false end
+			i = doc.toks[i as usize].next_sib
+		end
 		local p, n = json.json_raw_slice(doc, idx)
 		if n < 2 then return false end
 		if tok.size > 0 and not _buf_assign(&s.messages, ((p as u64) + 1) as *const u8, n - 2) then return false end
@@ -690,6 +708,7 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 	if launch < 0 then return true end
 	if doc.toks[launch as usize].kind ~= json.JSON_OBJ then return false end
 	s.local_client = true
+	s.readonly_floor = s.readonly
 	local present: u32 = 0
 	if not _json_str_field(doc, launch, "endpoint", 8, &s.endpoint, &present) or
 		not _json_str_field(doc, launch, "key", 3, &s.key, &present) or
@@ -1176,10 +1195,11 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	local ok = true
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
 	local reset_session = false
-	if (pc ~= 0 and not _directory(&cwd_b)) or not _option(&doc, "reset", &reset_session) or not _configure(srv, sess, &doc) then
+	local reload = false
+	if (pc ~= 0 and not _directory(&cwd_b)) or not _option(&doc, "reload", &reload) or not _option(&doc, "reset", &reset_session) or not _configure(srv, sess, &doc) then
 		local _bad = _send_error(fd, 400, "invalid or disallowed session options"); return
 	end
-	if pc ~= 0 or pm ~= 0 or reset_session or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
+	if pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
 		json.json_obj_get(&doc, 0, "codeMode", 8) >= 0 or json.json_obj_get(&doc, 0, "subagents", 9) >= 0 then _retire(srv, sess) end
 	sess.updated_ms = host.time_real_ns() / 1000000
 	if pt ~= 0 then
@@ -1298,8 +1318,16 @@ function _handle_prompt(r: *const _PromptReq)
 		return
 	end
 
-	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
+	sess.operation = TURN
+	local skill = json.json_obj_get(&doc, 0, "skill", 5)
+	if skill >= 0 then
+		if doc.toks[skill as usize].kind ~= json.JSON_STR or not _buf_assign(&msg_b, r.body_ptr, r.body_len) then
+			local _bad = _send_error(fd, 400, "invalid skill"); return
+		end
+		sess.operation = SKILL
+	end
+	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
 	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached
 	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
 	_notify(srv, sess, "started", false)
@@ -1452,6 +1480,36 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		end
 		local suffix_ptr = ((id_ptr as u64) + ((slash + 1) as u64)) as *const u8
 		local suffix_len = rem - slash - 1
+		local op = TURN
+		if post and buf.bytes_eq(suffix_ptr, suffix_len, "tool", 4) then op = TOOL
+		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "command", 7) then op = COMMAND
+		elseif get and buf.bytes_eq(suffix_ptr, suffix_len, "capabilities", 12) then op = CATALOG
+		elseif get and (buf.bytes_eq(suffix_ptr, suffix_len, "history", 7) or (suffix_len > 8 and buf.bytes_eq(suffix_ptr, 8, "history/", 8))) then op = HISTORY
+		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "save", 4) then op = SAVE end
+		if op ~= TURN then
+			local idx = _find_session(srv, id_ptr, slash)
+			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
+			local s = server_session_at(srv, idx as usize)
+			if s.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
+			if (op == COMMAND and (s.readonly or s.no_plugins)) or (op == SAVE and s.ephemeral) then
+				local _denied = _send_error(fd, 403, "disabled for this session"); return
+			end
+			if op == TOOL or op == COMMAND then
+				local doc: json.JsonDoc
+				local valid = _parse_body_obj(body.ptr, body.len, &doc)
+				defer json.json_doc_free(&doc)
+				if not valid then local _bad = _send_error(fd, 400, "invalid json"); return end
+			else
+				body.ptr = suffix_ptr as *u8
+				body.len = suffix_len
+			end
+			s.operation = op
+			if not _buf_assign(&fd.sid, s.id.ptr, s.id.len) or not _start_turn(srv, s, &body) then
+				local _err = _send_error(fd, 503, "worker unavailable"); return
+			end
+			fd.state = PROMPT
+			return
+		end
 		if get and srv.managed and buf.bytes_eq(suffix_ptr, suffix_len, "link", 4) then
 			local idx = _find_session(srv, id_ptr, slash)
 			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
@@ -1488,7 +1546,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				// between retrieving the prefix and following live deltas.
 				local _headers = _send_sse_headers(fd)
 				local _replay = buf.buf_push_bytes(&fd.output, s.events.ptr, s.events.len)
-				if s.busy ~= 0 and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then fd.state = WATCH end
+				if s.busy ~= 0 and s.operation <= SKILL and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then fd.state = WATCH end
 			end
 			return
 		end
@@ -1535,9 +1593,14 @@ function _peer(srv: *AbraServer, fd: i64, state: u32): *Peer
 	return 0 as *Peer
 end
 
-function _session(srv: *AbraServer, p: *const Peer): *ServerSession
+function _session(srv: *AbraServer, p: *Peer): *ServerSession
+	if p.session_idx < srv.session_count then
+		local s = server_session_at(srv, p.session_idx)
+		if buf.bytes_eq(s.id.ptr, s.id.len, p.sid.ptr, p.sid.len) then return s end
+	end
 	local idx = _find_session(srv, p.sid.ptr, p.sid.len)
 	if idx < 0 then return 0 as *ServerSession end
+	p.session_idx = idx as usize
 	return server_session_at(srv, idx as usize)
 end
 
@@ -1663,7 +1726,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		if len == 0 then continue end
 		buf.buf_clear(&msg)
 		buf.buf_clear(&answer)
-		if not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
+		if not _recv_exact(fd, &s.operation, 1) or not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
 		local c: Commit
 		c.marker = 0
@@ -1705,14 +1768,16 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 		s.worker = worker as u64
 	end
 	local w = s.worker as *Peer
-	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
+	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_byte(&w.output, s.operation) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
 		_retire(srv, s)
 		return false
 	end
 	s.busy = 1
 	s.cancelling = false
-	s.updated_ms = host.time_real_ns() / 1000000
-	buf.buf_clear(&s.events)
+	if s.operation <= SKILL then
+		s.updated_ms = host.time_real_ns() / 1000000
+		buf.buf_clear(&s.events)
+	end
 	w.deadline = 0
 	_arm(srv, w)
 	return true
@@ -1734,6 +1799,21 @@ end
 
 function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: bool)
 	s.busy = 0
+	if s.operation > SKILL then
+		local peers = srv.peers.ptr as *const u64
+		local i: usize = 0
+		while i < srv.peers.len / 8 do
+			local p = peers[i] as *Peer
+			i += 1
+			if p.state == PROMPT and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then
+				if ok then local _reply = _send_json_body(p, 200, text)
+				else local _err = _send_error(p, 400, "operation failed or unavailable") end
+				_arm(srv, p)
+			end
+		end
+		s.cancelling = false
+		return
+	end
 	s.updated_ms = host.time_real_ns() / 1000000
 	local result: buf.Buf
 	local _init = buf.buf_init(&result, 0)
