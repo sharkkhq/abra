@@ -1135,43 +1135,46 @@ end
 // Crash / Partial-Write Replay at the Actual Append Boundary
 // ============================================================================
 
-function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_off: u64, rec_off: u64, new_write_off: u64, disk_len: usize, mode: u32, dseed: u64): i32
+// Returns (status, expected_post): expected_post is true only when the damage
+// leaves a complete valid record after a stale/corrupt header that recovery
+// must keep, false when the incomplete/malformed append must be discarded.
+function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_off: u64, rec_off: u64, new_write_off: u64, disk_len: usize, mode: u32, dseed: u64): (i32, bool)
 	local path = &st.file_path[0] as *const u8
 	local s1 = vt.splitmix64_mix(dseed ^ ((mode as u64) << 40) ^ 0xDA3A6E01)
 	if mode == 0 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		local cut = old_write_off + 1 + (s1 % 39)
-		if not file_truncate(path, cut) then return INV_HELPER_IO end
+		if not file_truncate(path, cut) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, cut)
-		return 0
+		return 0, false
 	elseif mode == 1 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		local plen = disk_len
 		local extra: u64 = 0
 		if plen > 0 then extra = s1 % ((plen as u64) + 1) end
 		local cut = old_write_off + 40 + extra
 		if cut > new_write_off then cut = new_write_off end
-		if not file_truncate(path, cut) then return INV_HELPER_IO end
+		if not file_truncate(path, cut) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, cut)
-		return 0
+		return 0, extra == (plen as u64)
 	elseif mode == 2 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		if disk_len == 0 then
-			if not file_flip_byte(path, rec_off + 8, 0x01) then return INV_HELPER_IO end
+			if not file_flip_byte(path, rec_off + 8, 0x01) then return INV_HELPER_IO, false end
 		else
 			local pos = rec_off + 40 + (s1 % (disk_len as u64))
-			if not file_flip_byte(path, pos, 0x01) then return INV_HELPER_IO end
+			if not file_flip_byte(path, pos, 0x01) then return INV_HELPER_IO, false end
 		end
 		cap_note(st, 0xDA00, mode as u64, s1)
-		return 0
+		return 0, false
 	elseif mode == 3 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		local off = rec_off + 8 + (s1 % 8)
-		if not file_flip_byte(path, off, 0x01) then return INV_HELPER_IO end
+		if not file_flip_byte(path, off, 0x01) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, off)
-		return 0
+		return 0, false
 	elseif mode == 4 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		local garbage: [17]u8
 		local gi: usize = 0
 		while gi < 17 do
@@ -1180,41 +1183,44 @@ function cap_damage_new_record(st: *AbraCapState, old_hdr: *const u8, old_write_
 			gi = gi + 1
 		end
 		local glen: u64 = 1 + (s1 % 17)
-		if not file_write_at(path, &garbage[0] as *const u8, glen as usize, new_write_off) then return INV_HELPER_IO end
+		if not file_write_at(path, &garbage[0] as *const u8, glen as usize, new_write_off) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, glen)
-		return 0
+		return 0, true
 	elseif mode == 5 then
-		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, old_hdr, 64, 0) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, new_write_off)
-		return 0
+		return 0, true
 	elseif mode == 6 then
 		local hdr: [64]u8
-		if not file_read_at(path, &hdr[0], 64, 0) then return INV_HELPER_IO end
+		if not file_read_at(path, &hdr[0], 64, 0) then return INV_HELPER_IO, false end
 		hdr[12] = 0; hdr[13] = 0; hdr[14] = 0; hdr[15] = 0
 		hdr[16] = 0xFF; hdr[17] = 0xFF; hdr[18] = 0xFF; hdr[19] = 0xFF
-		if not file_write_at(path, &hdr[0] as *const u8, 64, 0) then return INV_HELPER_IO end
+		if not file_write_at(path, &hdr[0] as *const u8, 64, 0) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, new_write_off)
-		return 0
+		return 0, true
 	elseif mode == 7 then
-		if not file_flip_byte(path, 0, 0x80) then return INV_HELPER_IO end
+		if not file_flip_byte(path, 0, 0x80) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, 7)
-		return 0
+		return 0, false
 	elseif mode == 8 then
 		local short_len = 1 + (s1 % 63)
-		if not file_truncate(path, short_len) then return INV_HELPER_IO end
+		if not file_truncate(path, short_len) then return INV_HELPER_IO, false end
 		cap_note(st, 0xDA00, mode as u64, short_len)
-		return 0
+		return 0, false
 	else
 		local _u = host.fs_unlink(path)
 		cap_note(st, 0xDA00, mode as u64, 9)
-		return 0
+		return 0, false
 	end
 end
 
-function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf: u32, expected: *const ModelNode, is_severe: bool): i32
+// outcome: 0 = incomplete/malformed append must be discarded (pre_count/pre_leaf),
+// 1 = complete record must survive (pre_count+1, emitted leaf/head new_id),
+// 2 = severe header/file damage must fail open and restore the pre-append backup.
+function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf: u32, expected: *const ModelNode, outcome: u32): i32
 	local opened = cap_open_raw(st)
 	if not opened then
-		if not is_severe then
+		if outcome ~= 2 then
 			cap_flag_error(st, INV_OPEN_UNEXPECTED)
 			return INV_OPEN_UNEXPECTED
 		end
@@ -1245,13 +1251,17 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf:
 		return 0
 	end
 	st.opens_ok = st.opens_ok + 1
-	if is_severe then
+	if outcome == 2 then
 		cap_flag_error(st, INV_OPEN_UNEXPECTED)
 		return INV_OPEN_UNEXPECTED
 	end
 	local actual = st.sess.node_count as usize
-	if actual == pre_count then
-		if st.model_leaf ~= pre_leaf or st.sess.hdr.leaf_id ~= pre_leaf then
+	if outcome == 0 then
+		if actual ~= pre_count then
+			cap_flag_error(st, INV_SESSION_MISMATCH)
+			return INV_SESSION_MISMATCH
+		end
+		if st.model_leaf ~= pre_leaf or st.sess.hdr.leaf_id ~= pre_leaf or st.sess.hdr.entry_count ~= (pre_count as u32) then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return INV_LEAF_INVALID
 		end
@@ -1263,7 +1273,11 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf:
 		st.recoveries = st.recoveries + 1
 		cap_note(st, 0xACE0, 0, 0)
 		return 0
-	elseif actual == pre_count + 1 then
+	elseif outcome == 1 then
+		if actual ~= pre_count + 1 then
+			cap_flag_error(st, INV_SESSION_MISMATCH)
+			return INV_SESSION_MISMATCH
+		end
 		local last_id = actual as u32
 		local mn: ModelNode
 		local irc = cap_verify_entry_intent(st, last_id, expected, &mn)
@@ -1271,7 +1285,7 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, pre_leaf:
 			cap_flag_error(st, irc)
 			return irc
 		end
-		if st.sess.hdr.leaf_id ~= last_id or st.sess.hdr.entry_count ~= (last_id as u32) then
+		if st.model_leaf ~= pre_leaf or st.sess.hdr.leaf_id ~= last_id or st.sess.hdr.entry_count ~= (last_id as u32) then
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return INV_LEAF_INVALID
 		end
@@ -1348,7 +1362,7 @@ function cap_append_one(st: *AbraCapState, req: *const AppendReq, allow_dup: boo
 			st.corrupt_seed = vt.splitmix64_mix(st.corrupt_seed + 1)
 			st.faults_fired = st.faults_fired + 1
 			cap_close_session(st)
-			local drc = cap_damage_new_record(st, &old_hdr[0] as *const u8, rec_off, rec_off, new_write_off, disk_len, mode, dseed)
+			local drc, expect_post = cap_damage_new_record(st, &old_hdr[0] as *const u8, rec_off, rec_off, new_write_off, disk_len, mode, dseed)
 			if drc ~= 0 then
 				cap_flag_error(st, drc)
 				return 0
@@ -1357,8 +1371,13 @@ function cap_append_one(st: *AbraCapState, req: *const AppendReq, allow_dup: boo
 			if mode <= 31 then
 				st.damage_mode_mask = st.damage_mode_mask | ((1 as u32) << mode)
 			end
-			local severe = mode >= 7
-			local rrc = cap_recover_after_damage(st, pre_count, pre_leaf, &req.node, severe)
+			local outcome: u32 = 0
+			if mode >= 7 then
+				outcome = 2
+			elseif expect_post then
+				outcome = 1
+			end
+			local rrc = cap_recover_after_damage(st, pre_count, pre_leaf, &req.node, outcome)
 			if rrc ~= 0 then return 0 end
 			local count_after = model_count(st)
 			if count_after ~= pre_count + 1 then
@@ -2721,6 +2740,50 @@ function op_error_probes(st: *AbraCapState, rng: *vt.VaporRng, step: u32, slot: 
 	end
 	local _u2 = host.fs_unlink(&st.scratch_path[0] as *const u8)
 
+	// A valid sealed header commits a lower bound even when the final record
+	// is short, malformed, or missing: both opens must fail closed and leave
+	// the damaged bytes untouched.
+	local spath = &st.scratch_path[0] as *const u8
+	if not sess.session_create(&s3, spath, &st.project_id[0] as *const u8) then
+		cap_flag_error(st, INV_CREATE_FAILED); return
+	end
+	local sid_a = sess.session_append(&s3, sess.REC_USER, 0, 0, "sealed-one" as *const u8, 10)
+	local sid_b = sess.session_append(&s3, sess.REC_ASSISTANT, 0, 1, "sealed-two" as *const u8, 10)
+	if sid_a ~= 1 or sid_b ~= 2 or s3.node_count ~= 2 or not sess.session_header_checksum_valid(&s3.hdr) or s3.hdr.entry_count ~= 2 then
+		sess.session_close(&s3); cap_flag_error(st, INV_HEADER_INVALID); return
+	end
+	local final_off = s3.nodes[1].file_off
+	sess.session_close(&s3)
+	local sealed_base: buf.Buf
+	if not buf.buf_init(&sealed_base, 0) then cap_flag_error(st, INV_HELPER_IO); return end
+	defer buf.buf_free(&sealed_base)
+	if not buf.read_file_all(spath, &sealed_base) then cap_flag_error(st, INV_HELPER_IO); return end
+	// Short final record: truncated inside its header.
+	if not file_truncate(spath, final_off + 12) then cap_flag_error(st, INV_HELPER_IO); return end
+	local short_sz = host.fs_file_size(spath)
+	if short_sz ~= ((final_off + 12) as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if not cap_open_fails_both(spath, short_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
+	st.opens_fail = st.opens_fail + 1
+	// Malformed final record: lost its record magic.
+	if not file_write_full(spath, sealed_base.ptr as *const u8, sealed_base.len) then cap_flag_error(st, INV_HELPER_IO); return end
+	if not file_flip_byte(spath, final_off, 0x80) then cap_flag_error(st, INV_HELPER_IO); return end
+	local bad_sz = host.fs_file_size(spath)
+	if bad_sz ~= (sealed_base.len as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if not cap_open_fails_both(spath, bad_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
+	st.opens_fail = st.opens_fail + 1
+	// Missing final record: truncated exactly at the prior committed boundary.
+	if not file_write_full(spath, sealed_base.ptr as *const u8, sealed_base.len) then cap_flag_error(st, INV_HELPER_IO); return end
+	if not file_truncate(spath, final_off) then cap_flag_error(st, INV_HELPER_IO); return end
+	local miss_sz = host.fs_file_size(spath)
+	if miss_sz ~= (final_off as i64) or not cap_backup_file(st) then cap_flag_error(st, INV_HELPER_IO); return end
+	if not cap_open_fails_both(spath, miss_sz) then cap_flag_error(st, INV_OPEN_UNEXPECTED); return end
+	if not cap_file_matches_backup(st) then cap_flag_error(st, INV_MUTATED); return end
+	st.opens_fail = st.opens_fail + 1
+	cap_note(st, 0x5345414C, 3, sealed_base.len as u64)
+	local _u3 = host.fs_unlink(spath)
+
 	// Any failed append/head update must poison the session until reopened.
 	if not sess.session_sync(&st.sess) then
 		cap_flag_error(st, INV_HELPER_IO); return
@@ -2854,6 +2917,119 @@ function verify_projection(st: *AbraCapState, src: *const buf.Buf, window: u64):
 	return context.render(&state, src, 120, window, false, &output) and host.crc32c_hash(output.ptr, output.len) == crc
 end
 
+function journal_partial_tool_case(st: *AbraCapState, content: *const buf.Buf): bool
+	local path = &st.scratch_path[0] as *const u8
+	local _u0 = host.fs_unlink(path)
+	local js: sess.Session
+	if not sess.session_create(&js, path, &st.project_id[0] as *const u8) then
+		cap_flag_error(st, INV_CREATE_FAILED); return false
+	end
+	local live = true
+	defer do if live then sess.session_close(&js) end end
+	local user_json: *const u8 = "{\"role\":\"user\",\"content\":\"partial tool user\"}"
+	local assist_json: *const u8 = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-p1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"id\":\"call-p2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"id\":\"call-p3\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}"
+	local alen = buf.cstr_len(assist_json)
+	local result_json: buf.Buf
+	if not buf.buf_init(&result_json, 0) then
+		cap_flag_error(st, INV_HELPER_IO); return false
+	end
+	defer buf.buf_free(&result_json)
+	local expected: buf.Buf
+	if not buf.buf_init(&expected, 0) then
+		cap_flag_error(st, INV_HELPER_IO); return false
+	end
+	defer buf.buf_free(&expected)
+	if not buf.buf_push_cstr(&result_json, "{\"role\":\"tool\",\"tool_call_id\":\"call-p1\",\"content\":") or
+		not buf.buf_push_json_str(&result_json, content.ptr as *const u8, content.len) or
+		not buf.buf_push_byte(&result_json, 125) then
+		cap_flag_error(st, INV_HELPER_IO); return false
+	end
+	if not journal.record(&js, sess.REC_USER, 0, "partial tool user" as *const u8, 17) or
+		not journal.record(&js, sess.REC_TOOL_CALL, sess.FLAG_MESSAGE_JSON, assist_json, alen) or
+		not journal.record(&js, sess.REC_CUSTOM, journal.DISPATCH, "2" as *const u8, 1) or
+		not journal.record(&js, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, result_json.ptr as *const u8, result_json.len) or
+		not journal.record(&js, sess.REC_CONTEXT_EDIT, 4, "3" as *const u8, 1) or
+		not journal.usage(&js, 2, 111, 22, 7, true) then
+		cap_flag_error(st, INV_JOURNAL); return false
+	end
+	sess.session_close(&js)
+	live = false
+	if not sess.session_open(&js, path) then
+		cap_flag_error(st, INV_OPEN_UNEXPECTED); return false
+	end
+	live = true
+	local restored: buf.Buf
+	if not buf.buf_init(&restored, 0) then
+		cap_flag_error(st, INV_HELPER_IO); return false
+	end
+	defer buf.buf_free(&restored)
+	local mcount: u64 = 0
+	local stats: journal.Stats
+	if not journal.restore(&js, &restored, &mcount, &stats) or
+		mcount ~= 5 or stats.interrupted ~= true or stats.uncertain ~= true or
+		stats.boundary ~= 3 or stats.coarse ~= true or
+		stats.turns ~= 2 or stats.input ~= 111 or stats.output ~= 22 or stats.cached ~= 7 then
+		cap_flag_error(st, INV_JOURNAL); return false
+	end
+	local unknown_json: *const u8 = "{\"role\":\"tool\",\"tool_call_id\":\"call-p2\",\"content\":\"Outcome unknown after interruption. Verify effects before retrying.\"}"
+	local never_json: *const u8 = "{\"role\":\"tool\",\"tool_call_id\":\"call-p3\",\"content\":\"Interrupted before dispatch.\"}"
+	if not buf.buf_push_bytes(&expected, user_json, buf.cstr_len(user_json)) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, assist_json, alen) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, result_json.ptr as *const u8, result_json.len) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, unknown_json, buf.cstr_len(unknown_json)) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, never_json, buf.cstr_len(never_json)) or
+		restored.len ~= expected.len or
+		not buf.bytes_eq(restored.ptr as *const u8, restored.len, expected.ptr as *const u8, expected.len) then
+		cap_flag_error(st, INV_JOURNAL); return false
+	end
+	// Durable head on the assistant call before the DISPATCH marker: all three
+	// pending tools were never started, so uncertainty must stay false.
+	if not sess.session_set_leaf(&js, 2) then
+		cap_flag_error(st, INV_LEAF_INVALID); return false
+	end
+	sess.session_close(&js)
+	live = false
+	local r: sess.Session
+	if not sess.session_open_readonly(&r, path) then
+		cap_flag_error(st, INV_OPEN_UNEXPECTED); return false
+	end
+	local rlive = true
+	defer do if rlive then sess.session_close(&r) end end
+	buf.buf_clear(&restored)
+	local mc2: u64 = 0
+	local st2: journal.Stats
+	if not journal.restore(&r, &restored, &mc2, &st2) or
+		mc2 ~= 5 or st2.interrupted ~= true or st2.uncertain ~= false or
+		st2.boundary ~= 0 or st2.coarse ~= false or
+		st2.turns ~= 0 or st2.input ~= 0 or st2.output ~= 0 or st2.cached ~= 0 then
+		cap_flag_error(st, INV_JOURNAL); return false
+	end
+	local never1: *const u8 = "{\"role\":\"tool\",\"tool_call_id\":\"call-p1\",\"content\":\"Interrupted before dispatch.\"}"
+	local never2: *const u8 = "{\"role\":\"tool\",\"tool_call_id\":\"call-p2\",\"content\":\"Interrupted before dispatch.\"}"
+	buf.buf_clear(&expected)
+	if not buf.buf_push_bytes(&expected, user_json, buf.cstr_len(user_json)) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, assist_json, alen) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, never1, buf.cstr_len(never1)) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, never2, buf.cstr_len(never2)) or
+		not buf.buf_push_byte(&expected, 44) or
+		not buf.buf_push_bytes(&expected, never_json, buf.cstr_len(never_json)) or
+		restored.len ~= expected.len or
+		not buf.bytes_eq(restored.ptr as *const u8, restored.len, expected.ptr as *const u8, expected.len) then
+		cap_flag_error(st, INV_JOURNAL); return false
+	end
+	sess.session_close(&r)
+	rlive = false
+	local _u1 = host.fs_unlink(path)
+	return true
+end
+
 function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
 	local window: u64 = 1024 + vt.rng_range(rng, 8192)
 	if st.lock_active ~= 0 then return end
@@ -2973,6 +3149,7 @@ function op_journal_replay(st: *AbraCapState, rng: *vt.VaporRng)
 	end
 	sess.session_close(&r)
 	local _u5 = host.fs_unlink(path)
+	if not journal_partial_tool_case(st, &content) then return end
 	st.journal_checks = st.journal_checks + 1
 	st.ops_total = st.ops_total + 1
 end
