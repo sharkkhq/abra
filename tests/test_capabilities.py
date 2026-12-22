@@ -92,6 +92,7 @@ def run(cmd, root, mock):
         first, follow = mock.requests
         assert first['parallel_tool_calls'] is True and first['messages'][0]==follow['messages'][0]
         prompt = first['messages'][0]['content']
+        assert prompt.startswith('You are Abra,') and 'warm, friendly and concise' in prompt
         assert 'independent' in prompt and 'one read(paths=' in prompt and 'Wait for prerequisite results' in prompt
         assert 'tradeoffs and invariants' in prompt and 'focused tests' in prompt
         assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
@@ -125,6 +126,7 @@ def run(cmd, root, mock):
         req(path+'/prompt',{'message':'brief'})
         assert {t['function']['name'] for t in mock.requests[-1]['tools']}=={'read','grep'}
         prompt = mock.requests[-1]['messages'][0]['content']
+        assert prompt.startswith('You are Abra,') and 'warm, friendly and concise' in prompt
         assert 'Read-only:' in prompt and all(s not in prompt for s in ('edit(', 'bash', 'commit', 'Delegate'))
         assert 'parallel_tool_calls' not in mock.requests[-1]
         assert switch('deepseek-flash')['contextWindow']==512000
