@@ -26,7 +26,7 @@ else
 VAPOR_HYDRO_DEPS :=
 endif
 
-.PHONY: vapor-harness test-vapor test-vapor-py vapor-selftest vapor-campaigns vapor-clean
+.PHONY: vapor-harness vapor-check test-vapor test-vapor-py test-vapor-prod vapor-selftest vapor-campaigns vapor-clean
 
 $(VAPOR_CAP_GEN): tests/vapor_cap.hydro asm/host.asm $(VAPOR_HYDRO_DEPS)
 	@if [ ! -f abra/session.asm ] || [ ! -f abra/compact.asm ] || [ ! -f abra/buf.asm ]; then \
@@ -53,6 +53,9 @@ $(VAPOR_HARNESS_A64): tests/vapor_host.asm $(VAPOR_HARNESS_GEN) $(VAPOR_CAP_GEN)
 	@chmod +x $@.tmp && mv -f $@.tmp $@
 
 vapor-harness: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
+
+vapor-check: $(VAPOR_HARNESS_GEN) $(VAPOR_CAP_GEN)
+	$(SAPPHIRE) check --profile fast --failures-only --check-unemitted --target sysv_x64,aapcs64 tests/vapor_host.asm
 
 vapor-selftest: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
 	@set -e; \
@@ -89,11 +92,18 @@ vapor-campaigns: $(VAPOR_HARNESS_X64) $(VAPOR_HARNESS_A64)
 		echo "[PASS] vapor campaign $$c ($$XH)"; \
 	done
 
-test-vapor: vapor-harness vapor-selftest vapor-campaigns
+test-vapor: vapor-harness vapor-check vapor-selftest vapor-campaigns
 	@echo "[PASS] VAPOR x Abra harness suite passed"
 
 test-vapor-py: vapor-harness
 	python3 tests/vapor_prod.py --x64 $(VAPOR_HARNESS_X64) --a64 $(VAPOR_HARNESS_A64) --qemu $(QEMU_A64)
+
+test-vapor-prod: vapor-harness
+	@if [ ! -x $(BUILD_DIR)/abra_x64 ]; then \
+		echo "ERR: production CLI missing; build it first (e.g. make cli)"; exit 1; \
+	fi
+	python3 tests/vapor_prod.py --x64 $(VAPOR_HARNESS_X64) --a64 $(VAPOR_HARNESS_A64) --qemu $(QEMU_A64) \
+		--abra $(BUILD_DIR)/abra_x64 --require-prod
 
 vapor-clean:
 	rm -f $(VAPOR_CAP_GEN) $(VAPOR_HARNESS_GEN) $(BUILD_DIR)/vapor_selftest_repro.toml

@@ -44,6 +44,7 @@ export const INV_LCA_MISMATCH:      i32 = 913
 export const INV_FILE_BOUNDS:       i32 = 914
 export const INV_LEAF_INVALID:      i32 = 915
 export const INV_HELPER_IO:         i32 = 916
+export const INV_DISK_CRC:          i32 = 917
 export const INV_PLANTED_BASE:      i32 = 990
 
 export const MODEL_NODE_SZ: usize = 32
@@ -135,6 +136,8 @@ export struct AbraCapState
 	toxic_delta:           u32
 	toxic_level:           u32
 	safeguard_until_step:  u32
+	damage_mode_mask:      u32
+	disable_mode_mask:     u32
 	// Deterministic observable digest and stats (never contains wall-clock/path)
 	state_accum:           u64
 	ops_total:             u64
@@ -149,13 +152,14 @@ export struct AbraCapState
 	search_checks:         u64
 	jsonl_checks:          u64
 	relocate_checks:       u64
+	retries:               u64
 	planted_whirl:         u32
 	planted_heal:          u32
 	planted_safe:          u32
 	inv_error:             i32
 	inv_step:              u32
 	debug_op:              u32
-	debug_site:            u32
+	_pad_debug:            u32
 end
 
 // ============================================================================
@@ -352,8 +356,10 @@ end
 export function cap_cleanup(st: *AbraCapState, remove_dir: bool)
 	cap_close_session(st)
 	cap_release_lock(st)
-	local _u1 = host.fs_unlink(&st.file_path[0] as *const u8)
-	local _u2 = host.fs_unlink(&st.scratch_path[0] as *const u8)
+	if remove_dir then
+		local _u1 = host.fs_unlink(&st.file_path[0] as *const u8)
+		local _u2 = host.fs_unlink(&st.scratch_path[0] as *const u8)
+	end
 	buf.buf_free(&st.model_nodes)
 	buf.buf_free(&st.work_payload)
 	buf.buf_free(&st.read_buf)
@@ -393,6 +399,8 @@ function cap_clear_faults_and_stats(st: *AbraCapState)
 	st.toxic_delta = 0
 	st.toxic_level = 0
 	st.safeguard_until_step = 0
+	st.damage_mode_mask = 0
+	st.disable_mode_mask = 0
 	st.ops_total = 0
 	st.appends_ok = 0
 	st.appends_fail = 0
@@ -405,11 +413,14 @@ function cap_clear_faults_and_stats(st: *AbraCapState)
 	st.search_checks = 0
 	st.jsonl_checks = 0
 	st.relocate_checks = 0
+	st.retries = 0
 	st.planted_whirl = 0
 	st.planted_heal = 0
 	st.planted_safe = 0
 	st.inv_error = 0
 	st.inv_step = 0
+	st.debug_op = 0
+	st._pad_debug = 0
 end
 
 export function cap_reset_cb(eng_raw: *u8, cap_raw: *u8): i32
@@ -466,6 +477,28 @@ end
 // ============================================================================
 // Low-level Real File Helpers
 // ============================================================================
+
+function rd_u32_le(p: *const u8): u32
+	return (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16) | ((p[3] as u32) << 24)
+end
+
+function rd_u64_le(p: *const u8): u64
+	return (p[0] as u64)
+		| ((p[1] as u64) << 8) | ((p[2] as u64) << 16) | ((p[3] as u64) << 24)
+		| ((p[4] as u64) << 32) | ((p[5] as u64) << 40) | ((p[6] as u64) << 48) | ((p[7] as u64) << 56)
+end
+
+function fd_pread_exact(fd: i64, dst: *u8, len: usize, off: u64): bool
+	local done: usize = 0
+	while done < len do
+		local p = ((dst as u64) + (done as u64)) as *u8
+		local n = host.fs_pread(fd, p, len - done, off + (done as u64))
+		if n == -4 then continue end
+		if n <= 0 then return false end
+		done = done + (n as usize)
+	end
+	return true
+end
 
 function file_read_at(path: *const u8, dst: *u8, len: usize, off: u64): bool
 	if host.fs_exists(path) == 0 then return false end
@@ -676,6 +709,15 @@ function cap_verify_full(st: *AbraCapState): i32
 	if fsz < 64 or fsz ~= s.write_off then return INV_FILE_BOUNDS end
 	if count == 0 and s.write_off ~= 64 then return INV_FILE_BOUNDS end
 
+	// Independently verify the durable header bytes on disk match the model/session.
+	local raw_hdr: [64]u8
+	if not fd_pread_exact(s.fd, &raw_hdr[0], 64, 0) then return INV_FILE_BOUNDS end
+	if rd_u64_le(&raw_hdr[0] as *const u8) ~= sess.ABRA_HDR_MAGIC then return INV_HEADER_INVALID end
+	if (((raw_hdr[8] as u16) | ((raw_hdr[9] as u16) << 8)) ~= sess.ABRA_VERSION) then return INV_HEADER_INVALID end
+	if rd_u32_le(&raw_hdr[12] as *const u8) ~= s.node_count then return INV_HEADER_INVALID end
+	if rd_u32_le(&raw_hdr[16] as *const u8) ~= st.model_leaf then return INV_HEADER_INVALID end
+	if not buf.bytes_eq(&raw_hdr[56] as *const u8, 8, exp_pid, 8) then return INV_HEADER_INVALID end
+
 	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
 	local nodes = s.nodes
 	local i: usize = 0
@@ -710,6 +752,28 @@ function cap_verify_full(st: *AbraCapState): i32
 		if st.read_buf.len ~= (mn.raw_len as usize) then return INV_PAYLOAD_MISMATCH end
 		local h = vt.hash_bytes(st.read_buf.ptr as *const u8, st.read_buf.len)
 		if h ~= mn.hash then return INV_PAYLOAD_MISMATCH end
+
+		// Independently verify the raw record header/CRC bytes on disk.
+		local rh: [40]u8
+		if not fd_pread_exact(s.fd, &rh[0], 40, en.file_off) then return INV_FILE_BOUNDS end
+		if rd_u32_le(&rh[0] as *const u8) ~= sess.ABRA_REC_MAGIC then return INV_DISK_CRC end
+		if rh[4] ~= en.kind or rh[5] ~= en.codec then return INV_DISK_CRC end
+		if (((rh[6] as u16) | ((rh[7] as u16) << 8)) ~= en.flags) then return INV_DISK_CRC end
+		if rd_u32_le(&rh[8] as *const u8) ~= en.id then return INV_DISK_CRC end
+		if rd_u32_le(&rh[12] as *const u8) ~= en.parent_id then return INV_DISK_CRC end
+		if rd_u32_le(&rh[24] as *const u8) ~= en.raw_len then return INV_DISK_CRC end
+		if rd_u32_le(&rh[28] as *const u8) ~= en.disk_len then return INV_DISK_CRC end
+		if en.codec == sess.CODEC_RAW and en.disk_len ~= en.raw_len then return INV_DISK_CRC end
+		local rcrc = host.crc32c_hash(&rh[0] as *const u8, 32)
+		if en.disk_len > 0 then
+			buf.buf_clear(&st.read_buf2)
+			if not buf.buf_reserve(&st.read_buf2, en.disk_len as usize) then return INV_HELPER_IO end
+			if not fd_pread_exact(s.fd, st.read_buf2.ptr as *u8, en.disk_len as usize, en.file_off + 40) then
+				return INV_FILE_BOUNDS
+			end
+			rcrc = host.crc32c_update(rcrc, st.read_buf2.ptr as *const u8, en.disk_len as usize)
+		end
+		if rcrc ~= rd_u32_le(&rh[32] as *const u8) then return INV_DISK_CRC end
 		prev_end = rec_end
 		i = i + 1
 	end
@@ -977,6 +1041,11 @@ function cap_recover_after_damage(st: *AbraCapState, pre_count: usize, expected:
 			cap_flag_error(st, INV_LEAF_INVALID)
 			return INV_LEAF_INVALID
 		end
+		local vc_sev = cap_verify_full(st)
+		if vc_sev ~= 0 then
+			cap_flag_error(st, vc_sev)
+			return vc_sev
+		end
 		st.recoveries = st.recoveries + 1
 		cap_note(st, 0xACE0, 0, st.sess.node_count as u64)
 		return 0
@@ -1095,7 +1164,15 @@ function cap_append_one(st: *AbraCapState, kind: u8, flags: u16, parent_id: u32,
 			if rrc ~= 0 then
 				return 0
 			end
-			// Mix deterministic outcome and continue (possibly duplicate if surviving).
+			// If the torn/crashed record was discarded, retry the logical append
+			// on the recovered durable prefix; if it survived, optionally duplicate.
+			local count_after = model_count(st)
+			if count_after ~= pre_count + 1 then
+				st.retries = st.retries + 1
+				cap_note(st, 0x52545259, new_id as u64, st.recoveries)
+				local rid = cap_append_one(st, kind, flags, parent_id, payload, len, marker, false, step_rng)
+				return rid
+			end
 			if allow_dup and st.dup_copies > 0 and st.sess_open ~= 0 then
 				if vt.rng_chance_pct(step_rng, st.dup_pct) then
 					st.dup_copies = st.dup_copies - 1
@@ -2413,7 +2490,7 @@ function cap_fire_disable(st: *AbraCapState)
 		st.relocate_checks = st.relocate_checks + 1
 		local rc = cap_open_and_verify(st)
 		if rc ~= 0 then cap_flag_error(st, rc); return end
-		cap_note(st, 0x52454C, 07, model_count(st) as u64)
+		cap_note(st, 0x52454C, 7, model_count(st) as u64)
 		return
 	else
 		// mode 9: header entry_count/leaf corruption while records are intact -> clamp/repair.
@@ -2693,11 +2770,15 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		return vt.VAPOR_OK
 	end
 
-	// Planted-bug trigger markers used by the harness shrink self-test.
+	// Planted-bug trigger markers used by the harness shrink self-test:
+	// Whirlpool -> any cure -> Safeguard arms the synthetic invariant failure.
 	if st.plant_bug ~= 0 then
-		if k == vt.MOVE_WHIRLPOOL then st.planted_whirl = 1
-		elseif k == vt.MOVE_HEAL_BELL and st.planted_whirl ~= 0 then st.planted_heal = 1
-		elseif k == vt.MOVE_SAFEGUARD and st.planted_heal ~= 0 then st.planted_safe = 1
+		if k == vt.MOVE_WHIRLPOOL then
+			st.planted_whirl = 1
+		elseif (k == vt.MOVE_REFRESH or k == vt.MOVE_HEAL_BELL or k == vt.MOVE_HAZE or k == vt.MOVE_RECOVER) and st.planted_whirl ~= 0 then
+			st.planted_heal = 1
+		elseif k == vt.MOVE_SAFEGUARD and st.planted_heal ~= 0 then
+			st.planted_safe = 1
 		end
 	end
 
@@ -2770,6 +2851,7 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		end
 		if mode > 9 then mode = mode % 10 end
 		st.corrupt_mode = mode
+		st.damage_mode_mask = st.damage_mode_mask | ((1 as u32) << mode)
 		st.corrupt_pending = mv.param_u32
 		if st.corrupt_pending == 0 then st.corrupt_pending = 1 end
 		st.corrupt_seed = fseed ^ 0x57494C4C
@@ -2791,6 +2873,7 @@ export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i
 		end
 		if mode > 9 then mode = mode % 10 end
 		st.disable_mode = mode
+		st.disable_mode_mask = st.disable_mode_mask | ((1 as u32) << mode)
 		st.disable_pending = 1
 		st.disable_seed = fseed ^ 0x44495341
 	elseif k == vt.MOVE_PERISH_SONG then
@@ -2896,19 +2979,19 @@ export function cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
 
 	// Whirlpool partition: hold a real external flock; operations must fail while held.
 	if st.partition_active ~= 0 then
-		if st.partition_tested == 0 then
+		if st.lock_active == 0 and host.fs_exists(&st.file_path[0] as *const u8) ~= 0 then
 			cap_acquire_partition_lock(st)
-			if st.lock_active == 0 and host.fs_exists(&st.file_path[0] as *const u8) ~= 0 then
-				// If session was open close it so the lock can be acquired on the next attempt.
+			if st.lock_active == 0 then
+				// If session was open close it so the lock can be acquired.
 				cap_close_session(st)
 				cap_acquire_partition_lock(st)
 			end
-			st.partition_tested = 1
 			if st.lock_active ~= 0 then
 				st.opens_fail = st.opens_fail + 1
 				cap_note(st, 0x50415254, 0, 0)
 			end
 		end
+		st.partition_tested = 1
 	end
 
 	// ThunderWave stall: operations are backpressured during the stall window.
@@ -3007,6 +3090,7 @@ export function cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
 	fault_bits = fault_bits | ((st.toxic_level as u64) << 40)
 	fault_bits = fault_bits | ((st.safeguard_until_step as u64) << 48)
 	h = vt.hash_mix_u64(h, fault_bits)
+	h = vt.hash_mix_u64(h, (st.damage_mode_mask as u64) | ((st.disable_mode_mask as u64) << 32))
 	local count = model_count(st)
 	local mp: *const ModelNode = st.model_nodes.ptr as *const ModelNode
 	local i: usize = 0
