@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import struct
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,15 @@ def history(cmd, work, env):
         a, b = post()['id'], post(model='acp/gemini-4-hydrogen-high')['id']
         for owner, text in [(a, 'first A'), (a, 'second A'), (b, 'first B'), (a, 'third A')]:
             assert post(f'/{owner}/prompt', message=text)['text'] == 'ack'
+        # A crash at any boundary before the answer sync must leave START open.
+        wire = next(work.rglob(a + '.abra')).read_bytes()
+        offset, records = 64, []
+        while offset < len(wire):
+            kind, flags, size = struct.unpack_from('<4xBxH20xI', wire, offset)
+            if kind in (3, 10):
+                records.append((kind, flags))
+            offset += 40 + size
+        assert records == [(10, 8), (3, 0), (10, 16)] * 3, records
         turns = [json.loads(s) for s in (work / 'requests').read_text().splitlines()]
         assert turns[0][0] == turns[1][0] and turns[1][1] == 'second A', turns
         assert turns[1][0] != turns[2][0] and 'first A' not in turns[2][1], turns

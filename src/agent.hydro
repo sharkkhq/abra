@@ -2618,12 +2618,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		a.p_cfg.stream_cb_fn = 0
 		a.p_cfg.stream_cb_ctx = 0
-		if external then
-			if not ok or reply.is_error ~= 0 or a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then a.uncertain = true
-			elseif not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "acp", 3) then prov.llm_reply_free(&reply); return -1 end
-		end
-
 		if not ok or reply.is_error ~= 0 then
+			if external then a.uncertain = true end
 			agent_reset_acp_session(a)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
@@ -2666,9 +2662,15 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		if a.p_cfg.aborted == 0 or reply.text.len > 0 or tc_cnt > 0 then
 			if not agent_append_assistant_msg(a, &reply) then
+				if external then a.uncertain = true end
 				prov.llm_reply_free(&reply)
 				return -1
 			end
+		end
+		// Only close the external interval after its result is durable.
+		if external then
+			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled or (reply.text.len == 0 and tc_cnt == 0) then a.uncertain = true
+			elseif not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "acp", 3) then prov.llm_reply_free(&reply); return -1 end
 		end
 		if a.mode == MODE_JSON or a.mode == MODE_RPC then
 			if reply.text.len > 0 then
