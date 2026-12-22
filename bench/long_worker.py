@@ -95,24 +95,35 @@ class Rebellion:
             bench.setup_rebellion_config(WS, HOME, DUMMY)
         if not cfg.exists():
             raise RuntimeError('Rebellion profile setup failed')
+        cmd = ['rebellion', 'cli', '-config', str(cfg), '-cwd', str(WS), '-model', MODEL, '-plain']
+        resume = os.getenv('BENCH_RESUME') == '1'
+        action = ['chat']
+        if resume:
+            listing = subprocess.check_output(cmd+['sessions'], text=True, timeout=15)
+            ids = re.findall(r'^cli-[0-9a-f]+', listing, re.M)
+            if len(ids) != 1 or '[L001]' not in listing:
+                raise RuntimeError('Expected one existing benchmark session')
+            action = ['resume', ids[0]]
         self.pid, self.fd = pty.fork()
         if not self.pid:
             termios.tcsetwinsize(0, (36, 140))
-            os.execvp('rebellion', ['rebellion', 'cli', '-config', str(cfg), '-cwd', str(WS), '-model', MODEL, '-plain', 'chat'])
+            os.execvp('rebellion', cmd+action)
         self.prev = {}
-        self.read(True)
+        banner = self.read(not resume)
+        if resume and 'Session: '+action[1] not in banner:
+            raise RuntimeError('Rebellion resumed the wrong session')
         for line in ('/allow-all on', '/thinking off'):
             os.write(self.fd, (line+'\n').encode())
             self.read()
 
     def read(self, initial=False, turn=False):
         data = b''
+        status = None
         end = time.monotonic() + (30 if initial else bench.TIMEOUT_SEC)
         while time.monotonic() < end:
             if not select.select([self.fd], [], [], 0.2)[0]:
-                status = re.search(rb'\n\[(complete|unverified|failed|cancelled|stopped|interrupted)\]\r?\n> $',data)
                 if data.endswith(b'\n> ') and (not turn or status):
-                    self.status = status[1].decode() if status else None
+                    self.status = status
                     return data.decode(errors='replace')
                 continue
             try:
@@ -122,6 +133,10 @@ class Rebellion:
             if not part:
                 break
             data = (data+part)[-4096:]
+            # Later compaction notices can repaint the prompt before we read it.
+            statuses = re.findall(rb'\n\[(complete|unverified|failed|cancelled|stopped|interrupted)\]\r?\n> ',data)
+            if statuses:
+                status = statuses[-1].decode()
             if b'\x1b[6n' in part:
                 os.write(self.fd, b'\x1b[1;1R')
             if initial and (b'new session' in data.lower() or b'choose a session' in data.lower()):

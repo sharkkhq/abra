@@ -74,7 +74,7 @@ def run_locked(hid, dst, tasks, key, smoke):
         reconcile(dst, history, tasks)
     if len(history) >= len(tasks) and history[-1]['ok']:
         return
-    if history and (not history[-1]['ok'] or hid == 'rebellion'):
+    if history and not history[-1]['ok']:
         raise RuntimeError('inspect incomplete conversation before continuing')
     if any(r['turn']>len(history) for r in rows(dst/'wire.jsonl')):
         raise RuntimeError('unsettled generation: inspect before continuing')
@@ -84,6 +84,7 @@ def run_locked(hid, dst, tasks, key, smoke):
         cmd = ['podman','run','--rm','-i','--name',name,'--network=none','--userns=keep-id:uid=1001,gid=1001',
                '--tmpfs','/bench', '-v',f'{work}:/work:rw', '-v',f'{td}:/wire:ro',
                '-v',f'{HERE.parent}/build/abra_x64:/usr/local/bin/abra:ro',
+               '-e', 'BENCH_RESUME='+('1' if history else '0'),
                '-e','BENCH_TIMEOUT_SEC='+('45' if smoke else '600')]
         for script in ('long_worker.py','run_bench.py'):
             cmd += ['-v',f'{HERE/script}:/opt/{script}:ro']

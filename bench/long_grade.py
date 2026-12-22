@@ -94,6 +94,11 @@ def grade(repo, dst):
         for kind,args,expected in [('visible',['discover','-s','tests'],12), ('battle_hidden_tests',['battle_hidden_tests'],4),
                                    ('long_hidden',['long_hidden'],20), ('own',['discover','-s','.','-p','check_*.py'],None)]:
             suites[kind] = run_tests(folder,kind,args,expected)
+        timed = subprocess.run(['podman','run','--rm','--network=none','--tmpfs','/bench','--userns=keep-id:uid=1001,gid=1001',
+                                '-v',f'{folder}:/grade:ro','--workdir','/grade','-e','PYTHONPATH=/grade',
+                                '-v',f'{HERE}/long_scale.py:/opt/scale.py:ro','--entrypoint','timeout',IMAGE,
+                                '-k','2','90','python3','-B','/opt/scale.py'],capture_output=True,text=True,timeout=120)
+        scale = json.loads(timed.stdout.splitlines()[-1]) if timed.returncode==0 else {}
         # Check whether candidate tests distinguish the starting implementation.
         shutil.rmtree(folder/'ledger',ignore_errors=True)
         shutil.copytree(HERE/'battle_repo/ledger',folder/'ledger',ignore=shutil.ignore_patterns('__pycache__'))
@@ -102,7 +107,7 @@ def grade(repo, dst):
     stats.update(added_lines=sum(x.startswith('+') and not x.startswith('+++') for x in diff),
                  deleted_lines=sum(x.startswith('-') and not x.startswith('---') for x in diff),
                  check_files=sum(bool(re.fullmatch(r'check_\d\d\.py',name)) for name in files),
-                 changed=changed, protected=protected, suites=suites,
+                 changed=changed, protected=protected, suites=suites, scale=scale,
                  passed=sum(v['passed'] for v in suites.values() if v['expected']),
                  clean=not protected and all(v['ok'] for v in suites.values() if v['expected']))
     (dst/'grade.json').write_text(json.dumps(stats,indent=2))

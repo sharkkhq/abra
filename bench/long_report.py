@@ -51,16 +51,16 @@ def turn_metrics(turn, calls):
 
 
 def summarize(turns):
-    result = {k:sum(t[k] for t in turns) for k in ('calls','errors','tool_calls','seconds','api_s','non_api_s',
+    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','errors','tool_calls','seconds','api_s','non_api_s',
               'cpu_user_s','cpu_sys_s','io_read_kb','io_write_kb','prompt_tokens','completion_tokens',
               'cache_hit_tokens','cache_miss_tokens','req_bytes','upstream_bytes','resp_bytes','usd','output_bytes')}
     for field in ('peak_rss_mib','max_threads','max_concurrent_procs','home_bytes','context_tokens'):
-        result[field] = max(t[field] for t in turns)
+        result[field] = max((t[field] for t in turns if t.get(field) is not None),default=None)
     result.update(verified=sum(t['ok'] for t in turns), attempts=len(turns),
                   usd_per_turn=result['usd']/len(turns), cache_pct=100*result['cache_hit_tokens']/max(result['prompt_tokens'],1),
                   previous=sum(t['previous'] for t in turns if t['turn']>1),
                   median_s=statistics.median(t['seconds'] for t in turns),p95_s=percentile([t['seconds'] for t in turns],.95),
-                  final_home_bytes=turns[-1]['home_bytes'],final_context=turns[-1]['context_tokens'])
+                  final_home_bytes=turns[-1].get('home_bytes'),final_context=turns[-1]['context_tokens'])
     for k in ('first_request_ms','first_byte_ms','first_content_ms'):
         result['median_'+k] = percentile([t[k] for t in turns],.5)
     for k in ('case','recall','brief'):
@@ -90,7 +90,9 @@ def analyze(dst, tasks, do_grade):
     stats['terminal_statuses'] = collections.Counter(t['terminal_status'] for t in data if 'terminal_status' in t)
     stats['model_ids'] = sorted({r['upstream_model'] for r in calls})
     stats['missing_usage'] = sum(r['status']==200 and not r['prompt_tokens'] for r in calls)
-    stats['observed_processes'] = sum(t['total_procs_seen'] for t in turns) - ((len(turns)-1) if dst.name=='rebellion' else 0)
+    observed = [t['total_procs_seen'] for t in turns if 'total_procs_seen' in t]
+    stats['observed_processes'] = sum(observed) - ((len(observed)-1) if dst.name=='rebellion' else 0)
+    stats['wire_only_turns'] = [t['turn'] for t in turns if t.get('wire_only')]
     stats['startup'] = json.loads((dst/'startup.json').read_text())
     for k in ('system_prompt_bytes','tools_count','tools_schema_bytes','messages_count','req_bytes'):
         stats['max_'+k] = max((r[k] for r in calls),default=0)
@@ -124,6 +126,8 @@ def report(all_stats, count):
         return [q['passed'],*[score(q,k) for k in ('visible','battle_hidden_tests','long_hidden','own')],q['check_files'],len(q['protected'])]
     table('Isolated grading','External / 36 | Original | Original hidden | Release | Self-tests | Check files / 16 | Protected edits',quality)
     if all(s.get('quality') for s in all_stats.values()):
+        table('Supplemental reconciliation checks (unscored)','Random / 100 | 250 rows ms | 1,000 rows ms | 2,000 rows ms',
+              lambda s:[s['quality']['scale'].get(k) for k in ('random_pass','250','1000','2000')])
         table('Production code indicators','Lines | Functions | Return annotations | Longest function | Max decisions | Lines >100 | Broad excepts | Stale notes',
               lambda s:[s['quality'][k] for k in ('lines','functions','annotated','max_function_lines','max_decisions','long_lines','broad_excepts','stale_notes')])
     table('Elapsed seconds','Total | API union | Outside API | Median turn | p95 turn | Median first request ms | Median first content ms',
@@ -139,6 +143,9 @@ def report(all_stats, count):
     table('Per-block peaks',' | '.join(str(i+1) for i in range(blocks)),lambda s:[b['context_tokens'] for b in s['blocks']]+[None]*(blocks-len(s['blocks'])))
     lines.extend(['See `results.json` for per-ticket, per-task, tool and quality breakdowns; `turns.csv` for individual prompts.',
                   '', 'API time merges concurrent request intervals. First content includes text or detected tool deltas; nonstreaming responses arrive in full. Home growth includes caches. RSS, thread counts and I/O are sampled, so short-lived processes may be missed. Process counts can include recurring Rebellion children. Cost uses published Flash rates by UTC request time; the provider invoice is authoritative.'])
+    for name,s in all_stats.items():
+        if s['wire_only_turns']:
+            lines.append(f"\n{name}: turns {s['wire_only_turns']} have wire and terminal completion evidence only. Time uses the API interval as a lower bound; local resource samples are missing for those turns.")
     return '\n'.join(lines)+'\n'
 
 
