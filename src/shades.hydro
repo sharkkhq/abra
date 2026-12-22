@@ -1,0 +1,130 @@
+// The terminal owns the canvas and foreground. Each raised surface moves a
+// little farther from the canvas, reversing direction on a light background.
+module_version 1, 0, 0
+
+import "buf.hydro" as buf
+
+export const REST: u32 = 0
+export const PANEL: u32 = 1
+export const FLOAT: u32 = 2
+export const FOCUS: u32 = 3
+export const SECONDARY: u32 = 4
+export const BACKDROP: u32 = 5
+
+export struct Palette
+	mode: u32
+	colors: [6]u32
+	light: bool
+end
+
+region text
+
+function mix(a: u32, b: u32, weight: u32): u32
+	local color: u32 = 0
+	local shift: u32 = 0
+	while shift <= 16 do
+		local x = (a >> shift) & 255
+		local y = (b >> shift) & 255
+		color = color | (((x * (100 - weight) + y * weight + 50) / 100) << shift)
+		shift += 8
+	end
+	return color
+end
+
+function tone(rgb: u32): u32
+	return (((rgb >> 16) * 3) + (((rgb >> 8) & 255) * 6) + (rgb & 255)) / 10
+end
+
+function derive(p: *Palette, base: u32)
+	p.light = tone(base) >= 128
+	local ink: u32 = 0xF5F6F8
+	local aqua: u32 = 0x64BAFF
+	if p.light then ink = 0x1E1F22; aqua = 0x3689E6 end
+	p.colors[REST] = mix(base, ink, 5)
+	p.colors[PANEL] = mix(base, ink, 10)
+	p.colors[FLOAT] = mix(base, ink, 15)
+	p.colors[FOCUS] = mix(p.colors[FLOAT], aqua, 24)
+	p.colors[SECONDARY] = mix(base, ink, 72)
+	p.colors[BACKDROP] = mix(base, ink, 32)
+end
+
+export function init(p: *Palette, envp: *const u64)
+	local ct, cn = buf.env_get(envp, "COLORTERM", 9)
+	local term, tn = buf.env_get(envp, "TERM", 4)
+	local _off, indexed = buf.bytes_find(term, tn, "256color", 8, 0)
+	p.mode = 16
+	if buf.bytes_ieq(ct, cn, "truecolor", 9) or buf.bytes_ieq(ct, cn, "24bit", 5) then p.mode = 24
+	elseif indexed then p.mode = 256 end
+	// Use Milotic's view tones until the terminal supplies its own background.
+	local base: u32 = 0x232529
+	local fg_bg, n = buf.env_get(envp, "COLORFGBG", 9)
+	local start = n
+	while start > 0 and fg_bg[start - 1] ~= 59 do start -= 1 end
+	if start > 0 then
+		local bg, ok = buf.parse_u64(((fg_bg as u64) + (start as u64)) as *const u8, n - start)
+		if ok and (bg == 7 or bg == 15) then base = 0xF5F6F8 end
+	end
+	derive(p, base)
+end
+
+// OSC 11 reports X11 rgb:r/g/b, with one to four hex digits per channel.
+export function background(p: *Palette, s: *const u8, n: usize): bool
+	if not buf.bytes_starts_with(s, n, "11;rgb:", 7) then return false end
+	local i: usize = 7
+	local rgb: u32 = 0
+	local channel: u32 = 0
+	while channel < 3 do
+		local value: u32 = 0
+		local scale: u32 = 0
+		while i < n and s[i] ~= 47 do
+			if scale == 65535 then return false end
+			local c = s[i] as u32
+			if c >= 48 and c <= 57 then c -= 48
+			elseif c >= 65 and c <= 70 then c -= 55
+			elseif c >= 97 and c <= 102 then c -= 87
+			else return false end
+			value = value * 16 + c
+			scale = scale * 16 + 15
+			i += 1
+		end
+		if scale == 0 or (channel < 2 and i == n) then return false end
+		rgb = (rgb << 8) | ((value * 255 + scale / 2) / scale)
+		channel += 1
+		if channel < 3 then i += 1 end
+	end
+	if i ~= n then return false end
+	derive(p, rgb)
+	return true
+end
+
+export function paint(p: *const Palette, line: *buf.Buf, level: u32)
+	local _esc = buf.buf_push_byte(line, 27)
+	local rgb = p.colors[level]
+	local text = level >= SECONDARY
+	if p.mode == 24 then
+		local code: *const u8 = "[0;48;2;"
+		if text then code = "[22;38;2;" end
+		local _r = buf.buf_push_cstr(line, code) and buf.buf_push_u64(line, (rgb >> 16) as u64)
+		local _g = buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, ((rgb >> 8) & 255) as u64)
+		local _b = buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, (rgb & 255) as u64) and buf.buf_push_byte(line, 109)
+	elseif p.mode == 256 then
+		// xterm's neutral ramp runs from 8 to 238 in steps of ten.
+		local gray = tone(rgb)
+		if gray < 8 then gray = 8 elseif gray > 238 then gray = 238 end
+		local index = 232 + (gray - 3) / 10
+		if level == FOCUS then
+			if p.light then index = 153 else index = 24 end
+		end
+		local code: *const u8 = "[0;48;5;"
+		if text then code = "[22;38;5;" end
+		local _bg = buf.buf_push_cstr(line, code) and buf.buf_push_u64(line, index as u64) and buf.buf_push_byte(line, 109)
+	else
+		local code: *const u8 = "[0;40;97m"
+		if text then code = "[22;2m"
+		elseif level == FOCUS then code = "[0;7m"
+		elseif level == FLOAT then code = "[0;100;97m"
+		elseif p.light then code = "[0;47;30m" end
+		local _bg = buf.buf_push_cstr(line, code)
+	end
+end
+end

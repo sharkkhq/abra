@@ -10,6 +10,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "markdown.hydro" as md
+import "shades.hydro" as shade
 
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
@@ -58,6 +59,7 @@ const MOD_ALT: u32 = 2
 const MOD_CTRL: u32 = 4
 
 export struct TuiState
+	palette: shade.Palette
 	is_tty: u32
 	raw_active: u32
 	cols: u32
@@ -1094,6 +1096,8 @@ export function tui_enter(t: *TuiState): bool
 		local _mouse = push_esc(&b, "[?1000h") and push_esc(&b, "[?1006h")
 		local _p2 = push_esc(&b, "[>5u")
 		local _p3 = push_esc(&b, "[?u")
+		// Read the background asynchronously. Never delay the first frame.
+		local _bg = push_esc(&b, "]11;?") and buf.buf_push_byte(&b, 7)
 		local _p4 = push_esc(&b, "[c")
 		if tui_flush(&b) then
 			t.alt_active = 1
@@ -1724,23 +1728,23 @@ function parse_u32_at(p: *const u8, len: usize, pos: usize): (u32, usize)
 	return v, i
 end
 
-function drain_until_st()
+function read_control_string(t: *TuiState, osc: bool): bool
+	// Longest supported reply is "11;rgb:ffff/ffff/ffff" plus ST's ESC.
+	local reply: [22]u8
 	local prev_esc = false
 	local n: u32 = 0
-	while n < 512 do
+	while true do
 		local c, ok = read_byte_timeout(10)
-		if ok <= 0 then
-			break
+		if ok <= 0 then return false end
+		if c == 7 or (prev_esc and c == 92) then
+			if c == 92 then n -= 1 end
+			return osc and n <= 21 and shade.background(&t.palette, &reply[0], n as usize)
 		end
-		if c == 7 then
-			break // BEL
-		end
-		if prev_esc and c == 92 then
-			break // ST (ESC \)
-		end
+		if n < 22 then reply[n] = c end
 		prev_esc = (c == 27)
-		n = n + 1
+		if n < 23 then n += 1 end
 	end
+	return false
 end
 
 function decode_csi_u(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
@@ -2192,8 +2196,7 @@ function decode_esc_seq(t: *TuiState, ev: *KeyEvent)
 		end
 		return
 	elseif b1 == 93 or b1 == 80 or b1 == 94 or b1 == 95 then
-		// Unsolicited OSC / DCS / PM / APC: consume and discard
-		drain_until_st()
+		if read_control_string(t, b1 == 93) then ev.kind = KEY_RESIZE end
 		return
 	elseif b1 == 13 or b1 == 10 then
 		ev.kind = KEY_ENTER
@@ -2589,15 +2592,40 @@ function tab_height(t: *const TuiState, rows: u32): u32
 end
 
 function panel_width(cols: u32, home: bool): u32
-	if home and cols >= 79 then return 75 end
+	if home and cols >= 80 then return 76 end
 	if cols >= 32 then return cols - 4 end
 	if cols > 1 then return cols - 1 end
 	return 1
 end
 
 function editor_width(width: u32): u32
+	if width >= 16 then return width - 8 end
 	if width >= 6 then return width - 4 end
 	return width
+end
+
+function workspace_title(t: *const TuiState, line: *buf.Buf, width: u32)
+	buf.buf_clear(line)
+	if not home_screen(t) then shade.paint(&t.palette, line, shade.REST) end
+	local used: u32 = 0
+	if width >= 12 then
+		local _mark = push_esc(line, "[94m  ◈  ") and push_esc(line, "[39;1m")
+		used = 5
+	end
+	used += push_trunc_str(line, "Abra", 4, width - used)
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local cwd: buf.Buf
+	if width >= used + 8 and t.cwd_label.len > 0 and buf.buf_init(&cwd, 0) then
+		push_short_cwd(&cwd, t.cwd_label.ptr, t.cwd_label.len)
+		local w = str_display_width(cwd.ptr, cwd.len)
+		if w > width - used - 4 then w = width - used - 4 end
+		push_spaces(line, width - used - w - 2)
+		local shown = push_tail_str(line, cwd.ptr, cwd.len, w)
+		used = width - w - 2 + shown
+		buf.buf_free(&cwd)
+	end
+	push_spaces(line, width - used)
+	local _end = push_esc(line, "[0m")
 end
 
 function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
@@ -2616,53 +2644,48 @@ function build_status_footer(t: *const TuiState, line: *buf.Buf, max_w: u32)
 
 	// Keep the scroll position visible without reserving a row above the input.
 	if t.tx_scroll > 0 then
-		local _scroll = buf.buf_push_cstr(&left_plain, "↑ ") and buf.buf_push_u64(&left_plain, t.tx_scroll as u64) and buf.buf_push_cstr(&left_plain, " lines · ")
-	end
-	if t.cwd_label.len > 0 then
+		local _scroll = buf.buf_push_cstr(&left_plain, "↑ ") and buf.buf_push_u64(&left_plain, t.tx_scroll as u64) and buf.buf_push_cstr(&left_plain, " lines")
+	elseif t.tab_count > 1 and not home_screen(t) and t.cwd_label.len > 0 then
 		push_short_cwd(&left_plain, t.cwd_label.ptr as *const u8, t.cwd_label.len)
+	else
+		local _cmd = buf.buf_push_cstr(&left_plain, "/ commands    @ files")
 	end
 	if t.in_tokens > 0 then
 		local _ctx = buf.buf_push_cstr(&right_plain, "ctx ")
 		push_tok_compact(&right_plain, t.in_tokens)
 		local pct = (t.cached_tokens * 100) / t.in_tokens
 		if pct > 100 then pct = 100 end
-		local _cache = buf.buf_push_cstr(&right_plain, " (") and buf.buf_push_u64(&right_plain, pct) and buf.buf_push_cstr(&right_plain, "% cached)  ")
+		local _cache = buf.buf_push_cstr(&right_plain, " · ") and buf.buf_push_u64(&right_plain, pct) and buf.buf_push_cstr(&right_plain, "% cached")
 	elseif home_screen(t) then
-		local _tab = buf.buf_push_cstr(&right_plain, "ctrl+t new tab  ")
+		local _tab = buf.buf_push_cstr(&right_plain, "ctrl+t new tab")
+	else
+		local _edit = buf.buf_push_cstr(&right_plain, "shift+enter new line")
 	end
-	local hint: u32 = 0
-	if max_w >= 28 then hint = 10 end
+	local inset: u32 = 0
+	if max_w >= 28 then inset = 2 end
+	push_spaces(line, inset)
+	local budget = max_w - 2 * inset
 	local right_w = str_display_width(right_plain.ptr, right_plain.len)
-	if right_w + hint + 14 > max_w then right_w = 0 end
-	local _dim = push_esc(line, "[2m")
-	local budget = max_w - right_w - hint
-	if hint > 0 then budget -= 2 end
-	local used = push_trunc_str(line, left_plain.ptr, left_plain.len, budget)
-	if hint > 0 then
-		push_spaces(line, max_w - used - right_w - hint)
-		if right_w > 0 then local _info = buf.buf_push_bytes(line, right_plain.ptr, right_plain.len) end
-		local _cmd = push_esc(line, "[0m/ ") and push_esc(line, "[2mcommands")
+	if right_w + 24 > budget then right_w = 0 end
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local used = push_trunc_str(line, left_plain.ptr, left_plain.len, budget - right_w)
+	if right_w > 0 then
+		push_spaces(line, budget - used - right_w)
+		local _info = buf.buf_push_bytes(line, right_plain.ptr, right_plain.len)
 	end
 	local _reset = push_esc(line, "[0m")
 end
 
-function panel_start(line: *buf.Buf, width: u32)
-	buf.buf_clear(line)
-	if width >= 6 then
-		local _edge = push_esc(line, "[94m┃") and push_esc(line, "[40;97m  ")
-	end
-end
-
-function panel_end(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
-	if width >= 6 then push_spaces(line, width - 3 - used) end
+function surface_row(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
+	if used < width then push_spaces(line, width - used) end
 	local _reset = push_esc(line, "[0m")
 	frame_push_line(frame, line.ptr, line.len)
 end
 
-function panel_row(frame: *FrameLines, line: *buf.Buf, width: u32, ptr: *const u8, len: usize)
-	panel_start(line, width)
-	local used = push_trunc_str(line, ptr, len, editor_width(width))
-	panel_end(frame, line, width, used)
+function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.PANEL)
+	surface_row(frame, line, width, 0)
 end
 
 function model_offset(t: *const TuiState): usize
@@ -2672,38 +2695,40 @@ function model_offset(t: *const TuiState): usize
 end
 
 function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
-	panel_start(line, width)
-	local budget = editor_width(width)
-	local _blue = push_esc(line, "[94m")
-	local used = push_trunc_str(line, t.agent_label.ptr, t.agent_label.len, budget)
-	if used + 3 < budget then
-		local _sep = push_esc(line, "[2;97m · ") and push_esc(line, "[22m")
-		used += 3
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.REST)
+	push_spaces(line, 2)
+	local budget = width - 2
+	local used: u32 = 2
+	if t.agent_label.len > 0 and not buf.bytes_eq(t.agent_label.ptr, t.agent_label.len, "Abra", 4) then
+		local _strong = push_esc(line, "[1m")
+		used += push_trunc_str(line, t.agent_label.ptr, t.agent_label.len, budget - used)
+		local _normal = push_esc(line, "[22m")
+		if used + 3 < budget then local _sep = buf.buf_push_cstr(line, " · "); used += 3 end
+	end
+	if used < budget then
 		local off = model_offset(t)
 		used += push_trunc_str(line, ((t.model_label.ptr as u64) + (off as u64)) as *const u8, t.model_label.len - off, budget - used)
-		if off > 0 and used + 1 < budget then
-			local _dim = push_esc(line, "[2m ")
-			used += 1
-			used += push_trunc_str(line, t.model_label.ptr, off - 1, budget - used)
+		if off > 0 then
+			local provider_w = str_display_width(t.model_label.ptr, off - 1)
+			if used + provider_w + 3 <= budget then
+				shade.paint(&t.palette, line, shade.SECONDARY)
+				local _dot = buf.buf_push_cstr(line, " · ")
+				used += 3 + push_trunc_str(line, t.model_label.ptr, off - 1, provider_w)
+			end
 		end
 		if t.chai_on ~= 0 and used + 8 <= budget then
 			local _chai = push_esc(line, "[22;36m  ● chai")
 			used += 8
 		end
 	end
-	panel_end(frame, line, width, used)
-end
-
-function panel_bottom(frame: *FrameLines, line: *buf.Buf, width: u32)
-	buf.buf_clear(line)
-	local _edge = push_esc(line, "[94m╹") and push_esc(line, "[30m")
-	local i: u32 = 1
-	while i < width do
-		local _bar = buf.buf_push_cstr(line, "▀")
-		i += 1
+	if used + 9 <= budget then
+		push_spaces(line, budget - used - 6)
+		shade.paint(&t.palette, line, shade.SECONDARY)
+		local _hint = buf.buf_push_cstr(line, "/model")
+		used = budget
 	end
-	local _reset = push_esc(line, "[0m")
-	frame_push_line(frame, line.ptr, line.len)
+	surface_row(frame, line, width, used)
 end
 
 // ============================================================================
@@ -2818,8 +2843,8 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 	local _ri = buf.buf_init(&row, 0)
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&row)
-	local padded = t.rows >= 16 and width >= 28
-	if padded then panel_row(vis, &row, width, "", 0) end
+	local indent: u32 = 0
+	if width >= 16 then indent = 7 end
 	local i = start
 	while i < t.tx_count do
 		local src, len = tx_get_line(t, i)
@@ -2828,16 +2853,27 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 		draft.ptr = ((src as u64) + 1) as *u8
 		draft.len = len - 1
 		draft.cap = draft.len
-		local n = compute_wrap_lines(&draft, editor_width(width), &wrapped)
+		local text_w = width - indent
+		if indent > 0 then text_w -= 2 end
+		local n = compute_wrap_lines(&draft, text_w, &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			panel_row(vis, &row, width, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s)
+			buf.buf_clear(&row)
+			shade.paint(&t.palette, &row, shade.REST)
+			if i == start and j == 0 and indent > 0 then
+				shade.paint(&t.palette, &row, shade.SECONDARY)
+				local _who = buf.buf_push_cstr(&row, "  You  ")
+				shade.paint(&t.palette, &row, shade.REST)
+			else
+				push_spaces(&row, indent)
+			end
+			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
+			surface_row(vis, &row, width, indent + w)
 			j += 1
 		end
 		i += 1
 	end
-	if padded then panel_row(vis, &row, width, "", 0) end
 	return i
 end
 
@@ -3202,13 +3238,6 @@ function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf)
 		local _num = buf.buf_push_u64(out, (idx + 1) as u64) and buf.buf_push_cstr(out, "  ")
 	end
 	local tp, tl = tab_title_at(t, idx)
-	if t.tab_count == 1 and t.tx_count > 0 and buf.bytes_eq(tp, tl, "main", 4) then
-		local first, n = tx_get_line(t, 0)
-		if n > 1 and first[0] == 1 then
-			tp = ((first as u64) + 1) as *const u8
-			tl = n - 1
-		end
-	end
 	if tl > 0 then
 		local _ts = push_trunc_str(out, tp, tl, 26)
 	else
@@ -3242,6 +3271,10 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	local count = t.tab_count
 	if count == 0 or max_w == 0 then
 		return
+	end
+	if count == 1 then
+		local name, n = tab_title_at(t, 0)
+		if buf.bytes_eq(name, n, "main", 4) then workspace_title(t, line, max_w); return end
 	end
 	local active = t.tab_active
 	if active >= count then
@@ -3277,11 +3310,8 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 
 	local win_start: u32 = 0
 	local win_end: u32 = count
-	local show_hint = false
 	local max_w64 = max_w as u64
-	if all_w + 3 <= max_w64 then
-		show_hint = true
-	elseif all_w > max_w64 then
+	if all_w > max_w64 then
 		win_start = active
 		win_end = active + 1
 		local cur_w: u64 = tab_width_at(&widths as *const buf.Buf, active) as u64
@@ -3360,7 +3390,8 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 		end
 		tab_format_plain(t, idx, &pill)
 		if idx == active then
-			local _a1 = push_esc(line, "[1;40;97m")
+			shade.paint(&t.palette, line, shade.PANEL)
+			local _a1 = push_esc(line, "[1m")
 			local em1 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
 			local _a2 = push_esc(line, "[0m")
 			used = used + em1
@@ -3381,8 +3412,6 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 		local _r4 = buf.buf_push_byte(line, 128)
 		local _r5 = buf.buf_push_byte(line, 186)
 		local _r6 = push_esc(line, "[0m")
-	elseif show_hint and used + 3 <= max_w then
-		local _hint = push_esc(line, "[2m + ") and push_esc(line, "[0m")
 	end
 end
 
@@ -3391,17 +3420,19 @@ function dialog_width(cols: u32): u32
 	return panel_width(cols, false)
 end
 
-function dialog_row(line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32)
+function dialog_row(t: *const TuiState, line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32)
 	local dp, dl = frame_line_get(&dialog.pool, &dialog.offs, idx)
-	local _row = push_esc(line, "[0;40;97m") and buf.buf_push_bytes(line, dp, dl)
+	shade.paint(&t.palette, line, shade.FLOAT)
+	local _row = buf.buf_push_bytes(line, dp, dl)
 	local used, _longest = measure_ansi(dp, dl, false)
 	if used < width then push_spaces(line, width - used) end
-	local _tail = push_esc(line, "[0;2m")
+	local _tail = push_esc(line, "[0m")
+	shade.paint(&t.palette, line, shade.BACKDROP)
 end
 
 // Composite before diffing so closing or resizing a dialog restores exactly
 // the covered rows. Strip styles and links from the inactive background.
-function overlay_dialog(screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32)
+function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32)
 	local width = dialog_width(cols)
 	local left = (cols - width) / 2
 	local right = left + width
@@ -3414,10 +3445,11 @@ function overlay_dialog(screen: *FrameLines, dialog: *const FrameLines, cols: u3
 	local r: u32 = 0
 	while r < screen.count do
 		local p, n = frame_line_get(&screen.pool, &screen.offs, r)
+		if home_screen(t) and t.tab_count <= 1 then n = 0 end
 		local covered = r >= top and r - top < dialog.count
 		local drawn = false
 		buf.buf_clear(&line)
-		local _dim = push_esc(&line, "[2m")
+		shade.paint(&t.palette, &line, shade.BACKDROP)
 		local i: usize = 0
 		local col: u32 = 0
 		while i < n do
@@ -3427,7 +3459,7 @@ function overlay_dialog(screen: *FrameLines, dialog: *const FrameLines, cols: u3
 			local w = cp_display_width(cp)
 			if covered and not drawn and col + w > left then
 				push_spaces(&line, left - col)
-				dialog_row(&line, dialog, r - top, width)
+				dialog_row(t, &line, dialog, r - top, width)
 				drawn = true
 			end
 			if not drawn or col > right or (col == right and w > 0) then
@@ -3441,7 +3473,7 @@ function overlay_dialog(screen: *FrameLines, dialog: *const FrameLines, cols: u3
 		end
 		if covered and not drawn then
 			push_spaces(&line, left - col)
-			dialog_row(&line, dialog, r - top, width)
+			dialog_row(t, &line, dialog, r - top, width)
 		end
 		local _reset = push_esc(&line, "[0m")
 		frame_push_line(&result, line.ptr, line.len)
@@ -3593,7 +3625,7 @@ function compose_and_flush_screen(
 	if (rc.dialog as u64) ~= 0 then
 		local top: u32 = 0
 		if rows > rc.dialog.count then top = (rows - rc.dialog.count) / 2 end
-		overlay_dialog(&screen, rc.dialog, cols, top)
+		overlay_dialog(t, &screen, rc.dialog, cols, top)
 		abs_row = top + rc.dialog_row + 1
 		abs_col = (cols - dialog_width(cols)) / 2 + rc.dialog_col + 1
 		show_cursor = rc.dialog_cursor
@@ -3934,48 +3966,33 @@ export function tui_append_blank(t: *TuiState)
 	render_busy_screen(t, false)
 end
 
-function home_logo(frame: *FrameLines, line: *buf.Buf, cols: u32)
-	frame.indent = (cols - 19 + 1) / 2
-	local i: u32 = 0
-	while i < 4 do
-		local left: *const u8 = "     ▄   "
-		local right: *const u8 = ""
-		if i == 1 then left = "▀▀▀█ █▀▀▄"; right = "█▀▀▄ ▀▀▀█"
-		elseif i == 2 then left = "█▀▀█ █  █"; right = "█    █▀▀█"
-		elseif i == 3 then left = "▀▀▀▀ ▀▀▀▀"; right = "▀    ▀▀▀▀" end
-		buf.buf_clear(line)
-		local _ab = push_esc(line, "[90m") and buf.buf_push_cstr(line, left)
-		local _ra = push_esc(line, "[0;1m ") and buf.buf_push_cstr(line, right) and push_esc(line, "[0m")
-		frame_push_line(frame, line.ptr, line.len)
-		i += 1
+function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width: u32)
+	buf.buf_clear(line)
+	if selected then
+		shade.paint(&t.palette, line, shade.FOCUS)
+		if width >= 2 then local _mark = push_esc(line, "[1m› ") and push_esc(line, "[22m") end
+	else
+		shade.paint(&t.palette, line, shade.FLOAT)
+		if width >= 2 then push_spaces(line, 2) end
 	end
-	frame_push_line(frame, "", 0)
-	frame_push_line(frame, "", 0)
 end
 
-function suggestions(frame: *FrameLines, line: *buf.Buf, width: u32, cl: *const CompList, rc: *const RenderCtx)
+function suggestions(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, cl: *const CompList, rc: *const RenderCtx)
 	local k = rc.popup_first
 	local last = k + (rc.popup_rows as usize)
 	while k < last do
-		buf.buf_clear(line)
-		if k == cl.selected then
-			local _sel = push_esc(line, "[94m┃") and push_esc(line, "[44;97m ")
-		else
-			local _bg = push_esc(line, "[90m┃") and push_esc(line, "[40;97m ")
-		end
+		choice_start(t, line, k == cl.selected, width)
 		local ip = ((cl.items.ptr as u64) + (cl.offs[k] as u64)) as *const u8
 		local used = 2 + push_trunc_str(line, ip, cl.lens[k], width - 4)
 		if cl.descs[k] ~= 4294967295 and used + 4 < width then
 			local next = used + 2
 			if next < 16 and width > 24 then next = 16 end
 			push_spaces(line, next - used)
-			if k ~= cl.selected then local _dim = push_esc(line, "[2m") end
+			if k ~= cl.selected then shade.paint(&t.palette, line, shade.SECONDARY) end
 			local desc = slash_desc_at(cl.descs[k])
 			used = next + push_trunc_str(line, desc, buf.cstr_len(desc), width - next - 2)
 		end
-		push_spaces(line, width - 1 - used)
-		local _end = push_esc(line, "[0;90m┃") and push_esc(line, "[0m")
-		frame_push_line(frame, line.ptr, line.len)
+		surface_row(frame, line, width, used)
 		k += 1
 	end
 end
@@ -4048,12 +4065,11 @@ function render_composer_frame(
 	if visible > max_vis then visible = max_vis end
 	local above = eff_rows - chrome - visible
 	local below: u32 = 0
-	if home and eff_rows >= 14 and above > 6 then
-		// Anchor the prompt near the middle. Completions replace the logo
-		// without moving the input or the insertion point.
-		below = (above - 6) / 2
+	if home and eff_rows >= 12 and above > 2 then
+		below = (above - 2) / 2
 		above -= below
 	end
+	frame.indent = margin
 	rc.popup_rows = 0
 	if (cl as u64) ~= 0 and rc.popup_dismissed == 0 and cl.count > 0 and width >= 6 and above > 0 then
 		local show = above as usize
@@ -4064,52 +4080,67 @@ function render_composer_frame(
 		if cl.selected >= rc.popup_first + show then rc.popup_first = cl.selected + 1 - show end
 		rc.popup_rows = show as u32
 		rc.popup_top = top_h + above - rc.popup_rows + 1
-	elseif home and above >= 6 and cols >= 21 then
-		home_logo(&frame, &line, cols)
+	elseif home and above >= 2 and cols >= 12 then
+		workspace_title(t, &line, width)
+		frame_push_line(&frame, line.ptr, line.len)
+		frame_push_line(&frame, "", 0)
 	end
-	frame.indent = margin
-	if rc.popup_rows > 0 then suggestions(&frame, &line, width, cl, rc) end
+	if rc.popup_rows > 0 then suggestions(t, &frame, &line, width, cl, rc) end
 	if show_activity then
 		busy_status(t, &line, width, rc.streaming)
 		frame_push_line(&frame, line.ptr, line.len)
 	end
-	if padded then panel_row(&frame, &line, width, "", 0) end
+	if padded then editor_pad(t, &frame, &line, width) end
 	local cur_row = frame.count + cur_vline - soff
 	local cur_col = margin + cur_vcol
-	if width >= 6 then cur_col += 3 end
+	if width >= 16 then cur_col += 5 elseif width >= 6 then cur_col += 3 end
 	local vi = soff
 	while vi < soff + max_vis and (vi as usize) < nlines do
 		local ls, le = wrap_line_get(wlines, vi as usize)
 		local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
-		if home and out.len == 0 then
-			panel_start(&line, width)
-			local _dim = push_esc(&line, "[2m")
-			local hint = "Ask anything… \"What is the tech stack of this project?\""
-			if text_w < 54 then hint = "Ask anything…" end
-			local shown = push_trunc_str(&line, hint, buf.cstr_len(hint), text_w)
-			panel_end(&frame, &line, width, shown)
-		else
-			panel_row(&frame, &line, width, seg, le - ls)
+		buf.buf_clear(&line)
+		if width >= 16 then
+			shade.paint(&t.palette, &line, shade.PANEL)
+			push_spaces(&line, 2)
+			local _inset = push_esc(&line, "[0m")
 		end
+		if width >= 6 then
+			if vi == soff then
+				local _focus = push_esc(&line, "[1;94m › ") and push_esc(&line, "[0m")
+			else
+				push_spaces(&line, 3)
+			end
+		end
+		local used: u32 = 0
+		if out.len == 0 then
+			shade.paint(&t.palette, &line, shade.SECONDARY)
+			local hint = "Follow up…"
+			if home then hint = "What would you like to work on?"
+			elseif show_activity then hint = "Queue a message…" end
+			if text_w < 32 then hint = "Message…" end
+			used = push_trunc_str(&line, hint, buf.cstr_len(hint), text_w)
+		else
+			used = push_trunc_str(&line, seg, le - ls, text_w)
+		end
+		if width >= 16 then
+			push_spaces(&line, text_w + 1 - used)
+			shade.paint(&t.palette, &line, shade.PANEL)
+			push_spaces(&line, 2)
+		end
+		local _end = push_esc(&line, "[0m")
+		frame_push_line(&frame, line.ptr, line.len)
 		vi += 1
 	end
 
-	if padded then panel_row(&frame, &line, width, "", 0) end
+	if padded then editor_pad(t, &frame, &line, width) end
 	if metadata then model_row(t, &frame, &line, width) end
-	if padded then panel_bottom(&frame, &line, width) end
+	if padded then frame_push_line(&frame, "", 0) end
 	if eff_rows > 2 then
 		build_status_footer(t, &line, width)
 		frame_push_line(&frame, line.ptr, line.len)
 	end
 	while below > 0 do
-		if below == 1 and cols > 8 then
-			frame.indent = cols - 7
-			buf.buf_clear(&line)
-			local _version = push_esc(&line, "[2m0.1.0") and push_esc(&line, "[0m")
-			frame_push_line(&frame, line.ptr, line.len)
-		else
-			frame_push_line(&frame, "", 0)
-		end
+		frame_push_line(&frame, "", 0)
 		below -= 1
 	end
 	if padded then frame_push_line(&frame, "", 0) end
@@ -5339,10 +5370,11 @@ function render_select_frame(
 	// Optional filter row
 	if filter then
 		buf.buf_clear(&line)
+		shade.paint(&t.palette, &line, shade.REST)
 		cur_row = frame.count
 		if max_w >= 8 then cur_col = 2; push_spaces(&line, cur_col) end
 		if query.len == 0 then
-			local _dim = push_esc(&line, "[2m")
+			shade.paint(&t.palette, &line, shade.SECONDARY)
 			local _ph = push_trunc_str(&line, "Search…", 9, max_w - cur_col)
 		else
 			cur_col += push_tail_str(&line, query.ptr, query.len, max_w - cur_col - 1)
@@ -5360,27 +5392,25 @@ function render_select_frame(
 	else
 		local vi = sc.scroll_off
 		while vi < vis_end do
-			buf.buf_clear(&line)
 			local orig_idx = match_get(matches, vi)
 			local lp, ll = menu_get_label(menu, orig_idx)
 			local dp, dl = menu_get_desc(menu, orig_idx)
 			local is_sel = (vi == sc.sel)
+			choice_start(t, &line, is_sel, max_w)
 			local used: u32 = 0
-			if is_sel then
-				local _s1 = push_esc(&line, "[94m")
-				if max_w >= 2 then
-					local _s2 = buf.buf_push_cstr(&line, "┃") and push_esc(&line, "[44;97m ")
-					used = 2
-				end
-			elseif max_w >= 2 then
-				local _s6 = buf.buf_push_cstr(&line, "  ")
-				used = 2
-			end
+			if max_w >= 2 then used = 2 end
 			used += push_trunc_str(&line, lp, ll, max_w - used)
 			if dl > 0 and used + 3 <= max_w then
 				local _ds1 = buf.buf_push_cstr(&line, "  ")
-				if not is_sel then local _ds2 = push_esc(&line, "[2m") end
-				local _dw = push_trunc_str(&line, dp, dl, max_w - used - 2)
+				if not is_sel then shade.paint(&t.palette, &line, shade.SECONDARY) end
+				local desc_w = max_w - used - 2
+				if desc_w > 3 then desc_w -= 2 end
+				if str_display_width(dp, dl) > desc_w then
+					local _dw = push_trunc_str(&line, dp, dl, desc_w - 1)
+					local _more = buf.buf_push_cstr(&line, "…")
+				else
+					local _dw = push_trunc_str(&line, dp, dl, desc_w)
+				end
 			end
 			frame_push_line(&frame, line.ptr as *const u8, line.len)
 			vi = vi + 1
@@ -5390,7 +5420,7 @@ function render_select_frame(
 	if padded then frame_push_line(&frame, "", 0) end
 	if rows >= 4 then
 		buf.buf_clear(&line)
-		local _h1 = push_esc(&line, "[2m")
+		shade.paint(&t.palette, &line, shade.SECONDARY)
 		local hint = "  ↑/↓ move  Enter select  Esc cancel"
 		local used = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
 		if mcount > max_vis then
@@ -5616,9 +5646,8 @@ function render_input_frame(
 
 	// The dialog receives only the masked representation of secret fields.
 	buf.buf_clear(&line)
-	if pfx_w == 2 then
-		local _edge = push_esc(&line, "[94m┃ ") and push_esc(&line, "[97m")
-	end
+	shade.paint(&t.palette, &line, shade.REST)
+	push_spaces(&line, pfx_w)
 
 	local cur_row: u32 = frame.count
 	local cur_col: u32 = pfx_w

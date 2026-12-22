@@ -19,11 +19,11 @@ import time
 
 
 class Terminal:
-    def __init__(self, cmd, cwd, path=None):
+    def __init__(self, cmd, cwd, path=None, term='xterm-256color', colorterm=''):
         self.fd, slave = os.openpty()
         termios.tcsetwinsize(slave, (32, 108))
         self.proc = subprocess.Popen(cmd, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
-                                     env=dict(HOME=str(cwd), PATH=path or os.environ['PATH'], TERM='xterm-256color'))
+                                     env=dict(HOME=str(cwd), PATH=path or os.environ['PATH'], TERM=term, COLORTERM=colorterm))
         os.close(slave)
         self.screen = b''
 
@@ -51,47 +51,82 @@ class Terminal:
         self.expect(b'\x1b[1;1H')
         frame = b'\x1b[1;1H' + self.expect(b'\x1b[?25h')
         assert b'\x1f' not in frame
-        assert not re.search(rb'\x1b\[(?:38|48);(?:2|5);', frame)
+        assert not re.search(rb'\x1b\[[\d;]*(?:38|48);2;', frame)
         plain = re.sub(rb'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;]*m', b'', frame)
         return [row.decode() for row in re.findall(rb'\x1b\[\d+;1H(.*?)\x1b\[K', plain)]
+
+
+def palette(cmd, work):
+    args = [*cmd, '--no-plugins', '--provider', 'acp']
+    tty = Terminal(args, work, colorterm='truecolor')
+    try:
+        startup = tty.expect(b'\x1b[?25h')
+        assert b'\x1b]11;?\x07' in startup
+        tty.send(b'draft')
+        tty.expect(b'draft')
+        tty.expect(b'\x1b[?25h')
+        for rgb, base, sign, end in [(b'1010/1818/2020', (16, 24, 32), 1, b'\x1b\\'),
+                                     (b'FA/F8/F6', (250, 248, 246), -1, b'\x07')]:
+            tty.send(b'\x1b]11;rgb:' + rgb + end)
+            output = tty.expect(b'\x1b[?25h')
+            assert b'draft' in output and b'rgb:' not in output
+            tty.send(b'\x15/')
+            output += tty.expect(b'\x1b[?1003h')
+            levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
+            assert len(levels) == 4, levels  # message, editor, menu, selection
+            assert all(sign * (sum(c) - sum(base)) > 0 for c in levels), levels
+            tty.send(b'\x15draft')
+            tty.expect(b'draft')
+            tty.expect(b'\x1b[?25h')
+        tty.send(b'\x1b]11;rgb:00/g0/ff\x07!')
+        assert b'rgb:' not in tty.expect(b'draft!')
+    finally:
+        tty.close()
+    tty = Terminal(args, work, term='vt100')
+    try:
+        assert b'48;' not in tty.expect(b'\x1b[?25h')
+        tty.send(b'/')
+        assert b'\x1b[0;7m' in tty.expect(b'\x1b[?1003h')
+    finally:
+        tty.close()
 
 
 def composer(cmd, work):
     tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
     try:
         initial = tty.expect(b'\x1b[?25h')
-        assert b'\x1b[?1006h' in initial and b'\x1b[18;21H' in initial
-        assert b'\x1b[48;' not in initial and b'ctx 0' not in initial and b'turn 0' not in initial
+        assert b'\x1b[?1006h' in initial and b'\x1b[16;22H' in initial
+        assert len(set(re.findall(rb'48;5;(\d+)m', initial))) == 2 and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
-        assert '█▀▀▄' in home[11] and not home[0], home
-        assert home[17].startswith(' ' * 17 + '┃  Ask anything…') and len(home[17]) == 92, home
-        assert 'Abra · gemini-4-neon-high acp' in home[19] and '╹▀' in home[20]
-        assert home[21].endswith('ctrl+t new tab  / commands') and home[30].endswith('0.1.0')
+        assert '◈  Abra' in home[12] and work.name in home[12] and not home[0], home
+        assert home[15].startswith(' ' * 19 + '› What would you like') and len(home[15]) == 92, home
+        assert 'gemini-4-neon-high · acp' in home[17] and home[17].strip().endswith('/model')
+        assert home[19].endswith('ctrl+t new tab') and '/ commands' in home[19]
         tty.send(b'first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '┃  first' in enlarged[16] and '┃  second' in enlarged[17], enlarged
+        assert '› first' in enlarged[14] and enlarged[15].strip() == 'second', enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         title = tty.expect(b'Select Model')
-        assert b'\x1b[10;1H\x1b[2m' + b' ' * 24 + b'\x1b[0;40;97m' in title, title[-160:]
+        assert b'\x1b[10;1H' in title and b' ' * 24 + b'\x1b[0;48;5;' in title, title[-160:]
         picker = tty.expect(b'\x1b[11;27H\x1b[?25h')
-        assert 'Search…'.encode() in picker and b'\x1b[44;97m acp/' in picker
+        assert 'Search…'.encode() in picker and b'48;5;24m' in picker
         termios.tcsetwinsize(tty.fd, (10, 40))
         os.kill(tty.proc.pid, signal.SIGWINCH)
         tty.expect(b'Select Model')
         tty.expect(b'\x1b[2;5H\x1b[?25h')
         tty.send(b'\x1b')
-        tty.expect(b'Ask anything')
+        tty.expect(b'Message')
         assert tty.redraw(108) == home
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
         menu = tty.redraw(108)
-        assert '/help' in menu[6] and '/code-mode' in menu[9] and '┃  /' in menu[17], menu
-        tty.send(b'\x1b[<35;22;10M\x1b[<35;6;7M\r')  # fourth row, then outside the menu
+        assert '/help' in menu[4] and '/code-mode' in menu[7] and '› /' in menu[15], menu
+        tty.send(b'\x1b[<35;22;8M\x1b[<35;6;5M\r')  # fourth row, then outside the menu
         tty.expect(b'/code-mode ')
         tty.send(b'off\r')
         tty.expect(b'Chai Code Mode OFF')
@@ -103,7 +138,7 @@ def composer(cmd, work):
         tty.send(b'\x1b[<65;13;4M!')
         tty.expect(b'draft!')
         tty.send(b'\x15/clear\r')
-        tty.expect(b'Ask anything')
+        tty.expect(b'What would you like')
         assert tty.redraw(108) == home
         tty.send(b'/quit\r')
         tty.expect(b'\x1b[?1006l')
@@ -141,7 +176,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · custom/gemini-4-carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'\x1b[27;6H\x1b[?25h')
+        tty.expect(b'\x1b[27;8H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect(b'Switched model -> custom/gemini-4-neon-xhigh')
         tty.send(b'/model\rorchestrator-neon\r')
@@ -159,12 +194,12 @@ def model_picker(cmd, work, remote=False):
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
             tty.send(b'\x1b')  # leave settings
-            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            tty.expect(b'\x1b[27;8H\x1b[?25h')
             tty.send(b'/provider\rremove saved\r\r')
             tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
             tty.expect(b'[No]')
             tty.send(b'\r')
-            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            tty.expect(b'\x1b[27;8H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
             tty.send(b'/provider\radd custom\rexample\r\rhttp://localhost\rtest\r')
             tty.expect(b'API key (masked')
@@ -172,7 +207,7 @@ def model_picker(cmd, work, remote=False):
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[27;6H\x1b[?25h')
+            tty.expect(b'\x1b[27;8H\x1b[?25h')
             assert 'name = "example"' not in config.read_text()
     finally:
         tty.close()
@@ -339,10 +374,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             output = tty.expect(b'END_MD')
             for word in (b'alphabet', b'important', b'documentation'):
                 assert word in output, word
-            assert b'\x1b[38;' not in output and b'\x1b[48;' not in output
-            assert b'\x1b[1;95mTitle' in output and b'\x1b[1;33mbold' in output
-            assert b'\x1b[3mitalic' in output and b'\x1b[33m- ' in output and '│'.encode() in output
-            assert b'\x1b[4;32msrc/app.py:12' in output
+            assert b'\x1b[1mTitle' in output and b'\x1b[1mbold' in output
+            assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
+            assert b'\x1b[4;94msrc/app.py:12' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
@@ -377,17 +411,17 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'A short response.')
             tty.expect(' · gpt-5 · '.encode())
             chat = tty.redraw(108)
-            assert chat[0].strip() == 'original    +' and chat[3].strip() == '┃  original', chat
-            assert chat[6] == '     A short response.' and 'Abra · gpt-5 · ' in chat[8], chat
-            assert chat[26].startswith('  ┃') and len(chat[26]) == 106 and '╹▀' in chat[29], chat
-            assert not any('Ask anything' in row for row in chat)
+            assert '◈  Abra' in chat[0] and chat[2].strip() == 'You  original', chat
+            assert chat[4] == '     A short response.' and 'Abra · gpt-5 · ' in chat[6], chat
+            assert chat[26].strip() == '› Follow up…' and len(chat[26]) == 106, chat
+            assert not any('What would you like' in row for row in chat)
             tty.send(b'keep draft\x14')  # Ctrl+T
-            tty.expect(b'Ask anything')
+            tty.expect(b'What would you like')
             tabs = tty.redraw(108)
             assert 'main' in tabs[0] and 'tab 2' in tabs[0] and not any('keep draft' in row for row in tabs), tabs
             tty.send(b'\x1b1')
             tty.expect(b'keep draft')
-            assert 'A short response.' in tty.redraw(108)[6]
+            assert 'A short response.' in tty.redraw(108)[4]
     finally:
         replies.put(None)
         tty.close()
@@ -402,6 +436,8 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
+        palette(cmd, work)
+        print('PASS light, dark and basic terminal shades', flush=True)
         composer(cmd, work)
         print('PASS slash selection and mouse scrolling', flush=True)
         model_picker(cmd, work)

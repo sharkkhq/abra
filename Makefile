@@ -15,6 +15,7 @@ HYDRO_MODS := \
 	abra/buf.asm \
 	abra/progress.asm \
 	abra/markdown.asm \
+	abra/shades.asm \
 	abra/json.asm \
 	abra/tools.asm \
 	abra/session.asm \
@@ -104,7 +105,10 @@ abra/plugins.asm: src/plugins.hydro src/buf.hydro src/json.hydro src/tui.hydro s
 abra/markdown.asm: src/markdown.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/tui.asm: src/tui.hydro src/markdown.hydro src/buf.hydro asm/host.asm | abra
+abra/shades.asm: src/shades.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/tui.asm: src/tui.hydro src/shades.hydro src/markdown.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/rpc.asm: src/rpc.hydro src/buf.hydro asm/host.asm | abra
@@ -116,7 +120,7 @@ abra/server.asm: src/server.hydro src/buf.hydro src/json.hydro src/http.hydro sr
 abra/client.asm: src/client.hydro src/buf.hydro src/json.hydro src/http.hydro src/provider.hydro src/providers_store.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/agent.asm: src/agent.hydro src/tool_server.hydro src/acp.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/providers_store.hydro src/codemode.hydro src/plugins.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/rpc.hydro src/server.hydro src/client.hydro asm/host.asm | abra
+abra/agent.asm: src/agent.hydro src/tool_server.hydro src/acp.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/providers_store.hydro src/codemode.hydro src/plugins.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/shades.hydro src/rpc.hydro src/server.hydro src/client.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 check: hydro
