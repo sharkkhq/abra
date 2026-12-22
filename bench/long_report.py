@@ -12,11 +12,14 @@ from long_bench import HERE, HARNESSES, rows
 from long_grade import grade
 
 
-def cost(call):
+RATES = {'cache_hit_tokens':.003,'cache_miss_tokens':.15,'completion_tokens':.6}
+
+
+def cost(call, fields=RATES):
     # https://api-docs.deepseek.com/quick_start/pricing/ (2026-12-22).
     dt = datetime.datetime.fromtimestamp(call['ts'],datetime.timezone.utc)
     peak = dt.weekday()<5 and dt.hour in (1,2,3,6,7,8,9)
-    return (call['cache_hit_tokens']*.003 + call['cache_miss_tokens']*.15 + call['completion_tokens']*.6) * (2 if peak else 1) / 1e6
+    return sum(call[k]*RATES[k] for k in fields) * (2 if peak else 1) / 1e6
 
 
 def interval_union(intervals):
@@ -45,7 +48,8 @@ def turn_metrics(turn, calls):
                 **{k:sum(r[k] for r in calls) for k in ('prompt_tokens','completion_tokens','cache_hit_tokens',
                 'cache_miss_tokens','req_bytes','resp_bytes','upstream_bytes','tool_calls')},
                 api_s=api, non_api_s=max(0,turn['seconds']-api), usd=sum(map(cost,calls)),
-                errors=sum(r['status']!=200 or 'transport_error' in r for r in calls),
+                http_errors=sum(r['status']!=200 for r in calls),
+                transport_warnings=sum('transport_error' in r for r in calls),
                 first_request_ms=min(((r['ts_mono']-start)*1000 for r in calls), default=None),
                 first_content_ms=first('ttft_ms'),first_byte_ms=first('first_byte_ms'),
                 context_tokens=max((r['prompt_tokens'] for r in main),default=0),
@@ -54,7 +58,7 @@ def turn_metrics(turn, calls):
 
 
 def summarize(turns):
-    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','errors','tool_calls','tool_responses',
+    result = {k:sum(t[k] for t in turns if t.get(k) is not None) for k in ('calls','http_errors','transport_warnings','tool_calls','tool_responses',
               'multi_tool_responses','tool_response_tokens','seconds','api_s','non_api_s',
               'cpu_user_s','cpu_sys_s','io_read_kb','io_write_kb','prompt_tokens','completion_tokens',
               'cache_hit_tokens','cache_miss_tokens','req_bytes','upstream_bytes','resp_bytes','usd','output_bytes')}
@@ -92,6 +96,8 @@ def analyze(dst, tasks, do_grade):
     stats['complete'] = stats['verified']==len(tasks)==len(data)
     stats['tool_names'] = collections.Counter(name for r in calls for name in r['tool_names'])
     stats['http_statuses'] = collections.Counter(r['status'] for r in calls)
+    stats['transport_types'] = collections.Counter(r['transport_error'] for r in calls if 'transport_error' in r)
+    stats['usd_by_component'] = {k:sum(cost(r,(k,)) for r in calls) for k in RATES}
     stats['terminal_statuses'] = collections.Counter(t['terminal_status'] for t in data if 'terminal_status' in t)
     stats['model_ids'] = sorted({r['upstream_model'] for r in calls})
     stats['missing_usage'] = sum(r['status']==200 and not r['prompt_tokens'] for r in calls)
@@ -122,8 +128,10 @@ def report(all_stats, count):
             cells = [str(v) if v is not None else '—' for v in fn(s)]
             lines.append(f'| {name} | '+ ' | '.join(cells)+' |')
         lines.append('')
-    table('Completed work','Verified | Calls | HTTP/transport errors | Tools | Cases | Recall | Previous marker | USD estimate',
-          lambda s: [s['verified'],s['calls'],s['errors'],s['tool_calls'],s['case'],s['recall'],s['previous'],round(s['usd'],4)])
+    table('Completed work','Verified | Calls | HTTP errors | Transport warnings | Tools | Cases | Recall | Previous marker | USD estimate',
+          lambda s: [s['verified'],s['calls'],s['http_errors'],s['transport_warnings'],s['tool_calls'],s['case'],s['recall'],s['previous'],round(s['usd'],4)])
+    table('Estimated USD by component','Cached input | Uncached input | Output | Total',
+          lambda s:[round(v,5) for v in (*s['usd_by_component'].values(),s['usd'])])
     def score(q,k):
         r = q['suites'][k]
         return f"{r['passed']}/{r['expected'] or r['total']}"
@@ -166,6 +174,10 @@ def report(all_stats, count):
     lines.extend(['See `results.json` for per-ticket, per-task, tool and quality breakdowns; `turns.csv` for individual prompts.',
                   '', 'API time merges concurrent request intervals. First content includes text or detected tool deltas; nonstreaming responses arrive in full. Home growth includes caches. RSS, thread counts and I/O are sampled, so short-lived processes may be missed. Process counts can include recurring Rebellion children. Cost uses published Flash rates by UTC request time; the provider invoice is authoritative.'])
     for name,s in all_stats.items():
+        if s['transport_types']:
+            lines.append(f"\n{name}: transport diagnostics {dict(s['transport_types'])}; HTTP statuses {dict(s['http_statuses'])}. A local disconnect can occur after a successful upstream response.")
+        if s['terminal_statuses']:
+            lines.append(f"\n{name}: CLI terminal statuses {dict(s['terminal_statuses'])}. These describe the harness's verification status, independent of external grading.")
         if s['wire_only_turns']:
             lines.append(f"\n{name}: turns {s['wire_only_turns']} have wire and terminal completion evidence only. Time uses the API interval as a lower bound; local resource samples are missing for those turns.")
     return '\n'.join(lines)+'\n'
