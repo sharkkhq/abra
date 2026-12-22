@@ -162,6 +162,15 @@ def provider(cmd, work, version=None, scenario='abort'):
             response = replies.get(timeout=10)
             if response is None:
                 return
+            if isinstance(response, list):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for fragment in response:
+                    event = json.dumps({'choices': [{'delta': {'content': fragment}}]})
+                    self.wfile.write(f'data: {event}\n\n'.encode())
+                self.wfile.write(b'data: [DONE]\n\n')
+                return
             reason = 'tool_calls' if 'tool_calls' in response else 'stop'
             event = json.dumps({'choices': [{'delta': response, 'finish_reason': reason}]})
             data = f'data: {event}\n\ndata: [DONE]\n\n'.encode()
@@ -262,6 +271,16 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'[aborted]', 3)
             if remote:
                 assert disconnected.wait(3), 'server kept waiting for the upstream provider'
+        elif scenario == 'markdown':
+            replies.put(['## Title\n- **bo', 'ld** and *italic*\n> quote\n',
+                         '[source](src/a b.', 'py#L8)\n[web](https://example.org/)\n',
+                         '[bad](javascript:alert)\n``', '`diff\n+hello\n-old\n```\nEND_MD'])
+            output = tty.expect(b'END_MD')
+            assert b'\x1b[1;96mTitle' in output and b'\x1b[1mbold' in output
+            assert b'\x1b[3mitalic' in output and '•'.encode() in output and '│'.encode() in output
+            assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/a%20b.py#L8\x07' in output
+            assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
+            assert b'\x1b[32m+hello' in output and b'\x1b[31m-old' in output
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
@@ -290,6 +309,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['markdown', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)

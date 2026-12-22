@@ -22,6 +22,7 @@ import "abra/http.asm" as ahttp
 import "abra/provider.asm" as aprov
 import "abra/providers_store.asm" as apstore
 import "abra/tui.asm" as atui
+import "abra/markdown.asm" as md
 import "abra/server.asm" as aserver
 import "abra/client.asm" as aclient
 import "abra/acp.asm" as aacp
@@ -58,6 +59,7 @@ emit_once ahttp.text
 emit_once aprov.text
 emit_once apstore.text
 emit_once atui.text
+emit_once md.text
 emit_once aserver.text
 emit_once aclient.text
 emit_once aacp.text
@@ -78,6 +80,7 @@ emit_once ahttp.rodata
 emit_once aprov.rodata
 emit_once apstore.rodata
 emit_once atui.rodata
+emit_once md.rodata
 emit_once aserver.rodata
 emit_once aclient.rodata
 emit_once aacp.rodata

@@ -1,0 +1,191 @@
+// Terminal Markdown. Input is one sanitized logical line, without its newline.
+module_version 1, 0, 0
+
+import "buf.hydro" as buf
+
+region text
+
+function at(p: *const u8, i: usize): *const u8
+	return ((p as u64) + (i as u64)) as *const u8
+end
+
+function sgr(out: *buf.Buf, code: *const u8)
+	local _s = buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, code)
+end
+
+function uri_bytes(out: *buf.Buf, p: *const u8, n: usize, url: bool): bool
+	local i: usize = 0
+	while i < n do
+		local c = p[i]
+		if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or
+			c == 45 or c == 46 or c == 47 or c == 95 or c == 126 or
+			(url and c >= 33 and c <= 126 and c ~= 92 and c ~= 34 and c ~= 60 and c ~= 62) then
+			if not buf.buf_push_byte(out, c) then return false end
+		else
+			if not buf.buf_push_byte(out, 37) or not buf.buf_push_hex(out, at(p, i), 1) then return false end
+		end
+		i += 1
+	end
+	return true
+end
+
+// Only web links and local paths become OSC 8 targets. Never emit a raw
+// escape sequence from the model or the workspace directory.
+function link_start(out: *buf.Buf, cwd: *const buf.Buf, path: *const u8, len: usize): bool
+	if len == 0 or path[0] == 35 then return false end
+	local web = buf.bytes_starts_with(path, len, "https://", 8) or buf.bytes_starts_with(path, len, "http://", 7)
+	local file = buf.bytes_starts_with(path, len, "file:///", 8)
+	local relative = not web and not file and path[0] ~= 47
+	if relative then
+		if cwd.len == 0 or cwd.ptr[0] ~= 47 then return false end
+		local i: usize = 0
+		while i < len and path[i] ~= 47 do
+			if path[i] == 58 then return false end
+			i += 1
+		end
+	elseif len > 1 and path[0] == 47 and path[1] == 47 then
+		return false
+	end
+	local ok = buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, "]8;;")
+	if not web and not file then ok = ok and buf.buf_push_cstr(out, "file://") end
+	if relative then
+		ok = ok and uri_bytes(out, cwd.ptr, cwd.len, false)
+		if cwd.ptr[cwd.len - 1] ~= 47 then ok = ok and buf.buf_push_byte(out, 47) end
+	end
+	return ok and uri_bytes(out, path, len, true) and buf.buf_push_byte(out, 7)
+end
+
+function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize): usize
+	local end_label, found = buf.bytes_find(p, n, "](", 2, 1)
+	if not found or end_label <= 1 then return 0 end
+	local start = end_label + 2
+	local stop = start
+	local depth: usize = 1
+	while stop < n do
+		if p[stop] == 40 then depth += 1 end
+		if p[stop] == 41 then
+			depth -= 1
+			if depth == 0 then break end
+		end
+		stop += 1
+	end
+	if stop >= n then return 0 end
+	local a = start
+	local b = stop
+	if b > a + 1 and p[a] == 60 and p[b - 1] == 62 then a += 1; b -= 1 end
+	local before = out.len
+	if not link_start(out, cwd, at(p, a), b - a) then out.len = before; return 0 end
+	local label: usize = 1
+	if end_label > 3 and p[1] == 96 and p[end_label - 1] == 96 then label += 1; end_label -= 1 end
+	sgr(out, "[4;96m")
+	local ok = buf.buf_push_bytes(out, at(p, label), end_label - label)
+	ok = ok and buf.buf_push_byte(out, 27) and buf.buf_push_cstr(out, "]8;;") and buf.buf_push_byte(out, 7)
+	if not ok then out.len = before; return 0 end
+	sgr(out, "[24;39m")
+	return stop + 1
+end
+
+function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
+	local i: usize = 0
+	local strong = false
+	local italic = false
+	local strike = false
+	while i < n do
+		local c = p[i]
+		if c == 91 then
+			local used = link(out, cwd, at(p, i), n - i)
+			if used > 0 then i += used; continue end
+		elseif c == 96 then
+			local j, found = buf.bytes_find(p, n, "`", 1, i + 1)
+			if found then
+				sgr(out, "[38;5;222m")
+				local _code = buf.buf_push_bytes(out, at(p, i + 1), j - i - 1)
+				sgr(out, "[39m")
+				i = j + 1
+				continue
+			end
+		elseif c == 92 and i + 1 < n and (p[i + 1] == 42 or p[i + 1] == 91 or p[i + 1] == 96) then
+			i += 1
+			c = p[i]
+		elseif (c == 42 or c == 95 or c == 126) and i + 1 < n and p[i + 1] == c then
+			local _end, pair = buf.bytes_find(p, n, at(p, i), 2, i + 2)
+			if c == 126 and (strike or pair) then
+				if strike then sgr(out, "[29m") else sgr(out, "[9m") end
+				strike = not strike
+				i += 2
+				continue
+			elseif c ~= 126 and (strong or pair) then
+				if strong then sgr(out, "[22m") else sgr(out, "[1m") end
+				strong = not strong
+				i += 2
+				continue
+			end
+		elseif c == 42 or (c == 95 and (italic or i == 0 or p[i - 1] == 32)) then
+			local _end, pair = buf.bytes_find(p, n, at(p, i), 1, i + 1)
+			if italic or (pair and p[i + 1] ~= 32) then
+				if italic then sgr(out, "[23m") else sgr(out, "[3m") end
+				italic = not italic
+				i += 1
+				continue
+			end
+		end
+		local _c = buf.buf_push_byte(out, c)
+		i += 1
+	end
+end
+
+// The caller commits the returned fence state only when the line is complete.
+export function render_line(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32, out: *buf.Buf): u32
+	buf.buf_clear(out)
+	local p = src.ptr as *const u8
+	local n = src.len
+	if n == 0 and fence == 0 then return 0 end
+	local _indent = buf.buf_push_cstr(out, "  ")
+	local i: usize = 0
+	while i < n and p[i] == 32 do i += 1 end
+	if n - i >= 3 and (p[i] == 96 or p[i] == 126) and p[i + 1] == p[i] and p[i + 2] == p[i] and (fence == 0 or fence == p[i] as u32) then
+		sgr(out, "[2;36m")
+		if fence ~= 0 then
+			local _close = buf.buf_push_cstr(out, "╰──")
+			sgr(out, "[0m")
+			return 0
+		end
+		local _open = buf.buf_push_cstr(out, "╭── ") and buf.buf_push_bytes(out, at(p, i + 3), n - i - 3)
+		sgr(out, "[0m")
+		return p[i] as u32
+	end
+	if fence ~= 0 then
+		sgr(out, "[2;36m│ ")
+		sgr(out, "[0m")
+		if n > 0 and p[0] == 43 then sgr(out, "[32m") elseif n > 0 and p[0] == 45 then sgr(out, "[31m") end
+		local _code = buf.buf_push_bytes(out, p, n)
+	else
+		local _pad = buf.buf_push_bytes(out, p, i)
+		local h = i
+		while h < n and p[h] == 35 do h += 1 end
+		if h > i and h - i <= 6 and h < n and p[h] == 32 then
+			sgr(out, "[1;96m")
+			i = h + 1
+		elseif n - i >= 2 and (p[i] == 45 or p[i] == 42 or p[i] == 43) and p[i + 1] == 32 then
+			i += 2
+			if n - i >= 4 and p[i] == 91 and p[i + 2] == 93 and p[i + 3] == 32 and (p[i + 1] == 32 or p[i + 1] == 120 or p[i + 1] == 88) then
+				if p[i + 1] == 32 then sgr(out, "[2m○ ") else sgr(out, "[32m● ") end
+				i += 4
+			else
+				sgr(out, "[36m• ")
+			end
+			sgr(out, "[0m")
+		elseif n - i >= 2 and p[i] == 62 and p[i + 1] == 32 then
+			sgr(out, "[36m│ ")
+			sgr(out, "[0;3m")
+			i += 2
+		elseif buf.bytes_eq(at(p, i), n - i, "---", 3) or buf.bytes_eq(at(p, i), n - i, "***", 3) then
+			sgr(out, "[2m────────────────")
+			i = n
+		end
+		inline_text(out, cwd, at(p, i), n - i)
+	end
+	sgr(out, "[0m")
+	return fence
+end
+end

@@ -9,6 +9,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "markdown.hydro" as md
 
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
@@ -65,9 +66,6 @@ export struct TuiState
 	spinner_frame: u32
 	expanded_tools: u32
 	in_code_fence: u32
-	in_inline_code: u32
-	in_bold: u32
-	at_line_start: u32
 	kitty_active: u32
 	kitty_pushed: u32
 	modify_other_keys: u32
@@ -76,8 +74,7 @@ export struct TuiState
 	prev_rows: u32
 	prev_cols: u32
 	prev_cur_row: u32
-	md_pend_len: u32
-	md_pend: [8]u8
+	md_line: buf.Buf
 	utf8_pend_len: u32
 	utf8_pend: [4]u8
 	orig_tios: [72]u8
@@ -758,7 +755,7 @@ export function tui_init(t: *TuiState)
 	host.mem_zero(t as *u8, sizeof(TuiState))
 	t.cols = 80
 	t.rows = 24
-	t.at_line_start = 1
+	local _md = buf.buf_init(&t.md_line, 0)
 	t.force_full_redraw = 1
 	local _a = buf.buf_init(&t.hist_pool, 0)
 	local _b = buf.buf_init(&t.hist_offs, 0)
@@ -876,6 +873,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tx_pool)
 	buf.buf_free(&t.tx_offs)
 	buf.buf_free(&t.tx_cur_line)
+	buf.buf_free(&t.md_line)
 	buf.buf_free(&t.spinner_label)
 	buf.buf_free(&t.tab_titles)
 	buf.buf_free(&t.tab_flags)
@@ -2729,6 +2727,7 @@ function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
 		return
 	end
 	t.tx_count = t.tx_count + 1
+	if t.tx_scroll > 0 then t.tx_scroll += 1 end
 end
 
 function tx_get_line(t: *const TuiState, idx: u32): (*const u8, usize)
@@ -2812,10 +2811,25 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 
 	local last_sgr: [48]u8
 	local last_sgr_len: usize = 0
+	local link_off: usize = 0
+	local link_len: usize = 0
 	local vcol: u32 = 0
 	local has_ansi = false
 	local i: usize = 0
 	while i < len do
+		// Internally generated OSC 8 spans are zero-width. Balance each
+		// physical row so differential redraws never leak a clickable target.
+		if src[i] == 27 and i + 4 < len and src[i + 1] == 93 and src[i + 2] == 56 and src[i + 3] == 59 and src[i + 4] == 59 then
+			local j = i + 5
+			while j < len and src[j] ~= 7 do j += 1 end
+			if j == len then break end
+			local _osc = buf.buf_push_bytes(&line, ((src as u64) + (i as u64)) as *const u8, j + 1 - i)
+			link_off = i
+			link_len = j + 1 - i
+			if link_len == 6 then link_len = 0 end
+			i = j + 1
+			continue
+		end
 		if src[i] == 27 and i + 1 < len and src[i + 1] == 91 then
 			local j = i + 2
 			while j < len and not (src[j] >= 64 and src[j] <= 126) do
@@ -2853,12 +2867,14 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 		end
 		local w = cp_display_width(cp)
 		if vcol + w > mc and vcol > 0 then
+			if link_len > 0 then local _close = push_esc(&line, "]8;;") and buf.buf_push_byte(&line, 7) end
 			if has_ansi then
 				local _rst = push_esc(&line, "[0m")
 			end
 			frame_push_line(vis, line.ptr as *const u8, line.len)
 			buf.buf_clear(&line)
 			vcol = 0
+			if link_len > 0 then local _open = buf.buf_push_bytes(&line, ((src as u64) + (link_off as u64)) as *const u8, link_len) end
 			if last_sgr_len > 0 then
 				local _re = buf.buf_push_bytes(&line, &last_sgr[0] as *const u8, last_sgr_len)
 				has_ansi = true
@@ -2876,6 +2892,7 @@ function wrap_ansi_line_into_frame(src: *const u8, len: usize, max_w: u32, vis: 
 		vcol = vcol + w
 		i = i + blen
 	end
+	if link_len > 0 then local _close = push_esc(&line, "]8;;") and buf.buf_push_byte(&line, 7) end
 	if has_ansi then
 		local _rst2 = push_esc(&line, "[0m")
 	end
@@ -3940,7 +3957,6 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 		local _hint = buf.buf_push_cstr(&text, " · enter to queue")
 	end
 	local _hint = buf.buf_push_cstr(&text, " · esc to interrupt")
-	local _color = push_esc(line, "[36m")
 	push_spinner(line, t.spinner_frame)
 	if max_w > 2 then
 		local _dim = push_esc(line, "[0;2m ")
@@ -4609,154 +4625,12 @@ end
 // Chunk-Safe Sanitized Streaming Markdown Renderer
 // ============================================================================
 
-function md_process_buf(t: *TuiState, b: *buf.Buf, src: *const u8, slen: usize, is_final: bool)
-	local i: usize = 0
-	while i < slen do
-		local c = src[i]
-
-		if c == 10 then
-			local _rn = push_esc(b, "[0m")
-			local _nl = buf.buf_push_byte(b, 10)
-			if t.in_code_fence == 0 then
-				if t.in_bold ~= 0 then
-					local _rb = push_esc(b, "[1m")
-				end
-				if t.in_inline_code ~= 0 then
-					local _ri = push_esc(b, "[36m")
-				end
-			end
-			t.at_line_start = 1
-			i = i + 1
-			continue
-		end
-
-		// Buffer trailing 1..2 backticks across chunk boundaries
-		if not is_final and c == 96 then
-			local rem = slen - i
-			if rem == 1 then
-				t.md_pend[0] = 96
-				t.md_pend_len = 1
-				break
-			elseif rem == 2 and src[i + 1] == 96 then
-				t.md_pend[0] = 96
-				t.md_pend[1] = 96
-				t.md_pend_len = 2
-				break
-			end
-		end
-
-		// Triple backtick code-fence toggle
-		if c == 96 and i + 2 < slen and src[i + 1] == 96 and src[i + 2] == 96 then
-			if t.in_code_fence == 0 then
-				t.in_code_fence = 1
-				t.in_inline_code = 0
-				t.in_bold = 0
-				local _f1 = push_esc(b, "[36m")
-			else
-				t.in_code_fence = 0
-				local _f2 = push_esc(b, "[0m")
-			end
-			local _f3 = buf.buf_push_cstr(b, "```")
-			t.at_line_start = 0
-			i = i + 3
-			continue
-		end
-
-		if t.in_code_fence ~= 0 then
-			if t.at_line_start ~= 0 then
-				if c == 43 then
-					local _dg = push_esc(b, "[32m")
-				elseif c == 45 then
-					local _dr = push_esc(b, "[31m")
-				else
-					local _dc = push_esc(b, "[36m")
-				end
-				t.at_line_start = 0
-			end
-			local _cc = buf.buf_push_byte(b, c)
-			i = i + 1
-			continue
-		end
-
-		// Outside code fence
-		if t.at_line_start ~= 0 and c == 35 then
-			local _hd = push_esc(b, "[1;36m")
-			local _hc = buf.buf_push_byte(b, c)
-			t.at_line_start = 0
-			i = i + 1
-			continue
-		end
-
-		if c == 96 then
-			if t.in_inline_code == 0 then
-				t.in_inline_code = 1
-				local _ic1 = push_esc(b, "[36m")
-			else
-				t.in_inline_code = 0
-				local _ic2 = push_esc(b, "[0m")
-				if t.in_bold ~= 0 then
-					local _ic3 = push_esc(b, "[1m")
-				end
-			end
-			t.at_line_start = 0
-			i = i + 1
-			continue
-		end
-
-		// Buffer trailing single '*' across chunk boundaries when bold is possible
-		if not is_final and t.in_inline_code == 0 and c == 42 and i + 1 == slen then
-			t.md_pend[0] = 42
-			t.md_pend_len = 1
-			break
-		end
-
-		if t.in_inline_code == 0 and c == 42 and i + 1 < slen and src[i + 1] == 42 then
-			if t.in_bold == 0 then
-				t.in_bold = 1
-				local _bd1 = push_esc(b, "[1m")
-			else
-				t.in_bold = 0
-				local _bd2 = push_esc(b, "[0m")
-			end
-			t.at_line_start = 0
-			i = i + 2
-			continue
-		end
-
-		local _outc = buf.buf_push_byte(b, c)
-		t.at_line_start = 0
-		i = i + 1
-	end
-end
-
-function tx_stream_feed_bytes(t: *TuiState, data: *const u8, dlen: usize)
-	local i: usize = 0
-	while i < dlen do
-		local c = data[i]
-		if c == 10 then
-			tx_push_line(t, t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len)
-			buf.buf_clear(&t.tx_cur_line)
-		else
-			if t.tx_cur_line.len == 0 then
-				local _in = buf.buf_push_cstr(&t.tx_cur_line, "  ")
-			end
-			local _cb = buf.buf_push_byte(&t.tx_cur_line, c)
-		end
-		i = i + 1
-	end
-end
-
 export function tui_stream_begin(t: *TuiState)
-	if t.spinner_active ~= 0 then
-		tui_spinner_clear(t)
-	end
+	if t.spinner_active ~= 0 then tui_spinner_clear(t) end
 	t.in_code_fence = 0
-	t.in_inline_code = 0
-	t.in_bold = 0
-	t.at_line_start = 1
-	t.md_pend_len = 0
 	t.utf8_pend_len = 0
 	t.last_stream_had_bytes = 0
+	buf.buf_clear(&t.md_line)
 	buf.buf_clear(&t.tx_cur_line)
 end
 
@@ -4825,87 +4699,47 @@ export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 		return
 	end
 
-	local src: buf.Buf
-	if not buf.buf_init(&src, raw.len + (t.md_pend_len as usize) + 16) then
-		return
-	end
-	defer buf.buf_free(&src)
-
-	if t.md_pend_len > 0 then
-		local _p = buf.buf_push_bytes(&src, &t.md_pend[0] as *const u8, t.md_pend_len as usize)
-		t.md_pend_len = 0
-	end
-	if not tui_sanitize_into(&src, raw.ptr as *const u8, raw.len, true) then
-		return
-	end
-
-	local b: buf.Buf
-	if not buf.buf_init(&b, src.len * 2 + 64) then
-		return
-	end
-	defer buf.buf_free(&b)
-
-	md_process_buf(t, &b, src.ptr as *const u8, src.len, false)
-	if b.len == 0 then
-		return
-	end
-	if t.raw_active == 0 and t.spinner_active ~= 0 then
-		tui_spinner_clear(t)
-	end
 	if t.raw_active == 0 then
-		local _fl = tui_flush(&b)
+		tui_spinner_clear(t)
+		tui_write_sanitized(host.STDOUT_FD, raw.ptr, raw.len, true)
 		return
 	end
 	if t.last_stream_had_bytes == 0 then
 		t.last_stream_had_bytes = 1
 		tx_ensure_blank(t)
 	end
-	tx_stream_feed_bytes(t, b.ptr as *const u8, b.len)
+	// Re-render only the unfinished logical line. A delimiter or link may
+	// arrive across any number of transport chunks, including UTF-8 splits.
+	local start: usize = 0
+	while start < raw.len do
+		local stop = start
+		while stop < raw.len and raw.ptr[stop] ~= 10 do stop += 1 end
+		local part = ((raw.ptr as u64) + (start as u64)) as *const u8
+		if not tui_sanitize_into(&t.md_line, part, stop - start, true) then return end
+		local next_fence = md.render_line(&t.md_line, &t.cwd_label, t.in_code_fence, &t.tx_cur_line)
+		if stop < raw.len then
+			t.in_code_fence = next_fence
+			tx_push_line(t, t.tx_cur_line.ptr, t.tx_cur_line.len)
+			buf.buf_clear(&t.md_line)
+			buf.buf_clear(&t.tx_cur_line)
+		end
+		start = stop + 1
+	end
 	render_busy_screen(t, true)
 end
 
 export function tui_stream_end(t: *TuiState)
 	local _sc = handle_sigcont_if_needed(t)
-	local b: buf.Buf
-	if buf.buf_init(&b, 64) then
-		if t.md_pend_len > 0 then
-			local plen = t.md_pend_len as usize
-			t.md_pend_len = 0
-			md_process_buf(t, &b, &t.md_pend[0] as *const u8, plen, true)
-		end
-		if t.raw_active == 0 then
-			local _r = push_esc(&b, "[0m")
-			local _r2 = push_esc(&b, "[39;49m")
-			local _fl = tui_flush(&b)
-		else
-			if b.len > 0 then
-				if t.last_stream_had_bytes == 0 then
-					t.last_stream_had_bytes = 1
-					tx_ensure_blank(t)
-				end
-				tx_stream_feed_bytes(t, b.ptr as *const u8, b.len)
-			end
-			if t.tx_cur_line.len > 0 then
-				local _r3 = push_esc(&t.tx_cur_line, "[0m")
-				tx_push_line(t, t.tx_cur_line.ptr as *const u8, t.tx_cur_line.len)
-				buf.buf_clear(&t.tx_cur_line)
-			end
-			if t.last_stream_had_bytes ~= 0 then
-				tx_ensure_blank(t)
-			end
-			if t.progress_active ~= 0 then
-				tui_set_progress(t, false)
-			end
-			t.spinner_active = 0
-			render_busy_screen(t, false)
-		end
-		buf.buf_free(&b)
+	if t.raw_active ~= 0 then
+		if t.tx_cur_line.len > 0 then tx_push_line(t, t.tx_cur_line.ptr, t.tx_cur_line.len) end
+		buf.buf_clear(&t.tx_cur_line)
+		buf.buf_clear(&t.md_line)
+		if t.last_stream_had_bytes ~= 0 then tx_ensure_blank(t) end
+		if t.progress_active ~= 0 then tui_set_progress(t, false) end
+		t.spinner_active = 0
+		render_busy_screen(t, false)
 	end
 	t.in_code_fence = 0
-	t.in_inline_code = 0
-	t.in_bold = 0
-	t.at_line_start = 1
-	t.md_pend_len = 0
 	t.utf8_pend_len = 0
 	t.last_stream_had_bytes = 0
 end

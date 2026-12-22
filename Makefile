@@ -14,6 +14,7 @@ HYDRO_FLAGS  := -t portable -I . -I $(CHAI_DIR) -S $(SAPPHIRE_STD)
 HYDRO_MODS := \
 	abra/buf.asm \
 	abra/progress.asm \
+	abra/markdown.asm \
 	abra/json.asm \
 	abra/tools.asm \
 	abra/session.asm \
@@ -100,7 +101,10 @@ abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bri
 abra/plugins.asm: src/plugins.hydro src/buf.hydro src/json.hydro src/tui.hydro src/provider.hydro src/providers_store.hydro asm/chai_bridge.asm asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/tui.asm: src/tui.hydro src/buf.hydro asm/host.asm | abra
+abra/markdown.asm: src/markdown.hydro src/buf.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/tui.asm: src/tui.hydro src/markdown.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/rpc.asm: src/rpc.hydro src/buf.hydro asm/host.asm | abra
