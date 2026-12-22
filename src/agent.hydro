@@ -2486,7 +2486,7 @@ function show_context(a: *AgentState, force: bool, tree: bool)
 	else
 		ok = buf.buf_push_cstr(&text, "Context ~") and buf.buf_push_u64(&text, a.view.used) and buf.buf_push_byte(&text, 47) and
 			buf.buf_push_u64(&text, a.view.window) and buf.buf_push_cstr(&text, " tokens · ") and buf.buf_push_u64(&text, a.view.folded) and
-			buf.buf_push_cstr(&text, " folded · ") and buf.buf_push_u64(&text, session_counter(&doc, "journalBytes")) and buf.buf_push_cstr(&text, " bytes saved on disk")
+			buf.buf_push_cstr(&text, " folded · ") and buf.buf_push_u64(&text, session_counter(&doc, "journalBytes")) and buf.buf_push_cstr(&text, " journal bytes")
 	end
 	if ok then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, text.ptr, text.len) end
 end
@@ -3002,9 +3002,10 @@ function print_help()
 	print_stdout("  abra --mode rpc                         Bidirectional JSONL RPC on stdin/stdout\n")
 	print_stdout("  abra mcp [--readonly] [--subagents]     Serve Abra tools over MCP stdio\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
+	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra server start|status|stop          Manage the shared per-user server\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
-	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
+	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
 	print_stdout("  abra sessions export <file.abra>        Stream ABRA1 session as Pi JSONL\n")
@@ -5682,7 +5683,7 @@ function server_history(a: *AgentState, path: *const u8, len: usize, out: *buf.B
 	return len == 7 and buf.buf_push_byte(out, 93)
 end
 
-function snapshot_session(a: *AgentState, out: *buf.Buf): bool
+function checkpoint_session(a: *AgentState, out: *buf.Buf): bool
 	if a.has_session == 0 or a.msg_count == 0 or a.session.failed ~= 0 then return false end
 	local id, size = history_name(a.sess_path.ptr, a.sess_path.len)
 	return buf.buf_push_cstr(out, "{\"id\":") and buf.buf_push_json_str(out, id, size) and buf.buf_push_cstr(out, ",\"leaf\":") and
@@ -5691,7 +5692,7 @@ end
 
 function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: *buf.Buf): bool
 	if op == server.HISTORY then return server_history(a, ptr, len, out) end
-	if op == server.SAVE then return snapshot_session(a, out) end
+	if op == server.SAVE then return checkpoint_session(a, out) end
 	if op == server.CATALOG then
 		local schemas: buf.Buf
 		local _init = buf.buf_init(&schemas, 0)
@@ -6752,7 +6753,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "storage", 7) then
 		local rc = storage.run(&a.home, argc, argv)
-		if rc == 64 then print_stderr("Usage: abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n") end
+		if rc == 64 then print_stderr("Usage: abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n       abra storage pin|unpin <log-basename>\n") end
 		return rc
 	end
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "server", 6) then
@@ -7227,7 +7228,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /pivot /compact /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
