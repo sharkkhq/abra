@@ -3,9 +3,12 @@
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import urllib.request
 
 
@@ -87,6 +90,11 @@ def peer():
             if text.endswith('truncated'):
                 send(id=req['id'], result=dict(stopReason='max_tokens'))
                 continue
+            if text.endswith('quiet-turn'):
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', name='waiting-for-cancel', status='in_progress')))
+                assert json.loads(sys.stdin.readline())['method'] == 'session/cancel'
+                return
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -173,6 +181,40 @@ def history(cmd, work, env):
         proc.wait(timeout=5)
 
 
+def interactive(cmd, work, env):
+    """Exercise Esc without text deltas, then pivot a saved conversation and reopen it."""
+    args = [*cmd, '--provider', 'acp', '--session', 'saved.abra']
+    master, slave = os.openpty()
+    termios.tcsetwinsize(slave, (32, 110))
+    proc = subprocess.Popen(args, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+
+    def expect(marker):
+        seen = bytearray()
+        deadline = time.monotonic() + 8
+        while marker not in seen:
+            assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], (marker, seen[-300:])
+            seen.extend(os.read(master, 32768))
+
+    try:
+        expect(b'gemini-4-neon')
+        os.write(master, b'quiet-turn\r')
+        expect(b'waiting-for-cancel')
+        os.write(master, b'\x1b')
+        expect(b'[aborted]')
+        os.write(master, b'/pivot\r')
+        expect(b'Pivoted cleanly')
+        os.write(master, b'/quit\r')
+        assert proc.wait(timeout=5) == 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        os.close(master)
+    subprocess.run([*args, '-p', 'reopen'], cwd=work, env=env, capture_output=True, timeout=10, check=True)
+    last = json.loads((work / 'requests').read_text().splitlines()[-1])[1]
+    assert last.endswith('reopen') and 'quiet-turn' not in last
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +222,7 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
         history(cmd, work, env)
+        interactive(cmd, work, env)
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
                                 env=env, timeout=10, check=True, capture_output=True, text=True)
         assert 'private' not in stream.stdout and 'stale' not in stream.stdout

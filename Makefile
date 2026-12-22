@@ -34,7 +34,7 @@ HYDRO_MODS := \
 	abra/client.asm \
 	abra/agent.asm
 
-.PHONY: all hydro check cli test clean
+.PHONY: all hydro check cli test test-acp clean
 
 all: hydro check cli test
 
@@ -138,6 +138,10 @@ $(BUILD_DIR)/test_suite_a64: tests/test_suite.asm tests/test_suite.hydro $(HYDRO
 test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 	./$(BUILD_DIR)/test_suite_x64
 	$(QEMU_A64) ./$(BUILD_DIR)/test_suite_a64
+
+test-acp: cli
+	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_acp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 clean:
 	rm -rf $(BUILD_DIR) abra/*.asm

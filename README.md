@@ -4,7 +4,7 @@
 
 Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, four razor-sharp core tools, a sub-1,000-token system prompt, transparent tree-structured sessions, and deep extensibility — and pushes it to its logical conclusion on a bare-metal native stack with an embedded Python 3.12 runtime (**Chai**) for both **Code Mode** and **extensions**.
 
-> **Status:** Working dual-arch zero-libc native implementation (`v0.1.0`) — **2.1 MiB** (`aapcs64`) / **2.2 MiB** (`sysv_x64`) single static binary, **0.17 ms** cold CLI startup, **0.37 ms** embedded Chai Python 3.12 execution, **1,897 / 1,877 contract-proven** Sapphire checks (`0` findings), and **8/8 dual-arch test suites passing** on native `x86_64` and `qemu-aarch64`.
+> **Status:** `v0.1.0` builds a single static Linux binary for x86-64 and AArch64. Tests run on native `x86_64` and `qemu-aarch64`.
 
 ## Build & Quick Start
 
@@ -30,6 +30,24 @@ make all           # hydro compile + dual-arch sapphire check + build x64/a64 + 
 ./build/abra_x64 sessions relocate work.abra "/new/project/path"
 ./build/abra_x64 sessions export work.abra
 ```
+
+## Gemini through Antigravity ACP
+
+Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.1). Abra starts `agy acp` and registers the running Abra binary as a local stdio MCP server. Linux `/proc` must be available.
+
+```bash
+./build/abra_x64 --provider acp
+./build/abra_x64 --readonly --model acp/gemini-4-neon-high -p 'Review src/agent.hydro'
+./build/abra_x64 --provider acp --subagents --code-mode hybrid --mode json -p 'Analyze the project'
+```
+
+In the TUI, `/acp` selects Neon High. `/acp hydrogen`, `/acp carbon`, `/acp helium`, and `/model acp/<model>` switch models. Abra forwards its system prompt, project context, and plugin prompt changes, and supplies conversation history when it starts a fresh ACP session. Tool updates appear in the TUI and event streams. `agy` handles authentication, Gemini requests, and the internal agent loop.
+
+**Permissions:** Abra disables default `agy` customizations, asks Gemini to use the `abra` MCP server, and grants one-time permission only for enabled Abra tools. The server uses Abra's native `read`, `grep`, `edit`, `write`, and `bash` dispatcher. `--readonly` exposes only `read` and `grep` and requests plan mode. `--subagents` and `--code-mode hybrid` enable their respective tools in writable print sessions. Subagents launched through MCP inherit a filtered environment; configure providers accordingly.
+
+Direct ACP filesystem and terminal requests are disabled by default. `--acp-reverse` opts into these additional handlers for trusted ACP peers; read-only mode still rejects writes and terminal creation. The CLI runs with your OS permissions. Tool policy cannot prevent an external agent from taking actions internally. Use a trusted `agy` executable and workspace.
+
+`abra mcp [--cwd PATH] [--readonly]` also serves these tools directly over stdin/stdout. `make test-acp` runs offline protocol, session, cancellation, and tool tests on both architectures with Python 3.11+ and QEMU. It requires no model credentials.
 
 ---
 
