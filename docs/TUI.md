@@ -12,4 +12,6 @@ The home screen centers a two-tone green block wordmark above the workspace path
 
 **Tools.** Keep consecutive tool results in a single disclosure row. Use `▸` for the summary and `▾` for the expanded list. Preserve the user’s draft, the position of the heading and the open or closed state of other groups when toggling a row. A new assistant message ends the group.
 
+**Live activity.** Use the existing busy row. Pulse the count and label in blue for subagents and yellow for shells. Hide zero counts and keep text positions stable. Ctrl+G or a counter click opens a nonblocking dialog; keep reading process pipes while it is open. Highlight the selected job, align elapsed times on the right and follow its output until the user scrolls up. Esc returns to the chat without interrupting work.
+
 **Terminal support.** Abra asks for the background with OSC 11 on entry. It renders immediately using a Milotic view tone, with `COLORFGBG` as a light-theme hint. A reply updates the shades without changing the draft. Truecolor terminals get RGB shades, 256-color terminals use a neutral ramp and green accents, and basic terminals use ANSI colors and reverse video. The terminal palette itself is never modified.

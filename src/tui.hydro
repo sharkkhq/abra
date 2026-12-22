@@ -126,6 +126,8 @@ export struct TuiState
 	job_dirty: bool
 	job_frame: u64
 	job_row: u32
+	job_shell_col: u32
+	job_back_row: u32
 	job_index: usize
 	job_first: usize
 	job_list_row: u32
@@ -4521,6 +4523,11 @@ function job_counts(t: *TuiState, line: *buf.Buf, width: u32): u32
 	local short = width < 15 or (width < 26 and t.shells > 0 and t.subagents > 0)
 	local used = job_count(t, line, false, width, short)
 	if used > 0 and t.shells > 0 and used + 2 < width then push_spaces(line, 2); used += 2 end
+	if not t.job_open then
+		local margin = (t.cols - width + 1) / 2
+		if width + margin >= t.cols then margin = 0 end
+		t.job_shell_col = margin + used + 1
+	end
 	return used + job_count(t, line, true, width - used, short)
 end
 
@@ -4671,6 +4678,7 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 	if total > t.job_height then hint = "Esc back   ↑↓ switch   PgUp/PgDn scroll   End follow" end
 	if t.job_top > 0 then hint = "Esc back   End follow   ↑↓ switch   PgUp/PgDn scroll" end
 	local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
+	t.job_back_row = (rows - height) / 2 + frame.count + 1
 	frame_push_line(frame, line.ptr, line.len)
 	if padded then frame_push_line(frame, "", 0) end
 end
@@ -4678,10 +4686,18 @@ end
 function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 	local click = ev.kind == KEY_HOVER and ev.mod_mask == 0
 	local toggle = ev.kind == KEY_CTRL and ev.cp == 103
+	local count = t.jobs.len / sizeof(Job)
 	if not t.job_open then
-		if t.jobs.len == 0 or not (toggle or (click and ev.cp == t.job_row)) then return false end
+		if count == 0 or not (toggle or (click and ev.cp == t.job_row)) then return false end
 		t.job_open = true
-		select_job(t, 0)
+		local idx: usize = 0
+		if click then
+			local jobs = t.jobs.ptr as *Job
+			local shell = ev.mouse_col >= t.job_shell_col and t.shells > 0
+			while idx < count and (jobs[idx].kind == progress.SHELL) ~= shell do idx += 1 end
+			if idx == count then idx = 0 end
+		end
+		select_job(t, idx)
 		return true
 	end
 	if ev.kind == KEY_RESIZE or ev.kind == KEY_EOF then return false end
@@ -4690,8 +4706,7 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 		release_jobs(t)
 		return false
 	end
-	local count = t.jobs.len / sizeof(Job)
-	if toggle or ev.kind == KEY_ESC or ev.kind == KEY_ENTER or (ev.kind == KEY_CHAR and ev.cp == 113) then
+	if toggle or (click and ev.cp == t.job_back_row) or ev.kind == KEY_ESC or ev.kind == KEY_ENTER or (ev.kind == KEY_CHAR and ev.cp == 113) then
 		t.job_open = false
 		release_jobs(t)
 	elseif click and ev.cp >= t.job_list_row and ev.cp < t.job_list_row + t.job_visible then
@@ -5566,7 +5581,6 @@ export function tui_stream_begin(t: *TuiState)
 	buf.buf_clear(&t.tx_cur_line)
 end
 
-// Returns number of trailing incomplete UTF-8 bytes (0..3) at end of [ptr, len).
 export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 	local _sc = handle_sigcont_if_needed(t)
 	if (ptr as u64) == 0 or len == 0 then

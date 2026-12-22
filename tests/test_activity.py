@@ -124,14 +124,18 @@ def exercise(cmd, work, server, nested):
         tty.send(b'\x1b')
         tty.expect(b'^G view')
         tty.expect(b'pending draft')
-        tty.send(b'\x07')
+        frame = tty.expect(b'1 shell')
+        row = int(re.findall(rb'\x1b\[(\d+);1H', frame)[-1])
+        tty.send(f'\x1b[<0;{18 if nested else 6};{row}M'.encode())
         tty.expect(b'Live activity')
+        tty.expect(b'Compiling modules')
         os.write(gates[0], b'go\n')
         server.release.set()
-        tty.expect(b'done ')
+        tty.expect(b'Finished')
         tty.send(b'\x07')
-        tty.expect(b'Checks finished')
-        tty.expect(b'pending draft')
+        chat = tty.expect(b'pending draft')
+        if b'Checks finished' not in chat:
+            tty.expect(b'Checks finished')
         if nested:
             assert 'Parser ready.' in server.result and 'Checks finished' in server.result
             assert 'Compiling modules' not in server.result and 'bash (parallel)' not in server.result

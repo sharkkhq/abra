@@ -81,8 +81,11 @@ Choose one response style:
 | `prompt` | `{message}` before inference. |
 | `delta` | `{text}` to append. |
 | `tool_call`, `tool_call_update` | Activity, target, status and results. ACP may emit additional session updates. |
+| `activity` | Native process preview: `{activity, id, parent?, data}`. See below. |
 | `error` | `{error}` including `cancelled`. |
 | `done` | Final result with counters and `ok`. `text` is the final answer; avoid appending it again after deltas. |
+
+For a live process view, track `activity` events by numeric `id` within a turn. `activity` is `subagent` or `shell` at start (`data` is the task or command), `output` for preview chunks to append, and `done` or `failed` at exit. A shell launched inside a subagent carries its `parent` ID. Remove remaining children when a parent ends and clear the list at the turn's `done` event. Count process starts, not `tool_call` events: one batch can launch many processes. Previews may omit high-volume output; use the completed tool result for the transcript. ACP providers report their own tool updates instead.
 
 `POST /sessions/:id/abort` with `{}` requests cancellation. Wait for `done` or `busy:false` before submitting another turn. Completed tool effects can remain. `"cancelOnDisconnect":true` opts a synchronous prompt into cancellation when the client disconnects. `POST /sessions/:id/steer` asks the native loop to finish the current tool or batch and skip unstarted calls. Send the next message after the turn settles. ACP controls its own response boundary.
 
