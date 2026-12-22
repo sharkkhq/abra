@@ -117,7 +117,9 @@ def peer():
                 update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
                 args = dict(ServerName='abra', ToolName='read', Arguments=dict(path='sample.txt'))
                 update('tool_call', rawInput=args, toolCallId='r', status='in_progress')
-                update('tool_call_update', rawInput=args, toolCallId='r', status='completed', rawOutput='result')
+                update('tool_call', name='grep', rawInput=dict(pattern='example', path='src'), toolCallId='g', status='in_progress')
+                update('tool_call_update', toolCallId='g', status='completed', content=[dict(content=dict(type='text', text='matched line'))])
+                update('tool_call_update', toolCallId='r', status='completed', rawOutput='result')
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
             answer = 'SECOND_ANSWER' if text == 'queued correction' else 'ack'
@@ -259,8 +261,10 @@ def main():
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
                                 env=env, timeout=10, check=True, capture_output=True, text=True)
         assert 'private' not in stream.stdout and 'stale' not in stream.stdout
-        events = {e['type']: e for e in map(json.loads, stream.stdout.splitlines())}
-        assert events['tool_call']['tool'] == 'read' and events['tool_result']['output'] == 'result'
+        records = list(map(json.loads, stream.stdout.splitlines()))
+        events = {e['type']: e for e in records}
+        assert [(e['tool'], e['output']) for e in records if e['type'] == 'tool_result'] == [('grep', 'matched line'), ('read', 'result')]
+        assert events['tool_call']['tool'] == 'grep'
         assert 'usage_update' in events and events['assistant_message']['text'] == 'ack'
         short = subprocess.run([*cmd, '--provider', 'acp', '-p', 'truncated'], cwd=work,
                                env=env, timeout=10, capture_output=True, text=True)

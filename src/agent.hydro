@@ -116,6 +116,7 @@ export struct AgentState
 	prov_store_path:  buf.Buf
 	model_pool: buf.Buf
 	model_options: buf.Buf
+	pending_calls: buf.Buf
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
 	tui_st:           tui.TuiState
@@ -247,6 +248,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.sess_path, 256)
 	ok = ok and buf.buf_init(&a.prov_store_path, 0)
 	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0)
+	ok = ok and buf.buf_init(&a.pending_calls, 0)
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
 	ok = ok and buf.buf_init(&a.tabs, 0)
@@ -315,6 +317,8 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.prov_store_path)
 	buf.buf_free(&a.model_pool)
 	buf.buf_free(&a.model_options)
+	clear_pending_calls(a)
+	buf.buf_free(&a.pending_calls)
 	prov.provider_cfg_free(&a.p_cfg)
 	buf.buf_free(&a.safe_envp)
 	buf.buf_free(&a.cwd)
@@ -1735,31 +1739,100 @@ function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	return 0
 end
 
+function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const u8, len: usize)
+	local label: buf.Buf
+	if not buf.buf_init(&label, 0) then return end
+	defer buf.buf_free(&label)
+	local _name = tui.tui_sanitize_into(&label, name, n, false)
+	if len > 0 then
+		local _detail = buf.buf_push_cstr(&label, "  ") and tui.tui_sanitize_into(&label, target, len, false)
+	end
+	tui.tui_spinner_tick(&a.tui_st, label.ptr, label.len, 0)
+end
+
 function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *buf.Buf, out: *tools.ToolOut)
-	if a.mode == MODE_JSON or a.mode == MODE_RPC then
+	if a.sse_out_fd >= 0 then
+		// Use the same event shape as an ACP completion for connected TUIs.
+		local event: buf.Buf
+		if not buf.buf_init(&event, 0) then return end
+		defer buf.buf_free(&event)
+		local status: *const u8 = "completed"
+		if out.is_error ~= 0 then status = "failed" end
+		local ok = buf.buf_push_cstr(&event, "{\"sessionUpdate\":\"tool_call_update\",\"name\":") and buf.buf_push_json_str(&event, name, n)
+		ok = ok and buf.buf_push_cstr(&event, ",\"target\":") and buf.buf_push_json_str(&event, target.ptr, target.len)
+		ok = ok and buf.buf_push_cstr(&event, ",\"status\":") and buf.buf_push_json_str(&event, status, buf.cstr_len(status))
+		ok = ok and buf.buf_push_cstr(&event, ",\"wall_ms\":") and buf.buf_push_u64(&event, out.wall_ms)
+		ok = ok and buf.buf_push_cstr(&event, ",\"rawOutput\":") and buf.buf_push_json_str(&event, out.text.ptr, out.text.len) and buf.buf_push_byte(&event, 125)
+		if not ok or not server.server_sse_send(a.sse_out_fd, "tool_call_update", event.ptr, event.len) then a.p_cfg.aborted = 1 end
+	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0)
 	elseif a.mode == MODE_TUI then
 		tui.tui_spinner_clear(&a.tui_st)
-		tui.tui_save_tool_out(&a.tui_st, out.text.ptr, out.text.len)
 		local card: tui.TuiToolCard
 		host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
 		card.tool_ptr = name
 		card.tool_len = n
 		card.arg_ptr = target.ptr
 		card.arg_len = target.len
-		if out.is_error ~= 0 then
-			card.err_ptr = out.text.ptr
-			card.err_len = out.text.len
-			card.is_error = 1
-		end
+		card.output = out.text.ptr
+		card.output_len = out.text.len
+		card.is_error = out.is_error
 		card.wall_ms = out.wall_ms
 		tui.tui_append_tool_call(&a.tui_st, &card)
-		if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
-			tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr, a.tui_st.last_tool_out.len, true)
-		end
 	elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
 		tui.tui_print_tool_card(name, n, out.text.ptr, out.text.len, out.is_error ~= 0, out.wall_ms)
 	end
+end
+
+// A completion can contain only the ID and status. Retain the display fields
+// from the matching start, including when parallel tools finish out of order.
+struct PendingCall
+	id: buf.Buf
+	name: buf.Buf
+	target: buf.Buf
+	started: u64
+end
+
+function free_pending(call: *PendingCall)
+	buf.buf_free(&call.id)
+	buf.buf_free(&call.name)
+	buf.buf_free(&call.target)
+end
+
+function clear_pending_calls(a: *AgentState)
+	local calls = a.pending_calls.ptr as *PendingCall
+	while a.pending_calls.len >= sizeof(PendingCall) do
+		a.pending_calls.len -= sizeof(PendingCall)
+		free_pending(&calls[a.pending_calls.len / sizeof(PendingCall)])
+	end
+end
+
+function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool): u64
+	local count = a.pending_calls.len / sizeof(PendingCall)
+	local calls = a.pending_calls.ptr as *PendingCall
+	local i: usize = 0
+	while i < count do
+		local c = &calls[i]
+		if buf.bytes_eq(c.id.ptr, c.id.len, id.ptr, id.len) then
+			if name.len == 0 then local _n = buf.buf_push_bytes(name, c.name.ptr, c.name.len) end
+			if target.len == 0 then local _t = buf.buf_push_bytes(target, c.target.ptr, c.target.len) end
+			if not done then return 0 end
+			local ms = (host.time_mono_ns() - c.started) / 1000000
+			free_pending(c)
+			if i + 1 < count then calls[i] = calls[count - 1] end
+			a.pending_calls.len -= sizeof(PendingCall)
+			return ms
+		end
+		i += 1
+	end
+	if not done then
+		local c: PendingCall
+		host.mem_zero(&c as *u8, sizeof(PendingCall))
+		c.started = host.time_mono_ns()
+		if not buf.buf_push_bytes(&c.id, id.ptr, id.len) or not buf.buf_push_bytes(&c.name, name.ptr, name.len) or
+			not buf.buf_push_bytes(&c.target, target.ptr, target.len) or not buf.buf_push_bytes(&a.pending_calls, &c as *const u8, sizeof(PendingCall)) then free_pending(&c) end
+	end
+	return 0
 end
 
 // ACP tool updates describe work already in progress. Never dispatch them a second time.
@@ -1804,15 +1877,36 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	elseif not extract_str_arg(doc, idx, "name", 4, &name) then
 		local _title = extract_str_arg(doc, idx, "title", 5, &name)
 	end
-	if name.len == 0 then local _tool = buf.buf_push_cstr(&name, "tool") end
+	if target.len == 0 and input >= 0 then
+		local raw, size = json.json_raw_slice(doc, input)
+		extract_tool_target(name.ptr, name.len, raw, size, &target)
+	end
+	if target.len == 0 then local _target = extract_str_arg(doc, idx, "target", 6, &target) end
 	local _status = extract_str_arg(doc, idx, "status", 6, &kind)
 	local failed = buf.bytes_eq(kind.ptr, kind.len, "failed", 6) or buf.bytes_eq(kind.ptr, kind.len, "cancelled", 9)
-	if failed or buf.bytes_eq(kind.ptr, kind.len, "completed", 9) then
+	local done = failed or buf.bytes_eq(kind.ptr, kind.len, "completed", 9)
+	local ms: u64 = 0
+	if extract_str_arg(doc, idx, "toolCallId", 10, &kind) and kind.len > 0 then ms = track_call(a, &kind, &name, &target, done) end
+	if name.len == 0 then local _tool = buf.buf_push_cstr(&name, "tool") end
+	if done then
 		local out: tools.ToolOut
 		tools.tool_out_init(&out)
 		defer tools.tool_out_free(&out)
 		if failed then out.is_error = 1 end
-		local _raw = extract_str_arg(doc, idx, "rawOutput", 9, &out.text)
+		local elapsed, valid = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "wall_ms", 7))
+		if valid and elapsed >= 0 then ms = elapsed as u64 end
+		out.wall_ms = ms
+		if not extract_str_arg(doc, idx, "rawOutput", 9, &out.text) then
+			local part = json.json_arr_get(doc, json.json_obj_get(doc, idx, "content", 7), 0)
+			while part >= 0 do
+				local content = json.json_obj_get(doc, part, "content", 7)
+				if extract_str_arg(doc, content, "text", 4, &kind) and kind.len > 0 then
+					if out.text.len > 0 then local _nl = buf.buf_push_byte(&out.text, 10) end
+					local _text = buf.buf_push_bytes(&out.text, kind.ptr, kind.len)
+				end
+				part = doc.toks[part as usize].next_sib
+			end
+		end
 		if a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
 			tui.tui_stream_end(&a.tui_st)
 			tui.tui_stream_begin(&a.tui_st)
@@ -1821,7 +1915,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if a.mode == MODE_TUI then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0) end
 	elseif start then
 		if a.mode == MODE_TUI then
-			tui.tui_spinner_tick(&a.tui_st, name.ptr, name.len, 0)
+			tool_activity(a, name.ptr, name.len, target.ptr, target.len)
 		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 			local _ev = rpc.rpc_emit_tool_event("tool_call", name.ptr, name.len, target.ptr, target.len, false)
 		end
@@ -2017,6 +2111,7 @@ end
 
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	defer clear_pending_calls(a)
 	a.ui_progress.cancelled = false
 	local settled = false
 	local started_ns: u64 = 0
@@ -2350,8 +2445,8 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 								bb_mk = bb_mk + 1
 							end
 
-							if a.mode == MODE_TUI then
-								tui.tui_spinner_tick(&a.tui_st, "bash (parallel)", 15, 0)
+							if a.mode == MODE_TUI and bb_task_cnt > 0 then
+								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len)
 							end
 							if bb_task_cnt > 0 then
 								bb_outs[0].progress = a.p_cfg.progress
@@ -2382,34 +2477,10 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 								local bb_outp = &bb_outs[bb_meta[bb_ek].call_idx]
 								local bb_targ: buf.Buf
 								local _bti = buf.buf_init(&bb_targ, 128)
-								if a.mode == MODE_TUI then
+								if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
 									extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
-									tui.tui_save_tool_out(&a.tui_st, bb_outp.text.ptr as *const u8, bb_outp.text.len)
-									local bcard: tui.TuiToolCard
-									bcard.tool_ptr = bb_nme
-									bcard.tool_len = bb_tce.name_len
-									bcard.arg_ptr = bb_targ.ptr as *const u8
-									bcard.arg_len = bb_targ.len
-									if bb_outp.is_error ~= 0 then
-										bcard.err_ptr = bb_outp.text.ptr as *const u8
-										bcard.err_len = bb_outp.text.len
-										bcard.is_error = 1
-									else
-										bcard.err_ptr = 0 as *const u8
-										bcard.err_len = 0
-										bcard.is_error = 0
-									end
-									bcard.wall_ms = bb_outp.wall_ms
-									bcard._pad = 0
-									tui.tui_append_tool_call(&a.tui_st, &bcard as *const tui.TuiToolCard)
-									if a.tui_st.expanded_tools ~= 0 and a.tui_st.last_tool_out.len > 0 then
-										tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
-									end
-								elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
-									local _bte = rpc.rpc_emit_tool_event("tool_result", bb_nme, bb_tce.name_len, bb_outp.text.ptr as *const u8, bb_outp.text.len, bb_outp.is_error ~= 0)
-								elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
-									tui.tui_print_tool_card(bb_nme, bb_tce.name_len, bb_outp.text.ptr as *const u8, bb_outp.text.len, bb_outp.is_error ~= 0, bb_outp.wall_ms)
 								end
+								show_tool_result(a, bb_nme, bb_tce.name_len, &bb_targ, bb_outp)
 								buf.buf_free(&bb_targ)
 								if not agent_append_tool_result(a, bb_ide, bb_tce.id_len, bb_outp.text.ptr as *const u8, bb_outp.text.len) then
 									bb_append_err = true
@@ -2451,13 +2522,9 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 			local targ: buf.Buf
 			local _ti = buf.buf_init(&targ, 128)
 
+			if a.mode == MODE_TUI or a.sse_out_fd >= 0 then extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ) end
 			if a.mode == MODE_TUI then
-				extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ)
-				if targ.len > 0 then
-					tui.tui_spinner_tick(&a.tui_st, targ.ptr as *const u8, targ.len, 0)
-				else
-					tui.tui_spinner_tick(&a.tui_st, nm_p, tc.name_len, 0)
-				end
+				tool_activity(a, nm_p, tc.name_len, targ.ptr, targ.len)
 				tui.tui_set_progress(&a.tui_st, true)
 			end
 
@@ -5430,6 +5497,7 @@ function remote_populate_tabs(a: *AgentState)
 end
 
 function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	defer clear_pending_calls(a)
 	a.ui_progress.cancelled = false
 	local t = tab_at(a, a.active_tab)
 	if (t as u64) == 0 then
@@ -5863,16 +5931,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 		if act == tui.TUI_ACT_QUIT then
 			break
-		elseif act == tui.TUI_ACT_TOGGLE_EXPAND then
-			if a.tui_st.expanded_tools ~= 0 then
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Tool output expanded")
-				if a.tui_st.last_tool_out.len > 0 then
-					tui.tui_append_lines(&a.tui_st, a.tui_st.last_tool_out.ptr as *const u8, a.tui_st.last_tool_out.len, true)
-				end
-			else
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Tool output collapsed")
-			end
-			continue
 		elseif act == tui.TUI_ACT_TAB_NEW then
 			local _tn = tab_create(&a, "" as *const u8, 0, &line)
 			continue
@@ -5922,14 +5980,13 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if was_raw then
 				local _re = tui.tui_enter(&a.tui_st)
 			end
-			tui.tui_save_tool_out(&a.tui_st, shout.text.ptr as *const u8, shout.text.len)
 			local card: tui.TuiToolCard
 			card.tool_ptr = "!"
 			card.tool_len = 1
 			card.arg_ptr = ((line.ptr as u64) + 1) as *const u8
 			card.arg_len = line.len - 1
-			card.err_ptr = 0 as *const u8
-			card.err_len = 0
+			card.output = shout.text.ptr
+			card.output_len = shout.text.len
 			card.wall_ms = shout.wall_ms
 			if shout.exit_code ~= 0 then
 				card.is_error = 1
@@ -5938,9 +5995,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			card._pad = 0
 			tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
-			if shout.text.len > 0 then
-				tui.tui_append_lines(&a.tui_st, shout.text.ptr as *const u8, shout.text.len, false)
-			end
 			tools.tool_out_free(&shout)
 			continue
 		end

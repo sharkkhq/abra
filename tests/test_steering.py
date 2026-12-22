@@ -398,6 +398,46 @@ def provider(cmd, work, version=None, scenario='abort'):
             turn = requests.get(timeout=4)
             assert [m['tool_call_id'] for m in turn if m['role'] == 'tool'] == [c['id'] for c in calls]
             assert turn[-1]['content'] == 'next turn'
+        elif scenario in ('groups', 'remote-groups'):
+            def call(idx, name, **args):
+                return dict(index=idx, id=f'group-{idx}-{name}', type='function',
+                            function=dict(name=name, arguments=json.dumps(args)))
+
+            (work / 'example.txt').write_text('REPORT_BODY\nsecond line\n')
+            replies.put(dict(tool_calls=[call(0, 'bash', command='printf first'),
+                                         call(1, 'bash', command='printf second')]))
+            requests.get(timeout=6)
+            replies.put(dict(tool_calls=[call(0, 'read', path='example.txt')]))
+            requests.get(timeout=5)
+            tty.expect(b'3 tool calls')
+            tty.send(b'\x0f')  # Ctrl+O also works while waiting on a provider
+            tty.expect(b'REPORT_BODY')
+            tty.send(b'\x0f')
+            tty.expect('▸ 3 tool calls'.encode())
+            replies.put(dict(content='Between groups.', tool_calls=[call(0, 'read', path='missing.txt')]))
+            requests.get(timeout=5)
+            replies.put(dict(content='GROUPS_DONE'))
+            tty.expect(b'GROUPS_DONE')
+            tty.expect(b'\x1b[?25h')
+            closed = tty.redraw(108)
+            h1 = next(i for i, row in enumerate(closed) if '▸ 3 tool calls' in row)
+            h2 = next(i for i, row in enumerate(closed) if '▸ 1 tool call' in row)
+            assert 'example.txt' in closed[h1] and 'lines' in closed[h1], closed
+            assert '1 failed' in closed[h2] and 'missing.txt' in closed[h2], closed
+            assert 'Between groups.' in '\n'.join(closed[h1:h2]) and 'REPORT_BODY' not in '\n'.join(closed)
+            tty.send(f'\x1b[<0;6;{h1 + 1}M'.encode())
+            tty.expect(b'REPORT_BODY')
+            opened = tty.redraw(108)
+            assert sum('REPORT_BODY' in row for row in opened) == 1, opened
+            assert any('▸ 1 tool call' in row for row in opened) and any('printf first' in row for row in opened)
+            tty.send(f'\x1b[<0;6;{h1 + 1}M'.encode())
+            tty.expect('▸ 3 tool calls'.encode())
+            assert tty.redraw(108) == closed
+            tty.send(b'keep draft\x0f')
+            tty.expect('▾ 1 tool call'.encode())
+            assert any('keep draft' in row for row in tty.redraw(40))
+            tty.send(b'\x0f')
+            tty.expect('▸ 1 tool call'.encode())
         elif scenario == 'tools':
             calls = [dict(index=i, id=f'call-{i}', type='function',
                           function=dict(name=name, arguments=json.dumps(args)))
@@ -528,6 +568,6 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'layout', 'markdown', 'table', 'restore', 'tools', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'layout', 'markdown', 'table', 'restore', 'tools', 'groups', 'remote-groups', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 provider(cmd, work, version, scenario)
                 print('PASS', version.name if version else 'HTTP', scenario, flush=True)

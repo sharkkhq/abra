@@ -10,4 +10,6 @@ The home screen centers a two-tone green block wordmark above the workspace path
 
 **Spacing carries structure.** Use two columns of horizontal padding on regular surfaces. Leave a blank line between groups. Let the draft grow from one line, and remove decorative space first when the terminal shrinks. Keep completion rows above the field so browsing doesn’t displace the cursor.
 
+**Tools.** Keep consecutive tool results in a single disclosure row. Use `▸` for the summary and `▾` for the expanded list. Preserve the user’s draft, the position of the heading and the open or closed state of other groups when toggling a row. A new assistant message ends the group.
+
 **Terminal support.** Abra asks for the background with OSC 11 on entry. It renders immediately using a Milotic view tone, with `COLORFGBG` as a light-theme hint. A reply updates the shades without changing the draft. Truecolor terminals get RGB shades, 256-color terminals use a neutral ramp and green accents, and basic terminals use ANSI colors and reverse video. The terminal palette itself is never modified.
