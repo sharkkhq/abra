@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -82,6 +83,25 @@ def model_picker(cmd, work, remote=False):
             server.terminate()
             server.wait(timeout=5)
         config.unlink()
+
+
+def stalled_handshake(cmd, work):
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        listener.settimeout(6)
+        url = f'https://127.0.0.1:{listener.getsockname()[1]}/v1'
+        tty = Terminal([*cmd, '--provider', 'openai', '--base-url', url, '--api-key', 'local',
+                        '--no-plugins', 'original'], work)
+        try:
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(4)
+                assert peer.recv(8192)
+                tty.send(b'\x1b[200~partial paste')
+                tty.expect(b'partial paste')
+                tty.send(b'\x03')
+                tty.expect(b'[aborted]', 3)
+        finally:
+            tty.close()
 
 
 def provider(cmd, work, version=None, scenario='abort'):
@@ -199,6 +219,8 @@ if __name__ == '__main__':
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)
         print('PASS model and effort selection', flush=True)
+        stalled_handshake(cmd, work)
+        print('PASS stalled TLS handshake and partial paste', flush=True)
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)

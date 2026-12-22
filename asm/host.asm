@@ -13,6 +13,8 @@ import "std/os/fs.asm" as osfs
 import "std/os/proc.asm" as osproc
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as ospoll
+import "std/os/thread.asm" as osthread
+import "std/os/sync.asm" as ossync
 import "std/os/vm.asm" as osvm
 import "std/os/time.asm" as ostime
 import "std/crypto/random.asm" as osrand
@@ -196,6 +198,12 @@ alias rand_fill = osrand.fill_bytes
 alias net_resolve_ipv4 = osnet.resolve_ipv4
 // hydro: function net_tcp_connect(ipv4_net: u32, port_host: u16): i64
 alias net_tcp_connect = osnet.tcp_connect
+// hydro: function net_tcp_connect_nonblock(ipv4_net: u32, port_host: u16): i64
+alias net_tcp_connect_nonblock = osnet.tcp_connect_nonblock
+// hydro: function net_socket_error(fd: i64): i64
+alias net_socket_error = osnet.socket_error
+// hydro: function net_shutdown(fd: i32, how: i32): i32
+alias net_shutdown = osnet.shutdown
 // hydro: function net_tcp_listen(ipv4_net: u32, port_host: u16, backlog: i32): i64
 alias net_tcp_listen = osnet.tcp_listen
 // hydro: function net_tcp_accept(listen_fd: i64, nonblock: u32): i64
@@ -218,6 +226,8 @@ alias crc32c_hash = crc32c.hash
 alias crc32c_update = crc32c.update
 
 // ---- Process & Poll ----
+// hydro: function pipe_create(fds: *i32): i32
+alias pipe_create = osproc.pipe_create
 // hydro: function proc_kill(pid: i64, sig: i64): i64
 alias proc_kill = osproc.kill
 // hydro: function proc_getpid(): i64
@@ -527,6 +537,8 @@ region text, align=16
 	emit_once osproc.text
 	emit_once osnet.text
 	emit_once ospoll.text
+	emit_once ossync.text
+	emit_once osthread.text
 	emit_once osvm.text
 	emit_once ostime.text
 	emit_once osrand.text
