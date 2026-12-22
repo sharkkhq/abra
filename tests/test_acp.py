@@ -46,6 +46,12 @@ def terminals(sid, readonly):
     assert out['output'] == 'é!' and out['truncated'] and out['exitStatus']['exitCode'] == 7, out
     assert request('release', terminalId=tid)['result'] == {}
     assert 'error' in request('output', terminalId=tid)
+    for cwd in ('', '.', str(Path.cwd() / 'missing')):
+        assert 'error' in request('create', command='true', cwd=cwd)
+    tid = request('create', command='sh', args=['-c', r"printf 'abc\377'"])['result']['terminalId']
+    assert request('wait_for_exit', terminalId=tid)['result']['exitCode'] == 0
+    assert 'error' in request('output', terminalId=tid)
+    assert request('release', terminalId=tid)['result'] == {}
     for op in ('kill', 'release'):
         tid = request('create', command='/bin/sleep', args=['30'])['result']['terminalId']
         assert 'exitStatus' not in request('output', terminalId=tid)['result']
