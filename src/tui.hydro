@@ -1354,6 +1354,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 29 then return "/context" end
 	if idx == 30 then return "/mcp" end
 	if idx == 31 then return "/config" end
+	if idx == 32 then return "/restart" end
 	return ""
 end
 
@@ -1389,6 +1390,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 29 then return "show working context and savings" end
 	if idx == 30 then return "list configured MCP servers" end
 	if idx == 31 then return "configure Code Mode and subagents" end
+	if idx == 32 then return "restart the shared server and reconnect" end
 	return "plugin command"
 end
 
@@ -6122,6 +6124,34 @@ function prepare_modal_frame(t: *TuiState)
 		tui_spinner_clear(t)
 	end
 	local _ws = host.term_winsize(&t.cols, &t.rows)
+end
+
+export function reconnect_dialog(t: *TuiState)
+	prepare_modal_frame(t)
+	local frame: FrameLines
+	if not frame_init(&frame) then return end
+	defer frame_free(&frame)
+	local line: buf.Buf
+	if not buf.buf_init(&line, 64) then return end
+	defer buf.buf_free(&line)
+	local width = dialog_width(t.cols)
+	dialog_title(&frame, &line, width, "Attempting to reconnect...")
+	if t.rows >= 2 then dialog_title(&frame, &line, width, "Esc to cancel") end
+	render_dialog(t, &frame, 0, 0, false)
+end
+
+export function reconnect_wait(t: *TuiState): bool
+	local fd: i64 = host.STDIN_FD
+	local ready: u32 = 0
+	local rc = host.poll_fds(&fd, 1, 500, &ready)
+	if rc <= 0 then
+		if host.term_take_winch() ~= 0 then reconnect_dialog(t) end
+		return rc == 0 or rc == -4
+	end
+	local ev: KeyEvent
+	read_key(t, &ev, false)
+	if ev.kind == KEY_RESIZE then reconnect_dialog(t) end
+	return ev.kind ~= KEY_ESC and ev.kind ~= KEY_EOF and not (ev.kind == KEY_CTRL and ev.cp == 99)
 end
 
 // --- Zero-Cap Menu Model (TuiMenu) ---

@@ -195,6 +195,10 @@ contract fs_owned_mode
 end
 // hydro: function fs_rename(old_path: *const u8, new_path: *const u8): i64
 alias fs_rename = osfs.rename
+// hydro: function fs_readlinkat(dirfd: i32, path: *const u8, dst: *u8, size: usize): isize
+alias fs_readlinkat = osfs.readlinkat
+// hydro: function proc_exec(path: *const u8, argv: *const u64, envp: *const u64): i64
+alias proc_exec = osproc.execve
 // hydro: function fs_getcwd(buf: *u8, size: usize): isize
 alias fs_getcwd = osfs.getcwd
 // hydro: function fs_chdir(path: *const u8): i64

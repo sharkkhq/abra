@@ -116,17 +116,57 @@ def shared_clients(cmd, root, provider):
         clients[0].expect(b'reply draft-intact')
         clients[0].expect(b'Follow up')
         assert request(path)['msg_count'] == 6
+
+        def reconnected(first_waiting=False):
+            nonlocal info, url
+            for tty in clients:
+                if not first_waiting or tty is not clients[0]:
+                    tty.expect(b'Attempting to reconnect...', 12)
+                tty.expect(b'Reconnected. Send a prompt to continue.', 12)
+            previous = info
+            info = json.loads(state.read_text())
+            assert info['pid'] != previous['pid'] and info['token'] != previous['token']
+            url = manage('status').stdout.strip()
+            restored = request('sessions')
+            assert {s['id'] for s in restored} == {s['id'] for s in sessions}
+            assert all(s['attached'] for s in restored)
+            assert request(path)['msg_count'] == 6
+
+        clients[0].send(b'preserved')
+        clients[0].expect(b'preserved')
+        clients[1].send(b'/restart\r')
+        reconnected()
+        restarted = manage('restart')
+        reconnected()
+        assert restarted.returncode == 0 and restarted.stdout.strip() == url
+        # A clean stop stays stopped while clients wait for a fresh descriptor.
+        assert manage('stop').returncode == 0
+        clients[0].expect(b'Attempting to reconnect...')
+        assert manage('status').returncode != 0
+        assert manage('restart').returncode == 0
+        reconnected(first_waiting=True)
         # Simulate an unexpected exit leaving the previous descriptor in place.
         os.kill(info['pid'], 9)
-        clients[0].expect(b'Session disconnected')
-        clients[0].send(b'recover\r')
-        clients[0].expect(b'reply recover')
+        reconnected()
+        clients[0].send(b'-recover\r')
+        clients[0].expect(b'reply preserved-recover')
         clients[0].expect(b'Follow up')
-        info = json.loads(state.read_text())
-        url = manage('status').stdout.strip()
         assert request(path)['msg_count'] == 8
         assert len(request('sessions')) == len(sessions)
         assert 'fake-local-only' not in (root / '.abra/live-local.json').read_text()
+
+        provider.cancelling.clear()
+        provider.cancelled.clear()
+        clients[0].send(b'cancel\r')
+        assert provider.cancelling.wait(5)
+        clients[0].send(b'next-draft\r')
+        clients[0].expect(b'queued 1')
+        assert manage('restart').returncode == 0
+        clients[0].expect(b'Attempting to reconnect...')
+        clients[0].expect(b'Reconnected. Send a prompt to continue.')
+        assert provider.cancelled.wait(5)
+        clients[0].send(b'-confirmed\r')
+        clients[0].expect(b'reply next-draft-confirmed')
     finally:
         for tty in clients:
             tty.close()

@@ -4,7 +4,7 @@ Abra's terminal and custom web clients can share the same sessions. The wire for
 
 ## Connecting
 
-`abra server start` prints the base URL and is safe to run concurrently. Interactive `abra` starts that service automatically. A startup lock serializes discovery, a lifetime lock identifies the running service, and clients check its PID against `/v1/health`. A stale file after a crash is replaced on the next launch. The service outlives terminals. `abra server status` checks it and `abra server stop` shuts it down.
+`abra server start` prints the base URL and is safe to run concurrently. Interactive `abra` starts that service automatically. A startup lock serializes discovery, a lifetime lock identifies the running service, and clients check its PID against `/v1/health`. A stale file after a crash is replaced on the next launch. The service outlives terminals. `abra server status` checks it and `abra server stop` shuts it down. `abra server restart` holds the startup lock across shutdown and startup, starting the service if absent. Shared terminals rediscover the new endpoint and reattach without replaying prompts. Other API clients must reread discovery before reconnecting.
 
 The managed server binds `127.0.0.1`. Its private `~/.abra/server.json` contains `pid`, `port` and `token`. Read it on the server host. Reread after a restart; both the port and token can change. Port 7742 is preferred. A bind conflict produces a warning and a kernel-assigned free port. An occupied port alone never identifies an Abra server.
 

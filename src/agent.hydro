@@ -3508,7 +3508,7 @@ function print_help()
 	print_stdout("  abra mcp list | tools <server>          List configured servers or discover tools\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
-	print_stdout("  abra server start|status|stop          Manage the shared per-user server\n")
+	print_stdout("  abra server start|status|stop|restart  Manage the shared per-user server\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
@@ -6511,10 +6511,34 @@ function publish_server(srv: *server.AbraServer, boot: *const Startup): bool
 	return ok
 end
 
+const SERVER_STATUS: u32 = 0
+const SERVER_START: u32 = 1
+const SERVER_STOP: u32 = 2
+const SERVER_RESTART: u32 = 3
+const SERVER_RECOVER: u32 = 4
+
 // Serialize startup separately from the server lifetime lock. A stale JSON
 // file never establishes ownership and a port conflict never means reuse.
-function shared_connect(a: *AgentState, launch: bool, stop: bool): bool
+function shared_connect(a: *AgentState, action: u32): bool
 	if not pstore.provider_store_ensure_dir(a.envp) then return false end
+	local path: buf.Buf
+	local _p = buf.buf_init(&path, 0)
+	defer buf.buf_free(&path)
+	if not state_path(a, &path, "server.start") then return false end
+	local gate = host.fs_open_rw_create(path.ptr)
+	if gate < 0 then return false end
+	defer do local _g = host.fs_close(gate) end
+	if host.fs_flock(gate, 2) < 0 then return false end
+	// Keep the gate across both halves of a restart, including token rotation.
+	if action == SERVER_RESTART then
+		if not shared_locked(a, gate, SERVER_RESTART) then return false end
+		client.client_free(&a.remote_cli)
+		action = SERVER_START
+	end
+	return shared_locked(a, gate, action)
+end
+
+function shared_locked(a: *AgentState, gate: i64, action: u32): bool
 	local path: buf.Buf
 	local info: buf.Buf
 	local token: buf.Buf
@@ -6524,18 +6548,17 @@ function shared_connect(a: *AgentState, launch: bool, stop: bool): bool
 	defer buf.buf_free(&path)
 	defer buf.buf_free(&info)
 	defer buf.buf_free(&token)
-	if not state_path(a, &path, "server.start") then return false end
-	local gate = host.fs_open_rw_create(path.ptr)
-	if gate < 0 then return false end
-	defer do local _g = host.fs_close(gate) end
-	if host.fs_flock(gate, 2) < 0 or not state_path(a, &path, "server.lock") then return false end
+	if not state_path(a, &path, "server.lock") then return false end
 	local lock = host.fs_open_rw_create(path.ptr)
 	if lock < 0 then return false end
 	defer do local _l = host.fs_close(lock) end
 	if not state_path(a, &path, "server.json") then return false end
 	local acquired = host.fs_flock(lock, 6)
 	if acquired == 0 then
-		if not launch then return false end
+		if action == SERVER_RESTART then return true end
+		if action == SERVER_STATUS or action == SERVER_STOP then return false end
+		// A clean stop removes discovery. Only recover a crashed server automatically.
+		if action == SERVER_RECOVER and host.fs_exists(path.ptr) == 0 then return false end
 		local fds: [2]i32
 		if host.pipe_create(&fds[0]) < 0 then return false end
 		local pid = host.proc_fork()
@@ -6604,7 +6627,7 @@ function shared_connect(a: *AgentState, launch: bool, stop: bool): bool
 	if not client.client_init(&a.remote_cli, path.ptr, path.len, token.ptr, token.len, 0) then return false end
 	a.shared_port = port as u16
 	a.shared = true
-	if stop then
+	if action == SERVER_STOP or action == SERVER_RESTART then
 		// Hold the startup gate until the old server releases its lifetime
 		// lock. The HTTP acknowledgement can precede catalog teardown.
 		if not client.control(&a.remote_cli, 0 as *const buf.Buf, "/v1/shutdown") then return false end
@@ -7096,6 +7119,75 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	return true
 end
 
+// Run the binary on disk, not the client's possibly superseded image.
+function restart_server(a: *AgentState): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 256) then return false end
+	defer buf.buf_free(&path)
+	while true do
+		local n = host.fs_readlinkat(-100, "/proc/self/exe", path.ptr, path.cap)
+		if n <= 0 then return false end
+		path.len = n as usize
+		if path.len < path.cap then break end
+		if not buf.buf_reserve(&path, 1) then return false end
+	end
+	local replaced = path.len > 10 and buf.bytes_eq(&path.ptr[path.len - 10], 10, " (deleted)", 10)
+	if replaced then path.len -= 10 end
+	if not buf.buf_ensure_nul(&path) then return false end
+	local pid = host.proc_fork()
+	if pid == 0 then
+		local _isolate = host.worker_isolate(0)
+		local null = host.fs_open_rw_create("/dev/null")
+		if null < 0 or host.proc_dup2(null as i32, 1) < 0 or host.proc_dup2(null as i32, 2) < 0 then host.proc_exit(1) end
+		local _close = host.fs_close(null)
+		local args: [4]u64
+		args[0] = path.ptr as u64
+		args[1] = ("server" as *const u8) as u64
+		args[2] = ("restart" as *const u8) as u64
+		args[3] = 0
+		local rc = host.proc_exec(path.ptr, &args[0], a.envp)
+		// Under user-mode emulation the kernel may not execute the guest ELF.
+		if rc == -8 and not replaced then
+			local child: AgentState
+			if agent_init(&child, a.envp) and shared_connect(&child, SERVER_RESTART) then host.proc_exit(0) end
+		end
+		host.proc_exit(1)
+	end
+	return pid > 0 and host.proc_wait(pid, 0) == 0
+end
+
+function reconnect_shared(a: *AgentState, restart: bool)
+	tui.reconnect_dialog(&a.tui_st)
+	if restart and not restart_server(a) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server restart failed.")
+		return
+	end
+	// Inactive tabs rebind from their own history and options when selected.
+	local i: usize = 0
+	while i < a.tab_count do
+		unlink_tab(tab_at(a, i))
+		i += 1
+	end
+	a.tui_st.update_fd = 0
+	buf.buf_clear(&a.model_options)
+	if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
+	local t = tab_at(a, a.active_tab)
+	while true do
+		a.shared_port = 0
+		if shared_session(a, t) then
+			a.tui_st.update_fd = t.link_fd
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected. Send a prompt to continue.")
+			return
+		end
+		unlink_tab(t)
+		if not tui.reconnect_wait(&a.tui_st) then
+			a.shared_port = 0
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Use /restart to start the shared server.")
+			return
+		end
+	end
+end
+
 function on_session_update(ctx: u64): bool
 	local a = ctx as *AgentState
 	local t = tab_at(a, a.active_tab)
@@ -7103,10 +7195,7 @@ function on_session_update(ctx: u64): bool
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
 	if n <= 0 or not refresh_transcript(a, t) then
-		unlink_tab(t)
-		if n <= 0 then a.shared_port = 0 end
-		a.tui_st.update_fd = 0
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Session disconnected. The next prompt will reconnect with this transcript.")
+		reconnect_shared(a, false)
 	end
 	return true
 end
@@ -7120,7 +7209,7 @@ end
 function shared_session(a: *AgentState, t: *SessionTab): bool
 	if a.shared_port == 0 then
 		client.client_free(&a.remote_cli)
-		if not shared_connect(a, true, false) then return false end
+		if not shared_connect(a, SERVER_RECOVER) then return false end
 		a.remote_cli.include_messages = 1
 		a.remote_cli.progress = &a.ui_progress
 	end
@@ -7201,7 +7290,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	end
 	if a.shared then
 		if not shared_session(a, t) then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server unavailable. Restart Abra to reconnect.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server unavailable. Use /restart to reconnect.")
 			return -1
 		end
 		a.steering = false
@@ -7308,11 +7397,13 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		local action: *const u8 = "status"
 		if argc > 2 then action = argv[2] as *const u8 end
 		local n = buf.cstr_len(action)
-		local start = buf.bytes_eq(action, n, "start", 5)
-		local stop = buf.bytes_eq(action, n, "stop", 4)
-		if not start and not stop and not buf.bytes_eq(action, n, "status", 6) then print_stderr("Usage: abra server start|status|stop\n"); return 2 end
-		if not shared_connect(&a, start, stop) then print_stderr("No shared Abra server available.\n"); return 1 end
-		if stop then return 0 end
+		local op = SERVER_STATUS
+		if buf.bytes_eq(action, n, "start", 5) then op = SERVER_START
+		elseif buf.bytes_eq(action, n, "stop", 4) then op = SERVER_STOP
+		elseif buf.bytes_eq(action, n, "restart", 7) then op = SERVER_RESTART
+		elseif not buf.bytes_eq(action, n, "status", 6) then print_stderr("Usage: abra server start|status|stop|restart\n"); return 2 end
+		if not shared_connect(&a, op) then print_stderr("No shared Abra server available.\n"); return 1 end
+		if op == SERVER_STOP then return 0 end
 		local _url = host.fd_write_all(host.STDOUT_FD, a.remote_cli.base_url.ptr, a.remote_cli.base_url.len)
 		print_stdout("\n")
 		return 0
@@ -7516,7 +7607,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return run_tool_server(&a)
 	end
 	if not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
-		if not shared_connect(&a, true, false) then
+		if not shared_connect(&a, SERVER_START) then
 			print_stderr("Could not start or discover shared Abra server. Use --standalone for a private session.\n")
 			return 1
 		end
@@ -7811,7 +7902,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+			local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
@@ -7825,6 +7916,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
 			elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
 			else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
+			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/restart", 8) then
+			if a.shared then reconnect_shared(&a, true)
+			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "/restart requires the local shared server.") end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
 			agent_reset_acp_session(&a)
