@@ -64,6 +64,12 @@ export struct TuiState
 	update_fd: i64
 	update_ctx: u64
 	on_update: function(u64): bool
+	on_command: function(u64, u32): bool
+	busy_action: u32
+	busy_commands: CompList
+	busy_first: usize
+	busy_top: u32
+	busy_rows: u32
 	palette: shade.Palette
 	is_tty: u32
 	raw_active: u32
@@ -225,7 +231,7 @@ struct Completion
 	desc: u32
 end
 
-struct CompList
+export struct CompList
 	items: buf.Buf
 	entries: buf.Buf
 	plugins: *const buf.Buf
@@ -895,6 +901,8 @@ export function tui_init(t: *TuiState)
 	local _o = buf.buf_init(&t.tab_flags, 0)
 	local _hits = buf.buf_init(&t.tab_hits, 0)
 	local _p = buf.buf_init(&t.busy_draft, 0)
+	local _items = buf.buf_init(&t.busy_commands.items, 0)
+	local _entries = buf.buf_init(&t.busy_commands.entries, 0)
 	local _wrap = buf.buf_init(&t.busy_wrap, 0)
 	local _q = buf.buf_init(&t.queue_pool, 0)
 	local _r = buf.buf_init(&t.queue_offs, 0)
@@ -1005,6 +1013,8 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tab_flags)
 	buf.buf_free(&t.tab_hits)
 	buf.buf_free(&t.busy_draft)
+	buf.buf_free(&t.busy_commands.items)
+	buf.buf_free(&t.busy_commands.entries)
 	buf.buf_free(&t.busy_wrap)
 	buf.buf_free(&t.queue_pool)
 	buf.buf_free(&t.queue_offs)
@@ -1410,6 +1420,7 @@ function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 	// Plugin registrations are validated slash-prefixed tokens; '/' cannot
 	// occur inside a token. Borrow the current pool so reloads are reflected.
 	local pool = cl.plugins
+	if (pool as u64) == 0 then return end
 	i = 0
 	while i < pool.len do
 		local start = i
@@ -1521,7 +1532,7 @@ function comp_fill_at_files(pat: *const u8, pat_len: usize, tok_start: usize, cl
 	local _cf = host.fs_close(fd)
 end
 
-function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList)
+function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList, files: bool)
 	local prev_sel = cl.selected
 	comp_clear(cl)
 	if out.len == 0 or cursor == 0 then
@@ -1546,6 +1557,7 @@ function comp_update(out: *const buf.Buf, cursor: usize, cl: *CompList)
 			return
 		end
 	end
+	if not files then return end
 	local ws = cursor
 	while ws > 0 do
 		local c = out.ptr[ws - 1]
@@ -4319,8 +4331,14 @@ function render_busy_screen(t: *TuiState, is_streaming: bool)
 	end
 	local rc: RenderCtx
 	host.mem_zero(&rc as *u8, sizeof(RenderCtx))
+	rc.popup_first = t.busy_first
 	rc.streaming = is_streaming
-	render_composer_frame(t, &t.busy_draft, t.busy_cursor, 0 as *const CompList, &t.busy_wrap, &rc)
+	local cl = 0 as *const CompList
+	if t.busy_commands.count > 0 then cl = &t.busy_commands end
+	render_composer_frame(t, &t.busy_draft, t.busy_cursor, cl, &t.busy_wrap, &rc)
+	t.busy_first = rc.popup_first
+	t.busy_top = rc.popup_top
+	t.busy_rows = rc.popup_rows
 end
 
 // ============================================================================
@@ -4635,7 +4653,7 @@ function render_composer_frame(
 	local text_w = editor_width(width)
 	local top_h = tab_height(t, rows)
 	local eff_rows = rows - top_h
-	local show_activity = (cl as u64) == 0 and (t.spinner_active ~= 0 or t.shells + t.subagents > 0 or tui_queue_count(t) > 0) and eff_rows >= 3
+	local show_activity = out == &t.busy_draft and (t.spinner_active ~= 0 or t.shells + t.subagents > 0 or tui_queue_count(t) > 0) and eff_rows >= 3
 	if show_activity then eff_rows -= 1 end
 	// Collapse decorative rows first on short terminals.
 	local padded = rows - top_h >= 14 and width >= 28
@@ -5127,8 +5145,67 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 	return true
 end
 
+function complete_command(out: *buf.Buf, cursor: *usize, cl: *const CompList, submit: bool): bool
+	local entries = cl.entries.ptr as *const Completion
+	local item = &entries[cl.selected]
+	local idx = item.desc
+	if not buf.buf_reserve(out, item.len + 2) then return false end
+	buf.buf_clear(out)
+	local _cmd = buf.buf_push_bytes(out, &cl.items.ptr[item.off], item.len)
+	if submit and (idx == 3 or idx == 7 or idx == 12 or idx == 15 or idx == 27) then
+		local _space = buf.buf_push_byte(out, 32)
+		submit = false
+	end
+	cursor[0] = out.len
+	return submit
+end
+
+function busy_tab_key(t: *TuiState, ev: *const KeyEvent): u32
+	if ev.kind == KEY_CTRL and ev.cp == 116 then return TUI_ACT_TAB_NEW end
+	if ev.kind == KEY_ALT_CHAR and ev.cp >= 49 and ev.cp <= 57 then return TUI_ACT_TAB_GOTO_BASE + ev.cp - 49 end
+	if ev.kind == KEY_HOVER and ev.mod_mask == 0 then
+		local tab, close = tab_at_pointer(t, ev)
+		if tab > 0 and not close then return TUI_ACT_TAB_GOTO_BASE + tab - 1 end
+	end
+	if (ev.kind == KEY_LEFT and ev.mod_mask == MOD_ALT) or (ev.kind == KEY_PGUP and ev.mod_mask == MOD_CTRL) then return TUI_ACT_TAB_PREV end
+	if (ev.kind == KEY_RIGHT and ev.mod_mask == MOD_ALT) or (ev.kind == KEY_PGDN and ev.mod_mask == MOD_CTRL) then return TUI_ACT_TAB_NEXT end
+	return 0
+end
+
+function busy_menu_key(t: *TuiState, ev: *const KeyEvent): bool
+	local cl = &t.busy_commands
+	if cl.count == 0 then return false end
+	if ev.kind == KEY_HOVER then
+		if ev.cp < t.busy_top or ev.cp >= t.busy_top + t.busy_rows then return false end
+		local index = t.busy_first + ((ev.cp - t.busy_top) as usize)
+		if index < cl.count then cl.selected = index end
+	elseif ev.kind == KEY_UP or (ev.kind == KEY_TAB and ev.mod_mask == MOD_SHIFT) then cl.selected = (cl.selected + cl.count - 1) % cl.count
+	elseif ev.kind == KEY_DOWN then cl.selected = (cl.selected + 1) % cl.count
+	elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_PGUP then
+		local step: usize = 1
+		if ev.kind == KEY_PGUP then
+			step = t.busy_rows as usize
+			if t.busy_first > step then t.busy_first -= step else t.busy_first = 0 end
+		end
+		if cl.selected > step then cl.selected -= step else cl.selected = 0 end
+	elseif ev.kind == KEY_WHEEL_DOWN or ev.kind == KEY_PGDN then
+		if ev.kind == KEY_PGDN then
+			cl.selected += t.busy_rows as usize
+			t.busy_first += t.busy_rows as usize
+		else cl.selected += 1 end
+		if cl.selected >= cl.count then cl.selected = cl.count - 1 end
+	elseif ev.kind == KEY_TAB or (ev.kind == KEY_ENTER and ev.mod_mask == 0) then
+		t.busy_wrap_width = 0
+		return not complete_command(&t.busy_draft, &t.busy_cursor, cl, ev.kind == KEY_ENTER)
+	else return false end
+	return true
+end
+
 function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	if activity_key(t, ev) then return false end
+	local action = busy_tab_key(t, ev)
+	if action ~= 0 and t.on_command ~= nil and t.on_command(t.update_ctx, action) then return false end
+	if busy_menu_key(t, ev) then return false end
 	if ev.kind == KEY_CTRL and ev.cp == 111 then
 		toggle_tools(t, 0)
 		return false
@@ -5160,7 +5237,13 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 			end
 		elseif t.busy_cursor > 0 and t.busy_draft.ptr[t.busy_cursor - 1] == 92 then
 			t.busy_draft.ptr[t.busy_cursor - 1] = 10
-		elseif t.busy_draft.len > 0 and not slash_input(&t.busy_draft) and queue_push(t, t.busy_draft.ptr as *const u8, t.busy_draft.len) then
+		elseif slash_input(&t.busy_draft) then
+			if not t.literal_draft and t.on_command ~= nil and t.on_command(t.update_ctx, TUI_ACT_SUBMIT) then
+				hist_push(t, t.busy_draft.ptr, t.busy_draft.len)
+				buf.buf_clear(&t.busy_draft)
+				t.busy_cursor = 0
+			end
+		elseif t.busy_draft.len > 0 and queue_push(t, t.busy_draft.ptr as *const u8, t.busy_draft.len) then
 			buf.buf_clear(&t.busy_draft)
 			t.busy_cursor = 0
 		end
@@ -5303,7 +5386,11 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 	end
 	local qn = tui_queue_count(t)
 	if slash_input(&t.busy_draft) then
-		local _cmd = buf.buf_push_cstr(&text, " · submit commands after this turn")
+		if t.busy_commands.count > 0 then
+			local _cmd = buf.buf_push_cstr(&text, " · tab to complete")
+		else
+			local _cmd = buf.buf_push_cstr(&text, " · submit commands after this turn")
+		end
 	elseif qn > 0 then
 		local _q0 = buf.buf_push_cstr(&text, " · queued ")
 		local _q1 = buf.buf_push_u64(&text, qn as u64)
@@ -5437,6 +5524,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		if not buf.buf_push_bytes(out, t.busy_draft.ptr, t.busy_draft.len) then return TUI_ACT_QUIT end
 		cursor = t.busy_cursor
 		buf.buf_clear(&t.busy_draft)
+		update_busy_commands(t)
 		t.busy_wrap_width = 0
 		t.busy_cursor = 0
 	else
@@ -5478,7 +5566,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	local ev: KeyEvent
 	while true do
 		if out.len == 0 then t.literal_draft = false end
-		if t.literal_draft then comp_clear(&cl) else comp_update(out, cursor, &cl) end
+		if t.literal_draft then comp_clear(&cl) else comp_update(out, cursor, &cl, true) end
 		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
 		local hover = cl.mode == 1 and rc.popup_rows > 0
 		local motion = hover or t.tab_hits.len > 0
@@ -5558,20 +5646,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 				rc.popup_dismissed = 0
 				continue
 			end
-			if hover and cl.selected < cl.count then
-				local entries = cl.entries.ptr as *const Completion
-				local item = &entries[cl.selected]
-				local idx = item.desc
-				local cmd = ((cl.items.ptr as u64) + (item.off as u64)) as *const u8
-				if not buf.buf_reserve(out, item.len + 2) then continue end
-				buf.buf_clear(out)
-				local _cmd = buf.buf_push_bytes(out, cmd, item.len)
-				if idx == 3 or idx == 7 or idx == 12 or idx == 15 or idx == 27 then
-					local _space = buf.buf_push_byte(out, 32)
-					cursor = out.len
-					continue
-				end
-			end
+			if hover and cl.selected < cl.count and not complete_command(out, &cursor, &cl, true) then continue end
 			t.tx_scroll = 0
 			if out.len > 0 then
 				if not slash_input(out) and not (out.len == 1 and out.ptr[0] == 33) then commit_prompt_to_transcript(t, out) end
@@ -5969,6 +6044,16 @@ export function tui_spinner_clear(t: *TuiState)
 	end
 end
 
+export function update_busy_commands(t: *TuiState)
+	local shown = t.busy_commands.count > 0
+	if t.literal_draft then comp_clear(&t.busy_commands)
+	else comp_update(&t.busy_draft, t.busy_cursor, &t.busy_commands, false) end
+	if t.busy_commands.count == 0 then t.busy_first = 0 end
+	if shown ~= (t.busy_commands.count > 0) then
+		if shown then send_esc_now("[?1003l"); send_esc_now("[?1002h") else send_esc_now("[?1003h") end
+	end
+end
+
 export function tui_poll_abort(t: *TuiState): bool
 	local _sc = handle_sigcont_if_needed(t)
 	if t.raw_active == 0 then
@@ -5990,6 +6075,8 @@ export function tui_poll_abort(t: *TuiState): bool
 		elseif apply_busy_event(t, &ev) then
 			return true
 		end
+		update_busy_commands(t)
+		if t.busy_action ~= 0 then break end
 		changed = true
 	end
 	if animate or changed then

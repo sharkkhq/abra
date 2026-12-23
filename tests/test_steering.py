@@ -137,14 +137,14 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 24 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 25 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 16 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 17 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 24 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config')), last
+        assert any('… 25 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config', '/restart')), last
         tty.send(b'\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
@@ -187,7 +187,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'64 more below')
+        tty.expect(b'65 more below')
         tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -537,6 +537,7 @@ def provider(cmd, work, version=None, scenario='abort'):
     requests = queue.Queue()
     replies = queue.Queue()
     disconnected = threading.Event()
+    second_replies = queue.Queue()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -550,7 +551,8 @@ def provider(cmd, work, version=None, scenario='abort'):
                 if self.connection.recv(1) == b'':
                     disconnected.set()
                 return
-            response = replies.get(timeout=10)
+            responses = second_replies if scenario.endswith('busy-tabs') and body['messages'][-1]['content'].endswith('separate prompt') else replies
+            response = responses.get(timeout=10)
             if response is None:
                 return
             if not isinstance(response, dict):
@@ -571,7 +573,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             self.end_headers()
             self.wfile.write(data)
 
-    server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+    server_type = http.server.ThreadingHTTPServer if scenario.endswith('busy-tabs') else http.server.HTTPServer
+    server = server_type(('127.0.0.1', 0), Handler)
     if version:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = context.maximum_version = version
@@ -883,7 +886,35 @@ def provider(cmd, work, version=None, scenario='abort'):
                 assert rows[25].strip() == ('Return to bottom' if key else ''), rows
                 if key:
                     assert 'padding' in rows[24], rows
+        elif scenario in ('busy-tabs', 'remote-busy-tabs'):
+            tty.send(b'/new Second\r')
+            tty.expect(b'Second')
+            tty.send(b'separate prompt\r')
+            second = requests.get(timeout=5)
+            assert second[-1]['content'].endswith('separate prompt') and 'original' not in str(second), second
+            tty.send(b'keep this\x1b1')
+            tty.expect(b'original')
+            replies.put(dict(content='FIRST_FINISHED'))
+            tty.expect(b'FIRST_FINISHED')
+            second_replies.put(dict(content='SECOND_FINISHED'))
+            tty.send(b'/tabs\r')
+            tty.expect(b'Switch Tab')
+            tty.send(b'\x1b[B\r')
+            tty.expect(b'SECOND_FINISHED')
+            assert 'keep this' in tty.redraw(108)[27]
+            tty.send(b'\r')
+            followup = requests.get(timeout=5)
+            assert followup[-3]['content'].endswith('separate prompt'), followup
+            assert [m['content'] for m in followup[-2:]] == ['SECOND_FINISHED', 'keep this'], followup
         elif scenario in ('commands', 'remote-commands'):
+            tty.send(b'/')
+            tty.expect(b'show commands & shortcuts')
+            tty.send(b'con\x1b[B\t\r')
+            tty.expect(b'Insist on Code Mode')
+            tty.send(b'\x1b')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.send(b'/mcp\r')
+            tty.expect(b'No local MCP servers enabled.')
             tty.send(b'/mdoel\r')
             tty.expect(b'submit commands after this turn')
             replies.put(dict(content='COMMAND_READY'))
@@ -1002,7 +1033,7 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'unsteer', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'busy-tabs', 'remote-busy-tabs', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'unsteer', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 if scenario.startswith('remote-') or scenario == 'probes':
                     # Independent foreground launches now restore the same
                     # project catalog. Each protocol fixture needs a fresh one.

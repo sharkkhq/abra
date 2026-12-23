@@ -178,6 +178,8 @@ export struct AgentState
 	explicit_endpoint:  bool
 	steering:           bool
 	aborting:          bool
+	stream_ready:      bool
+	following:         bool
 	shared_worker:      bool
 	live_child:         bool
 	child_streamed:     bool
@@ -264,6 +266,7 @@ end
 function unlink_tab(t: *SessionTab)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = 0
+	t.flags = t.flags & (~1 as u32)
 	buf.buf_clear(&t.remote_id)
 end
 
@@ -5856,7 +5859,9 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 		buf.buf_clear(&a.p_cfg.model)
 	end
 
-	if a.remote_mode ~= 0 then local _refresh = refresh_transcript(a, t) end
+	if a.remote_mode ~= 0 or (t.flags & 1) ~= 0 then
+		if not refresh_transcript(a, t) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.") end
+	end
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 end
@@ -5912,6 +5917,10 @@ end
 
 function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	if a.tab_count == 0 or idx >= a.tab_count then
+		return false
+	end
+	if (tab_at(a, idx).flags & 1) ~= 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Return to the background tab before closing it.")
 		return false
 	end
 	if idx == a.active_tab then
@@ -6916,6 +6925,11 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 	defer buf.buf_free(&tmp)
 
+	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "message", 7, &tmp) then
+		ctx.a.stream_ready = true
+		if ctx.a.following then tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp) end
+		return 0
+	end
 	if receive_activity(ctx.a, &doc, &tmp) then return 0 end
 	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "chatTitle", 9, &tmp) then
 		if not show_chat_title(ctx.a, tmp.ptr, tmp.len) then return 1 end
@@ -7113,6 +7127,11 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	read_metrics(a, &doc)
 	local _title = extract_str_arg(&doc, 0, "title", 5, &t.title)
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
+	// A background turn may already be committed. Only follow live streams.
+	if (t.flags & 1) ~= 0 then
+		local busy, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "busy", 4))
+		if known and not busy then t.flags = t.flags & (~1 as u32) end
+	end
 	local same_prefix = len >= a.messages.len and buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, a.messages.len)
 	if not same_prefix or count ~= a.msg_count then
 		buf.buf_clear(&a.cards)
@@ -7290,14 +7309,76 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 	return tab_buf_copy(&t.server_options, body.ptr, public_len)
 end
 
-function _shared_tick(ctx: u64): bool
+function info_command(a: *AgentState, line: *const buf.Buf): bool
+	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
+	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
+		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
+		elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
+		else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
+	elseif buf.bytes_eq(line.ptr, line.len, "/plugins", 8) then
+		handle_cmd_plugins(a)
+	else return false end
+	return true
+end
+
+function busy_command(ctx: u64, action: u32): bool
 	local a = ctx as *AgentState
-	if tui.tui_poll_abort(&a.tui_st) then
+	local ui = &a.tui_st
+	local line = &ui.busy_draft
+	local tab = tab_at(a, a.active_tab)
+	local server_turn = (tab as u64) ~= 0 and (tab.flags & 1) ~= 0
+	if action == tui.TUI_ACT_SUBMIT then
+		if info_command(a, line) then return true end
+		if server_turn and (buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9)) then
+			local spinner = ui.spinner_active
+			ui.spinner_active = 0
+			handle_cmd_settings(a)
+			ui.spinner_active = spinner
+			return true
+		end
+		if buf.bytes_starts_with(line.ptr, line.len, "/tab ", 5) and line.len > 5 then
+			local number, valid = buf.parse_u64(&line.ptr[5], line.len - 5)
+			if valid and number > 0 and number <= (a.tab_count as u64) then action = tui.TUI_ACT_TAB_GOTO_BASE + (number as u32) - 1 end
+		end
+		if action == tui.TUI_ACT_SUBMIT and not (buf.bytes_eq(line.ptr, line.len, "/new", 4) or buf.bytes_starts_with(line.ptr, line.len, "/new ", 5) or
+			buf.bytes_eq(line.ptr, line.len, "/tab new", 8) or buf.bytes_starts_with(line.ptr, line.len, "/tab new ", 9) or
+			buf.bytes_eq(line.ptr, line.len, "/tab next", 9) or buf.bytes_eq(line.ptr, line.len, "/tab prev", 9) or
+			buf.bytes_eq(line.ptr, line.len, "/tabs", 5)) then
+			tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Please submit commands after this turn.")
+			return false
+		end
+	end
+	if not server_turn or tui.tui_queue_count(ui) > 0 or a.aborting then
+		tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Wait for this turn and queued messages before switching tabs.")
+		return false
+	end
+	if action >= tui.TUI_ACT_TAB_GOTO_BASE then
+		local idx = (action - tui.TUI_ACT_TAB_GOTO_BASE) as usize
+		if idx >= a.tab_count or idx == a.active_tab then return false end
+	end
+	ui.busy_action = action
+	// Slash actions are consumed by the outer dispatcher after SSE unwinds.
+	return action ~= tui.TUI_ACT_SUBMIT
+end
+
+function _server_tick(ctx: u64): bool
+	local a = ctx as *AgentState
+	if a.tui_st.busy_action == 0 and tui.tui_poll_abort(&a.tui_st) then
+		if not a.shared and not a.following then return true end
 		if a.aborting then return true end
 		a.aborting = true
 		local active = tab_at(a, a.active_tab)
 		return not client.control(&a.remote_cli, &active.remote_id, "/abort")
 	end
+	if a.tui_st.busy_action ~= 0 and a.stream_ready then
+		local active = tab_at(a, a.active_tab)
+		if a.following or client.control(&a.remote_cli, &active.remote_id, "/background") then return true end
+		a.tui_st.busy_action = 0
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not background this turn.")
+	end
+	if not a.shared then return false end
 	local pending = tui.tui_queue_count(&a.tui_st) > 0
 	if a.steering ~= pending then
 		local t = tab_at(a, a.active_tab)
@@ -7319,15 +7400,15 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if (t as u64) == 0 then
 		return -1
 	end
-	if a.shared then
+	a.following = (t.flags & 1) ~= 0
+	defer do a.following = false end
+	if a.following then
+		replay_history(a)
+	elseif a.shared then
 		if not shared_session(a, t) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server unavailable. Use /restart to reconnect.")
 			return -1
 		end
-		a.steering = false
-		a.aborting = false
-		a.ui_progress.on_tick = _shared_tick
-		a.ui_progress.ctx = a as u64
 	elseif t.remote_id.len == 0 then
 		if not remote_tab_create(a, t.title.ptr as *const u8, t.title.len, t.model_spec.ptr as *const u8, t.model_spec.len, &t.remote_id) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to allocate remote session.")
@@ -7335,6 +7416,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		end
 	end
 	buf.buf_clear(out_final)
+	a.steering = false
+	a.aborting = false
+	a.stream_ready = a.following
+	a.ui_progress.on_tick = _server_tick
+	a.tui_st.update_fd = 0
 	t.flags = t.flags | 1 // busy
 	tabs_sync_tui(a)
 
@@ -7350,23 +7436,26 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	rctx.reported = false
 	rctx.out_final = out_final
 	local disconnected = false
-	local ok = client.client_send_prompt_sse(
-		&a.remote_cli as *const client.RemoteClient,
-		t.remote_id.ptr as *const u8, t.remote_id.len,
-		prompt_ptr, prompt_len, a.naming,
-		_remote_sse_cb as u64,
-		(&rctx as *_RemoteSseCtx) as u64, &disconnected
-	)
+	local ok = false
+	if a.following then
+		ok = client.follow_turn(&a.remote_cli, &t.remote_id, _remote_sse_cb as u64, (&rctx) as u64, &disconnected)
+	else
+		ok = client.client_send_prompt_sse(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, a.naming,
+			_remote_sse_cb as u64, (&rctx) as u64, &disconnected)
+	end
 	tui.tui_set_progress(&a.tui_st, false)
 	tui.tui_spinner_clear(&a.tui_st)
 	tui.tui_stream_end(&a.tui_st)
-	if a.shared then
-		if a.aborting then a.ui_progress.cancelled = true end
-		a.ui_progress.on_tick = _tui_tick
-		a.ui_progress.ctx = a as u64
+	a.ui_progress.on_tick = _tui_tick
+	if a.tui_st.busy_action ~= 0 and a.ui_progress.cancelled then
+		a.ui_progress.cancelled = false
+		return 0
 	end
-
+	if a.aborting then a.ui_progress.cancelled = true end
 	t.flags = t.flags & (~1 as u32) // clear busy
+	if a.following and not refresh_transcript(a, t) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh background turn.")
+	end
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
@@ -7824,6 +7913,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	shade.init(&a.tui_st.palette, envp)
 	local _te = tui.tui_enter(&a.tui_st)
 	if a.tui_st.raw_active ~= 0 then
+		a.tui_st.update_ctx = (&a) as u64
+		a.tui_st.on_command = busy_command
+		a.tui_st.busy_commands.plugins = &a.plugins_rt.cmd_pool
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.on_activity = job_event
 		a.ui_progress.ctx = (&a) as u64
@@ -7846,17 +7938,38 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 
 	while true do
 		sync_tui_status(&a)
-		if a.shared then
-			local active = tab_at(&a, a.active_tab)
+		local active = tab_at(&a, a.active_tab)
+		local pending_action = a.tui_st.busy_action
+		a.tui_st.busy_action = 0
+		if (active as u64) == 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
+		if pending_action == 0 and (active.flags & 1) ~= 0 then
+			if (a.tui_st._pad & 1) ~= 0 then
+				a.tui_st._pad = a.tui_st._pad & (~1 as u32)
+				if not tab_buf_copy(&a.tui_st.busy_draft, line.ptr, line.len) then return 1 end
+				a.tui_st.busy_cursor = line.len
+				a.tui_st.busy_wrap_width = 0
+				tui.update_busy_commands(&a.tui_st)
+			end
+			local _follow = remote_run_prompt(&a, 0 as *const u8, 0, &final)
+			continue
+		end
+		if a.shared and pending_action == 0 then
 			local _sync = shared_session(&a, active)
 			a.tui_st.update_fd = active.link_fd
-			a.tui_st.update_ctx = (&a) as u64
 			a.tui_st.on_update = on_session_update
 		end
 		// Steering is prompt text, never an implicit slash command or !shell.
 		local queued = tui.tui_queue_count(&a.tui_st) > 0
 		local act = tui.TUI_ACT_SUBMIT
-		if queued then
+		if pending_action ~= 0 then
+			act = pending_action
+			if not tab_buf_copy(&line, a.tui_st.busy_draft.ptr, a.tui_st.busy_draft.len) then return 1 end
+			if act ~= tui.TUI_ACT_SUBMIT then a.tui_st._pad = a.tui_st._pad | 1 end
+			buf.buf_clear(&a.tui_st.busy_draft)
+			a.tui_st.busy_cursor = 0
+			a.tui_st.busy_wrap_width = 0
+			tui.update_busy_commands(&a.tui_st)
+		elseif queued then
 			if not tui.tui_queue_pop(&a.tui_st, &line) then
 				tui.tui_queue_restore(&a.tui_st)
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not dequeue message.")
@@ -7934,9 +8047,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
-			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
+		elseif info_command(&a, &line) then
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
 			local _resumed = resume_project(&a, false)
@@ -7944,11 +8055,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			tui.tui_clear_transcript(&a.tui_st)
 			append_tui_banner(&a)
-			continue
-		elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
-			if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
-			elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
-			else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/restart", 8) then
 			if a.shared then reconnect_shared(&a, true)
@@ -8172,9 +8278,6 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/agent ", 7) then
 			handle_cmd_agent(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7)
-			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/plugins", 8) then
-			handle_cmd_plugins(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) then
 			handle_cmd_settings(&a)
