@@ -12,6 +12,49 @@ import time
 from test_mcp_parallel import line, next_reply, rpc
 
 
+def copilot():
+    def update(kind, **data):
+        params = dict(sessionId='peer', update=dict(sessionUpdate=kind, **data))
+        print(json.dumps(dict(jsonrpc='2.0', method='session/update', params=params)), flush=True)
+
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        result = {}
+        if req['method'] == 'initialize':
+            result = dict(protocolVersion=1, agentCapabilities={})
+        elif req['method'] == 'session/new':
+            server, = req['params']['mcpServers']
+            result = dict(sessionId='peer')
+        elif req['method'] == 'session/prompt':
+            # A third read was rejected by the peer without reaching MCP.
+            # Delayed notifications replay that rejection first.
+            runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
+            calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
+                     rpc(1, 'read', path='file-0'), rpc(2, 'read', path='file-1')]
+            subprocess.run([*runner, *server['args']], input=b''.join(map(line, calls)),
+                           capture_output=True, check=True, timeout=8)
+            for name in ['denied', 'file-1', 'file-0']:
+                update('tool_call', title='abra-read', rawInput=dict(path=name), toolCallId=name, status='pending')
+                update('tool_call_update', toolCallId=name, status='failed' if name == 'denied' else 'completed',
+                       rawOutput='rejected' if name == 'denied' else 'duplicate')
+            update('agent_message_chunk', content=dict(type='text', text='done'))
+            result = dict(stopReason='end_turn')
+        print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
+
+
+def mirrored(cmd, work):
+    peer = work / 'copilot'
+    peer.write_text('#!/bin/sh\nexec python3 "$ABRA_TEST_PEER" --peer\n')
+    peer.chmod(0o755)
+    env = dict(HOME=str(work), PATH=f'{work}:{os.environ["PATH"]}', ABRA_TEST_RUNNER=json.dumps(cmd),
+               ABRA_TEST_PEER=str(Path(__file__).resolve()))
+    proc = subprocess.run([*cmd, '--no-session', '--provider', 'copilot-oauth', '--mode', 'json', 'test'],
+                          cwd=work, env=env, text=True, capture_output=True, timeout=15, check=True)
+    results = [e for e in map(json.loads, proc.stdout.splitlines()) if e['type'] == 'tool_result']
+    assert len(results) == 3 and sum(e['isError'] for e in results) == 1, str(results)[:250]
+    assert 'rejected' in proc.stdout and 'duplicate' not in proc.stdout
+
+
 def test(cmd, work):
     expected = {f'file-{i}': chr(65 + i) * 48000 for i in range(8)}
     for name, body in expected.items():
@@ -83,8 +126,11 @@ def backpressure(cmd, work):
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--peer':
+        sys.exit(copilot())
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         test(command, Path(tmp))
         backpressure(command, Path(tmp))
+        mirrored(command, Path(tmp))
     print('PASS MCP activity framing:', *command)

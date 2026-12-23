@@ -60,6 +60,7 @@ export struct AcpClient
 	trust_project:   u32
 	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
+	tool_target:     function(*const u8, usize, *const u8, usize, *buf.Buf)
 	update_ctx:      u64
 	progress:        *progress.Progress
 	next_terminal:   u64
@@ -1861,6 +1862,7 @@ end
 // qualified Copilot start, then use the ACP ID for all subsequent snapshots.
 struct Mirror
 	name: buf.Buf
+	target: buf.Buf
 	id: buf.Buf
 	start: buf.Buf
 	executed: bool
@@ -1870,6 +1872,7 @@ function _clear_mirrors(c: *AcpClient)
 	local entries = c.mirrors.ptr as *Mirror
 	for i in 0 ..< c.mirrors.len / sizeof(Mirror) do
 		buf.buf_free(&entries[i].name)
+		buf.buf_free(&entries[i].target)
 		buf.buf_free(&entries[i].id)
 		buf.buf_free(&entries[i].start)
 	end
@@ -1906,10 +1909,24 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 		if not buf.bytes_starts_with(name, len, "abra-", 5) then return false end
 		name = &name[5]; len -= 5
 	end
+	// Parallel starts can reach us in either order. Do not pair an ACP
+	// rejection with a different execution just because both are reads.
+	local target: buf.Buf
+	local _init = buf.buf_init(&target, 0)
+	defer buf.buf_free(&target)
+	if direct then
+		local _target = json.json_unescape(doc, _get(doc, idx, "target"), &target)
+	elseif c.tool_target ~= nil then
+		local args, size = json.json_raw_slice(doc, _get(doc, idx, "rawInput"))
+		if size > 0 then c.tool_target(name, len, args, size, &target) end
+	end
 	local m: *Mirror = 0 as *Mirror
 	for i in 0 ..< count do
 		local e = &entries[i]
-		if ((direct and not e.executed) or (not direct and e.id.len == 0)) and buf.bytes_eq(e.name.ptr, e.name.len, name, len) then m = e; break end
+		if (direct and e.executed) or (not direct and e.id.len > 0) or not buf.bytes_eq(e.name.ptr, e.name.len, name, len) then continue end
+		if target.len > 0 and e.target.len > 0 then
+			if buf.bytes_eq(e.target.ptr, e.target.len, target.ptr, target.len) then m = e; break end
+		elseif (m as u64) == 0 then m = e end
 	end
 	if (m as u64) == 0 then
 		if not direct and (_str_eq_tok(doc, status, "completed", 9) or _str_eq_tok(doc, status, "failed", 6) or _str_eq_tok(doc, status, "cancelled", 9)) then return false end
@@ -1919,6 +1936,10 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 		host.mem_zero(m as *u8, sizeof(Mirror))
 		c.mirrors.len += sizeof(Mirror)
 		if not buf.buf_push_bytes(&m.name, name, len) then return false end
+		m.target = target
+		host.mem_zero(&target as *u8, sizeof(buf.Buf))
+	else
+		buf.buf_free(&m.target)
 	end
 	if direct then m.executed = true; buf.buf_free(&m.start); return false end
 	if not m.executed then
