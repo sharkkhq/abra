@@ -29,9 +29,14 @@ def copilot():
     context = dict(id='contextTier', currentValue=tier,
                    options=[dict(value='default', name='272K'), dict(value='long_context', name='1.1M')])
 
-    def notify(kind, **fields):
-        update = dict(sessionUpdate=kind, **fields)
+    def notify(update_type, **fields):
+        update = dict(sessionUpdate=update_type, **fields)
         print(json.dumps(dict(jsonrpc='2.0', method='session/update', params=dict(sessionId='copilot-session', update=update))), flush=True)
+
+    available, = [arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--available-tools=')]
+    allowed, = [arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--allow-tool=')]
+    assert available == allowed and available in ('abra', 'abra,task'), sys.argv
+    native_task = available == 'abra,task'
 
     for line in sys.stdin:
         req = json.loads(line)
@@ -44,14 +49,19 @@ def copilot():
                 print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32000, message='Login required'))), flush=True)
                 continue
             assert 'antigravity' not in params.get('_meta', {})
+            servers = params['mcpServers']
+            if servers:
+                assert len(servers) == 1 and servers[0]['name'] == 'abra'
+                server = servers[0]
+                if native_task:
+                    assert '--subagents' in server['args'] and '--readonly' not in server['args']
+            else:
+                assert not native_task
             ids = ['auto', 'auto', 'seat-only-high', 'mai-code-2', 'disabled', 'bad\nmodel']
             models = [dict(modelId=m, _meta={'copilotEnablement': 'disabled' if m == 'disabled' else 'enabled'}) for m in ids]
             models[3]['_meta']['maxContextWindowTokens'] = 262144
             result = dict(sessionId='copilot-session', models=dict(availableModels=models),
                           configOptions=[dict(id='model', currentValue='auto')])
-            if params['mcpServers']:
-                assert params['mcpServers'][0]['name'] == 'abra'
-                server = params['mcpServers'][0]
         elif method == 'session/set_config_option':
             key, value = params['configId'], params['value']
             if key == 'model':
@@ -82,6 +92,7 @@ def copilot():
                 assert ('use the chai tool first' in params['prompt'][0]['text']) == hybrid
                 (home / 'policy').write_text(str(hybrid))
             elif prompt.endswith('buffered tools'):
+                assert native_task
                 # Execute tools for real, withholding all ACP tool events until
                 # the client has received the shell preview via the other pipe.
                 runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
@@ -119,6 +130,14 @@ def copilot():
                     notify('agent_message_chunk', content=dict(type='text', text=part))
             elif prompt.endswith('repair composer'):
                 notify('session_info_update', title='You are Abra')
+            elif prompt.endswith('task flags'):
+                assert native_task == (not prompt.endswith('no task flags'))
+                assert ('Prefer native task' in params['prompt'][1]['text']) == native_task
+                if native_task:
+                    notify('tool_call', toolCallId='demo', title='Check code', kind='other', status='pending',
+                           rawInput=dict(name='Demo', agent_type='general-purpose', description='Check code', prompt='Review'))
+                    notify('tool_call_update', toolCallId='demo', status='completed', rawOutput={'content': 'done'},
+                           content=[dict(type='content', content=dict(type='text', text='done'))])
             elif prompt.endswith('hello'):
                 notify('session_info_update', title='Greeting tools')
                 notify('usage_update', used=130543)
@@ -178,6 +197,17 @@ def test(cmd, work):
     for flags in ([], ['--code-mode', 'off'], ['--readonly']):
         assert run(*flags, '--model', 'github-copilot/mai-code-2', '-p', 'check Chai policy').strip() == 'OK'
         assert (work / 'policy').read_text() == str(not flags)
+    policy.unlink()
+    # Copilot's native task tool may accompany abra only in writable subagent sessions.
+    model = ['--model', 'github-copilot/auto']
+    events = run(*model, '--subagents', '--mode', 'json', '-p', 'task flags')
+    calls = [e for e in map(json.loads, events.splitlines()) if e.get('type') == 'tool_call']
+    assert [(e['tool'], e['output']) for e in calls] == [('task', 'Check code')], calls
+    for flags in ([], ['--no-subagents'], ['--subagents', '--readonly'], ['--readonly']):
+        assert run(*flags, *model, '-p', 'no task flags').strip() == 'OK'
+    for setting in ('readonly_default = true', 'max_parallel = 2', 'timeout_sec = 10', 'default_model = "other/model"'):
+        policy.write_text(f'[subagents]\n{setting}\n')
+        assert run('--subagents', *model, '-p', 'no task flags').strip() == 'OK'
     policy.unlink()
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'

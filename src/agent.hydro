@@ -488,7 +488,10 @@ function sync_acp_client(a: *AgentState): bool
 				agent_reset_acp_session(a)
 			end
 		end
-		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents then
+		// Copilot runs native tasks outside Abra's child-process policy.
+		local native_tasks = copilot and subagents ~= 0 and a.settings.subagents_readonly_default == 0 and
+			a.settings.subagents_max_parallel == 0 and a.settings.subagents_timeout_sec == 0 and a.settings.subagents_default_model.len == 0
+		if a.acp_cli.chai_enabled ~= a.p_cfg.enable_chai or a.acp_cli.subagents ~= subagents or a.acp_cli.native_tasks ~= native_tasks then
 			agent_reset_acp_session(a)
 		end
 		a.acp_cli.copilot = copilot
@@ -496,6 +499,7 @@ function sync_acp_client(a: *AgentState): bool
 		a.acp_cli.interactive = a.tui_st.raw_active ~= 0 or a.shared_worker
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
 		a.acp_cli.mcp_enabled = (a.p_cfg.tool_flags & prov.TOOL_FLAG_MCP) ~= 0
+		a.acp_cli.native_tasks = native_tasks
 		a.acp_cli.subagents = subagents
 		a.acp_cli.parent_model = &a.p_cfg.model
 		a.acp_cli.trust_project = a.trust_project
@@ -2493,7 +2497,11 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	defer buf.buf_free(&name)
 	defer buf.buf_free(&target)
 	local input = json.json_obj_get(doc, idx, "rawInput", 8)
-	if extract_str_arg(doc, input, "ToolName", 8, &name) then
+	// Copilot uses the task description as the ACP title, not the tool name.
+	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH and json.json_obj_get(doc, input, "agent_type", 10) >= 0 then
+		local _task = buf.buf_push_cstr(&name, "task")
+		if not extract_str_arg(doc, input, "description", 11, &target) then local _title = extract_str_arg(doc, idx, "title", 5, &target) end
+	elseif extract_str_arg(doc, input, "ToolName", 8, &name) then
 		local args, n = json.json_raw_slice(doc, json.json_obj_get(doc, input, "Arguments", 9))
 		if n > 0 then extract_tool_target(name.ptr, name.len, args, n, &target) end
 	elseif not extract_str_arg(doc, idx, "name", 4, &name) then
@@ -3552,7 +3560,7 @@ function print_help()
 	print_stdout("  --no-context-files        Skip hierarchical AGENTS.md/NOTES.md\n")
 	print_stdout("  --no-plugins              Disable Chai plugins\n")
 	print_stdout("  --no-mcp                  Disable configured MCP servers\n")
-	print_stdout("  --subagents               Enable subagent tool in -p mode (on by default in TUI/serve)\n")
+	print_stdout("  --subagents               Enable delegation in -p mode (on by default in TUI/serve)\n")
 	print_stdout("  --no-subagents            Disable subagent tool\n")
 	print_stdout("  --readonly                Read-only mode (only read & grep tools enabled)\n")
 	print_stdout("  --acp-reverse             Also allow direct ACP filesystem and terminal requests\n")

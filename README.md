@@ -169,9 +169,13 @@ Copilot reports `reasoning_effort` separately for each selected model. Abra chec
 
 The OAuth provider runs `copilot --acp` with Abra's native MCP tools. Abra requests `--context=long_context` by default. Availability depends on the model and account, and larger contexts may cost more. An explicit working window below 1,000,000 requests the default tier. Copilot owns the model turn, and the CLI's account and organization policies apply. The original token-based HTTP provider remains available. `make test-copilot` tests the login handoff, cancellation, model discovery and routing offline.
 
+With subagents enabled in a writable session, Abra offers Copilot's native `task` tool for Copilot delegation. Other providers, Abra agents and read-only assignments use Abra's `subagent` tool. Setting a subagent default model, read-only default, parallelism limit or timeout keeps all delegation on Abra's path so those settings apply. `--no-subagents` disables both. Copilot's account and organization policies still apply.
+
+To disable Copilot's commit trailers for your account, run `copilot config includeCoAuthoredBy false` before launching a new Copilot session. Repository settings can override this user preference.
+
 Copilot can buffer tool events until its review finishes. On Linux, Abra's MCP process reports execution directly over a private pipe. Tool cards show the measured duration and result, and **Ctrl+G** shows live shell output. Abra matches delayed Copilot events to those executions. If the pipe is unavailable, the UI uses Copilot's events. A quiet turn receiving context updates shows **provider active**.
 
-Changing to an explicit effort on the same model can retain a live ACP conversation. Returning to default, switching models or changing inherited subagent settings starts a fresh peer. `make test-model-interaction` checks this behavior, tool feedback and [request metrics](docs/HTTP.md) offline. See the [matched Copilot benchmark](bench/MODEL_INTERACTION.md) for the measured effect of prompt, tool and effort changes.
+With subagents disabled, changing to an explicit effort on the same model can retain a live ACP conversation. Returning to default, switching models or changing inherited subagent settings starts a fresh peer. `make test-model-interaction` checks this behavior, tool feedback and [request metrics](docs/HTTP.md) offline. See the [matched Copilot benchmark](bench/MODEL_INTERACTION.md) for the measured effect of prompt, tool and effort changes.
 
 ## Gemini through Antigravity ACP
 

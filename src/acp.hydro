@@ -57,6 +57,7 @@ export struct AcpClient
 	transport_dead:  u32
 	chai_enabled:    u32
 	mcp_enabled:     bool
+	native_tasks:    bool
 	subagents:       u32
 	parent_model:    *const buf.Buf // borrowed for session/new only
 	trust_project:   u32
@@ -1538,8 +1539,13 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		argv[1] = ("--acp" as *const u8) as u64
 		argv[2] = ("--disable-builtin-mcps" as *const u8) as u64
 		argv[3] = ("--no-custom-instructions" as *const u8) as u64
-		argv[4] = ("--available-tools=abra" as *const u8) as u64
-		argv[5] = ("--allow-tool=abra" as *const u8) as u64
+		if c.native_tasks and readonly_mode == 0 then
+			argv[4] = ("--available-tools=abra,task" as *const u8) as u64
+			argv[5] = ("--allow-tool=abra,task" as *const u8) as u64
+		else
+			argv[4] = ("--available-tools=abra" as *const u8) as u64
+			argv[5] = ("--allow-tool=abra" as *const u8) as u64
+		end
 		argv[6] = ("--no-ask-user" as *const u8) as u64
 		argv[7] = ("--context=long_context" as *const u8) as u64
 		if c.default_tier then argv[7] = ("--context=default" as *const u8) as u64 end
@@ -2248,7 +2254,11 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	ok = ok and buf.buf_push_cstr(&request, ",\"prompt\":[{\"type\":\"text\",\"text\":" as *const u8)
 	if c.copilot and c.first_prompt and c.sys_prompt.len > 0 then
 		ok = ok and buf.buf_push_json_str(&request, c.sys_prompt.ptr, c.sys_prompt.len)
-		ok = ok and buf.buf_push_cstr(&request, "},{\"type\":\"text\",\"text\":\"Use Abra MCP tools for workspace actions.\"},{\"type\":\"text\",\"text\":")
+		ok = ok and buf.buf_push_cstr(&request, "},{\"type\":\"text\",\"text\":\"Use Abra MCP tools for workspace actions.")
+		if c.native_tasks and c.readonly_mode == 0 then
+			ok = ok and buf.buf_push_cstr(&request, " Prefer native task for Copilot delegation. Use Abra subagent for other providers, Abra agents or read-only tasks. Never delegate recursively.")
+		end
+		ok = ok and buf.buf_push_cstr(&request, "\"},{\"type\":\"text\",\"text\":")
 	end
 	c.first_prompt = false
 	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len)
