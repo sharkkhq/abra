@@ -125,6 +125,51 @@ def backpressure(cmd, work):
             proc.wait()
 
 
+def cancel_one(cmd, work):
+    rd, wr = os.pipe()
+    proc = subprocess.Popen([*cmd, 'mcp', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
+                            cwd=work, env={'HOME': str(work), 'PATH': os.environ['PATH']},
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        with os.fdopen(rd, 'rb') as activity:
+            pending = bytearray()
+            deadline = time.monotonic() + 8
+            proc.stdin.write(line(dict(jsonrpc='2.0', id=0, method='initialize')))
+            proc.stdin.write(line(rpc('abc', 'bash', command='exec sleep 30')))
+            proc.stdin.flush()
+            assert next_reply(activity, pending, deadline) == {}
+            start = next_reply(activity, pending, deadline)
+            shell = next_reply(activity, pending, deadline)
+            assert start['sessionUpdate'] == 'tool_call' and shell['activity'] == 'shell'
+            proc.stdin.write(line(rpc(1, 'read', path='file-1')))
+            # An ordered call must not prevent a cancellation from reaching a
+            # worker in front of it. A cancelled queued write must never run.
+            proc.stdin.write(line(rpc(2, 'write', path='cancelled', content='bad')))
+            proc.stdin.write(line(rpc(3, 'write', path='after', content='ok')))
+            proc.stdin.write(line(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=2))))
+            proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"a\\u0062c"}}\n')
+            # Drain activity concurrently with the large read result.
+            os.close(wr)
+            wr = -1
+            frames = []
+            drain = threading.Thread(target=lambda: frames.extend(activity), daemon=True)
+            drain.start()
+            stdout, _ = proc.communicate(timeout=8)
+            drain.join(5)
+            assert proc.returncode == 0 and not drain.is_alive()
+            assert [r['id'] for r in map(json.loads, stdout.splitlines())] == [0, 1, 3]
+            assert not (work / 'cancelled').exists() and (work / 'after').read_text() == 'ok'
+            events = list(map(json.loads, frames))
+            assert any(e.get('activity') == 'failed' and e['id'] == shell['id'] for e in events)
+            assert any(e.get('toolCallId') == start['toolCallId'] and e['status'] == 'failed' for e in events)
+    finally:
+        if wr >= 0:
+            os.close(wr)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 if __name__ == '__main__':
     if sys.argv[1] == '--peer':
         sys.exit(copilot())
@@ -132,5 +177,6 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         test(command, Path(tmp))
         backpressure(command, Path(tmp))
+        cancel_one(command, Path(tmp))
         mirrored(command, Path(tmp))
     print('PASS MCP activity framing:', *command)

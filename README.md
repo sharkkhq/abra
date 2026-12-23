@@ -168,6 +168,12 @@ Direct ACP filesystem and terminal requests are disabled by default. `--acp-reve
 
 `abra mcp [--cwd PATH] [--readonly]` also serves these tools directly over stdin/stdout. `make test-acp` runs offline protocol, session, cancellation, and tool tests on both architectures with Python 3.11+ and QEMU. It requires no model credentials.
 
+### Parallel MCP requests
+
+`abra mcp` runs pipelined `read`, `grep`, and `bash` requests concurrently on Linux. Send one JSON-RPC request per line, give each outstanding request a unique ID, and match replies by ID. A quick read can return while an earlier shell is still running. `write`, `edit`, and stateful tools wait for earlier calls to finish and complete before later tools start. Abra starts workers on demand and falls back to ordered execution if it cannot allocate another worker.
+
+**Only pipeline independent work.** Shell commands can change files. Wait for a generator to finish before reading its output, and avoid running builds that write to the same directory concurrently. Use `notifications/cancelled` with `params.requestId` to stop an active parallel call. Closing stdin lets accepted calls finish; closing the reply pipe stops the workers. Run `make test-mcp-parallel` to exercise ordering, cancellation, live activity and process cleanup on x64 and ARM64.
+
 ---
 
 ## Core Thesis
