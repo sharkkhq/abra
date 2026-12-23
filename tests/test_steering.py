@@ -586,6 +586,8 @@ def provider(cmd, work, version=None, scenario='abort'):
     preset = 'deepseek' if scenario == 'deepseek' else 'openai'
     flags = ['--provider', preset, '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
     remote = None
+    if scenario in ('probes', 'remote-probes'):
+        flags.extend(['--code-mode', 'hybrid'])
     if scenario in ('standalone-layout', 'standalone-config', 'probes'):
         flags.append('--standalone')
     if scenario.startswith('remote-'):
@@ -718,6 +720,12 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert [m['tool_call_id'] for m in results] == [f'probe-{i}' for i in range(4)]
             for result, status in zip(results, [1, 7, 7, 0]):
                 assert f'[exit {status} |' in result['content'] and 'negative' not in result and 'failed' not in result
+            replies.put(dict(content='Next group.', tool_calls=[
+                dict(index=0, id='script', type='function', function=dict(name='chai', arguments=json.dumps(dict(code='1/0')))),
+                dict(index=1, id='invalid', type='function', function=dict(name='bash', arguments='{}')),
+                probe(2, 'exit 127')]))
+            script, invalid, missing = requests.get(timeout=6)[-3:]
+            assert 'ZeroDivisionError' in script['content'] and 'command' in invalid['content'] and '[exit 127 |' in missing['content']
             replies.put(dict(content='PROBES_DONE'))
             for replay in ([False] if remote else [False, True]):
                 if replay:
@@ -727,8 +735,10 @@ def provider(cmd, work, version=None, scenario='abort'):
                     tty = Terminal([*cmd, *flags[:-1], '--continue'], work)
                 tty.expect(b'PROBES_DONE')
                 rows = '\n'.join(tty.redraw(108))
-                assert rows.count('+ 4 bash · 1 failed') == 1, rows
-                tty.send(b'\x0f')
+                assert rows.count('+ 4 bash') == 1 and '+ 4 bash ·' not in rows, rows
+                assert '+ 1 chai · 2 bash · 1 failed' in rows, rows
+                y = next(i for i, row in enumerate(rows.splitlines(), 1) if '+ 4 bash' in row)
+                tty.send(f'\x1b[<0;6;{y}M\x1b[<0;6;{y}m'.encode())
                 tty.expect(b'test -f absent')
                 details = tty.redraw(108)
                 for label in ('○ bash  test -f absent', '○ bash  exit 7', '× bash  exit 7', '✓ bash  true'):

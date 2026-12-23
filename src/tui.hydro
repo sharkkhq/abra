@@ -191,6 +191,7 @@ export struct TuiToolCard
 	wall_ms: u64
 	is_error: u32
 	negative: bool
+	detail_only: bool
 end
 
 const TAB_WIDTH: u32 = 32
@@ -201,6 +202,7 @@ const TOOL_OPEN: u8 = 3
 const TOOL_FLAG_ERROR: u8 = 1
 const TOOL_FLAG_FULL: u8 = 2
 const TOOL_FLAG_NEGATIVE: u8 = 4
+const TOOL_FLAG_DETAIL_ONLY: u8 = 8
 
 struct TabHit
 	index: u32
@@ -3910,7 +3912,7 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 		local p, n = tx_get_line(t, end_idx)
 		if not tool_record(p, n) then break end
 		if not count_tool(&counts, p, n) then return end_idx + 1 end
-		if (p[1] & TOOL_FLAG_ERROR) ~= 0 then failures += 1 end
+		if (p[1] & (TOOL_FLAG_ERROR | TOOL_FLAG_DETAIL_ONLY)) == TOOL_FLAG_ERROR then failures += 1 end
 		end_idx += 1
 	end
 	local line: buf.Buf
@@ -4394,7 +4396,9 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 	defer buf.buf_free(&line)
 	local tag = TOOL_CLOSED
 	local flags: u8 = 0
-	if card.is_error ~= 0 then flags = TOOL_FLAG_ERROR
+	if card.is_error ~= 0 then
+		flags = TOOL_FLAG_ERROR
+		if card.detail_only then flags = flags | TOOL_FLAG_DETAIL_ONLY end
 	elseif card.negative then flags = TOOL_FLAG_NEGATIVE end
 	if buf.bytes_eq(card.tool_ptr, card.tool_len, "!", 1) then tag = TOOL_OPEN; flags = flags | TOOL_FLAG_FULL end
 	if not buf.buf_push_byte(&line, tag) or not buf.buf_push_byte(&line, flags) then return end

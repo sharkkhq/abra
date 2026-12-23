@@ -642,7 +642,14 @@ function replay_text(t: *tui.TuiState, text: *const buf.Buf, first: usize, stop:
 	tui.tui_stream_end(t)
 end
 
-function append_tool_card(t: *tui.TuiState, name: *const u8, n: usize, target: *const buf.Buf, output: *const buf.Buf, failed: bool, negative: bool, ms: u64)
+// Keep diagnostics in the expanded card without counting routine attempts as tool failures.
+function detail_only(out: *const tools.ToolOut): bool
+	if out.is_error == 0 or out.timed_out or out.failure == tools.INTERNAL then return false end
+	return out.detail_only or out.failure == tools.INVALID or out.failure == tools.CANCELLED or
+		(out.failure == tools.COMMAND_FAILED and out.exit_code > 0 and out.exit_code < 124)
+end
+
+function append_tool_card(t: *tui.TuiState, name: *const u8, n: usize, target: *const buf.Buf, output: *const buf.Buf, failed: bool, negative: bool, detail: bool, ms: u64)
 	local card: tui.TuiToolCard
 	host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
 	card.tool_ptr = name; card.tool_len = n
@@ -651,13 +658,15 @@ function append_tool_card(t: *tui.TuiState, name: *const u8, n: usize, target: *
 	card.wall_ms = ms
 	if failed then card.is_error = 1 end
 	card.negative = negative
+	card.detail_only = detail
 	tui.tui_append_tool_call(t, &card)
 end
 
 function replay_tool_card(t: *tui.TuiState, doc: *const json.JsonDoc, record: i32, name: *const buf.Buf, target: *const buf.Buf, output: *const buf.Buf)
 	local failed, _valid = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "failed", 6))
 	local negative, _known = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "negative", 8))
-	append_tool_card(t, name.ptr, name.len, target, output, failed, negative, positive_field(doc, record, "wall_ms", 0))
+	local detail, _marked = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "detailOnly", 10))
+	append_tool_card(t, name.ptr, name.len, target, output, failed, negative, detail, positive_field(doc, record, "wall_ms", 0))
 end
 
 // Replay display records through the normal sanitizers. Never run a saved
@@ -2344,6 +2353,7 @@ function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *bu
 		ok = ok and activity_id(a, &event) and buf.buf_push_cstr(&event, ",\"target\":") and buf.buf_push_json_str(&event, target.ptr, target.len)
 		ok = ok and buf.buf_push_cstr(&event, ",\"status\":") and buf.buf_push_json_str(&event, status, buf.cstr_len(status))
 		ok = ok and buf.buf_push_cstr(&event, ",\"outcome\":") and buf.buf_push_json_str(&event, outcome, buf.cstr_len(outcome))
+		if detail_only(out) then ok = ok and buf.buf_push_cstr(&event, ",\"detailOnly\":true") end
 		if out.negative then ok = ok and buf.buf_push_cstr(&event, ",\"negative\":true") end
 		ok = ok and buf.buf_push_cstr(&event, ",\"wall_ms\":") and buf.buf_push_u64(&event, out.wall_ms)
 		ok = ok and buf.buf_push_cstr(&event, ",\"rawOutput\":") and buf.buf_push_json_str(&event, out.text.ptr, out.text.len) and buf.buf_push_byte(&event, 125)
@@ -2352,7 +2362,7 @@ function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *bu
 		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0, outcome)
 	elseif a.mode == MODE_TUI then
 		tui.tui_spinner_clear(&a.tui_st)
-		append_tool_card(&a.tui_st, name, n, target, &out.text, out.is_error ~= 0, out.negative, out.wall_ms)
+		append_tool_card(&a.tui_st, name, n, target, &out.text, out.is_error ~= 0, out.negative, detail_only(out), out.wall_ms)
 	elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
 		tui.tui_print_tool_card(name, n, out.text.ptr, out.text.len, out.is_error ~= 0, out.negative, out.wall_ms)
 	end
@@ -2424,6 +2434,7 @@ function save_peer_card(a: *AgentState, name: *const buf.Buf, target: *const buf
 end
 
 function append_card_outcome(a: *AgentState, card: *buf.Buf, out: *const tools.ToolOut): bool
+	if detail_only(out) and not buf.buf_push_cstr(card, ",\"detailOnly\":true") then return false end
 	if out.negative and not buf.buf_push_cstr(card, ",\"negative\":true") then return false end
 	return json_switch(card, ",\"failed\":", out.is_error ~= 0) and buf.buf_push_cstr(card, ",\"wall_ms\":") and
 		buf.buf_push_u64(card, out.wall_ms) and buf.buf_push_byte(card, 125) and
@@ -2533,6 +2544,8 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if failed then out.is_error = 1 end
 		local negative, _known = json.json_as_bool_loose(doc, json.json_obj_get(doc, idx, "negative", 8))
 		out.negative = not failed and negative
+		local detail, _marked = json.json_as_bool_loose(doc, json.json_obj_get(doc, idx, "detailOnly", 10))
+		out.detail_only = detail
 		local label, size = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "outcome", 7))
 		if buf.bytes_eq(label, size, "no_match", 8) then out.negative = not failed
 		elseif buf.bytes_eq(label, size, "timed_out", 9) then out.timed_out = true
@@ -8041,6 +8054,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			card.wall_ms = shout.wall_ms
 			card.is_error = shout.is_error
 			card.negative = shout.negative
+			card.detail_only = detail_only(&shout)
 			tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
 			tools.tool_out_free(&shout)
 			continue

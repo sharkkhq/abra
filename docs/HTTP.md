@@ -111,7 +111,7 @@ For a live session list, subscribe to **`GET /events`** before fetching `/sessio
 
 `sent_ms`, `first_byte_ms`, `first_text_ms`, `first_tool_ms`, `tool_ready_ms` and `duration_ms` are elapsed milliseconds from request start. Missing observations are `null`. Tool readiness uses the first complete call boundary when available. Token fields are `input_tokens`, `cached_tokens`, `uncached_tokens` (input less cache reads), `output_tokens` and `reasoning_tokens` (nullable). These events stay outside the transcript.
 
-Abra tool completions include `outcome`: `completed`, `no_match`, `validation_failed`, `command_failed`, `timed_out`, `cancelled`, `internal_error` or `tool_failed` (other failures, such as a missing file). A search miss is successful with `negative:true`. Shell exit 124 alone does not indicate a timeout. JSON/RPC tool results carry the same labels; MCP exposes them in `result._meta["abra/outcome"]`. External ACP peers may supply only their own status.
+Abra tool completions include `outcome`: `completed`, `no_match`, `validation_failed`, `command_failed`, `timed_out`, `cancelled`, `internal_error` or `tool_failed` (other failures, such as a missing file). A search miss is successful with `negative:true`. `detailOnly:true` excludes an error from the TUI group failure count without changing its status or outcome. Shell exit 124 alone does not indicate a timeout. JSON/RPC tool results carry the same labels; MCP exposes them in `result._meta["abra/outcome"]`. External ACP peers may supply only their own status.
 
 ## Direct actions and history
 
