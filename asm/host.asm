@@ -259,6 +259,13 @@ alias proc_fork = osproc.fork
 alias proc_setsid = osproc.setsid
 // hydro: function proc_dup2(oldfd: i32, newfd: i32): i32
 alias proc_dup2 = osproc.dup2
+// hydro: function worker_isolate(read_owner: i64): i64
+contract worker_isolate
+	inputs abi.arg0
+	outputs abi.ret0
+	clobbers abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function local_pair(fds: *i32): i64
 contract local_pair
 	inputs abi.arg0
@@ -1443,6 +1450,39 @@ local_pair:
 		elseif_arch aarch64
 			sys_trap 199
 		end
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
+	end
+
+// Called only in a forked worker after installing private stdin/stdout. A
+// blocking file read cannot observe socket hangup. Arm its parent-death signal
+// before checking for a parent that exited between fork and prctl.
+align 16
+worker_isolate:
+	if_abi linux
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, rv @ abi.ret0
+		if a0 ~= 0 then
+			a2 := a0 // preserved by prctl and getppid
+			a0 = 1 // PR_SET_PDEATHSIG
+			a1 = 9 // SIGKILL
+			sys_trap sys.SYS_PRCTL
+			sys_trap sys.SYS_GETPPID
+			if rv ~= a2 then
+				a0 = 1
+				sys_trap sys.SYS_EXIT
+			end
+		end
+		a0 = 3
+		a1 = -1
+		a2 = 0
+		sys_trap 436 // close_range(3, UINT_MAX, 0), Linux 5.9+
 		ret
 	end
 	else

@@ -46,6 +46,8 @@ struct Server
 	loop: poll.Poller
 	jobs: *Job
 	worker: bool
+	owner: i32
+	timed_out: bool
 	watch_input: bool
 	output: Output
 end
@@ -337,6 +339,13 @@ function disconnected(ctx: u64): bool
 	return host.poll_fds(&fd, 1, 0, &ready) > 0
 end
 
+function stop(j: *Job)
+	// The leader PID cannot be reused until wait. Kill it first in case the
+	// child is still setting up its session, then any remaining descendants.
+	local _worker = host.proc_kill(j.pid, 9)
+	local _group = host.proc_kill(0 - j.pid, 9)
+end
+
 function release(s: *Server, j: *Job)
 	if (j.prev as u64) ~= 0 then j.prev.next = j.next else s.jobs = j.next end
 	if (j.next as u64) ~= 0 then j.next.prev = j.prev end
@@ -349,11 +358,11 @@ function release(s: *Server, j: *Job)
 end
 
 function shutdown(s: *Server)
-	// Signal every worker before waiting. Shell/rg workers use the normal tool
-	// cancellation path to terminate and reap their own process groups.
+	// On a broken transport no replies can be delivered. Interrupt even a
+	// worker blocked opening a FIFO. Orderly stdin EOF drains before shutdown.
 	local j = s.jobs
 	while (j as u64) ~= 0 do
-		local _stop = host.net_shutdown(j.fd as i32, 2)
+		stop(j)
 		j = j.next
 	end
 	while (s.jobs as u64) ~= 0 do release(s, s.jobs) end
@@ -364,7 +373,7 @@ end
 
 // Parent keeps a stable poll token and an owned wire ID until EOF. A fork
 // failure occurs before dispatch, so the caller may safely fall back to serial.
-function launch(s: *Server, doc: *const json.JsonDoc, id: i32): bool
+function launch(s: *Server, doc: *const json.JsonDoc, id: i32, reading: bool): bool
 	local j = host.vm_alloc(sizeof(Job)) as *Job
 	if (j as u64) == 0 then return false end
 	host.mem_zero(j as *u8, sizeof(Job))
@@ -380,25 +389,32 @@ function launch(s: *Server, doc: *const json.JsonDoc, id: i32): bool
 		if j.pid == 0 then
 			// A group signal to the ACP peer must leave the worker able to
 			// observe the coordinator's disconnect and clean up its tool.
-			local _session = host.proc_setsid()
-			local _poll = poll.close(&s.loop)
-			local sibling = s.jobs
-			while (sibling as u64) ~= 0 do
-				local _fd = host.fs_close(sibling.fd)
-				sibling = sibling.next
-			end
-			local _parent = host.fs_close(j.fd)
+			if host.proc_setsid() < 0 then host.proc_exit(1) end
 			if host.proc_dup2(pair[1], 0) < 0 or host.proc_dup2(pair[1], 1) < 0 or
 				host.proc_fcntl(0, 2, 1) < 0 or host.proc_fcntl(1, 2, 1) < 0 then host.proc_exit(1) end
-			local _child = host.fs_close(pair[1] as i64)
+			local owner: i64 = 0
+			if reading then owner = s.owner as i64 end
+			if host.worker_isolate(owner) < 0 then
+				// Older kernels lack close_range. Release both the sibling
+				// channels and all external writers before invoking the tool.
+				local _poll = poll.close(&s.loop)
+				local sibling = s.jobs
+				while (sibling as u64) ~= 0 do
+					local _fd = host.fs_close(sibling.fd)
+					sibling = sibling.next
+				end
+				local _parent = host.fs_close(j.fd)
+				local _child = host.fs_close(pair[1] as i64)
+				if s.activity.fd >= 0 then local _external = host.fs_close(s.activity.fd) end
+			end
 			if s.activity.fd >= 0 then
-				local _external = host.fs_close(s.activity.fd)
 				s.activity.fd = 1
 				s.activity.loop = 0 as *poll.Poller
 			end
 			s.worker = true
 			return true
 		end
+		if j.pid < 0 then local _rm = poll.remove(&s.loop, j.fd) end
 	end
 	local _child = host.fs_close(pair[1] as i64)
 	if j.pid <= 0 then
@@ -420,6 +436,7 @@ function receive(s: *Server, j: *Job): bool
 	if n <= 0 then
 		local ok = true
 		if not j.replied then
+			stop(j)
 			buf.buf_clear(&s.resp)
 			ok = buf.buf_push_cstr(&s.resp, "{\"jsonrpc\":\"2.0\",\"id\":") and buf.buf_push_bytes(&s.resp, j.id.ptr, j.id.len) and
 				buf.buf_push_cstr(&s.resp, ",\"error\":{\"code\":-32603,\"message\":\"Tool worker exited without a reply\"}}\n") and write_resp(s)
@@ -644,9 +661,9 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 
 		// Pipelining declares independence. All stateful and unknown tools
 		// execute in the owner, between fully drained groups of workers.
-		local parallel = buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or
-			buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
-		if parallel and launch(s, &doc, id_i) then
+		local reading = buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
+		local parallel = reading or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4)
+		if parallel and launch(s, &doc, id_i, reading) then
 			if not s.worker then return true end
 		elseif not barrier(s) then return false end
 		local tout: tools.ToolOut
@@ -657,8 +674,10 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 			host.mem_zero(&ui as *u8, sizeof(progress.Progress))
 			ui.on_tick = disconnected
 			tout.progress = &ui
+			tout.worker_owner = s.owner
 		end
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
+		s.timed_out = tout.exit_code == 124
 		if not ok then
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
 		end
@@ -706,7 +725,7 @@ export function tool_server_run(
 	activity: *Output,
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 ): bool
-	if cb == nil then
+	if cb == nil or (activity as u64) == 0 then
 		return false
 	end
 
@@ -714,6 +733,7 @@ export function tool_server_run(
 	host.mem_zero(&s as *u8, sizeof(Server))
 	s.activity = activity
 	s.ctx = ctx
+	s.owner = host.proc_getpid() as i32
 	s.cb = cb
 	json.json_doc_init(&s.schema)
 	defer json.json_doc_free(&s.schema)
@@ -754,6 +774,9 @@ export function tool_server_run(
 		if r == 2 then continue end
 		local ok = handle_line(&s, line.ptr, line.len)
 		if s.worker then
+			// A timeout or disconnect may leave descendants after the direct
+			// shell exits. The complete reply is already in the private socket.
+			if not ok or s.timed_out then local _group = host.proc_kill(0 - host.proc_getpid(), 9) end
 			if ok then host.proc_exit(0) end
 			host.proc_exit(1)
 		end

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import signal
 import subprocess
@@ -138,12 +139,72 @@ def test(cmd, work):
             except OSError: pass
             os.close(fd)
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
             proc.wait(timeout=2)
+
+
+def pressure(cmd, root):
+    # Large requests, CRLF, and a slow reader. Make real descriptor exhaustion
+    # possible without imposing a concurrency policy on the implementation.
+    env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    init = dict(jsonrpc='2.0', id=0, method='initialize')
+    calls = [init] + [rpc(i, 'read', path='repo/large', padding=' ' * 18000) for i in range(1, 25)]
+    with (root / 'requests').open('w+b') as f:
+        f.write(b''.join(map(line, calls)).replace(b'\n', b'\r\n'))
+        f.seek(0)
+        proc = subprocess.run([*cmd, 'mcp'], cwd=root, env=env, stdin=f, capture_output=True, timeout=LIMIT,
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12)), check=True)
+    replies = list(map(json.loads, proc.stdout.splitlines()))
+    assert sorted(r['id'] for r in replies) == list(range(len(calls)))
+    assert all(len(content(r)) >= 48000 for r in replies if r['id'])
+
+
+def teardown(cmd, root):
+    env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    os.mkfifo(root / 'blocked')
+    for crash in [False, True]:
+        with subprocess.Popen([*cmd, 'mcp'], cwd=root, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + LIMIT
+                pending = bytearray()
+                marker = root / 'owners'
+                marker.unlink(missing_ok=True)
+                proc.stdin.write(line(dict(jsonrpc='2.0', id=0, method='initialize')))
+                if not crash:
+                    proc.stdin.write(line(rpc(1, 'read', path='blocked')))
+                key = 'worker-"\\'
+                proc.stdin.write(line(rpc(key, 'bash', command='echo $$ $PPID > owners; exec sleep 30')))
+                proc.stdin.flush()
+                assert next_reply(proc.stdout, pending, deadline)['id'] == 0
+                while not marker.exists() or not marker.stat().st_size:
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                shell, worker = map(int, marker.read_text().split())
+                assert os.getpgid(shell) == worker and worker != proc.pid
+                if crash:
+                    os.kill(worker, signal.SIGKILL)
+                    failure = next_reply(proc.stdout, pending, deadline)
+                    assert failure['id'] == key and failure['error']['code'] == -32603
+                    proc.stdin.write(line(dict(jsonrpc='2.0', id=2, method='ping')))
+                    proc.stdin.close()
+                    assert next_reply(proc.stdout, pending, deadline)['id'] == 2
+                else:
+                    proc.stdout.close()
+                assert proc.wait(timeout=5) == (0 if crash else 1)
+                for pid in (worker, shell):
+                    while Path(f'/proc/{pid}').exists():
+                        assert time.monotonic() < deadline, f'leaked PID {pid}'
+                        time.sleep(.01)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 if __name__ == '__main__':
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         test(command, Path(tmp))
+        pressure(command, Path(tmp))
+        teardown(command, Path(tmp))
     print('PASS pipelined MCP tool execution:', *command)

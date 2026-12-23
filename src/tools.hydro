@@ -17,6 +17,7 @@ export struct ToolOut
 	is_error: u32
 	wall_ms: u64
 	truncated: u32
+	worker_owner: i32 // Nonzero inside an isolated MCP process group; owns spill files.
 	progress: *progress.Progress // optional caller hook, preserved across _out_reset
 end
 
@@ -132,6 +133,7 @@ end
 region text
 
 export function tool_out_init(o: *ToolOut)
+	o.worker_owner = 0
 	o.progress = 0 as *progress.Progress
 	local _d2 = buf.buf_init(&o.text, 0)
 	local _d4 = buf.buf_init(&o.spill_path, 0)
@@ -1242,7 +1244,7 @@ function _spill_private_dir(path: *buf.Buf, envp: *const u64): bool
 	return buf.buf_push_byte(path, 47)
 end
 
-function _write_spill_manifest(spill: *const buf.Buf, bytes: usize): bool
+function _write_spill_manifest(spill: *const buf.Buf, bytes: usize, owner: i64): bool
 	local path: buf.Buf
 	if not buf.buf_init(&path, spill.len + 10) then return false end
 	defer buf.buf_free(&path)
@@ -1250,7 +1252,7 @@ function _write_spill_manifest(spill: *const buf.Buf, bytes: usize): bool
 	local data: buf.Buf
 	if not buf.buf_init(&data, 0) then return false end
 	defer buf.buf_free(&data)
-	local ok = buf.buf_push_i64(&data, host.proc_getpid()) and buf.buf_push_byte(&data, 32) and
+	local ok = buf.buf_push_i64(&data, owner) and buf.buf_push_byte(&data, 32) and
 		buf.buf_push_u64(&data, host.time_real_ns()) and buf.buf_push_byte(&data, 32) and
 		buf.buf_push_u64(&data, bytes as u64) and buf.buf_push_cstr(&data, " 0\n")
 	return ok and _write_atomic(path.ptr, data.ptr as *const u8, data.len)
@@ -1270,15 +1272,17 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	local spill_ok = false
 	local srnd: [8]u8
 	if host.rand_fill(&srnd[0], 8) == 0 and _spill_private_dir(&out.spill_path, envp) then
+		local owner = out.worker_owner as i64
+		if owner == 0 then owner = host.proc_getpid() end
 		_p_str(&out.spill_path, "bash-" as *const u8)
-		_p_i64(&out.spill_path, host.proc_getpid())
+		_p_i64(&out.spill_path, owner)
 		_p_ch(&out.spill_path, 45)
 		local _shx = buf.buf_push_hex(&out.spill_path, &srnd[0] as *const u8, 8)
 		_p_str(&out.spill_path, ".log" as *const u8)
 		if buf.buf_ensure_nul(&out.spill_path) and out.spill_path.ptr ~= (0 as *u8) then
 			// A crash before the data rename leaves a recognizable orphan
 			// manifest, never a complete log with no owner.
-			spill_ok = _write_spill_manifest(&out.spill_path, total_len) and _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
+			spill_ok = _write_spill_manifest(&out.spill_path, total_len, owner) and _write_atomic(out.spill_path.ptr, cap.ptr, total_len)
 		end
 	end
 	if not spill_ok then
@@ -1430,6 +1434,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		args[3] = 0
 	end
 	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	if out.worker_owner ~= 0 then args[4] = 26 end // already isolated by the worker
 	args[5] = (&fds_out[0]) as u64
 
 	local pid = host.proc_spawn_pg(&args[0], envp)
@@ -2221,6 +2226,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 		args[3] = 0
 	end
 	args[4] = 154 // 2|8|16|128: stdout pipe, merge stderr, stdin /dev/null, setsid
+	if out.worker_owner ~= 0 then args[4] = 26 end
 	args[5] = (&fds_out[0]) as u64
 
 	local pid = host.proc_spawn_pg(&args[0], req.envp)
