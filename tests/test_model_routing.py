@@ -129,6 +129,18 @@ def run_mode(cmd, root, deepseek, subq, mode):
     write_providers(root, deepseek, subq)
     env = dict(HOME=str(root), PATH=os.environ['PATH'])
     if mode == 'standalone':
+        agent = root / '.abra/agents/review.md'
+        agent.parent.mkdir()
+        agent.write_text('---\nname: review\nmodel: subq/subq-savant-latest\n---\nReview code.\n')
+        for flags in (['--agent', 'review'], ['--model', 'subq/subq-savant-latest', '--api-key', 'subq-local']):
+            subprocess.run([*cmd, '--no-session', '--no-plugins', *flags, '-p', 'probe'],
+                           env=env, cwd=root, capture_output=True, check=True, timeout=10)
+            assert_subq_request(subq)
+            subq.requests.clear()
+        for flags in (['--provider', 'unknown'], ['--provider', 'deepseek', '--model', 'subq/subq-savant-latest', '--api-key', 'local']):
+            rejected = subprocess.run([*cmd, '--no-session', '--no-plugins', *flags, '-p', 'probe'],
+                                      env=env, cwd=root, capture_output=True, timeout=10)
+            assert rejected.returncode == 2 and not deepseek.requests and not subq.requests
         result = subprocess.run([*cmd, '--no-plugins', '--no-session', '--mode', 'json',
                                  '--model', 'subq/subq-savant-latest', 'identity'],
                                 env=env, cwd=root, text=True, capture_output=True, check=True, timeout=10)
@@ -137,6 +149,20 @@ def run_mode(cmd, root, deepseek, subq, mode):
         assert metrics['reported_model']=='subq-savant-snapshot', metrics
         assert_subq_request(subq)
         subq.requests.clear()
+        # Reopen with a saved selection and a conflicting active provider.
+        saved = root / '.abra/last-model'
+        saved.write_text('subq/subq-savant-latest')
+        tty = Terminal([*cmd, '--no-plugins', '--standalone'], root)
+        try:
+            tty.expect(b'What would you like')
+            tty.send(b'Who are you?\r')
+            tty.expect(b'subq:/v1/responses:subq-savant-latest#0')
+            assert_subq_request(subq)
+            assert not deepseek.requests
+        finally:
+            tty.close()
+            saved.unlink()
+            subq.requests.clear()
     server = None
     args = [*cmd, '--no-plugins']
     if mode == 'standalone':

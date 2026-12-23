@@ -3702,18 +3702,37 @@ function save_provider_store(a: *AgentState): bool
 	return pstore.provider_store_save(&a.prov_store as *const pstore.ProviderStore, a.prov_store_path.ptr as *const u8)
 end
 
-// A provider-qualified model overrides --provider, but never a caller-supplied
-// HTTP endpoint or key. Bare model names stay on the explicitly chosen wire.
-function resolve_cli_model(a: *AgentState, spec: *const buf.Buf, forced_provider: bool)
-	if forced_provider then
-		local n, found = buf.bytes_find(spec.ptr, spec.len, "/", 1, 0)
-		if not found then return end
-		if pstore.provider_store_find(&a.prov_store, spec.ptr, n) < 0 and
-			not buf.bytes_ieq(spec.ptr, n, "acp", 3) and not buf.bytes_ieq(spec.ptr, n, "acp-gemini", 10) and
-			not buf.bytes_ieq(spec.ptr, n, "github-copilot", 14) and not buf.bytes_ieq(spec.ptr, n, "copilot", 7) and
-			not buf.bytes_ieq(spec.ptr, n, "copilot-oauth", 13) then return end
+// Resolve a saved provider before applying CLI overrides. Never attach an
+// explicit key to the active provider if the model selects a different one.
+function configure_launch(a: *AgentState, name: *const u8, n: usize, spec: *const buf.Buf, pinned: bool): bool
+	local slash, qualified = buf.bytes_find(spec.ptr, spec.len, "/", 1, 0)
+	if qualified and (slash == 0 or slash + 1 == spec.len) then return false end
+	if qualified and pinned then
+		local known = pstore.provider_store_find(&a.prov_store, spec.ptr, slash) >= 0
+		if known and n > 0 and not buf.bytes_ieq(name, n, spec.ptr, slash) then
+			print_stderr("Conflicting provider and qualified model with endpoint or key override.\n")
+			return false
+		end
+		if known or buf.bytes_ieq(name, n, spec.ptr, slash) then
+			name = spec.ptr; n = slash
+			if not tab_buf_copy(&a.p_cfg.model, &spec.ptr[slash + 1], spec.len - slash - 1) then return false end
+		end
 	end
-	if pstore.provider_store_resolve_model(&a.prov_store, spec.ptr, spec.len, a.envp, &a.p_cfg) then a.provider_configured = 1 end
+	local idx = pstore.provider_store_find(&a.prov_store, name, n)
+	if n == 0 and a.prov_store.active_name.len > 0 then idx = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr, a.prov_store.active_name.len) end
+	if idx >= 0 then
+		if not apply_saved_provider_preserve_cli(a, idx as usize) then return false end
+	elseif not configure_provider_defaults(a, name, n) then return false end
+	if pinned or spec.len == 0 then return true end
+	if n > 0 and (not qualified or not known_prefix(a, spec.ptr, slash)) then return true end
+	if not pstore.provider_store_resolve_model(&a.prov_store, spec.ptr, spec.len, a.envp, &a.p_cfg) then return false end
+	a.provider_configured = 1
+	return true
+end
+
+function known_prefix(a: *AgentState, p: *const u8, n: usize): bool
+	return pstore.provider_store_find(&a.prov_store, p, n) >= 0 or buf.bytes_ieq(p, n, "acp", 3) or buf.bytes_ieq(p, n, "acp-gemini", 10) or
+		buf.bytes_ieq(p, n, "github-copilot", 14) or buf.bytes_ieq(p, n, "copilot", 7) or buf.bytes_ieq(p, n, "copilot-oauth", 13)
 end
 
 function format_saved_desc(a: *const AgentState, p: *const pstore.SavedProvider, out: *buf.Buf)
@@ -4991,6 +5010,11 @@ function apply_agent_entry(a: *AgentState, cat: *const prompts.ExtCatalog, idx: 
 	if not prompts.load_agent_body(cat, idx, &body_tmp) then
 		return false
 	end
+	if allow_model_override and e.model_len > 0 then
+		local mptr = ((cat.pool.ptr as u64) + (e.model_off as u64)) as *const u8
+		if not pstore.provider_store_resolve_model(&a.prov_store, mptr, e.model_len, a.envp, &a.p_cfg) then return false end
+		a.provider_configured = 1
+	end
 	buf.buf_clear(&a.active_agent_name)
 	local nptr = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
 	if not buf.buf_push_bytes(&a.active_agent_name, nptr, e.name_len) or not buf.buf_ensure_nul(&a.active_agent_name) then
@@ -5003,13 +5027,6 @@ function apply_agent_entry(a: *AgentState, cat: *const prompts.ExtCatalog, idx: 
 		end
 	end
 	local _bn = buf.buf_ensure_nul(&a.active_agent_body)
-	if allow_model_override and e.model_len > 0 then
-		prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
-		local mptr = ((cat.pool.ptr as u64) + (e.model_off as u64)) as *const u8
-		buf.buf_clear(&a.p_cfg.model)
-		local _mp = buf.buf_push_bytes(&a.p_cfg.model, mptr, e.model_len)
-		local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
-	end
 	return true
 end
 
@@ -6695,22 +6712,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	end
 	local _en = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 
-	local applied_saved = false
-	if prov_len > 0 then
-		local sidx = pstore.provider_store_find(&a.prov_store, prov_name, prov_len)
-		if sidx >= 0 then
-			applied_saved = apply_saved_provider_preserve_cli(&a, sidx as usize)
-		end
-	elseif a.prov_store.active_name.len > 0 then
-		local aidx = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr as *const u8, a.prov_store.active_name.len)
-		if aidx >= 0 then
-			applied_saved = apply_saved_provider_preserve_cli(&a, aidx as usize)
-		end
-	end
-	if not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
-	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
-		resolve_cli_model(&a, &cli_model, prov_len > 0)
-	end
+	if explicit_model and cli_model.len == 0 then print_stderr("Empty model ID.\n"); return 2 end
+	if not configure_launch(&a, prov_name, prov_len, &cli_model, cli_base_url_forced or cli_api_key_forced) then return 2 end
 	load_user_settings(&a)
 	if not code_selected and a.settings.default_code_mode_chai ~= 0 and a.readonly_mode == 0 then
 		a.p_cfg.enable_chai = 1
@@ -7493,18 +7496,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	local _env_n = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 
-	local applied_saved = false
-	if prov_len > 0 then
-		local sidx = pstore.provider_store_find(&a.prov_store, prov_name, prov_len)
-		if sidx >= 0 then
-			applied_saved = apply_saved_provider_preserve_cli(&a, sidx as usize)
-		end
-	elseif a.prov_store.active_name.len > 0 then
-		local aidx = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr as *const u8, a.prov_store.active_name.len)
-		if aidx >= 0 then
-			applied_saved = apply_saved_provider_preserve_cli(&a, aidx as usize)
-		end
-	end
+	if explicit_model and cli_model.len == 0 then print_stderr("Empty model ID.\n"); return 2 end
 	if connect_url_len > 0 then
 		// The server owns its default and provider catalog. Preserve qualification.
 		if prov_len > 0 and not explicit_model then print_stderr("With --connect, specify --model provider/model.\n"); return 2 end
@@ -7514,22 +7506,25 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if prov_len > 0 and not qualified and (not buf.buf_push_bytes(&a.p_cfg.model, prov_name, prov_len) or not buf.buf_push_byte(&a.p_cfg.model, 47)) then return 1 end
 			if not buf.buf_push_bytes(&a.p_cfg.model, cli_model.ptr, cli_model.len) or not buf.buf_ensure_nul(&a.p_cfg.model) then return 1 end
 		end
-	elseif not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
-	if connect_url_len == 0 and explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
-		resolve_cli_model(&a, &cli_model, prov_len > 0)
-	elseif not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
+	elseif not configure_launch(&a, prov_name, prov_len, &cli_model, cli_base_url_forced or cli_api_key_forced) then return 2 end
+	if not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
 		a.mode == MODE_TUI and a.is_subagent == 0 and connect_url_len == 0 then
 		local path: buf.Buf
 		local _path = buf.buf_init(&path, 0)
 		defer buf.buf_free(&path)
 		if pstore.last_model_path(a.envp, &path) and host.fs_exists(path.ptr) ~= 0 then
 			if buf.read_file_all(path.ptr, &cli_model) and prov.valid_model_id(cli_model.ptr, cli_model.len) then
-				resolve_cli_model(&a, &cli_model, true)
+				local slash, qualified = buf.bytes_find(cli_model.ptr, cli_model.len, "/", 1, 0)
+				if not qualified or not known_prefix(&a, cli_model.ptr, slash) or not pstore.provider_store_resolve_model(&a.prov_store, cli_model.ptr, cli_model.len, a.envp, &a.p_cfg) then
+					print_stderr("Saved model provider unavailable. Use --provider or --model to choose a route.\n")
+					return 2
+				end
+				a.provider_configured = 1
 			else print_stderr("Warning: cannot read model selection from ~/.abra/last-model.\n") end
 		end
 	end
 	if req_agent_len > 0 then
-		if not apply_agent_by_name(&a, req_agent, req_agent_len, not explicit_model) then
+		if not apply_agent_by_name(&a, req_agent, req_agent_len, cli_model.len == 0 and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and connect_url_len == 0) then
 			print_stderr("Warning: agent not found: ")
 			local _wae = host.fd_write_all(host.STDERR_FD, req_agent, req_agent_len)
 			print_stderr("\n")
