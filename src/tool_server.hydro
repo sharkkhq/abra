@@ -26,20 +26,28 @@ struct Job
 	replied: bool
 end
 
+// One queue per destination. Workers use blocking private sockets; only the
+// coordinator registers externally visible pipes with the poller.
+export struct Output
+	fd: i64
+	loop: *poll.Poller
+	queued: buf.Buf
+	sent: usize
+	restore: bool
+end
+
 struct Server
 	ctx: u64
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 	schema: json.JsonDoc
 	resp: buf.Buf
 	initialized: bool
-	activity: *i64
+	activity: *Output
 	loop: poll.Poller
 	jobs: *Job
 	worker: bool
 	watch_input: bool
-	watch_output: bool
-	output: buf.Buf
-	sent: usize
+	output: Output
 end
 
 region text
@@ -210,40 +218,59 @@ end
 
 // Only the coordinator writes to the client. Never block it on a full stdout
 // pipe while the client is still sending a batch larger than the stdin pipe.
-function flush(s: *Server): bool
-	while s.sent < s.output.len do
-		local n = host.fd_write(1, &s.output.ptr[s.sent], s.output.len - s.sent)
-		if n == -4 then continue end
-		if n == -11 then
-			if s.sent > 0 and s.sent >= s.output.len - s.sent then
-				s.output.len -= s.sent
-				host.mem_copy(s.output.ptr, &s.output.ptr[s.sent], s.output.len)
-				s.sent = 0
-			end
-			return poll.modify(&s.loop, 1, 2, 1) == 0
-		end
-		if n <= 0 then return false end
-		s.sent += n as usize
-	end
-	s.sent = 0
-	buf.buf_clear(&s.output)
-	return poll.modify(&s.loop, 1, 0, 1) == 0
+function watch(o: *Output, loop: *poll.Poller): bool
+	local rc = poll.add(loop, o.fd, 0, o as u64)
+	if rc == -1 then return true end // EPERM for regular files
+	local flags = host.proc_fcntl(o.fd as i32, 3, 0)
+	if rc < 0 or flags < 0 then return false end
+	o.loop = loop
+	o.restore = (flags & 2048) == 0
+	return not o.restore or host.net_set_nonblock(o.fd, 1) == 0
 end
 
-function reply(s: *Server, p: *const u8, n: usize): bool
-	if not s.watch_output then return host.fd_write_all(1, p, n) == n as i64 end
-	if s.output.len > 0 then return buf.buf_push_bytes(&s.output, p, n) end
-	local wrote = host.fd_write(1, p, n)
+function unwatch(o: *Output)
+	if (o.loop as u64) ~= 0 then
+		local _remove = poll.remove(o.loop, o.fd)
+		if o.restore then local _flags = host.net_set_nonblock(o.fd, 0) end
+		o.loop = 0 as *poll.Poller
+	end
+	buf.buf_free(&o.queued)
+end
+
+function flush(o: *Output): bool
+	while o.sent < o.queued.len do
+		local n = host.fd_write(o.fd, &o.queued.ptr[o.sent], o.queued.len - o.sent)
+		if n == -4 then continue end
+		if n == -11 then
+			if o.sent > 0 and o.sent >= o.queued.len - o.sent then
+				o.queued.len -= o.sent
+				host.mem_copy(o.queued.ptr, &o.queued.ptr[o.sent], o.queued.len)
+				o.sent = 0
+			end
+			return true
+		end
+		if n <= 0 then return false end
+		o.sent += n as usize
+	end
+	o.sent = 0
+	buf.buf_free(&o.queued)
+	return poll.modify(o.loop, o.fd, 0, o as u64) == 0
+end
+
+export function send(o: *Output, p: *const u8, n: usize): bool
+	if (o.loop as u64) == 0 then return host.fd_write_all(o.fd, p, n) == n as i64 end
+	if o.queued.len > 0 then return buf.buf_push_bytes(&o.queued, p, n) end
+	local wrote = host.fd_write(o.fd, p, n)
 	if wrote == n as isize then return true end
 	if wrote == -4 or wrote == -11 then wrote = 0 end
 	if wrote < 0 then return false end
-	return buf.buf_push_bytes(&s.output, &p[wrote as usize], n - (wrote as usize)) and poll.modify(&s.loop, 1, 2, 1) == 0
+	return buf.buf_push_bytes(&o.queued, &p[wrote as usize], n - (wrote as usize)) and poll.modify(o.loop, o.fd, 2, o as u64) == 0
 end
 
 function write_resp(s: *Server): bool
 	// On a private worker stream, '!' distinguishes a reply from live JSON.
 	if s.worker then return host.fd_write_all(1, "!", 1) == 1 and host.fd_write_all(1, s.resp.ptr, s.resp.len) == s.resp.len as i64 end
-	return reply(s, s.resp.ptr, s.resp.len)
+	return send(&s.output, s.resp.ptr, s.resp.len)
 end
 
 function result_begin(s: *Server, doc: *const json.JsonDoc, id_idx: i32): bool
@@ -330,8 +357,9 @@ function shutdown(s: *Server)
 		j = j.next
 	end
 	while (s.jobs as u64) ~= 0 do release(s, s.jobs) end
+	unwatch(&s.output)
+	unwatch(s.activity)
 	local _poll = poll.close(&s.loop)
-	buf.buf_free(&s.output)
 end
 
 // Parent keeps a stable poll token and an owned wire ID until EOF. A fork
@@ -363,9 +391,10 @@ function launch(s: *Server, doc: *const json.JsonDoc, id: i32): bool
 			if host.proc_dup2(pair[1], 0) < 0 or host.proc_dup2(pair[1], 1) < 0 or
 				host.proc_fcntl(0, 2, 1) < 0 or host.proc_fcntl(1, 2, 1) < 0 then host.proc_exit(1) end
 			local _child = host.fs_close(pair[1] as i64)
-			if s.activity[0] >= 0 then
-				local _external = host.fs_close(s.activity[0])
-				s.activity[0] = 1
+			if s.activity.fd >= 0 then
+				local _external = host.fs_close(s.activity.fd)
+				s.activity.fd = 1
+				s.activity.loop = 0 as *poll.Poller
 			end
 			s.worker = true
 			return true
@@ -403,10 +432,10 @@ function receive(s: *Server, j: *Job): bool
 		if chunk[i] ~= 10 then continue end
 		if not buf.buf_push_bytes(&j.frame, &chunk[start], i + 1 - start) then return false end
 		if j.frame.ptr[0] == 33 then
-			if j.replied or not reply(s, &j.frame.ptr[1], j.frame.len - 1) then return false end
+			if j.replied or not send(&s.output, &j.frame.ptr[1], j.frame.len - 1) then return false end
 			j.replied = true
-		elseif s.activity[0] >= 0 then
-			local _event = host.fd_write_all(s.activity[0], j.frame.ptr, j.frame.len)
+		elseif s.activity.fd >= 0 then
+			local _event = send(s.activity, j.frame.ptr, j.frame.len)
 		end
 		buf.buf_clear(&j.frame)
 		start = i + 1
@@ -421,8 +450,14 @@ function pump(s: *Server, timeout: i32): i32
 	if n == -4 or n == 0 then return 0 end
 	if n < 0 then return -1 end
 	if ev.user_data == 0 then return 1 end
-	if ev.user_data == 1 then
-		if (ev.events & 12) ~= 0 or not flush(s) then return -1 end
+	if ev.user_data == (&s.output as u64) or ev.user_data == (s.activity as u64) then
+		local o = ev.user_data as *Output
+		if (ev.events & (poll.POLL_ERR | poll.POLL_HUP)) ~= 0 or not flush(o) then
+			if o ~= s.activity then return -1 end
+			unwatch(o)
+			local _closed = host.fs_close(o.fd)
+			o.fd = -1
+		end
 	elseif not receive(s, ev.user_data as *Job) then return -1 end
 	return 0
 end
@@ -668,7 +703,7 @@ export function tool_server_run(
 	ctx: u64,
 	schema_ptr: *const u8,
 	schema_len: usize,
-	activity: *i64,
+	activity: *Output,
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 ): bool
 	if cb == nil then
@@ -696,10 +731,8 @@ export function tool_server_run(
 	local input = poll.add(&s.loop, 0, 1, 0)
 	if input < 0 and input ~= -1 then return false end
 	s.watch_input = input == 0
-	local output = poll.add(&s.loop, 1, 0, 1)
-	if output < 0 and output ~= -1 then return false end
-	s.watch_output = output == 0
-	if s.watch_output and host.net_set_nonblock(1, 1) < 0 then return false end
+	s.output.fd = 1
+	if not watch(&s.output, &s.loop) or (activity.fd >= 0 and not watch(activity, &s.loop)) then return false end
 	local rx: rpc.LineReader
 	host.mem_zero(&rx as *u8, sizeof(rpc.LineReader))
 	local line: buf.Buf
@@ -728,7 +761,7 @@ export function tool_server_run(
 		buf.buf_clear(&line)
 	end
 	if s.watch_input and poll.remove(&s.loop, 0) < 0 then return false end
-	while (s.jobs as u64) ~= 0 or s.output.len > 0 do
+	while (s.jobs as u64) ~= 0 or s.output.queued.len > 0 or activity.queued.len > 0 do
 		if pump(&s, -1) < 0 then return false end
 	end
 	return true

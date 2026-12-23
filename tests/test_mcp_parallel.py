@@ -26,11 +26,11 @@ def content(reply):
     return reply['result']['content'][0]['text']
 
 
-def next_reply(proc, pending, deadline):
+def next_reply(stream, pending, deadline):
     while b'\n' not in pending:
-        ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))
+        ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
         assert ready, 'MCP reply timeout'
-        chunk = os.read(proc.stdout.fileno(), 65536)
+        chunk = os.read(stream.fileno(), 65536)
         assert chunk, 'MCP stdout closed'
         pending.extend(chunk)
     raw, _, rest = pending.partition(b'\n')
@@ -57,7 +57,7 @@ def test(cmd, work):
                 rpc(3, 'write', path='state', content='old')]
         proc.stdin.write(b''.join(map(line, init)))
         proc.stdin.flush()
-        setup = [next_reply(proc, pending, deadline) for _ in init]
+        setup = [next_reply(proc.stdout, pending, deadline) for _ in init]
         assert setup[0]['result']['protocolVersion'] == '2025-06-18'
         assert setup[2]['result']['isError'] is False
 
@@ -84,13 +84,13 @@ def test(cmd, work):
                 time.sleep(.01)
         got = {}
         for _ in range(2):
-            reply = next_reply(proc, pending, deadline)
+            reply = next_reply(proc.stdout, pending, deadline)
             got[reply['id']] = reply
         assert 'needle' in content(got[escaped])
         assert 'needle' in content(got['grep'])
 
         os.write(gates[8], b'go\n')
-        reply = next_reply(proc, pending, deadline)
+        reply = next_reply(proc.stdout, pending, deadline)
         assert reply['id'] == 18 and 'shell-8' in content(reply)
         got[18] = reply
 
@@ -102,7 +102,7 @@ def test(cmd, work):
                 os.write(fd, b'go\n')
         wanted = set(shell_ids) | {escaped, 'grep', 'bad'}
         for _ in range(len(wanted) - len(got)):
-            reply = next_reply(proc, pending, deadline)
+            reply = next_reply(proc.stdout, pending, deadline)
             assert reply['id'] not in got, reply
             got[reply['id']] = reply
         assert got.keys() == wanted and 'error' in got['bad']

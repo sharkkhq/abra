@@ -1,4 +1,5 @@
 """The agent's activity pipe and MCP stdout must each carry whole records."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+
+from test_mcp_parallel import line, next_reply, rpc
 
 
 def test(cmd, work):
@@ -48,8 +52,42 @@ def test(cmd, work):
     assert done == started.keys() and sorted(started.values()) == sorted(expected)
 
 
+def backpressure(cmd, work):
+    rd, wr = os.pipe()
+    out, retained = os.pipe()
+    fcntl.fcntl(rd, fcntl.F_SETPIPE_SZ, 4096)
+    proc = subprocess.Popen([*cmd, 'mcp', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
+                            stdin=subprocess.PIPE, stdout=retained, cwd=work,
+                            env={'HOME': str(work), 'PATH': os.environ['PATH']})
+    try:
+        with os.fdopen(out, 'rb') as reader:
+            pending = bytearray()
+            # Leave activity unread through a worker response, a barrier and ping.
+            for req in [dict(jsonrpc='2.0', id=0, method='initialize'),
+                        rpc(1, 'read', path='file-0'),
+                        rpc(2, 'write', path='saved', content='ok'),
+                        dict(jsonrpc='2.0', id=3, method='ping')]:
+                proc.stdin.write(line(req))
+                proc.stdin.flush()
+                reply = next_reply(reader, pending, time.monotonic() + 5)
+                assert reply['id'] == req['id'] and not reply['result'].get('isError')
+            os.close(rd)
+            rd = -1
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0 and os.get_blocking(retained)
+    finally:
+        if rd >= 0:
+            os.close(rd)
+        os.close(wr)
+        os.close(retained)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 if __name__ == '__main__':
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         test(command, Path(tmp))
+        backpressure(command, Path(tmp))
     print('PASS MCP activity framing:', *command)

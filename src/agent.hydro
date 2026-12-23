@@ -154,7 +154,7 @@ export struct AgentState
 	tab_count:          usize
 	active_tab:         usize
 	sse_out_fd:         i64
-	activity_fd:        i64
+	activity:           tool_server.Output
 	activity_seq:       u64
 	remote_mode:        u32
 	shared:             bool
@@ -281,7 +281,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 		if valid then a.window = tokens end
 	end
 	a.sse_out_fd = -1
-	a.activity_fd = -1
+	a.activity.fd = -1
 	a.session.fd = -1
 	prov.provider_cfg_init(&a.p_cfg)
 	a.p_cfg.enable_chai = 0 // native tools (off) by default; --code-mode hybrid opts in
@@ -342,7 +342,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 end
 
 function agent_free(a: *AgentState)
-	if a.activity_fd >= 0 then local _close = host.fs_close(a.activity_fd) end
+	if a.activity.fd >= 0 then local _close = host.fs_close(a.activity.fd) end
 	context.free(&a.view)
 	if a.remote_mode ~= 0 and a.no_session ~= 0 then
 		local ci: usize = 0
@@ -1825,7 +1825,7 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 	// MCP requests have no turn boundary; the caller owns loop detection.
 	local a = ctx as *AgentState
 	a.repeat_count = 0
-	if a.activity_fd >= 0 then
+	if a.activity.fd >= 0 then
 		local target: buf.Buf
 		if not buf.buf_init(&target, 0) then return false end
 		defer buf.buf_free(&target)
@@ -1851,23 +1851,23 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 end
 
 function open_activity_pipe(a: *AgentState, path: *const u8)
-	if a.activity_fd >= 0 or not buf.bytes_starts_with(path, buf.cstr_len(path), "/proc/", 6) then return end
+	if a.activity.fd >= 0 or not buf.bytes_starts_with(path, buf.cstr_len(path), "/proc/", 6) then return end
 	local fd = host.fs_open_existing(-100, path, 3)
 	if fd < 0 then return end
 	// F_GETPIPE_SZ verifies the destination before writing any tool data.
-	if host.proc_fcntl(fd, 1032, 0) < 0 or host.net_set_nonblock(fd as i64, 0) < 0 or host.fd_write_all(fd as i64, "{}\n", 3) ~= 3 then
+	if host.proc_fcntl(fd, 1032, 0) < 0 or host.fd_write_all(fd as i64, "{}\n", 3) ~= 3 then
 		local _close = host.fs_close(fd as i64)
 		return
 	end
-	a.activity_fd = fd as i64
+	a.activity.fd = fd as i64
 	a.ui_progress.on_tick = _child_tick
 	a.ui_progress.on_activity = job_event
 	a.ui_progress.ctx = a as u64
 end
 
 function activity_send(a: *AgentState, kind: *const u8, ptr: *const u8, n: usize): bool
-	if a.activity_fd < 0 then return server.server_sse_send(a.sse_out_fd, kind, ptr, n) end
-	return host.fd_write_all(a.activity_fd, ptr, n) == n as i64 and host.fd_write_all(a.activity_fd, "\n", 1) == 1
+	if a.activity.fd < 0 then return server.server_sse_send(a.sse_out_fd, kind, ptr, n) end
+	return tool_server.send(&a.activity, ptr, n) and tool_server.send(&a.activity, "\n", 1)
 end
 
 function run_tool_server(a: *AgentState): i64
@@ -1882,7 +1882,7 @@ function run_tool_server(a: *AgentState): i64
 	end
 	defer buf.buf_free(&schema)
 	if not prov.provider_build_tools_mcp(&schema, a.p_cfg.enable_chai ~= 0, a.p_cfg.tool_flags) or
-		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, &a.activity_fd, mcp_dispatch) then
+		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, &a.activity, mcp_dispatch) then
 		return 1
 	end
 	return 0
@@ -1915,7 +1915,7 @@ end
 function job_event(ctx: u64, pid: i64, event: u32, ptr: *const u8, n: usize)
 	local a = ctx as *AgentState
 	if event == progress.RELAY then
-		if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
+		if a.sse_out_fd >= 0 or a.activity.fd >= 0 then
 			local _sent = activity_send(a, "activity", ptr, n)
 		else
 			local doc: json.JsonDoc
@@ -1928,7 +1928,7 @@ function job_event(ctx: u64, pid: i64, event: u32, ptr: *const u8, n: usize)
 		end
 		return
 	end
-	if a.sse_out_fd < 0 and a.activity_fd < 0 and not a.live_child then
+	if a.sse_out_fd < 0 and a.activity.fd < 0 and not a.live_child then
 		tui.tui_job(&a.tui_st, pid as u64, 0, event, ptr, n)
 		return
 	end
@@ -2002,7 +2002,7 @@ function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 end
 
 function activity_id(a: *AgentState, frame: *buf.Buf): bool
-	if a.activity_fd < 0 then return true end
+	if a.activity.fd < 0 then return true end
 	return buf.buf_push_cstr(frame, ",\"source\":\"mcp\",\"toolCallId\":\"mcp-") and buf.buf_push_i64(frame, host.proc_getpid()) and
 		buf.buf_push_byte(frame, 45) and buf.buf_push_u64(frame, a.activity_seq) and buf.buf_push_byte(frame, 34)
 end
@@ -2011,7 +2011,7 @@ function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const
 	local label: buf.Buf
 	if not buf.buf_init(&label, 0) then return end
 	defer buf.buf_free(&label)
-	if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
+	if a.sse_out_fd >= 0 or a.activity.fd >= 0 then
 		local ok = buf.buf_push_cstr(&label, "{\"sessionUpdate\":\"tool_call\",\"status\":\"in_progress\",\"name\":") and buf.buf_push_json_str(&label, name, n)
 		ok = ok and activity_id(a, &label) and buf.buf_push_cstr(&label, ",\"target\":") and buf.buf_push_json_str(&label, target, len) and buf.buf_push_byte(&label, 125)
 		if ok then local _sent = activity_send(a, "tool_call", label.ptr, label.len) end
@@ -2028,7 +2028,7 @@ function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const
 end
 
 function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *buf.Buf, out: *tools.ToolOut)
-	if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
+	if a.sse_out_fd >= 0 or a.activity.fd >= 0 then
 		// Use the same event shape as an ACP completion for connected TUIs.
 		local event: buf.Buf
 		if not buf.buf_init(&event, 0) then return end
