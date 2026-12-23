@@ -630,6 +630,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'submit commands after this turn')
             replies.put(dict(content='COMMAND_READY'))
             tty.expect(b'COMMAND_READY')
+            # Streaming frames also show the draft cursor. Wait for the idle footer.
+            tty.expect('GPT-5 · OpenAI Compatible'.encode())
             tty.expect(b'\x1b[28;12H\x1b[?25h')
             tty.send(b'\r')
             tty.expect(b'Unknown or malformed command')
