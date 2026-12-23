@@ -64,6 +64,13 @@ def terminals(sid, readonly):
         assert replies['wait_for_exit']['signal'] and replies[op] == {}, replies
 
 
+def mcp_replies(stdout, calls):
+    replies = list(map(json.loads, stdout.splitlines()))
+    by_id = {reply['id']: reply for reply in replies}
+    assert len(replies) == len(by_id) == len(calls)
+    return [by_id[str(i)] for i in range(len(calls))]
+
+
 def recall_mcp(server, text):
     refs = sorted({int(x) for x in re.findall(r'\[read session:(\d+)\]', text)})
     if not refs:
@@ -77,7 +84,7 @@ def recall_mcp(server, text):
                    for i, (m, p) in enumerate(calls))
     proc = subprocess.run([*base, *server['args']], env=os.environ.copy(), input=wire, text=True,
                           capture_output=True, timeout=10, check=True)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    replies = mcp_replies(proc.stdout, calls)
     results = {str(ref): replies[i + 1]['result'] for i, ref in enumerate(refs)}
     with open(os.environ['ABRA_TEST_MCP_RESULTS'], 'a') as f:
         print(json.dumps({'refs': refs, 'results': results}), file=f)
@@ -193,7 +200,7 @@ def native_tools(cmd, work, env):
                        for i, (m, p) in enumerate(calls))
         result = subprocess.run([*cmd, 'mcp', *flags], cwd=work, env=env, input=wire,
                                 text=True, capture_output=True, timeout=10, check=True)
-        init, listing, read, write, binary, *repeated, skill = map(json.loads, result.stdout.splitlines())
+        init, listing, read, write, binary, *repeated, skill = mcp_replies(result.stdout, calls)
         assert 'abra.store.set(plugin_id, data)' in skill['result']['content'][0]['text']
         assert binary['result']['isError'] and len(repeated) == 5
         assert all(not r['result']['isError'] for r in repeated)
