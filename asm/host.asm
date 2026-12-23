@@ -134,7 +134,7 @@ alias fd_write_all = osio.write_all
 alias fd_isatty = osio.isatty
 
 // ---- Filesystem ----
-// Existing file (0 read, 1 directory, 2 read/write). Linux flag values
+// Existing file (0 read, 1 directory, 2 read/write, 3 /proc pipe writer). Linux flag values
 // differ on x64 and ARM64, so keep those constants at the ABI boundary.
 // hydro: function fs_open_existing(dir: i32, path: *const u8, kind: i32): i32
 contract fs_open_existing
@@ -677,6 +677,8 @@ fs_open_existing:
 			movi @kind, sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC
 		elseif kind == 2 then
 			movi @kind, sys.O_RDWR | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK
+		elseif kind == 3 then
+			movi @kind, sys.O_WRONLY | sys.O_CLOEXEC | sys.O_NONBLOCK
 		else
 			movi @kind, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK
 		end

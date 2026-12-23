@@ -4,6 +4,7 @@
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
+import "std/enc/codec.asm" as codec
 import "buf.hydro" as buf
 import "progress.hydro" as progress
 import "json.hydro" as json
@@ -153,6 +154,8 @@ export struct AgentState
 	tab_count:          usize
 	active_tab:         usize
 	sse_out_fd:         i64
+	activity_fd:        i64
+	activity_seq:       u64
 	remote_mode:        u32
 	shared:             bool
 	shared_port:        u16
@@ -278,6 +281,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 		if valid then a.window = tokens end
 	end
 	a.sse_out_fd = -1
+	a.activity_fd = -1
 	a.session.fd = -1
 	prov.provider_cfg_init(&a.p_cfg)
 	a.p_cfg.enable_chai = 0 // native tools (off) by default; --code-mode hybrid opts in
@@ -338,6 +342,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 end
 
 function agent_free(a: *AgentState)
+	if a.activity_fd >= 0 then local _close = host.fs_close(a.activity_fd) end
 	context.free(&a.view)
 	if a.remote_mode ~= 0 and a.no_session ~= 0 then
 		local ci: usize = 0
@@ -1820,8 +1825,47 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 	// MCP requests have no turn boundary; the caller owns loop detection.
 	local a = ctx as *AgentState
 	a.repeat_count = 0
+	if a.activity_fd >= 0 then
+		local target: buf.Buf
+		if not buf.buf_init(&target, 0) then return false end
+		defer buf.buf_free(&target)
+		a.activity_seq += 1
+		extract_tool_target(name, n, args, size, &target)
+		tool_activity(a, name, n, target.ptr, target.len)
+		out.progress = &a.ui_progress
+		local started = host.time_mono_ns()
+		dispatch_tool(a, name, n, args, size, out)
+		out.wall_ms = (host.time_mono_ns() - started) / 1000000
+		if out.text.len > 0 and not codec.utf8_validate(out.text.ptr, out.text.len) then
+			buf.buf_clear(&out.text)
+			out.is_error = 1
+			local _error = buf.buf_push_cstr(&out.text, "Tool output is not valid UTF-8")
+		end
+		show_tool_result(a, name, n, &target, out)
+		return true
+	end
 	dispatch_tool(a, name, n, args, size, out)
 	return true
+end
+
+function open_activity_pipe(a: *AgentState, path: *const u8)
+	if a.activity_fd >= 0 or not buf.bytes_starts_with(path, buf.cstr_len(path), "/proc/", 6) then return end
+	local fd = host.fs_open_existing(-100, path, 3)
+	if fd < 0 then return end
+	// F_GETPIPE_SZ verifies the destination before writing any tool data.
+	if host.proc_fcntl(fd, 1032, 0) < 0 or host.net_set_nonblock(fd as i64, 0) < 0 or host.fd_write_all(fd as i64, "{}\n", 3) ~= 3 then
+		local _close = host.fs_close(fd as i64)
+		return
+	end
+	a.activity_fd = fd as i64
+	a.ui_progress.on_tick = _child_tick
+	a.ui_progress.on_activity = job_event
+	a.ui_progress.ctx = a as u64
+end
+
+function activity_send(a: *AgentState, kind: *const u8, ptr: *const u8, n: usize): bool
+	if a.activity_fd < 0 then return server.server_sse_send(a.sse_out_fd, kind, ptr, n) end
+	return host.fd_write_all(a.activity_fd, ptr, n) == n as i64 and host.fd_write_all(a.activity_fd, "\n", 1) == 1
 end
 
 function run_tool_server(a: *AgentState): i64
@@ -1869,8 +1913,8 @@ end
 function job_event(ctx: u64, pid: i64, event: u32, ptr: *const u8, n: usize)
 	local a = ctx as *AgentState
 	if event == progress.RELAY then
-		if a.sse_out_fd >= 0 then
-			local _sent = server.server_sse_send(a.sse_out_fd, "activity", ptr, n)
+		if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
+			local _sent = activity_send(a, "activity", ptr, n)
 		else
 			local doc: json.JsonDoc
 			json.json_doc_init(&doc)
@@ -1882,7 +1926,7 @@ function job_event(ctx: u64, pid: i64, event: u32, ptr: *const u8, n: usize)
 		end
 		return
 	end
-	if a.sse_out_fd < 0 and not a.live_child then
+	if a.sse_out_fd < 0 and a.activity_fd < 0 and not a.live_child then
 		tui.tui_job(&a.tui_st, pid as u64, 0, event, ptr, n)
 		return
 	end
@@ -1904,7 +1948,7 @@ function job_event(ctx: u64, pid: i64, event: u32, ptr: *const u8, n: usize)
 	if a.live_child then
 		if buf.buf_push_byte(&frame, 10) then local _w = host.fd_write_all(host.STDOUT_FD, frame.ptr, frame.len) end
 	else
-		local _sent = server.server_sse_send(a.sse_out_fd, "activity", frame.ptr, frame.len)
+		local _sent = activity_send(a, "activity", frame.ptr, frame.len)
 	end
 end
 
@@ -1955,14 +1999,20 @@ function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	return 0
 end
 
+function activity_id(a: *AgentState, frame: *buf.Buf): bool
+	if a.activity_fd < 0 then return true end
+	return buf.buf_push_cstr(frame, ",\"source\":\"mcp\",\"toolCallId\":\"mcp-") and buf.buf_push_i64(frame, host.proc_getpid()) and
+		buf.buf_push_byte(frame, 45) and buf.buf_push_u64(frame, a.activity_seq) and buf.buf_push_byte(frame, 34)
+end
+
 function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const u8, len: usize)
 	local label: buf.Buf
 	if not buf.buf_init(&label, 0) then return end
 	defer buf.buf_free(&label)
-	if a.sse_out_fd >= 0 then
+	if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
 		local ok = buf.buf_push_cstr(&label, "{\"sessionUpdate\":\"tool_call\",\"status\":\"in_progress\",\"name\":") and buf.buf_push_json_str(&label, name, n)
-		ok = ok and buf.buf_push_cstr(&label, ",\"target\":") and buf.buf_push_json_str(&label, target, len) and buf.buf_push_byte(&label, 125)
-		if ok then local _sent = server.server_sse_send(a.sse_out_fd, "tool_call", label.ptr, label.len) end
+		ok = ok and activity_id(a, &label) and buf.buf_push_cstr(&label, ",\"target\":") and buf.buf_push_json_str(&label, target, len) and buf.buf_push_byte(&label, 125)
+		if ok then local _sent = activity_send(a, "tool_call", label.ptr, label.len) end
 		return
 	end
 	local _name = tui.tui_sanitize_into(&label, name, n, false)
@@ -1976,7 +2026,7 @@ function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const
 end
 
 function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *buf.Buf, out: *tools.ToolOut)
-	if a.sse_out_fd >= 0 then
+	if a.sse_out_fd >= 0 or a.activity_fd >= 0 then
 		// Use the same event shape as an ACP completion for connected TUIs.
 		local event: buf.Buf
 		if not buf.buf_init(&event, 0) then return end
@@ -1984,11 +2034,11 @@ function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *bu
 		local status: *const u8 = "completed"
 		if out.is_error ~= 0 then status = "failed" end
 		local ok = buf.buf_push_cstr(&event, "{\"sessionUpdate\":\"tool_call_update\",\"name\":") and buf.buf_push_json_str(&event, name, n)
-		ok = ok and buf.buf_push_cstr(&event, ",\"target\":") and buf.buf_push_json_str(&event, target.ptr, target.len)
+		ok = ok and activity_id(a, &event) and buf.buf_push_cstr(&event, ",\"target\":") and buf.buf_push_json_str(&event, target.ptr, target.len)
 		ok = ok and buf.buf_push_cstr(&event, ",\"status\":") and buf.buf_push_json_str(&event, status, buf.cstr_len(status))
 		ok = ok and buf.buf_push_cstr(&event, ",\"wall_ms\":") and buf.buf_push_u64(&event, out.wall_ms)
 		ok = ok and buf.buf_push_cstr(&event, ",\"rawOutput\":") and buf.buf_push_json_str(&event, out.text.ptr, out.text.len) and buf.buf_push_byte(&event, 125)
-		if not ok or not server.server_sse_send(a.sse_out_fd, "tool_call_update", event.ptr, event.len) then a.p_cfg.aborted = 1 end
+		if not ok or not activity_send(a, "tool_call_update", event.ptr, event.len) then a.p_cfg.aborted = 1 end
 	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0)
 	elseif a.mode == MODE_TUI then
@@ -2127,6 +2177,9 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	// Native tool notifications lack toolCallId; their per-process events
 	// already supply accurate counts. For ACP use the call's stable start ID.
 	local activity: u32 = 0
+	local source, sl = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "source", 6))
+	// Direct MCP activity has separate, PID-based process events.
+	if buf.bytes_eq(source, sl, "mcp", 3) then job = 0 end
 	if job > 0 and a.mode == MODE_TUI then
 		local op, size = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "kind", 4))
 		if buf.bytes_ieq(name.ptr, name.len, "subagent", 8) or buf.bytes_ieq(name.ptr, name.len, "task", 4) then activity = progress.SUBAGENT
@@ -6951,6 +7004,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.acp_reverse = 1
 		elseif buf.bytes_eq(arg, alen, "--readonly", 10) then
 			a.readonly_mode = 1
+		elseif mcp_mode and buf.bytes_eq(arg, alen, "--activity-pipe", 15) and i + 1 < argc then
+			i += 1
+			open_activity_pipe(&a, argv[i as usize] as *const u8)
 		elseif mcp_mode and buf.bytes_eq(arg, alen, "--recall", 8) and i + 1 < argc then
 			i = i + 1
 			buf.buf_clear(&a.messages)

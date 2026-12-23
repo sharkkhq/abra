@@ -68,6 +68,11 @@ export struct AcpClient
 	session_id:      buf.Buf
 	current_model:   buf.Buf
 	model_window:    u64
+	activity_rd:     i64
+	activity_wr:     i64
+	activity_rx:     buf.Buf
+	activity_ready:  bool
+	mirrors:         buf.Buf
 	rx:              buf.Buf
 	err_msg:         buf.Buf
 	envp:            *const u64
@@ -1060,6 +1065,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 			end
 			continue
 		end
+		if event.user_data == 2 then local _relay = _activity_drain(c) end
 		if event.user_data ~= 0 then continue end
 		local nread = host.fd_read(c.rd_fd, &chunk[0], 8192)
 		if nread == -4 or nread == -11 or nread == -35 then
@@ -1153,6 +1159,8 @@ export function acp_client_init(c: *AcpClient, envp: *const u64)
 	c.rd_fd = -1
 	c.recall_fd = -1
 	c.next_id = 3
+	c.activity_rd = -1
+	c.activity_wr = -1
 	c.envp = envp
 	local ok = buf.buf_init(&c.cwd, 0)
 	ok = buf.buf_init(&c.sys_prompt, 0) and ok
@@ -1170,6 +1178,15 @@ export function acp_client_init(c: *AcpClient, envp: *const u64)
 end
 
 function _terminate_child(c: *AcpClient)
+	if c.activity_rd >= 0 then
+		local _r = host.fs_close(c.activity_rd)
+		local _w = host.fs_close(c.activity_wr)
+		c.activity_rd = -1
+		c.activity_wr = -1
+	end
+	c.activity_ready = false
+	buf.buf_free(&c.activity_rx)
+	_clear_mirrors(c)
 	local slots = _terminal_slots(c)
 	local i: usize = 0
 	while i < c.terms_count do
@@ -1556,6 +1573,10 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr, c.cwd.len)
+	if c.copilot and _activity_open(c) then
+		ok = ok and buf.buf_push_cstr(&params, ",\"--activity-pipe\",\"/proc/") and buf.buf_push_i64(&params, host.proc_getpid()) and
+			buf.buf_push_cstr(&params, "/fd/") and buf.buf_push_i64(&params, c.activity_wr) and buf.buf_push_byte(&params, 34)
+	end
 	if c.recall_path.len > 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--recall\",")
 		ok = ok and buf.buf_push_json_str(&params, c.recall_path.ptr as *const u8, c.recall_path.len)
@@ -1820,6 +1841,125 @@ function _read_usage(req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
 	end
 end
 
+// The provider starts Abra's MCP process and may close all inherited descriptors.
+// Keep a writer until disconnect so a provider can restart the tool process.
+function _activity_open(c: *AcpClient): bool
+	local fds: [2]i32
+	if host.pipe_create(&fds[0]) < 0 then return false end
+	if host.proc_fcntl(fds[0], 2, 1) < 0 or host.proc_fcntl(fds[1], 2, 1) < 0 or
+		host.net_set_nonblock(fds[0] as i64, 1) < 0 or poll.add(&c.poller, fds[0] as i64, 1, 2) < 0 then
+		local _r = host.fs_close(fds[0] as i64)
+		local _w = host.fs_close(fds[1] as i64)
+		return false
+	end
+	c.activity_rd = fds[0] as i64
+	c.activity_wr = fds[1] as i64
+	return true
+end
+
+// ACP and MCP assign unrelated request IDs. Pair one execution with one
+// qualified Copilot start, then use the ACP ID for all subsequent snapshots.
+struct Mirror
+	name: buf.Buf
+	id: buf.Buf
+	start: buf.Buf
+	executed: bool
+end
+
+function _clear_mirrors(c: *AcpClient)
+	local entries = c.mirrors.ptr as *Mirror
+	for i in 0 ..< c.mirrors.len / sizeof(Mirror) do
+		buf.buf_free(&entries[i].name)
+		buf.buf_free(&entries[i].id)
+		buf.buf_free(&entries[i].start)
+	end
+	buf.buf_free(&c.mirrors)
+end
+
+function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool): bool
+	local id, n = json.json_raw_slice(doc, _get(doc, idx, "toolCallId"))
+	local name, len = json.json_raw_slice(doc, _get(doc, idx, "name"))
+	local entries = c.mirrors.ptr as *Mirror
+	local count = c.mirrors.len / sizeof(Mirror)
+	local status = _get(doc, idx, "status")
+	if not direct then
+		if not c.activity_ready or n == 0 then return false end
+		for i in 0 ..< count do
+			local m = &entries[i]
+			if buf.bytes_eq(m.id.ptr, m.id.len, id, n) then
+				if m.executed then return true end
+				// A rejected call may never reach the dispatcher. Preserve the peer's error.
+				if not _str_eq_tok(doc, status, "failed", 6) and not _str_eq_tok(doc, status, "completed", 9) and not _str_eq_tok(doc, status, "cancelled", 9) then return true end
+				local saved: json.JsonDoc
+				json.json_doc_init(&saved)
+				defer json.json_doc_free(&saved)
+				if c.on_update ~= nil and json.json_parse(&saved, m.start.ptr, m.start.len) then c.on_update(c.update_ctx, &saved, 0) end
+				m.executed = true
+				return false
+			end
+		end
+		if not _str_eq_tok(doc, _get(doc, idx, "sessionUpdate"), "tool_call", 9) then return false end
+		if not buf.bytes_starts_with(name, len, "abra-", 5) then
+			local title, size = json.json_raw_slice(doc, _get(doc, idx, "title"))
+			name = title; len = size
+		end
+		if not buf.bytes_starts_with(name, len, "abra-", 5) then return false end
+		name = &name[5]; len -= 5
+	end
+	local m: *Mirror = 0 as *Mirror
+	for i in 0 ..< count do
+		local e = &entries[i]
+		if ((direct and not e.executed) or (not direct and e.id.len == 0)) and buf.bytes_eq(e.name.ptr, e.name.len, name, len) then m = e; break end
+	end
+	if (m as u64) == 0 then
+		if not direct and (_str_eq_tok(doc, status, "completed", 9) or _str_eq_tok(doc, status, "failed", 6) or _str_eq_tok(doc, status, "cancelled", 9)) then return false end
+		if not buf.buf_reserve(&c.mirrors, sizeof(Mirror)) then return false end
+		entries = c.mirrors.ptr as *Mirror
+		m = &entries[count]
+		host.mem_zero(m as *u8, sizeof(Mirror))
+		c.mirrors.len += sizeof(Mirror)
+		if not buf.buf_push_bytes(&m.name, name, len) then return false end
+	end
+	if direct then m.executed = true; buf.buf_free(&m.start); return false end
+	if not m.executed then
+		local p, size = json.json_raw_slice(doc, idx)
+		if not buf.buf_push_bytes(&m.start, p, size) then return false end
+	end
+	return buf.buf_push_bytes(&m.id, id, n)
+end
+
+function _activity_drain(c: *AcpClient): bool
+	if c.activity_rd < 0 then return false end
+	local chunk: [8192]u8
+	local received = false
+	while true do
+		local n = host.fd_read(c.activity_rd, &chunk[0], 8192)
+		if n == -4 then continue end
+		if n <= 0 then break end
+		received = true
+		local start: usize = 0
+		for i in 0 ..< n as usize do
+			if chunk[i] ~= 10 then continue end
+			local doc: json.JsonDoc
+			json.json_doc_init(&doc)
+			defer json.json_doc_free(&doc)
+			if buf.buf_push_bytes(&c.activity_rx, &chunk[start], i - start) and json.json_parse(&doc, c.activity_rx.ptr, c.activity_rx.len) then
+				c.activity_ready = true
+				if _get(&doc, 0, "activity") >= 0 then
+					progress.activity(c.progress, 0, progress.RELAY, c.activity_rx.ptr, c.activity_rx.len)
+				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
+					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then local _seen = _mirror(c, &doc, 0, true) end
+					c.on_update(c.update_ctx, &doc, 0)
+				end
+			end
+			buf.buf_clear(&c.activity_rx)
+			start = i + 1
+		end
+		if start < n as usize then local _tail = buf.buf_push_bytes(&c.activity_rx, &chunk[start], (n as usize) - start) end
+	end
+	return received
+end
+
 function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64): i32
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
@@ -1876,6 +2016,8 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			_read_usage(req, &doc, _get(&doc, meta, "turnUsage"))
+		elseif _str_eq_tok(&doc, kind, "tool_call", 9) or _str_eq_tok(&doc, kind, "tool_call_update", 16) then
+			if _mirror(c, &doc, update, false) then return 0 end
 		end
 		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end
 		return 0
@@ -1910,6 +2052,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 end
 
 export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
+	defer _clear_mirrors(c)
 	if c.connected == 0 or c.session_active == 0 then
 		local sys_ptr = req.sys_ptr
 		local sys_len = req.sys_len
@@ -1967,6 +2110,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	defer buf.buf_free(&line)
 	local last_activity = host.time_mono_ns()
 	while true do
+		if _activity_drain(c) then last_activity = host.time_mono_ns() end
 		if not _terminals_pump(c) then
 			_terminate_child(c)
 			return false
