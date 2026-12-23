@@ -737,6 +737,17 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	r.body = body.ptr as *const u8
 	r.body_len = body.len
 
+	return receive_events(&r, sse_cb_fn, sse_ctx, disconnected)
+end
+
+export function follow_turn(c: *const RemoteClient, id: *const buf.Buf, cb: u64, ctx: u64, disconnected: *bool): bool
+	local r: _ReqArgs
+	if not _req_init(&r, c, "GET", 3, 1) then return false end
+	defer _req_free(&r)
+	return _req_url_session(&r, id.ptr, id.len, "/events") and receive_events(&r, cb, ctx, disconnected)
+end
+
+function receive_events(r: *const _ReqArgs, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
 	local st: _SseState
 	if not _sse_state_init(&st, sse_cb_fn, sse_ctx) then
 		return false
@@ -748,7 +759,7 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 
 	local st_ptr: *_SseState = &st
 	local st_u = st_ptr as u64
-	local rc = _req_exec_stream(&r, &resp, _client_sse_chunk as u64, st_u)
+	local rc = _req_exec_stream(r, &resp, _client_sse_chunk as u64, st_u)
 	if st.aborted ~= 0 then
 		return false
 	end

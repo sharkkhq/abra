@@ -1885,6 +1885,19 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			_notify(srv, s, "attached", false)
 			return
 		end
+		if post and buf.bytes_eq(suffix_ptr, suffix_len, "background", 10) then
+			local idx = _find_session(srv, id_ptr, slash)
+			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
+			local s = server_session_at(srv, idx as usize)
+			// Only an intentional tab switch releases cancel-on-disconnect.
+			local p = s.listeners as *Peer
+			while (p as u64) ~= 0 do
+				if p.state == STREAM then p.owner = false end
+				p = p.next as *Peer
+			end
+			local _ack = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
+			return
+		end
 		local unsteer = buf.bytes_eq(suffix_ptr, suffix_len, "unsteer", 7)
 		if post and (unsteer or buf.bytes_eq(suffix_ptr, suffix_len, "steer", 5)) then
 			local idx = _find_session(srv, id_ptr, slash)
