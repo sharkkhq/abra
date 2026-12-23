@@ -190,6 +190,7 @@ test-acp: cli
 
 .PHONY: test-model-interaction
 test-model-interaction: cli
+	python3 -m unittest discover -s bench -p test_model.py
 	@set -e; for test in model_tools edit_feedback effort metrics; do \
 		python3 tests/test_$$test.py ./$(BUILD_DIR)/abra_x64; \
 		python3 tests/test_$$test.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64; \

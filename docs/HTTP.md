@@ -86,6 +86,7 @@ Choose one response style:
 | --- | --- |
 | `prompt` | `{message}` before inference. |
 | `delta` | `{text}` to append. |
+| `request_metrics` | Timing, outcome and token counts for one native generation or ACP prompt. |
 | `tool_call`, `tool_call_update` | Activity, target, status and results. ACP may emit additional session updates. |
 | `activity` | Native process preview: `{activity, id, parent?, data}`. See below. |
 | `error` | `{error}` including `cancelled`. |
@@ -97,11 +98,19 @@ For a live process view, track `activity` events by numeric `id` within a turn. 
 
 For a live session list, subscribe to **`GET /events`** before fetching `/sessions`. Ignore SSE comments. Each `session` event includes `{type, id, busy, updatedMs}`. Types: `created`, `attached`, `detached`, `updated`, `started`, `completed`, `cancelled`, `failed`, `deleted`. Refresh a changed ID, follow the selected turn via `/sessions/:id/events`, and refetch the list after reconnecting. This feed carries no transcript and has no durable cursor.
 
+### Request metrics and tool outcomes
+
+`request_metrics` also appears in JSON and RPC output and on stderr with `--verbose -p`. `scope:generation` describes one HTTP model request including retries. `scope:acp_turn` covers a whole prompt, which may involve multiple model requests; `warm` indicates session reuse. `status` is `completed`, `cancelled` or `failed`.
+
+`sent_ms`, `first_byte_ms`, `first_text_ms`, `first_tool_ms`, `tool_ready_ms` and `duration_ms` are elapsed milliseconds from request start. Missing observations are `null`. Tool readiness uses the first complete call boundary when available. Token fields are `input_tokens`, `cached_tokens`, `uncached_tokens` (input less cache reads), `output_tokens` and `reasoning_tokens` (nullable). These events stay outside the transcript.
+
+Abra tool completions include `outcome`: `completed`, `no_match`, `validation_failed`, `command_failed`, `timed_out`, `cancelled`, `internal_error` or `tool_failed` (other failures, such as a missing file). A search miss is successful with `negative:true`. Shell exit 124 alone does not indicate a timeout. JSON/RPC tool results carry the same labels; MCP exposes them in `result._meta["abra/outcome"]`. External ACP peers may supply only their own status.
+
 ## Direct actions and history
 
 | Method and path | Behavior |
 | --- | --- |
-| `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode}`. Uses the session's native dispatcher and permissions. Direct calls do not add messages. |
+| `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode, outcome}`. Uses the session's native dispatcher and permissions. Direct calls do not add messages. |
 | `POST /sessions/:id/command` | `{"line":"/plugin-name args"}` → `{notices, stdout, stderr}` for a registered plugin command. Plugin dialogs require the terminal. |
 | `POST /sessions/:id/save` | `{}` → `{id, leaf}` for the current committed position. Repeated saves of an unchanged branch reuse the same journal. Store both fields. |
 | `GET /sessions/:id/history` | Project history, newest first: `[{id, title, updatedMs}]`. |

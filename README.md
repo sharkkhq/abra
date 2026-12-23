@@ -126,7 +126,9 @@ Shell and grep output can spill to private `~/.abra/artifacts/` logs, including 
 
 The built-in prompt covers proportional planning, focused changes, edge cases, performance, verification and cleanup. It contains no model assignments or instructions to commit or push. Allonsy supplies model-specific guidance for delegated work, including cross-review when multiple implementers are configured. The former general-purpose shortcuts `nonpareil!`, `veritas!`, `laconic!`, `maquette!` and `bravura!` have been retired; their guidance is part of the default prompt.
 
-Abra asks for known files together in one `read(paths=[…])`, and for independent tool calls in one response. Dependent steps wait for results. `edit(files=[…])` can group changes across files. Adjacent shell calls may execute concurrently. Other calls run in order, with one result per call ID. Multi-file edits can partially succeed; check each result before retrying.
+Group files in `read(paths=[…])`. For different sections, use `read(ranges=[{"path":"a","offset":10,"limit":20},{"path":"b","offset":80,"limit":5}])`. Offsets start at 1. Ordinary text reads return the path, line range and source with whitespace preserved. Set `numbered:true` on the request or a range to prefix each line. `edit(files=[…])` groups changes across files. On an ambiguous match, use the nearby source to supply a unique `old_text`. Multi-file edits can partially succeed; check each result before retrying.
+
+Send independent calls together and wait for prerequisites. Adjacent native shell calls may run concurrently. The [MCP server](#parallel-mcp-requests) can also overlap reads and searches.
 
 Abra checks the selected provider's model metadata on first use in a worker and reuses it across turns. A new one-shot CLI process does its own lookup. A missing or unavailable catalog falls back to the estimates above. The built-in DeepSeek preset now selects `deepseek-flash`; saved model IDs remain as configured.
 
@@ -149,6 +151,8 @@ GitHub Copilot CLI handles OAuth consent and credential storage. Abra saves the 
 Copilot reports `reasoning_effort` separately for each selected model. Abra checks these options in a disposable ACP session during discovery, without sending a prompt. Models that advertise effort controls open a second picker; **default** leaves the choice to Copilot. Scripts can use `--model 'github-copilot/mai-code-2#effort=high'`. Abra sends the unmodified model ID and sets the effort separately. `abra copilot models` still prints one plain ID per line.
 
 The OAuth provider runs `copilot --acp` with Abra's native MCP tools. Copilot owns the model turn, and the CLI's account and organization policies apply. The original token-based HTTP provider remains available. `make test-copilot` tests the login handoff, cancellation, model discovery and routing offline.
+
+Changing to an explicit effort on the same model can retain a live ACP conversation. Returning to default, switching models or changing inherited subagent settings starts a fresh peer. `make test-model-interaction` checks this behavior, tool feedback and [request metrics](docs/HTTP.md) offline. See the [matched Copilot benchmark](bench/MODEL_INTERACTION.md) for the measured effect of prompt, tool and effort changes.
 
 ## Gemini through Antigravity ACP
 
