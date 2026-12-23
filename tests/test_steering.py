@@ -623,6 +623,8 @@ def provider(cmd, work, version=None, scenario='abort'):
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
+            # A visible cursor can still belong to a streaming frame.
+            tty.expect(b'Follow up')
         elif scenario in ('commands', 'remote-commands'):
             tty.send(b'/mdoel\r')
             tty.expect(b'submit commands after this turn')
