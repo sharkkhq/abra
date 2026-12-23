@@ -7,8 +7,10 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.request
 
 from test_steering import Terminal
+from test_server import api
 
 
 def copilot():
@@ -22,6 +24,15 @@ def copilot():
     assert sys.argv[1] == '--acp' and '--allow-all' not in sys.argv
     (home / 'discovery').touch()
     assert '--disable-builtin-mcps' in sys.argv
+    assert '--context=long_context' in sys.argv or '--context=default' in sys.argv
+    tier = 'long_context' if '--context=long_context' in sys.argv else 'default'
+    context = dict(id='contextTier', currentValue=tier,
+                   options=[dict(value='default', name='272K'), dict(value='long_context', name='1.1M')])
+
+    def notify(kind, **fields):
+        update = dict(sessionUpdate=kind, **fields)
+        print(json.dumps(dict(jsonrpc='2.0', method='session/update', params=dict(sessionId='copilot-session', update=update))), flush=True)
+
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req['method'], req['params']
@@ -40,6 +51,7 @@ def copilot():
                           configOptions=[dict(id='model', currentValue='auto')])
             if params['mcpServers']:
                 assert params['mcpServers'][0]['name'] == 'abra'
+                server = params['mcpServers'][0]
         elif method == 'session/set_config_option':
             key, value = params['configId'], params['value']
             if key == 'model':
@@ -48,6 +60,9 @@ def copilot():
                     print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='Unavailable'))), flush=True)
                     continue
                 options = [dict(id='model', currentValue=value)]
+                if value == 'auto':
+                    # Switching through other models resets the discovery tier.
+                    options.append(dict(context, currentValue='default'))
                 if value == 'mai-code-2':
                     options.append(dict(id='reasoning_effort', options=[dict(value=x) for x in ['low', 'high', 'max']]))
                 result = dict(configOptions=options)
@@ -58,11 +73,66 @@ def copilot():
                 assert key == 'mode' and value.endswith('#plan')
         elif method == 'session/set_model':
             (home / 'picked').write_text(params['modelId'])
+            if params['modelId'] == 'auto':
+                notify('config_option_update', configOptions=[dict(id='model', currentValue='auto'), context])
         elif method == 'session/prompt':
-            assert params['prompt'][-1]['text'].endswith('hello')
-            update = dict(sessionUpdate='agent_message_chunk', content=dict(type='text', text='OK'))
-            print(json.dumps(dict(jsonrpc='2.0', method='session/update', params=dict(sessionId='copilot-session', update=update))), flush=True)
-            result = dict(stopReason='end_turn')
+            prompt = params['prompt'][-1]['text']
+            if prompt.endswith('buffered tools'):
+                # Execute tools for real, withholding all ACP tool events until
+                # the client has received the shell preview via the other pipe.
+                runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
+                with subprocess.Popen([*runner, *server['args']], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True) as child:
+                    def rpc(method, **params):
+                        print(json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params)), file=child.stdin, flush=True)
+                        return json.loads(child.stdout.readline())['result']
+
+                    rpc('initialize')
+                    notify('usage_update', used=34000)
+                    assert 'fixture' in params['prompt'][0]['text']
+                    assert any(t['name'] == 'mcp' for t in rpc('tools/list')['tools'])
+                    assert not rpc('tools/call', name='mcp', arguments={'server': 'fixture', 'tool': 'echo'})['isError']
+                    command = 'echo live-preview; while [ ! -e release ]; do sleep .05; done; exit 1'
+                    result = rpc('tools/call', name='bash', arguments={'command': command, 'timeout': 4})
+                    assert result['isError'] and (home / 'release').exists()
+                    for i in range(2):
+                        if i == 1:
+                            notify('tool_call', title='abra-read', toolCallId='r1', status='in_progress')
+                        assert not rpc('tools/call', name='read', arguments={'path': 'large'})['isError']
+                    assert not rpc('tools/call', name='bash', arguments={'command': 'test -f absent'})['isError']
+                    child.stdin.close()
+                for id_, name in [('m', 'mcp'), ('b', 'bash'), ('r0', 'read'), ('r1', 'read'), ('probe', 'bash')]:
+                    if id_ != 'r1':
+                        notify('tool_call', title='abra-' + name, toolCallId=id_, status='in_progress')
+                    notify('tool_call_update', toolCallId=id_, status='completed', rawOutput='stale')
+                notify('tool_call', title='other-tool', toolCallId='other', status='in_progress')
+                notify('tool_call_update', toolCallId='other', status='completed', rawOutput='other')
+                notify('tool_call', title='abra-write', toolCallId='denied', status='pending')
+                notify('tool_call_update', toolCallId='denied', status='failed', rawOutput='denied')
+            elif prompt.endswith('fix stale tabs'):
+                notify('session_info_update', title='Initial placeholder')
+                for part in ('Abra-Ti', 'tle: Refresh stale tabs\n'):
+                    notify('agent_message_chunk', content=dict(type='text', text=part))
+            elif prompt.endswith('repair composer'):
+                notify('session_info_update', title='You are Abra')
+            elif prompt.endswith('hello'):
+                notify('session_info_update', title='Greeting tools')
+                notify('usage_update', used=130543)
+                notify('tool_call', toolCallId='a', title='abra-bash', rawInput={'command': 'printf hello'}, status='in_progress')
+                notify('tool_call_update', toolCallId='a', status='completed', rawOutput='hello')
+                notify('tool_call', toolCallId='b', title='abra-read', rawInput={'path': 'unknown'}, status='failed')
+            else:
+                assert prompt.endswith('follow up'), prompt[-50:]
+                if prompt == 'follow up':
+                    # No usage_update: include the live tool output once. The
+                    # progress snapshot and alternate content are duplicates.
+                    text = 'x' * 36000
+                    notify('tool_call', toolCallId='a', title='abra-read', status='in_progress')
+                    notify('tool_call_update', toolCallId='a', status='in_progress', rawOutput=text)
+                    notify('tool_call_update', toolCallId='a', status='completed', rawOutput=text,
+                           content=[dict(content=dict(type='text', text=text))])
+            notify('agent_message_chunk', content=dict(type='text', text='OK'))
+            result = dict(stopReason='end_turn', usage=dict(inputTokens=2499207, outputTokens=19823, cacheReadTokens=2370503))
         else:
             raise AssertionError(method)
         print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
@@ -72,7 +142,7 @@ def copilot():
 def test(cmd, work):
     (work / 'copilot').symlink_to(Path(__file__).resolve())
     path = f'{work}:{os.environ["PATH"]}'
-    env = dict(HOME=str(work), PATH=path, GH_TOKEN='unused-test-value')
+    env = dict(HOME=str(work), PATH=path, GH_TOKEN='unused-test-value', ABRA_TEST_RUNNER=json.dumps(cmd))
     config = work / '.abra' / 'providers.toml'
 
     def run(*args, ok=True):
@@ -102,7 +172,7 @@ def test(cmd, work):
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'
     cache = config.with_name('copilot-models')
-    cached = ['auto\t0', 'seat-only-high\t0', 'mai-code-2\t84\t262144']
+    cached = ['auto\t0\t1100000', 'seat-only-high\t0', 'mai-code-2\t84\t262144']
     assert cache.read_text().splitlines() == cached
     assert cache.stat().st_mode & 0o077 == 0
     (work / 'discovery').unlink()
@@ -142,7 +212,24 @@ def test(cmd, work):
         tty.expect('Switched model -> GitHub Copilot/MAI Code 2 · max'.encode())
         tty.send(b'hello\r')
         tty.expect(b'OK')
+        tty.expect(b'95% cached')
+        rows = tty.redraw(112)
+        assert rows[0].strip().startswith('Greeting tools'), rows
+        assert any('130.5k/262.1k tokens' in row for row in rows), rows
+        assert any('+ 1 bash · 1 read · 1 failed' in row and 'unknown' not in row for row in rows), rows
+        assert 'abra-' not in ''.join(rows)
         assert (work / 'picked').read_text() == 'mai-code-2' and (work / 'effort').read_text() == 'max'
+        tty.send(b'/quit\r')
+        assert tty.proc.wait(timeout=5) == 0
+        tty.close()
+        tty = Terminal([*cmd, '--no-plugins', '--continue'], work, path=path)
+        tty.expect('MAI Code 2 · max'.encode())
+        replay = '\n'.join(tty.redraw(112))
+        summary = '+ 1 bash · 1 read · 1 failed'
+        assert replay.count(summary) == 1 and replay.index(summary) < replay.index('OK'), replay
+        tty.send(b'\x0f')
+        tty.expect(b'printf hello')
+        tty.expect(b'unknown')
         tty.send(b'/effort\r')
         tty.expect('Select effort · MAI Code 2'.encode())
         tty.send(b'\r')
@@ -157,10 +244,74 @@ def test(cmd, work):
         tty.expect(b'Switched model -> GitHub Copilot/MAI Code 2\x1b')
     finally:
         tty.close()
+    # An older seat cache has no capacity fields. Learn the live tier from
+    # config_option_update, then keep aggregate billing out of replay.
+    cache.write_text('\n'.join(['auto\t0', *cached[1:]]) + '\n')
     server = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'local'],
                               env=env, cwd=work, stderr=subprocess.PIPE, text=True)
     try:
         url = server.stderr.readline().strip().split()[-1]
+        def request(path, *args, **kwargs):
+            return api(url, 'local', path, *args, **kwargs)
+
+        (work / 'large').write_text('z' * 30000)
+        (work / 'server dir').mkdir()
+        fixture = Path(__file__).with_name('test_mcp.py').resolve()
+        mcp_config = config.with_name('mcp.toml')
+        mcp_config.write_text(f'[servers.fixture]\ncommand = "python3"\ncwd = "{work}/server dir"\n'
+                              f'args = ["{fixture}", "--server", "one argument", "", "a\\"b"]\n')
+        session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
+        req = urllib.request.Request(url + '/v1/' + session + '/prompt', b'{"message":"buffered tools"}',
+                                     headers={'Authorization': 'Bearer local', 'Accept': 'text/event-stream', 'Content-Type': 'application/json'})
+        events = []
+        with urllib.request.urlopen(req, timeout=8) as res:
+            for line in res:
+                if line.startswith(b'data:'):
+                    event = json.loads(line[5:])
+                    events.append(event)
+                    if event.get('activity') == 'output' and 'live-preview' in event['data']:
+                        assert any(e.get('name') == 'bash' for e in events)
+                        (work / 'release').touch()
+        starts = [e for e in events if e.get('sessionUpdate') == 'tool_call']
+        ends = [e for e in events if e.get('sessionUpdate') == 'tool_call_update']
+        assert [e.get('name', e.get('title')) for e in starts] == ['mcp', 'bash', 'read', 'read', 'bash', 'other-tool', 'abra-write'], str(events)[:700]
+        assert [e['toolCallId'] for e in starts] == [e['toolCallId'] for e in ends]
+        assert len(set(e['toolCallId'] for e in starts)) == 7
+        assert starts[0]['target'] == 'fixture.echo' and ends[0]['rawOutput'] == 'reply\n{}'
+        assert ends[1]['wall_ms'] > 0 and ends[1]['status'] == 'failed' and 'live-preview' in ends[1]['rawOutput']
+        assert all(len(e['rawOutput']) >= 30000 for e in ends[2:4])
+        assert ends[4]['negative'] and ends[4]['status'] == 'completed' and '[exit 1 |' in ends[4]['rawOutput']
+        assert ends[-1]['rawOutput'] == 'denied'
+        assert events[-1]['ok'] and events[-1]['text'] == 'OK'
+        saved = request(session)
+        assert [card['name'] for card in saved['toolCards']] == ['mcp', 'bash', 'read', 'read', 'bash', 'other-tool', 'write']
+        assert saved['toolCards'][4]['negative'] and not saved['toolCards'][4]['failed']
+        assert [m['role'] for m in saved['messages']] == ['user', 'assistant']
+        assert 'live-preview' not in str(saved['messages'])
+        mcp_config.unlink()
+
+        for override in (0, 200000):
+            opts = dict(model='github-copilot/auto', readOnly=bool(override))
+            if override:
+                opts['contextWindow'] = override
+            session = 'sessions/' + request('sessions', opts, status=201)['id']
+            reply = request(session + '/prompt', {'message': 'hello'})
+            assert reply['contextWindow'] == (override or 1100000) and reply['contextUsed'] == 130543, reply
+            info = request(session + '/context')
+            assert info['advertisedWindow'] == (272000 if override else 1100000), info
+            assert info['contextUsed'] == 130543 and info['in_tokens'] == 2499207 and info['cached_tokens'] == 2370503, info
+            for turn in (2, 3):
+                if turn == 3:
+                    request(session, {'reload': True}, method='PATCH')
+                reply = request(session + '/prompt', {'message': 'follow up'})
+                assert reply['text'] == 'OK'
+                if turn == 2:
+                    assert 12000 < reply['contextUsed'] < 22000, reply
+                else:
+                    assert 0 < reply['contextUsed'] < 10000, reply
+                assert request(session + '/context')['contextUsed'] == reply['contextUsed']
+                assert reply['in_tokens'] == turn * 2499207 and reply['cached_tokens'] == turn * 2370503, reply
+
         tty = Terminal([*cmd, '--no-plugins', '--connect', url, '--token', 'local'], work, path=path)
         try:
             tty.expect(b'\x1b[?25h')
@@ -171,6 +322,15 @@ def test(cmd, work):
             tty.send(b'hello\r')
             tty.expect(b'OK')
             assert (work / 'effort').read_text() == 'low'
+            for prompt, title in [('fix stale tabs', 'Refresh stale tabs'), ('repair composer', 'repair composer')]:
+                tty.send(b'\x14')
+                tty.expect(b'What would you like')
+                tty.send(prompt.encode() + b'\r')
+                output = tty.expect(b'OK')
+                assert b'Abra-Title:' not in output and b'You are Abra' not in output, output[-400:]
+                tty.expect(b'95% cached')
+                rows = tty.redraw(112)
+                assert title in rows[0] and 'Initial placeholder' not in rows[0], rows
         finally:
             tty.close()
     finally:

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Drive the real TUI through a PTY and a local streaming provider."""
+import base64
 import http.server
 import json
 import os
@@ -17,6 +18,7 @@ import tempfile
 import termios
 import threading
 import time
+import tomllib
 
 
 class Terminal:
@@ -118,7 +120,7 @@ def composer(cmd, work):
         picker = tty.expect(b'\x1b[10;25H\x1b[?25h')
         assert 'Search…'.encode() in picker and b'48;5;22m' in picker and b'48;5;233m' in picker
         assert b'Google Antigravity ACP' in picker and b'Claude Sonnet 5.5' in picker and b'xhigh' not in picker
-        assert b'\x1b[23;1H' in picker and b'\x1b[1m+ Add Custom Provider' in picker
+        assert b'\x1b[23;1H' in picker and b'\x1b[1m+ Add Provider' in picker
         tty.send(b'neon')
         tty.expect(b'\x1b[10;29H\x1b[?25h')  # filtering does not move the search row
         tty.send(b'\x7f' * 4)
@@ -135,14 +137,14 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 22 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 23 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 14 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 15 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 22 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert any('/tab close' in row for row in last) and any('/context' in row for row in last), last
+        assert any('… 23 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp')), last
         tty.send(b'\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
@@ -157,7 +159,15 @@ def composer(cmd, work):
             tty.expect(b'Commands:')
         tty.send(b'draft\x1b[<64;13;4M')
         tty.expect(b'3 lines')
-        tty.send(b'\x1b[<65;13;4M!')
+        scrolled = tty.redraw(108)
+        y, label = next((i, row) for i, row in enumerate(scrolled, 1) if 'Return to bottom' in row)
+        x = label.index('Return') + 1
+        tty.send(f'\x1b[<0;1;{y}M\x1b[<0;1;{y}m'.encode())
+        assert tty.redraw(108) == scrolled
+        tty.send(f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m'.encode())
+        bottom = tty.redraw(108)
+        assert any('draft' in row for row in bottom) and not any('Return to bottom' in row for row in bottom)
+        tty.send(b'\x1b[<64;13;4M\x1b[<65;13;4M!')
         tty.expect(b'draft!')
         tty.send(b'\x15/clear\r')
         tty.expect(b'What would you like')
@@ -177,7 +187,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'62 more below')
+        tty.expect(b'63 more below')
         tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -302,6 +312,15 @@ def model_picker(cmd, work, remote=False):
         tty.expect(b'\x1b[28;6H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect('Switched model -> custom/Gemini 4 Neon · xhigh'.encode())
+        if not remote:
+            tty.send(b'/effort low\r')
+            tty.expect('Switched model -> custom/Gemini 4 Neon · low'.encode())
+            tty.close()
+            tty = Terminal([*args, '--model', 'custom/gemini-4-hydrogen-medium'], work)
+            tty.expect('Gemini 4 Hydrogen · medium'.encode())
+            tty.close()
+            tty = Terminal(args, work)
+            tty.expect('Gemini 4 Neon · low'.encode())
         tty.send(b'/model\rorchestrator-neon\r')
         tty.expect(b'Switched model -> custom/Gemini Pro Orchestrator Neon')
         tty.send(b'/effort\r')
@@ -327,20 +346,118 @@ def model_picker(cmd, work, remote=False):
             tty.send(b'\r')
             tty.expect(b'\x1b[28;6H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
-            tty.send(b'/provider\radd custom\rexample\r\rhttp://localhost\rtest\r')
+            tty.send(b'/provider\radd custom\r\rhttp://localhost\r')
             tty.expect(b'API key (masked')
             tty.send(b'not-a-key')
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
             tty.expect(b'\x1b[28;6H\x1b[?25h')
-            assert 'name = "example"' not in config.read_text()
+            assert 'name = "localhost"' not in config.read_text()
     finally:
         tty.close()
         if server:
             server.terminate()
             server.wait(timeout=5)
         config.unlink()
+
+
+def provider_setup(cmd, work):
+    config = work / '.abra/providers.toml'
+    args = [*cmd, '--standalone', '--no-plugins']
+    tty = Terminal(args, work)
+    try:
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'/provider deepseek\r')
+        tty.expect(b'DeepSeek API key (masked)')
+        tty.send(b'\r')
+        tty.expect(b'Enter an API key')
+        assert not config.exists()
+        tty.send(b'/model\radd provider\r\r')
+        tty.expect(b'DeepSeek API key (masked)')
+        tty.send(b'\x1b[200~test-deepseek-key\x1b[201~\r')
+        assert b'test-deepseek-key' not in tty.expect(b'Provider switched to DeepSeek')
+        saved = config.read_text()
+        settings = tomllib.loads(saved)
+        preset, = [p for p in settings['provider'] if p['name'] == 'deepseek']
+        assert settings['active'] == preset['name'] == 'deepseek'
+        assert preset['base_url'] == 'https://api.deepseek.com/v1' and preset['wire'] == 'openai-compat'
+        assert preset['api_key'] == 'test-deepseek-key' and preset['default_model'] == 'deepseek-flash'
+        tty.send(b'/effort\r')
+        tty.expect('Select effort · DeepSeek Flash'.encode())
+        choices = tty.expect(b'Esc cancel')
+        assert all(level in choices for level in (b'default', b'none', b'low', b'high', b'max')), choices
+        tty.send(b'low\r')
+        tty.expect('Switched model -> DeepSeek/DeepSeek Flash · low'.encode())
+        tty.send(b'/effort medium\r')
+        tty.expect(b'Unsupported effort')
+        tty.send(b'/model\rv4-pro\rmax\r')
+        tty.expect('Switched model -> DeepSeek/DeepSeek V4 Pro · max'.encode())
+        tty.send(b'/effort default\r')
+        tty.expect(b'Switched model -> DeepSeek/DeepSeek V4 Pro')
+        assert config.with_name('last-model').read_text() == 'deepseek/deepseek-v4-pro'
+    finally:
+        tty.close()
+
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get('Authorization'), self.headers.get('x-goog-api-key')))
+            if self.path == '/v1beta/models':
+                catalog = {'models': [dict(name='models/embedding', supportedGenerationMethods=['embedContent']),
+                                      dict(name='models/only', supportedGenerationMethods=['generateContent'])]}
+            elif self.path == '/v1/models':
+                catalog = {'data': [dict(id='bad\nmodel'), dict(id='first'), dict(id='org/second')]}
+            else:
+                self.send_error(401 if self.path == '/denied/models' else 404)
+                return
+            body = json.dumps(catalog).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1', 0), Handler) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        tty = Terminal(['env', 'CUSTOM_API_KEY=gem-key', *args], work)
+        try:
+            tty.expect(b'DeepSeek V4 Pro')
+            base = f'http://127.0.0.1:{srv.server_port}'.encode()
+            custom = b'/provider\radd custom\r'
+            tty.send(custom + b'\r' + base + b'/denied\rwrong\r')
+            tty.expect(b'Model lookup denied')
+            assert config.read_text() == saved
+            tty.send(custom + b'\r' + base + b'/missing\r\r\r')
+            tty.expect(b'Model list unavailable')
+            assert calls[-1] == ('/missing/models', None, None)
+            tty.send(b'\x1b')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            assert config.read_text() == saved
+            tty.send(custom + b'\r' + base + b'/v1/\rlocal-key\r')
+            tty.expect(b'Select Model')
+            menu = tty.expect(b'Esc cancel')
+            assert b'first' in menu and b'org/second' in menu and b'bad' not in menu
+            assert calls[-1] == ('/v1/models', 'Bearer local-key', None)
+            tty.send(b'second\r')
+            tty.expect(b'Provider switched to 127.0.0.1')
+            settings = tomllib.loads(config.read_text())
+            assert settings['active'] == '127.0.0.1' and settings['provider'][-1]['default_model'] == 'org/second'
+            tty.send(custom + b'\x1b[B' * 3 + b'\r' + base + b'\r')
+            tty.expect(b'Provider name already in use')
+            tty.send(b'-gemini\r\rCUSTOM_API_KEY\r')
+            tty.expect(b'Provider switched to 127.0.0.1-gemini')
+            assert calls[-1] == ('/v1beta/models', None, 'gem-key')
+            settings = tomllib.loads(config.read_text())
+            assert 'gem-key' not in config.read_text() and settings['provider'][-1]['api_key_env'] == 'CUSTOM_API_KEY'
+            models = {p['name']: p['default_model'] for p in settings['provider']}
+            assert models['127.0.0.1-gemini'] == 'only' and models['127.0.0.1'] == 'org/second'
+        finally:
+            tty.close()
+            srv.shutdown()
 
 
 def remote_catalog(cmd, work):
@@ -424,7 +541,7 @@ def provider(cmd, work, version=None, scenario='abort'):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            requests.put(body['messages'])
+            requests.put((body, self.headers.get('Authorization')) if scenario == 'deepseek' else body['messages'])
             if scenario == 'remote-abort':
                 self.connection.settimeout(5)
                 if self.connection.recv(1) == b'':
@@ -433,7 +550,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             response = replies.get(timeout=10)
             if response is None:
                 return
-            if isinstance(response, list):
+            if not isinstance(response, dict):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
@@ -460,21 +577,59 @@ def provider(cmd, work, version=None, scenario='abort'):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f'http{"s" if version else ""}://127.0.0.1:{server.server_port}/v1'
-    flags = ['--provider', 'openai', '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
+    preset = 'deepseek' if scenario == 'deepseek' else 'openai'
+    flags = ['--provider', preset, '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
     remote = None
+    if scenario in ('standalone-layout', 'probes'):
+        flags.append('--standalone')
     if scenario.startswith('remote-'):
         remote = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test', *flags],
                                   env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
                                   stderr=subprocess.PIPE, text=True)
         flags = ['--connect', remote.stderr.readline().strip().split()[-1], '--token', 'local-test']
-    tty = Terminal([*cmd, *flags, 'original'], work)
+    if scenario != 'deepseek':
+        flags.append('original')
+    tty = Terminal([*cmd, *flags], work)
     try:
+        if scenario == 'deepseek':
+            tty.expect(b'DeepSeek Flash')
+            tty.send(b'/effort high\r')
+            tty.expect('DeepSeek Flash · high'.encode())
+            tty.send(b'original\r')
+            body, auth = requests.get(timeout=8)
+            assert body['model'] == 'deepseek-flash' and body['reasoning_effort'] == 'high'
+            assert auth == 'Bearer local'
+            replies.put(dict(content='DEEPSEEK_DONE'))
+            tty.expect(b'DEEPSEEK_DONE')
+            return
         first = requests.get(timeout=8)
         assert first[-1]['content'].endswith('original')
-        if scenario == 'queue':
+        if scenario == 'scroll':
+            replies.put(iter(lambda: replies.get(timeout=10), None))
+            replies.put(''.join(f'row-{i:02}\n' for i in range(45)) + 'partial')
+            tty.expect(b'partial')
+            tty.send(b'\x1b[<64;13;4M')
+            scrolled = tty.expect(b'Return to bottom')
+            assert b'\x1b[0;48;5;22m\x1b[1m' in scrolled, scrolled
+            y = int(re.findall(rb'\x1b\[(\d+);1H', scrolled)[-1])
+            tty.expect(b'3 lines')
+            replies.put('x' * 240)
+            replies.put('\n')
+            replies.put('new tail\nlast partial')
+            # Differential rendering must never repaint the numbered rows,
+            # even for a single frame between the partial and its newline.
+            changes = tty.expect(b'7 lines')
+            assert b'row-' not in changes, changes
+            tty.send(f'\x1b[<0;54;{y}M\x1b[<0;54;{y}m'.encode())
+            tty.expect(b'last partial')
+            replies.put('\nfollowing again')
+            tty.expect(b'following again')
+            replies.put(None)
+        elif scenario == 'queue':
             # No response headers or text yet. Animation must be clock-driven.
-            for color in ('2;32', '32', '92'):
-                tty.expect(f'\x1b[{color}m●'.encode())
+            tty.expect(b';1H  \x1b[0;32mthinking\x1b[0;2m')
+            tty.expect(b';1H  \x1b[1;92mt\x1b[0;92mh')
+            tty.expect(b'\x1b[1;92mi\x1b[0;92mn\x1b[0;32mking\x1b[0;2m')
             tty.send(b'wrong\x7ff\r\x1b[200~second\r')
             tty.expect(b'queued 1')
             tty.send(b'\nline\x1b[201~\r' + 'draft π'.encode())
@@ -515,6 +670,35 @@ def provider(cmd, work, version=None, scenario='abort'):
             turn = requests.get(timeout=4)
             assert [m['tool_call_id'] for m in turn if m['role'] == 'tool'] == [c['id'] for c in calls]
             assert turn[-1]['content'] == 'next turn'
+        elif scenario in ('probes', 'remote-probes'):
+            def probe(i, command, **options):
+                args = json.dumps(dict(command=command, **options))
+                return dict(index=i, id=f'probe-{i}', type='function', function=dict(name='bash', arguments=args))
+
+            replies.put(dict(tool_calls=[probe(0, 'test -f absent'), probe(1, 'exit 7', expected_exit_codes=[7]),
+                                         probe(2, 'exit 7'), probe(3, 'true')]))
+            results = requests.get(timeout=6)[-4:]
+            assert [m['tool_call_id'] for m in results] == [f'probe-{i}' for i in range(4)]
+            for result, status in zip(results, [1, 7, 7, 0]):
+                assert f'[exit {status} |' in result['content'] and 'negative' not in result and 'failed' not in result
+            replies.put(dict(content='PROBES_DONE'))
+            for replay in ([False] if remote else [False, True]):
+                if replay:
+                    tty.send(b'/quit\r')
+                    assert tty.proc.wait(timeout=5) == 0
+                    tty.close()
+                    tty = Terminal([*cmd, *flags[:-1], '--continue'], work)
+                tty.expect(b'PROBES_DONE')
+                rows = '\n'.join(tty.redraw(108))
+                assert rows.count('+ 4 bash · 1 failed') == 1, rows
+                tty.send(b'\x0f')
+                tty.expect(b'test -f absent')
+                details = tty.redraw(108)
+                for label in ('○ bash  test -f absent', '○ bash  exit 7', '× bash  exit 7', '✓ bash  true'):
+                    assert any(label in row for row in details), details
+                y = next(i for i, row in enumerate(details, 1) if '○ bash  exit 7' in row)
+                tty.send(f'\x1b[<0;8;{y}M\x1b[<0;8;{y}m'.encode())
+                tty.expect(b'[exit 7 |')
         elif scenario in ('groups', 'remote-groups'):
             def call(idx, name, **args):
                 return dict(index=idx, id=f'group-{idx}-{name}', type='function',
@@ -526,35 +710,53 @@ def provider(cmd, work, version=None, scenario='abort'):
             requests.get(timeout=6)
             replies.put(dict(tool_calls=[call(0, 'read', path='example.txt')]))
             requests.get(timeout=5)
-            tty.expect(b'3 tool calls')
+            tty.expect('+ 2 bash · 1 read'.encode())
             tty.send(b'\x0f')  # Ctrl+O also works while waiting on a provider
             tty.expect(b'REPORT_BODY')
             tty.send(b'\x0f')
-            tty.expect('▸ 3 tool calls'.encode())
+            tty.expect('+ 2 bash · 1 read'.encode())
             replies.put(dict(content='Between groups.', tool_calls=[call(0, 'read', path='missing.txt')]))
             requests.get(timeout=5)
             replies.put(dict(content='GROUPS_DONE'))
             tty.expect(b'GROUPS_DONE')
+            tty.expect(' · GPT-5 · '.encode())
             tty.expect(b'\x1b[?25h')
             closed = tty.redraw(108)
-            h1 = next(i for i, row in enumerate(closed) if '▸ 3 tool calls' in row)
-            h2 = next(i for i, row in enumerate(closed) if '▸ 1 tool call' in row)
-            assert 'example.txt' in closed[h1] and 'lines' in closed[h1], closed
-            assert '1 failed' in closed[h2] and 'missing.txt' in closed[h2], closed
+            h1 = next(i for i, row in enumerate(closed) if '+ 2 bash · 1 read' in row)
+            h2 = next(i for i, row in enumerate(closed) if '+ 1 read · 1 failed' in row)
+            assert 'example.txt' not in closed[h1] and 'lines' not in closed[h1], closed
+            assert 'missing.txt' not in closed[h2], closed
             assert 'Between groups.' in '\n'.join(closed[h1:h2]) and 'REPORT_BODY' not in '\n'.join(closed)
-            tty.send(f'\x1b[<0;6;{h1 + 1}M'.encode())
+            tty.send(f'\x1b[<0;6;{h1 + 1}M\x1b[<0;6;{h1 + 1}m'.encode())
             tty.expect(b'REPORT_BODY')
             opened = tty.redraw(108)
             assert sum('REPORT_BODY' in row for row in opened) == 1, opened
-            assert any('▸ 1 tool call' in row for row in opened) and any('printf first' in row for row in opened)
-            tty.send(f'\x1b[<0;6;{h1 + 1}M'.encode())
-            tty.expect('▸ 3 tool calls'.encode())
+            detail = next(i for i, row in enumerate(opened) if 'REPORT_BODY' in row)
+            assert 'example.txt' in opened[detail] and 'second line' not in '\n'.join(opened), opened
+            tty.send(f'\x1b[<0;6;{detail + 1}M\x1b[<0;6;{detail + 1}m'.encode())
+            tty.expect(b'second line')
+            tty.send(f'\x1b[<0;6;{detail + 1}M\x1b[<0;6;{detail + 1}m'.encode())
+            assert tty.redraw(108) == opened
+            assert '- 2 bash · 1 read' in opened[h1] and any('+ 1 read' in row for row in opened), opened
+            assert any('printf first' in row for row in opened), opened
+            tty.send(f'\x1b[<0;6;{h1 + 1}M\x1b[<0;6;{h1 + 1}m'.encode())
+            tty.expect('+ 2 bash · 1 read'.encode())
             assert tty.redraw(108) == closed
+            # Dragging highlights cells and releases copy them via OSC 52 without toggling.
+            between = next(i for i, row in enumerate(closed) if 'Between groups.' in row)
+            first = closed[between].index('Between') + 1
+            last = first + len('Between groups.')
+            tty.send(f'\x1b[<0;{first};{between + 1}M\x1b[<32;{last};{between + 1}M'.encode())
+            tty.expect(b'\x1b[7m')
+            tty.send(f'\x1b[<0;{last};{between + 1}m'.encode())
+            tty.expect(b'\x1b]52;c;')
+            assert base64.b64decode(tty.expect(b'\x07')) == b'Between groups.'
+            tty.expect(b'Copied to clipboard')
             tty.send(b'keep draft\x0f')
-            tty.expect('▾ 1 tool call'.encode())
+            tty.expect(b'- 1 read')
             assert any('keep draft' in row for row in tty.redraw(40))
             tty.send(b'\x0f')
-            tty.expect('▸ 1 tool call'.encode())
+            tty.expect(b'+ 1 read')
         elif scenario == 'tools':
             calls = [dict(index=i, id=f'call-{i}', type='function',
                           function=dict(name=name, arguments=json.dumps(args)))
@@ -616,7 +818,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             narrow = tty.redraw(40)
             assert any('description' in row and '│' in row for row in narrow), narrow
             assert all(len(row) < 40 for row in narrow), narrow
-            tiny = tty.redraw(24)
+            tiny = tty.redraw(24, 34)
             assert any('Name: Rosa' in row for row in tiny), tiny
             assert any('description' in row for row in tiny), tiny
             assert wide == tty.redraw(108)
@@ -625,6 +827,16 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'STREAM_DONE')
             # A visible cursor can still belong to a streaming frame.
             tty.expect(b'Follow up')
+            tty.expect(b'\x1b[?25h')
+            for key in (b'', b'\x1b[5~'):
+                if key:
+                    tty.send(key)
+                rows = tty.redraw(108)
+                assert rows[0].strip().startswith('original'), rows
+                assert not rows[1] and 'padding' in rows[2], rows
+                assert rows[25].strip() == ('Return to bottom' if key else ''), rows
+                if key:
+                    assert 'padding' in rows[24], rows
         elif scenario in ('commands', 'remote-commands'):
             tty.send(b'/mdoel\r')
             tty.expect(b'submit commands after this turn')
@@ -644,12 +856,17 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'ordinary follow up\r')
             turn = requests.get(timeout=5)
             assert turn[-1]['content'] == 'ordinary follow up' and 'mdoel' not in str(turn), turn
-        elif scenario == 'layout':
-            replies.put(dict(content='A short response.'))
-            tty.expect(b'A short response.')
+        elif scenario in ('layout', 'remote-layout', 'standalone-layout'):
+            tty.expect(b'\x1b[0;32mthinking')
+            assert 'Abra-Title:' in first[-1]['content'], first
+            name = 'Fix 東京 terminal layout regressions'
+            replies.put(['Ab', 'ra-Title:', '  ' + name, '  \r', '\nA short response.'])
+            assert b'Abra-Title:' not in tty.expect(b'A short response.')
             tty.expect(' · GPT-5 · '.encode())
             chat = tty.redraw(108)
-            assert chat[0].strip().startswith('Abra') and chat[3].strip() == '▍  original', chat
+            short_name = 'Fix 東京 terminal layou...'
+            assert chat[0].strip().startswith(short_name) and chat[3].strip() == '▍  original', chat
+            assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
             assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
             assert chat[27].strip() == '▍  Follow up…' and len(chat[27]) == 106, chat
             assert chat[2] == chat[4] == chat[26] == chat[28], chat
@@ -657,10 +874,49 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'keep draft\x14')  # Ctrl+T
             tty.expect(b'What would you like')
             tabs = tty.redraw(108)
-            assert 'main' in tabs[0] and 'tab 2' in tabs[0] and not any('keep draft' in row for row in tabs), tabs
+            assert ' '.join(tabs[0].split()) == short_name + ' New chat', tabs
+            assert chat[0][:30] == tabs[0][:30] and tabs[0].index('New chat') + 2 == 36, tabs
+            assert not any('keep draft' in row for row in tabs), tabs
+            tty.send(b'/tab rename Manual name\r')
+            tty.expect(b'Renamed active tab.')
+            tty.send(b'named prompt\r')
+            assert 'Abra-Title:' not in requests.get(timeout=5)[-1]['content']
+            replies.put(['Abra', ' is ready.'])
+            tty.expect(b'Abra is ready.')
+            bar = tty.redraw(108)[0]
+            assert 'Manual name' in bar and '×' not in bar, bar
+            tty.send(b'\x1b[<0;5;1M\x1b[<0;5;1m')
+            tty.expect(b'keep draft')
+            tty.send(b'\x1b2')  # Number shortcuts still address tabs by position.
+            tty.expect(b'Abra is ready.')
             tty.send(b'\x1b1')
             tty.expect(b'keep draft')
             assert 'A short response.' in tty.redraw(108)[6]
+            narrow = tty.redraw(24)[0]
+            assert 'Fix 東京' in narrow and '...' in narrow, narrow
+            short = tty.redraw(24, 6)
+            assert not short[1] and not short[3] and 'keep draft' in short[4], short
+            tty.redraw(108)
+            # Two double-width characters precede the inactive tab.
+            col = bar.index('Manual name') + 3
+            tty.send(f'\x1b[<35;{col};1M'.encode())
+            tty.expect('×'.encode())
+            hovered = tty.redraw(108)[0]
+            assert hovered.index('×') + 3 == 64 and hovered.replace('×', ' ') == bar, hovered
+            tty.send(b'\x1b[<35;5;3M')
+            assert tty.redraw(108)[0] == bar
+            close = hovered.index('×') + 3
+            tty.send(f'\x1b[<35;{close};1M'.encode())
+            tty.expect('×'.encode())
+            tty.send(f'\x1b[<0;{close};1M\x1b[<0;{close};1m'.encode())
+            tty.expect(short_name.encode())
+            single = tty.redraw(108)
+            assert 'Manual name' not in single[0] and 'keep draft' in single[27], single
+            tty.send(b'\r')
+            turn = requests.get(timeout=5)
+            assert turn[-2]['content'] == 'A short response.' and turn[-1]['content'] == 'keep draft', turn
+            replies.put(['Ab', 'ra is ready.'])
+            tty.expect(b'Abra is ready.')
     finally:
         replies.put(None)
         tty.close()
@@ -686,6 +942,8 @@ if __name__ == '__main__':
         model_picker(cmd, work)
         model_picker(cmd, work, remote=True)
         with tempfile.TemporaryDirectory() as isolated:
+            provider_setup(cmd, Path(isolated))
+        with tempfile.TemporaryDirectory() as isolated:
             remote_catalog(cmd, Path(isolated))
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
@@ -694,8 +952,8 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'layout', 'markdown', 'table', 'restore', 'tools', 'groups', 'remote-groups', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
-                if scenario.startswith('remote-'):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+                if scenario.startswith('remote-') or scenario == 'probes':
                     # Independent foreground launches now restore the same
                     # project catalog. Each protocol fixture needs a fresh one.
                     with tempfile.TemporaryDirectory() as isolated:

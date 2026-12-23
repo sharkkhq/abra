@@ -10,6 +10,7 @@ import "asm/chai_bridge.asm" as cb
 import "buf.hydro" as buf
 import "tools.hydro" as tools
 import "progress.hydro" as progress
+import "mcp.hydro" as mcp
 
 const NAT_READ:  u32 = 10001
 const NAT_WRITE: u32 = 10002
@@ -19,6 +20,7 @@ const NAT_STORE: u32 = 10005
 const NAT_LOAD:  u32 = 10006
 const NAT_API:   u32 = 10007
 const NAT_GREP:  u32 = 10008
+const NAT_MCP:   u32 = 10009
 
 const DEFAULT_FUEL:    u64   = 50000000
 const DEFAULT_MAX_MEM: u64   = 134217728
@@ -36,6 +38,7 @@ export struct CodeModeCtx
 	cwd_cstr:   *const u8
 	call_count: u32
 	progress: *progress.Progress
+	mcp_servers: *mcp.Registry
 end
 
 const assert(offsetof(CodeModeCtx, stdout_buf) == 0)
@@ -44,6 +47,7 @@ const assert(offsetof(CodeModeCtx, stderr_buf) == 24)
 region text
 
 export function codemode_ctx_init(ctx: *CodeModeCtx, envp: *const u64, cwd_cstr: *const u8)
+	ctx.mcp_servers = 0 as *mcp.Registry
 	ctx.progress = 0 as *progress.Progress
 	local _1 = buf.buf_init(&ctx.stdout_buf, 0)
 	local _2 = buf.buf_init(&ctx.stderr_buf, 0)
@@ -504,7 +508,26 @@ function _append_api_line(out: *buf.Buf, line: *const u8, qptr: *const u8, qlen:
 	end
 end
 
-function _nat_api(vm: *u8, args: *const u64, argc: u64): u64
+function _nat_mcp(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
+	if (ctx.mcp_servers as u64) == 0 or ctx.mcp_servers.names.len == 0 then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "No MCP servers enabled") end
+	if argc ~= 1 and argc ~= 3 then return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "Expected server, tool and JSON arguments") end
+	local fields: [3]buf.Buf
+	host.mem_zero(&fields[0] as *u8, 3 * sizeof(buf.Buf))
+	for i in 0 ..< argc as usize do
+		local p, n = cb.cb_val_as_str(args[i])
+		if (p as u64) == 0 then return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "MCP arguments must be strings") end
+		fields[i].ptr = p as *u8
+		fields[i].len = n
+	end
+	_record_span(ctx, "mcp", fields[0].ptr, fields[0].len)
+	local out: buf.Buf
+	local _init = buf.buf_init(&out, 0)
+	defer buf.buf_free(&out)
+	if not mcp.invoke(ctx.mcp_servers, &fields[0], &fields[1], &fields[2], &out, ctx.progress) then return cb.cb_raise(vm, cb.CHAI_EXC_RUNTIME, out.ptr, out.len as u32) end
+	return cb.cb_str_new(vm, out.ptr, out.len as u64)
+end
+
+function _nat_api(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	local qptr: *const u8 = 0 as *const u8
 	local qlen: usize = 0
 	if argc >= 1 then
@@ -517,6 +540,10 @@ function _nat_api(vm: *u8, args: *const u64, argc: u64): u64
 
 	local ab: buf.Buf
 	local _1 = buf.buf_init(&ab, 0)
+	if (ctx.mcp_servers as u64) ~= 0 and ctx.mcp_servers.names.len > 0 then
+		if mcp.available(ctx.mcp_servers, qptr, qlen) then return _nat_mcp(vm, ctx, args, 1) end
+		_append_api_line(&ab, "tools.mcp(server: str, tool: str, arguments: str = '{}') -> str  # JSON arguments; api(server) lists tools", qptr, qlen)
+	end
 	_append_api_line(&ab, "tools.read(path: str, offset: int = 1, limit: int = 2000) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.write(path: str, content: str) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str" as *const u8, qptr, qlen)
@@ -553,7 +580,9 @@ function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64)
 	elseif native_id == (NAT_LOAD as u64) then
 		return _nat_load(vm, ctx, args, argc)
 	elseif native_id == (NAT_API as u64) then
-		return _nat_api(vm, args, argc)
+		return _nat_api(vm, ctx, args, argc)
+	elseif native_id == (NAT_MCP as u64) then
+		return _nat_mcp(vm, ctx, args, argc)
 	elseif native_id == (NAT_GREP as u64) then
 		return _nat_grep(vm, ctx, args, argc)
 	end
@@ -578,11 +607,12 @@ function _register_all_natives(vm: *u8): bool
 	if not _reg_nat(vm, "_abra_load" as *const u8, NAT_LOAD) then return false end
 	if not _reg_nat(vm, "_abra_api" as *const u8, NAT_API) then return false end
 	if not _reg_nat(vm, "_abra_grep" as *const u8, NAT_GREP) then return false end
+	if not _reg_nat(vm, "_abra_mcp", NAT_MCP) then return false end
 	return true
 end
 
 function _eval_prelude(vm: *u8): i32
-	local p = "class _AbraTools:\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
+	local p = "class _AbraTools:\n    def mcp(self, server, tool, arguments='{}'):\n        return _abra_mcp(server, tool, arguments)\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
 	local plen = buf.cstr_len(p)
 	local _val, st = cb.cb_eval(vm, p, plen as u64)
 	return st

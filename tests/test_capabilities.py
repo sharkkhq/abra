@@ -127,21 +127,35 @@ def run(cmd, root, mock):
         assert 'Skipped:' in mock.requests[-1]['messages'][-1]['content']
         assert switch('local')['contextWindow']==8192
         info = switch('opaque',readOnly=True)
-        assert info['contextWindow']==128000 and info['parallelToolCalls'] is None
+        assert info['contextWindow']==1000000 and info['parallelToolCalls'] is None
         req(path+'/prompt',{'message':'brief'})
         assert {t['function']['name'] for t in mock.requests[-1]['tools']}=={'read','grep'}
         prompt = mock.requests[-1]['messages'][0]['content']
         assert prompt.startswith('You are Abra,') and 'concise and direct' in prompt
         assert 'Read-only:' in prompt and all(s not in prompt for s in ('edit(', 'bash', 'commit', 'Delegate'))
         assert 'parallel_tool_calls' not in mock.requests[-1]
-        assert switch('deepseek-flash')['contextWindow']==512000
+        assert switch('deepseek-flash#effort=low')['contextWindow']==512000
+        req(path+'/prompt',{'message':'brief'})
+        body = mock.requests[-1]
+        assert body['model']=='deepseek-flash' and body['reasoning_effort']=='low'
+        assert body['thinking']=={'type':'enabled'}
         mock.catalog = None
-        assert switch('deepseek-flash',reload=True)['contextWindow']==1048576
-        assert switch('deepseek-flash-other')['contextWindow']==128000
+        assert switch('deepseek-flash#effort=low',reload=True)['contextWindow']==1048576
+        assert switch('deepseek-flash-other')['contextWindow']==1000000
+        assert switch('claude-unknown')['contextWindow']==1000000
         mock.catalog = {'data':[dict(id='small',context_window=4096,parallel_tool_calls=True)]}
         info = switch('small',contextWindow=64000)
         assert (info['contextWindow'],info['advertisedWindow'])==(64000,4096), info
-        assert len(mock.lookups)==8, mock.lookups
+        assert len(mock.lookups)==9, mock.lookups
+        for model in ('deepseek-v4-pro#effort=none', 'deepseek-v4-pro', 'opaque#effort=high'):
+            switch(model)
+            req(path+'/prompt',{'message':'brief'})
+            body = mock.requests[-1]
+            assert body['model']==model.removesuffix('#effort=none') and 'reasoning_effort' not in body
+            if model.endswith('#effort=none'):
+                assert body['thinking']=={'type':'disabled'}
+            else:
+                assert 'thinking' not in body
     finally:
         p.terminate()
         p.wait(timeout=5)

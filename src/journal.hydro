@@ -10,8 +10,12 @@ import "session.hydro" as sess
 export const DISPATCH: u16 = 4
 export const DIRECT_START: u16 = 8
 export const DIRECT_END: u16 = 16
+export const TOOL_CARD: u16 = 32 // Display-only tool metadata, never provider input.
+
+export const CHAT_TITLE: u16 = 4 // REC_SESSION_INFO, plain UTF-8
 
 export struct Stats
+	title_id: u32
 	turns: u64
 	input: u64
 	output: u64
@@ -114,6 +118,11 @@ function extract(doc: *const json.JsonDoc, at: i32, key: *const u8, out: *buf.Bu
 end
 
 export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats): bool
+	return restore_chat(s, messages, count, stats, 0 as *buf.Buf)
+end
+
+export function restore_chat(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf): bool
+	if (cards as u64) ~= 0 then buf.buf_clear(cards) end
 	buf.buf_clear(messages)
 	count[0] = 0
 	host.mem_zero(stats as *u8, sizeof(Stats))
@@ -153,11 +162,19 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 			buf.buf_clear(&pay)
 			if not sess.session_read_payload(s, path[i], &pay) then return false end
 			i += 1
-			if kind == sess.REC_CUSTOM then
+			if kind == sess.REC_SESSION_INFO and flags == CHAT_TITLE then
+				stats.title_id = path[i - 1]
+				continue
+			elseif kind == sess.REC_CUSTOM then
 				if flags == DISPATCH and pending >= 0 then
 					local n, ok = buf.parse_u64(pay.ptr, pay.len)
 					if not ok or n < sent then return false end
 					sent = n
+				elseif flags == TOOL_CARD and (cards as u64) ~= 0 then
+					local doc: json.JsonDoc
+					json.json_doc_init(&doc)
+					defer json.json_doc_free(&doc)
+					if not json.json_parse(&doc, pay.ptr, pay.len) or doc.toks[0].kind ~= json.JSON_OBJ or not append(cards, pay.ptr, pay.len) then return false end
 				elseif flags == DIRECT_START then direct += 1
 				elseif flags == DIRECT_END and direct > 0 then direct -= 1 end
 				continue

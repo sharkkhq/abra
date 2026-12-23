@@ -43,6 +43,7 @@ end
 
 export struct AcpClient
 	copilot:         bool
+	default_tier:    bool
 	interactive:     bool
 	first_prompt:    bool
 	seat_models:     *buf.Buf // non-null only for a discovery-only session
@@ -55,6 +56,7 @@ export struct AcpClient
 	readonly_mode:   u32
 	transport_dead:  u32
 	chai_enabled:    u32
+	mcp_enabled:     bool
 	subagents:       u32
 	parent_model:    *const buf.Buf // borrowed for session/new only
 	trust_project:   u32
@@ -70,6 +72,8 @@ export struct AcpClient
 	session_id:      buf.Buf
 	current_model:   buf.Buf
 	model_window:    u64
+	context_used:    u64 // live reading or estimate, independent of turn totals
+	tool_bytes:      usize // peer-only observations, never part of Abra's replay budget
 	activity_rd:     i64
 	activity_wr:     i64
 	activity_rx:     buf.Buf
@@ -281,6 +285,7 @@ function _allow_tool(c: *AcpClient, doc: *const json.JsonDoc, call: i32): bool
 	end
 	return c.readonly_mode == 0 and (_str_eq_tok(doc, tool, "write", 5) or _str_eq_tok(doc, tool, "edit", 4) or
 		_str_eq_tok(doc, tool, "bash", 4) or (c.chai_enabled ~= 0 and _str_eq_tok(doc, tool, "chai", 4)) or
+		(c.mcp_enabled and _str_eq_tok(doc, tool, "mcp", 3)) or
 		(c.subagents ~= 0 and _str_eq_tok(doc, tool, "subagent", 8)))
 end
 
@@ -1001,6 +1006,11 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 						_terminate_child(c)
 						return false
 					end
+				elseif iid < 0 and c.copilot and _str_eq_tok(&doc, meth, "session/update", 14) then
+					local params = _get(&doc, 0, "params")
+					if _str_eq_tok(&doc, _get(&doc, params, "sessionId"), c.session_id.ptr, c.session_id.len) then
+						_update_tier(c, &doc, _get(&doc, params, "update"))
+					end
 				elseif iid >= 0 then
 					local val, vok = json.json_as_i64_loose(&doc, iid)
 					if vok and val >= 0 and (val as u64) == want then
@@ -1282,13 +1292,62 @@ function _set_option(c: *AcpClient, key: *const u8, value: *const u8, len: usize
 	return ok and _request_simple(c, "session/set_config_option", &params, id, 30000, result)
 end
 
-function _config_option(doc: *const json.JsonDoc, key: *const u8): i32
-	local i = json.json_arr_get(doc, _get(doc, 0, "configOptions"), 0)
+function _config_option(doc: *const json.JsonDoc, root: i32, key: *const u8): i32
+	local i = json.json_arr_get(doc, _get(doc, root, "configOptions"), 0)
 	while i >= 0 do
 		if _str_eq_tok(doc, _get(doc, i, "id"), key, buf.cstr_len(key)) then return i end
 		i = doc.toks[i as usize].next_sib
 	end
 	return -1
+end
+
+// Copilot exposes capacity as a contextTier label (e.g. 272K or 1.1M).
+// Cycling through models can reset the discovery session's selection. Cache
+// the offered long tier there, but only report the active tier on live turns.
+function _tier_window(doc: *const json.JsonDoc, root: i32, catalog: bool): u64
+	local tier = _config_option(doc, root, "contextTier")
+	if tier < 0 then return 0 end
+	local selected, len = json.json_raw_slice(doc, _get(doc, tier, "currentValue"))
+	if catalog then selected = "long_context"; len = 12 end
+	if len == 0 then return 0 end
+	local i = json.json_arr_get(doc, _get(doc, tier, "options"), 0)
+	while i >= 0 do
+		if _str_eq_tok(doc, _get(doc, i, "value"), selected, len) then
+			local p, n = json.json_raw_slice(doc, _get(doc, i, "name"))
+			if n < 2 then return 0 end
+			local scale: u64 = 1
+			if (p[n - 1] | 32) == 107 then scale = 1000; n -= 1
+			elseif (p[n - 1] | 32) == 109 then scale = 1000000; n -= 1 end
+			local dot, decimal = buf.bytes_find(p, n, ".", 1, 0)
+			local fraction: u64 = 0
+			if decimal then
+				local j = dot + 1
+				if j == n then return 0 end
+				local place = scale
+				while j < n do
+					place /= 10
+					if place == 0 or p[j] < 48 or p[j] > 57 then return 0 end
+					fraction += ((p[j] - 48) as u64) * place
+					j += 1
+				end
+				n = dot
+			end
+			local whole, ok = buf.parse_u64(p, n)
+			if not ok or whole > (9223372036854775807 - fraction) / scale then return 0 end
+			return whole * scale + fraction
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+	return 0
+end
+
+function _update_tier(c: *AcpClient, doc: *const json.JsonDoc, root: i32)
+	if c.model_window > 0 or (c.parent_model as u64) == 0 then return end
+	local tier = _tier_window(doc, root, false)
+	if tier == 0 then return end
+	local model = _config_option(doc, root, "model")
+	local base, _rank = split_effort(c.parent_model.ptr, c.parent_model.len)
+	if model < 0 or _str_eq_tok(doc, _get(doc, model, "currentValue"), c.parent_model.ptr, base) then c.model_window = tier end
 end
 
 // ACP returns option objects; Abra's /v1/models returns just their values.
@@ -1307,7 +1366,7 @@ end
 
 // Copilot reports reasoning_effort for the selected model only. Inspect each
 // enabled ID in this disposable session, without sending any prompts.
-function _copilot_levels(c: *AcpClient, model: *const buf.Buf): (u32, bool)
+function _copilot_levels(c: *AcpClient, model: *const buf.Buf, window: *u64): (u32, bool)
 	local result: buf.Buf
 	if not buf.buf_init(&result, 0) then return 0, false end
 	defer buf.buf_free(&result)
@@ -1316,9 +1375,11 @@ function _copilot_levels(c: *AcpClient, model: *const buf.Buf): (u32, bool)
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
 	if not json.json_parse(&doc, result.ptr, result.len) then return 0, false end
-	local selected = _config_option(&doc, "model")
+	local selected = _config_option(&doc, 0, "model")
 	if not _str_eq_tok(&doc, _get(&doc, selected, "currentValue"), model.ptr, model.len) then return 0, true end
-	local effort = _config_option(&doc, "reasoning_effort")
+	if window[0] == 0 then window[0] = _tier_window(&doc, 0, true) end
+	if window[0] == 0 then window[0] = _tier_window(&doc, 0, false) end
+	local effort = _config_option(&doc, 0, "reasoning_effort")
 	if effort < 0 then return 0, true end
 	return effort_options(&doc, _get(&doc, effort, "options")), true
 end
@@ -1335,7 +1396,7 @@ end
 
 function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf): bool
 	if not json.json_unescape(doc, _get(doc, 0, "sessionId"), &c.session_id) or c.session_id.len == 0 then return false end
-	local configurable = _config_option(doc, "model") >= 0
+	local configurable = _config_option(doc, 0, "model") >= 0
 	local models = _get(doc, 0, "models")
 	local items = _get(doc, models, "availableModels")
 	local i = json.json_arr_get(doc, items, 0)
@@ -1363,12 +1424,12 @@ function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf
 			end
 			if valid then
 				local levels: u32 = 0
+				local window = _model_window(doc, i)
 				if configurable then
-					local bits, ok = _copilot_levels(c, &name)
+					local bits, ok = _copilot_levels(c, &name, &window)
 					if not ok then return false end
 					levels = bits
 				end
-				local window = _model_window(doc, i)
 				if not buf.buf_push_bytes(out, name.ptr, name.len) or not buf.buf_push_byte(out, 9) or
 					not buf.buf_push_u64(out, levels as u64) then return false end
 				if window > 0 and (not buf.buf_push_byte(out, 9) or not buf.buf_push_u64(out, window)) then return false end
@@ -1470,7 +1531,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		_set_error_cstr(c, "Cannot resolve ACP executable. Check PATH and install the provider CLI.")
 		return false
 	end
-	local argv: [8]u64
+	local argv: [9]u64
 	argv[0] = c.exe_override.ptr as u64
 	if c.copilot then
 		argv[1] = ("--acp" as *const u8) as u64
@@ -1479,7 +1540,9 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		argv[4] = ("--available-tools=abra" as *const u8) as u64
 		argv[5] = ("--allow-tool=abra" as *const u8) as u64
 		argv[6] = ("--no-ask-user" as *const u8) as u64
-		argv[7] = 0
+		argv[7] = ("--context=long_context" as *const u8) as u64
+		if c.default_tier then argv[7] = ("--context=default" as *const u8) as u64 end
+		argv[8] = 0
 	else
 		argv[1] = ("acp" as *const u8) as u64
 		argv[2] = ("--include-default-customizations=false" as *const u8) as u64
@@ -1586,6 +1649,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	if readonly_mode ~= 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--readonly\"")
 	else
+		if not c.mcp_enabled then ok = ok and buf.buf_push_cstr(&params, ",\"--no-mcp\"") end
 		if c.chai_enabled ~= 0 then
 			ok = ok and buf.buf_push_cstr(&params, ",\"--code-mode\",\"hybrid\"")
 		end
@@ -1633,7 +1697,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	if (c.parent_model as u64) ~= 0 then
 		local id = c.parent_model
 		local n, _level = acp_split_effort_variant(id.ptr, id.len)
-		if c.copilot then local base, _rank = copilot_split_effort(id.ptr, id.len); n = base end
+		if c.copilot then local base, _rank = split_effort(id.ptr, id.len); n = base end
 		local i = json.json_arr_get(&doc, _get(&doc, _get(&doc, 0, "models"), "availableModels"), 0)
 		while i >= 0 do
 			if _str_eq_tok(&doc, _get(&doc, i, "modelId"), id.ptr, n) then c.model_window = _model_window(&doc, i); break end
@@ -1648,6 +1712,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	end
 	c.session_active = 1
 	c.first_prompt = true
+	c.tool_bytes = 0
 	c.next_id = 3
 	if readonly_mode ~= 0 then
 		buf.buf_clear(&params)
@@ -1755,8 +1820,8 @@ export function acp_split_effort_variant(ptr: *const u8, len: usize): (usize, us
 	return len, 0
 end
 
-// Copilot IDs can themselves end in '-high'. Use an explicit Abra qualifier.
-export function copilot_split_effort(ptr: *const u8, len: usize): (usize, usize)
+// IDs can themselves end in '-high'. Use an explicit Abra qualifier.
+export function split_effort(ptr: *const u8, len: usize): (usize, usize)
 	local at, found = buf.bytes_find(ptr, len, "#effort=", 8, 0)
 	if found and at > 0 then
 		local n = len - at - 8
@@ -1768,7 +1833,7 @@ end
 
 export function effort_parts(copilot: bool, ptr: *const u8, len: usize): (usize, usize)
 	if copilot then
-		local base, level = copilot_split_effort(ptr, len)
+		local base, level = split_effort(ptr, len)
 		return base, level
 	end
 	local base, level = acp_split_effort_variant(ptr, len)
@@ -1821,14 +1886,20 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 		json.json_doc_init(&doc)
 		defer json.json_doc_free(&doc)
 		if json.json_parse(&doc, result.ptr, result.len) then
-			local effort = _get(&doc, _config_option(&doc, key), "currentValue")
-			local model = _get(&doc, _config_option(&doc, "model"), "currentValue")
+			local effort = _get(&doc, _config_option(&doc, 0, key), "currentValue")
+			local model = _get(&doc, _config_option(&doc, 0, "model"), "currentValue")
 			if (effort >= 0 and not _str_eq_tok(&doc, effort, lp, level_len)) or
 				(model >= 0 and not _str_eq_tok(&doc, model, model_ptr, base_len)) then
 				_set_error_cstr(c, "ACP peer did not apply the requested model or reasoning effort")
 				return false
 			end
+			if c.copilot and c.model_window == 0 then _update_tier(c, &doc, 0) end
 		end
+	elseif c.copilot and c.model_window == 0 then
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		if json.json_parse(&doc, result.ptr, result.len) then _update_tier(c, &doc, 0) end
 	end
 	return buf.buf_push_bytes(&c.current_model, model_ptr, model_len)
 end
@@ -1861,6 +1932,8 @@ function _read_usage(req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
 		req.prompt_tokens = _get_num(doc, usage, "inputTokens")
 		req.completion_tokens = _get_num(doc, usage, "outputTokens")
 		req.cached_tokens = _get_num(doc, usage, "cachedReadTokens")
+		if req.cached_tokens == 0 then req.cached_tokens = _get_num(doc, usage, "cacheReadTokens") end
+		if req.cached_tokens == 0 then req.cached_tokens = _get_num(doc, usage, "cachedInputTokens") end
 	end
 end
 
@@ -2070,9 +2143,28 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	local kind = _get(&doc, update, "sessionUpdate" as *const u8)
 	if not _str_eq_tok(&doc, kind, "agent_message_chunk" as *const u8, 19) then
 		if _str_eq_tok(&doc, kind, "usage_update", 12) then
+			local used = _get_num(&doc, update, "used")
+			if used > 0 then c.context_used = used end
+			local size = _get_num(&doc, update, "size")
+			if size > 0 then c.model_window = size end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			_read_usage(req, &doc, _get(&doc, meta, "turnUsage"))
+		elseif c.copilot and _str_eq_tok(&doc, kind, "config_option_update", 20) then
+			_update_tier(c, &doc, update)
 		elseif _str_eq_tok(&doc, kind, "tool_call", 9) or _str_eq_tok(&doc, kind, "tool_call_update", 16) then
+			// Count inputs at start and one output at completion. Progress
+			// snapshots and duplicate representations of a result don't add up.
+			if _str_eq_tok(&doc, kind, "tool_call", 9) then
+				local _input, n = json.json_raw_slice(&doc, _get(&doc, update, "rawInput"))
+				c.tool_bytes += n
+			end
+			local status = _get(&doc, update, "status")
+			if _str_eq_tok(&doc, status, "completed", 9) or _str_eq_tok(&doc, status, "failed", 6) then
+				local output = _get(&doc, update, "rawOutput")
+				if output < 0 then output = _get(&doc, update, "content") end
+				local _output, n = json.json_raw_slice(&doc, output)
+				c.tool_bytes += n
+			end
 			if _mirror(c, &doc, update, false) then return 0 end
 			if _str_eq_tok(&doc, kind, "tool_call", 9) then _observe_tool(c, false) end
 		end
@@ -2111,6 +2203,7 @@ end
 
 export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	defer _clear_mirrors(c)
+	c.context_used = 0
 	if c.connected == 0 or c.session_active == 0 then
 		local sys_ptr = req.sys_ptr
 		local sys_len = req.sys_len

@@ -18,6 +18,7 @@ import "abra/prompts.asm" as aprompts
 import "abra/bundled.asm" as bundled
 import "abra/config.asm" as aconfig
 import "abra/codemode.asm" as acodemode
+import "abra/mcp.asm" as amcp
 import "abra/plugins.asm" as aplugins
 import "abra/copilot_sdk.asm" as acopilot
 import "abra/http.asm" as ahttp
@@ -58,6 +59,7 @@ emit_once aprompts.text
 emit_once bundled.text
 emit_once aconfig.text
 emit_once acodemode.text
+emit_once amcp.text
 emit_once aplugins.text
 emit_once acopilot.text
 emit_once ahttp.text
@@ -82,6 +84,7 @@ emit_once aprompts.rodata
 emit_once bundled.rodata
 emit_once aconfig.rodata
 emit_once acodemode.rodata
+emit_once amcp.rodata
 emit_once aplugins.rodata
 emit_once acopilot.rodata
 emit_once ahttp.rodata

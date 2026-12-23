@@ -50,14 +50,21 @@ export struct GrepReq
 	_pad: u32
 end
 
+export struct ExitCodes
+	lo: u64
+	hi: u64
+end
+const assert(sizeof(ExitCodes) == 16)
+
 export struct BashTask
 	cmd_ptr:     *const u8
 	cmd_len:     usize
 	cwd_cstr:    *const u8
 	timeout_sec: u32
 	_pad:        u32
+	expected:    ExitCodes
 end
-const assert(sizeof(BashTask) == 32)
+const assert(sizeof(BashTask) == 48)
 
 export struct SubagentTask
 	desc_ptr:   *const u8
@@ -82,8 +89,9 @@ export struct SubagentCfg
 	max_parallel:  u32
 	trust_project: u32
 	default_ro:    u32
+	no_mcp:        bool
 end
-const assert(sizeof(SubagentCfg) == 48)
+const assert(sizeof(SubagentCfg) == 56)
 
 struct SubSlot
 	pid: i64
@@ -1468,6 +1476,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	if not spill_ok then
 		buf.buf_clear(&out.spill_path)
 		out.is_error = 1
+		out.negative = false
 		out.failure = INTERNAL
 	end
 
@@ -1565,7 +1574,69 @@ function preview(p: *progress.Progress, pid: i64, state: *Preview, cap: *const b
 	state.next_ns = now + progress.WAIT_MS * 1000000
 end
 
+// Look only at literal command words. Quoted regex operators are fine, but
+// another command, expansion or redirection can supply its own exit status.
+function _is_simple_probe(p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n and (p[i] == 32 or p[i] == 9) do i += 1 end
+	local start = i
+	while i < n and p[i] ~= 32 and p[i] ~= 9 do i += 1 end
+	if i == n then return false end
+	local name = &p[start]
+	local size = i - start
+	if buf.bytes_starts_with(name, size, "/usr/bin/", 9) then name = &name[9]; size -= 9
+	elseif buf.bytes_starts_with(name, size, "/bin/", 5) then name = &name[5]; size -= 5 end
+	local lookup = buf.bytes_eq(name, size, "command", 7)
+	if lookup or buf.bytes_eq(name, size, "git", 3) then
+		while i < n and (p[i] == 32 or p[i] == 9) do i += 1 end
+		local arg = i
+		while i < n and p[i] ~= 32 and p[i] ~= 9 do i += 1 end
+		if i == n then return false end
+		if lookup then
+			if not buf.bytes_eq(&p[arg], i - arg, "-v", 2) and not buf.bytes_eq(&p[arg], i - arg, "-V", 2) then return false end
+		elseif not buf.bytes_eq(&p[arg], i - arg, "grep", 4) and not buf.bytes_eq(&p[arg], i - arg, "check-ignore", 12) then return false end
+	elseif not (buf.bytes_eq(name, size, "grep", 4) or buf.bytes_eq(name, size, "rg", 2) or buf.bytes_eq(name, size, "pgrep", 5) or
+		buf.bytes_eq(name, size, "test", 4) or buf.bytes_eq(name, size, "[", 1) or buf.bytes_eq(name, size, "which", 5) or
+		buf.bytes_eq(name, size, "type", 4) or buf.bytes_eq(name, size, "diff", 4) or buf.bytes_eq(name, size, "cmp", 3)) then return false end
+	while i < n and (p[i] == 32 or p[i] == 9) do i += 1 end
+	if i == n then return false end
+	local quote: u8 = 0
+	while i < n do
+		local c = p[i]
+		i += 1
+		if c == 10 or c == 13 then return false end
+		if quote ~= 0 and quote == c then quote = 0; continue end
+		if quote == 39 then continue end
+		// A terminal '$' in a pattern is a literal regex anchor.
+		if c == 36 and (i == n or (quote == 34 and p[i] == 34) or (quote == 0 and (p[i] == 32 or p[i] == 9))) then continue end
+		if c == 36 or c == 96 then return false end
+		if c == 92 then
+			if i == n or p[i] == 10 or p[i] == 13 then return false end
+			i += 1
+		elseif quote == 0 then
+			if c == 34 or c == 39 then quote = c
+			elseif c == 59 or c == 38 or c == 124 or c == 60 or c == 62 or c == 40 or c == 41 or c == 35 then return false end
+		end
+	end
+	return quote == 0
+end
+
+function _bash_is_negative(p: *const u8, n: usize, code: i32, expected: *const ExitCodes): bool
+	// Leave timeout, invocation, signal and wait errors unconditionally visible.
+	if code < 1 or code > 123 then return false end
+	if (expected as u64) ~= 0 then
+		local mask = expected.lo
+		if code >= 64 then mask = expected.hi end
+		if (mask & ((1 as u64) << ((code as u64) % 64))) ~= 0 then return true end
+	end
+	return code == 1 and _is_simple_probe(p, n)
+end
+
 export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut): bool
+	return tool_bash_expected(cmd_ptr, cmd_len, cwd_cstr, timeout_s, envp, out, 0 as *const ExitCodes)
+end
+
+export function tool_bash_expected(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut, expected: *const ExitCodes): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
 	out.failure = INVALID
@@ -1757,11 +1828,8 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	local _d80 = host.fs_close(out_r)
 	out.exit_code = ec as i32
 	out.failure = COMMAND_FAILED
-	if ec ~= 0 then
-		out.is_error = 1
-	else
-		out.is_error = 0
-	end
+	out.negative = _bash_is_negative(cmd_ptr, cmd_len, out.exit_code, expected)
+	if ec ~= 0 and not out.negative then out.is_error = 1 end
 	_emit_captured(out, &cap, envp)
 	buf.buf_free(&cap)
 	_finish_wall(out, start_ns)
@@ -1945,7 +2013,7 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 	end
 	if count == 1 then
 		local t0 = &tasks[0]
-		return tool_bash(t0.cmd_ptr, t0.cmd_len, t0.cwd_cstr, t0.timeout_sec as u64, envp, &outs[0])
+		return tool_bash_expected(t0.cmd_ptr, t0.cmd_len, t0.cwd_cstr, t0.timeout_sec as u64, envp, &outs[0], &t0.expected)
 	end
 
 	local rj: usize = 0
@@ -2045,11 +2113,8 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 				local ec_r = host.proc_wait(sd.pid, 1)
 				if ec_r ~= -2 then
 					sd.exit_code = ec_r as i32
-					if ec_r ~= 0 then
-						sd.is_error = 1
-					else
-						sd.is_error = 0
-					end
+					local task = &tasks[kd]
+					if ec_r ~= 0 and not _bash_is_negative(task.cmd_ptr, task.cmd_len, sd.exit_code, &task.expected) then sd.is_error = 1 end
 					sd.done = 1
 					if sd.rfd < 0 then
 						sd.end_ns = now_ns
@@ -2252,6 +2317,7 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 		else
 			out.is_error = sf.is_error
 			out.exit_code = sf.exit_code
+			out.negative = sf.exit_code ~= 0 and sf.is_error == 0
 			_emit_captured(out, &sf.cap, envp)
 		end
 		buf.buf_free(&sf.cap)
@@ -3961,7 +4027,7 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 		agent_cstr = ab.ptr as *const u8
 	end
 
-	local argv: [14]u64
+	local argv: [15]u64
 	local ac: usize = 0
 	argv[ac] = (cfg.exe_cstr as *const u8) as u64
 	ac += 1
@@ -3971,6 +4037,7 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 	ac += 1
 	argv[ac] = ("--no-subagents" as *const u8) as u64
 	ac += 1
+	if cfg.no_mcp then argv[ac] = ("--no-mcp" as *const u8) as u64; ac += 1 end
 	if task.readonly ~= 0 or cfg.default_ro ~= 0 then
 		argv[ac] = ("--readonly" as *const u8) as u64
 		ac += 1

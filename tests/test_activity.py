@@ -76,7 +76,7 @@ def direct_shell(cmd, work):
         colors = {re.findall(rb'\x1b\[22;38;5;(\d+)m$', f)[0] for f in frames}
         assert len(colors) > 1, colors
         row = int(re.findall(rb'\x1b\[(\d+);1H', frames[-1])[-1])
-        tty.send(f'\x1b[<0;6;{row}M'.encode())
+        tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m'.encode())
         tty.expect(b'Live activity')
         tty.expect(b'line-100')
         tty.send(b'\x1b[H')
@@ -126,7 +126,7 @@ def exercise(cmd, work, server, nested):
         tty.expect(b'pending draft')
         frame = tty.expect(b'1 shell')
         row = int(re.findall(rb'\x1b\[(\d+);1H', frame)[-1])
-        tty.send(f'\x1b[<0;{18 if nested else 6};{row}M'.encode())
+        tty.send(f'\x1b[<0;{18 if nested else 6};{row}M\x1b[<0;{18 if nested else 6};{row}m'.encode())
         tty.expect(b'Live activity')
         tty.expect(b'Compiling modules')
         os.write(gates[0], b'go\n')

@@ -32,7 +32,7 @@ end
 const assert(sizeof(ProviderStore) == 80)
 
 struct _ModelsAcc
-	acp_wire: bool
+	wire: u32
 	copilot_levels: u32
 	window: u64
 	seen_pool: buf.Buf
@@ -801,7 +801,7 @@ function _seat_record(p: *const u8, n: usize, window: *u64): (usize, u32)
 end
 
 export function seat_window(s: *const ProviderStore, model: *const buf.Buf): u64
-	local base, _effort = acp.copilot_split_effort(model.ptr, model.len)
+	local base, _effort = acp.split_effort(model.ptr, model.len)
 	local pos: usize = 0
 	while pos < s.seat_models.len do
 		local start = pos
@@ -835,6 +835,10 @@ export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
 		i += 1
 	end
 	return buf.buf_push_bytes(&s.seat_models, ids.ptr, ids.len)
+end
+
+export function last_model_path(envp: *const u64, path: *buf.Buf): bool
+	return _home_join(envp, ".abra/last-model", path)
 end
 
 export function save_seat_models(s: *const ProviderStore, envp: *const u64): bool
@@ -1437,7 +1441,6 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 end
 
 function _models_acc_init(a: *_ModelsAcc)
-	a.acp_wire = false
 	host.mem_zero(a as *u8, sizeof(_ModelsAcc))
 	local _i1 = buf.buf_init(&a.seen_pool, 0)
 	local _i2 = buf.buf_init(&a.seen_meta, 0)
@@ -1471,6 +1474,9 @@ function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, pr
 	if prov_len == 0 or model_len == 0 then
 		return true
 	end
+	// A saved effort is a selection, not another model in the catalog.
+	local base, _level = prov.wire_model(a.wire, model_ptr, model_len)
+	model_len = base
 	buf.buf_clear(&a.tmp_id)
 	if not buf.buf_push_bytes(&a.tmp_id, prov_ptr, prov_len) then
 		return false
@@ -1518,14 +1524,19 @@ function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, pr
 	if not buf.buf_push_json_str(out, prov_ptr, prov_len) then
 		return false
 	end
-	if a.acp_wire and not buf.buf_push_cstr(out, ",\"wire\":\"acp\"") then return false end
+	local levels = a.copilot_levels
+	if a.wire == prov.PROV_OPENAI_COMPAT then levels = prov.deepseek_efforts(model_ptr, model_len) end
+	if a.wire == prov.PROV_ACP or levels ~= 0 then
+		local wire = wire_kind_to_cstr(a.wire)
+		if not buf.buf_push_cstr(out, ",\"wire\":") or not buf.buf_push_json_str(out, wire, buf.cstr_len(wire)) then return false end
+	end
 	if a.window > 0 and (not buf.buf_push_cstr(out, ",\"contextWindow\":") or not buf.buf_push_u64(out, a.window)) then return false end
-	if a.copilot_levels ~= 0 then
-		if not buf.buf_push_cstr(out, ",\"wire\":\"copilot-oauth\",\"efforts\":[") then return false end
+	if levels ~= 0 then
+		if not buf.buf_push_cstr(out, ",\"efforts\":[") then return false end
 		local rank: u32 = 0
 		local comma = false
 		while rank < acp.ACP_EFFORT_COUNT do
-			if (a.copilot_levels & ((1 as u32) << rank)) ~= 0 then
+			if (levels & ((1 as u32) << rank)) ~= 0 then
 				local level = acp.acp_effort_name(rank)
 				if comma and not buf.buf_push_byte(out, 44) then return false end
 				if not buf.buf_push_json_str(out, level, buf.cstr_len(level)) then return false end
@@ -1582,7 +1593,7 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 		local p = ((s.items.ptr as u64) + ((i as u64) * (sizeof(SavedProvider) as u64))) as *const SavedProvider
 		local nptr = p.name.ptr as *const u8
 		local nlen = p.name.len
-		acc.acp_wire = p.wire == prov.PROV_ACP
+		acc.wire = p.wire
 		acc.copilot_levels = 0
 		acc.window = 0
 		if p.wire == prov.PROV_COPILOT_OAUTH then
@@ -1669,6 +1680,7 @@ export function provider_store_builtin_models_json(out: *buf.Buf): bool
 	local acc: _ModelsAcc
 	_models_acc_init(&acc)
 	defer _models_acc_free(&acc)
+	acc.wire = prov.PROV_OPENAI_COMPAT
 	if not _models_acc_emit_cstr(&acc, out, "deepseek", 8, "deepseek-flash") then return false end
 	if not _models_acc_emit_cstr(&acc, out, "deepseek", 8, "deepseek-v4-pro") then return false end
 	if not _models_acc_emit_cstr(&acc, out, "anthropic" as *const u8, 9, "claude-sonnet-4-5" as *const u8) then return false end
@@ -1684,7 +1696,7 @@ export function provider_store_builtin_models_json(out: *buf.Buf): bool
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-neon" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-hydrogen" as *const u8) then return false end
 	if not _models_acc_emit_cstr(&acc, out, "github-copilot" as *const u8, 14, "gemini-4-carbon" as *const u8) then return false end
-	acc.acp_wire = true
+	acc.wire = prov.PROV_ACP
 	if not _emit_acp_models(&acc, out, "acp" as *const u8, 3) then return false end
 	return buf.buf_push_byte(out, 93)
 end

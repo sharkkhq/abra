@@ -7,6 +7,9 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "http.hydro" as http
+import "json.hydro" as json
+import "progress.hydro" as progress
+import "std/toml.asm" as toml
 import "std/net/mcp.hydro" as mcp
 
 export const MCP_TRANS_STDIO: u32 = 0
@@ -26,18 +29,60 @@ export struct McpClient
 	wr_fd:      i64
 	child_pid:  i64
 	next_id:    i64
+	timeout_ms: u64
+	started:    u64
+	progress:   *progress.Progress
 	url:        buf.Buf
 	auth_hdr:   buf.Buf
 	rx:         buf.Buf
 	last_err:   buf.Buf
 end
 
+// Only user configuration can supply a command. The model selects a name;
+// neither the executable nor its arguments are derived from tool input.
+export struct Registry
+	servers: buf.Buf
+	names: buf.Buf
+	envp: *const u64
+end
+
+struct Server
+	name: buf.Buf
+	command: buf.Buf
+	args: buf.Buf // NUL-separated argv, excluding argv[0]
+	cwd: buf.Buf
+	timeout: u64
+	disabled: bool
+	hidden: bool
+	client: McpClient
+end
+
 region text
 
-function write_all_fd(fd: i64, ptr: *const u8, len: usize): bool
+// A single deadline covers partial writes, reads and intervening notifications.
+function wait_ms(c: *McpClient): i64
+	if progress.tick(c.progress) then return 0 end
+	local elapsed = (host.time_mono_ns() - c.started) / 1000000
+	if elapsed >= c.timeout_ms then
+		local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
+		return 0
+	end
+	local remaining = c.timeout_ms - elapsed
+	if remaining > progress.WAIT_MS then return progress.WAIT_MS end
+	return remaining as i64
+end
+
+function write_all_fd(c: *McpClient, ptr: *const u8, len: usize): bool
 	local off: usize = 0
 	while off < len do
-		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
+		local ms = wait_ms(c)
+		if ms == 0 then return false end
+		local n = host.fd_write(c.wr_fd, &ptr[off], len - off)
+		if n == -11 then
+			local ready = host.poll_fd_write(c.wr_fd, ms)
+			if ready < 0 and ready ~= -4 then return false end
+			continue
+		end
 		if n == -4 then
 			continue // retry -EINTR
 		end
@@ -69,10 +114,15 @@ function stdio_send_ndjson(c: *McpClient, json_ptr: *const u8, json_len: usize):
 	if n <= 0 then
 		return false
 	end
-	return write_all_fd(c.wr_fd, frame.ptr as *const u8, n as usize)
+	// Callers may supply pretty-printed JSON. Literal line breaks can only be
+	// whitespace outside a string; keep the entire RPC on one physical line.
+	for i in 0 ..< json_len do
+		if frame.ptr[i] == 10 or frame.ptr[i] == 13 then frame.ptr[i] = 32 end
+	end
+	return write_all_fd(c, frame.ptr as *const u8, n as usize)
 end
 
-function stdio_recv_ndjson(c: *McpClient, timeout_ms: i64, out_body: *buf.Buf): i32
+function stdio_recv_ndjson(c: *McpClient, out_body: *buf.Buf): i32
 	buf.buf_clear(out_body)
 	local fv: mcp.FrameView
 	local fds: [1]i64
@@ -93,15 +143,15 @@ function stdio_recv_ndjson(c: *McpClient, timeout_ms: i64, out_body: *buf.Buf): 
 				return -1
 			end
 		end
-		if timeout_ms >= 0 then
-			ready[0] = 0
-			local pr = host.poll_fds(&fds[0] as *const i64, 1, timeout_ms, &ready[0])
-			if pr <= 0 then
-				return pr as i32
-			end
-		end
+		local ms = wait_ms(c)
+		if ms == 0 then return -1 end
+		ready[0] = 0
+		local pr = host.poll_fds(&fds[0], 1, ms, &ready[0])
+		if pr == 0 or pr == -4 then continue end
+		if pr < 0 then return -1 end
 		local tmp: [8192]u8
 		local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
+		if n == -4 or n == -11 then continue end
 		if n <= 0 then
 			return -1
 		end
@@ -119,6 +169,7 @@ export function mcp_init(c: *McpClient, transport: u32, exposure: u32): bool
 	c.rd_fd = -1
 	c.wr_fd = -1
 	c.child_pid = -1
+	c.timeout_ms = 30000
 	if not buf.buf_init(&c.url, 256) then
 		return false
 	end
@@ -160,7 +211,7 @@ export function mcp_connect_stdio(c: *McpClient, exe_cstr: *const u8, argv: *con
 	c.wr_fd = fds[0]
 	c.rd_fd = fds[1]
 	c.connected = 1
-	return true
+	return host.proc_fcntl(c.rd_fd as i32, 2, 1) >= 0 and host.proc_fcntl(c.wr_fd as i32, 2, 1) >= 0 and host.net_set_nonblock(c.wr_fd, 1) >= 0
 end
 
 export function mcp_connect_http(c: *McpClient, url_ptr: *const u8, url_len: usize, auth_ptr: *const u8, auth_len: usize): bool
@@ -189,10 +240,12 @@ export function mcp_close(c: *McpClient)
 			end
 			if c.child_pid > 0 then
 				local _k1 = host.proc_kill(0 - c.child_pid, 15)
+				local _p1 = host.proc_kill(c.child_pid, 15)
 				local _s1 = host.sleep_ns(50000000)
 				local _w1 = host.proc_wait(c.child_pid, 1)
 				if _w1 == -2 then
 					local _k2 = host.proc_kill(0 - c.child_pid, 9)
+					local _p2 = host.proc_kill(c.child_pid, 9)
 					local _w2 = host.proc_wait(c.child_pid, 0)
 				end
 			end
@@ -219,6 +272,8 @@ export function mcp_rpc(
 	if c.connected == 0 then
 		return -1
 	end
+	c.started = host.time_mono_ns()
+	buf.buf_clear(&c.last_err)
 	c.next_id = c.next_id + 1
 	local req_id = c.next_id
 
@@ -254,7 +309,7 @@ export function mcp_rpc(
 		end
 		defer buf.buf_free(&frame)
 		while true do
-			local r = stdio_recv_ndjson(c, 30000, &frame)
+			local r = stdio_recv_ndjson(c, &frame)
 			if r <= 0 then
 				return -1
 			end
@@ -271,7 +326,7 @@ export function mcp_rpc(
 				buf.buf_clear(&c.last_err)
 				local eptr = ((frame.ptr as u64) + msg.error_msg.off) as *const u8
 				local _ep = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
-				return -1
+				return -2
 			end
 		end
 	else
@@ -299,6 +354,7 @@ export function mcp_rpc(
 		opts.extra_headers_len = hdrs.len
 		opts.body = enc.ptr as *const u8
 		opts.body_len = enc_n as usize
+		opts.progress = c.progress
 
 		local resp: http.HttpResp
 		http.http_resp_init(&resp)
@@ -327,11 +383,12 @@ export function mcp_initialize(c: *McpClient, out_caps: *buf.Buf): i32
 		// Send notifications/initialized for stdio classic servers
 		if c.transport == MCP_TRANS_STDIO then
 			local notif: *const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-			local _sn = stdio_send_ndjson(c, notif, buf.cstr_len(notif))
+			if not stdio_send_ndjson(c, notif, buf.cstr_len(notif)) then return -1 end
 		end
 		return 0
 	end
 	// Fallback to stateless MCP 2026-07-28 `server/discover`
+	if c.transport == MCP_TRANS_STDIO and rc ~= -2 then return -1 end
 	buf.buf_clear(out_caps)
 	local rc2 = mcp_rpc(c, "server/discover", 15, "{}", 2, out_caps)
 	if rc2 == 0 then
@@ -377,6 +434,194 @@ export function mcp_tools_call(
 		return -1
 	end
 	return mcp_rpc(c, "tools/call", 10, params.ptr as *const u8, params.len, out_json)
+end
+
+export function disconnect(r: *Registry)
+	local servers = r.servers.ptr as *Server
+	for i in 0 ..< r.servers.len / sizeof(Server) do mcp_close(&servers[i].client) end
+end
+
+export function registry_free(r: *Registry)
+	disconnect(r)
+	local servers = r.servers.ptr as *Server
+	for i in 0 ..< r.servers.len / sizeof(Server) do
+		local s = &servers[i]
+		buf.buf_free(&s.name)
+		buf.buf_free(&s.command)
+		buf.buf_free(&s.args)
+		buf.buf_free(&s.cwd)
+	end
+	buf.buf_free(&r.servers)
+	buf.buf_free(&r.names)
+end
+
+function lookup(r: *Registry, name: *const u8, n: usize): *Server
+	local servers = r.servers.ptr as *Server
+	for i in 0 ..< r.servers.len / sizeof(Server) do
+		local s = &servers[i]
+		if buf.bytes_eq(s.name.ptr, s.name.len, name, n) then return s end
+	end
+	return 0 as *Server
+end
+
+export function available(r: *Registry, name: *const u8, n: usize): bool
+	if (r as u64) == 0 then return false end
+	local s = lookup(r, name, n)
+	return (s as u64) ~= 0 and not s.disabled and not s.hidden
+end
+
+function toml_string(ev: *toml.TomlEvent, dst: *buf.Buf): bool
+	if ev.kind ~= toml.TOML_KV_STR or not buf.buf_reserve(dst, ev.val_len as usize + 1) then return false end
+	local n, ok = toml.unescape(ev.val_ptr as *const u8, ev.val_len as usize, &dst.ptr[dst.len], dst.cap - dst.len)
+	if not ok then return false end
+	for i in dst.len ..< dst.len + n do if dst.ptr[i] == 0 then return false end end
+	dst.len += n
+	return buf.buf_ensure_nul(dst)
+end
+
+function parse_servers(r: *Registry, raw: *buf.Buf): bool
+	local parser: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&parser, raw.ptr, raw.len)
+	local s: *Server = 0 as *Server
+	while true do
+		local kind = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then break end
+		local key = ev.key_ptr as *const u8
+		local len = ev.key_len as usize
+		if kind == toml.TOML_TABLE then
+			if buf.bytes_starts_with(key, len, "mcp.", 4) then key = &key[4]; len -= 4 end
+			if len <= 8 or not buf.bytes_starts_with(key, len, "servers.", 8) then return false end
+			key = &key[8]; len -= 8
+			for i in 0 ..< len do
+				local ch = key[i]
+				if not ((ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 45 or ch == 95) then return false end
+			end
+			if (lookup(r, key, len) as u64) ~= 0 or not buf.buf_reserve(&r.servers, sizeof(Server)) then return false end
+			s = &r.servers.ptr[r.servers.len] as *Server
+			host.mem_zero(s as *u8, sizeof(Server))
+			r.servers.len += sizeof(Server)
+			if not buf.buf_push_bytes(&s.name, key, len) then return false end
+		elseif (s as u64) == 0 then return false
+		elseif buf.bytes_eq(key, len, "command", 7) then
+			if s.command.len > 0 or not toml_string(&ev, &s.command) then return false end
+		elseif buf.bytes_eq(key, len, "cwd", 3) then
+			if s.cwd.len > 0 or not toml_string(&ev, &s.cwd) then return false end
+		elseif buf.bytes_eq(key, len, "args", 4) and kind == toml.TOML_ARRAY_BEGIN then
+			while toml.next(&parser, &ev) ~= toml.TOML_ARRAY_END do
+				if not toml_string(&ev, &s.args) or not buf.buf_push_byte(&s.args, 0) then return false end
+			end
+		elseif buf.bytes_eq(key, len, "timeout_ms", 10) and kind == toml.TOML_KV_INT and ev.int_val > 0 then s.timeout = ev.int_val as u64
+		elseif buf.bytes_eq(key, len, "enabled", 7) and kind == toml.TOML_KV_BOOL then s.disabled = ev.int_val == 0
+		elseif buf.bytes_eq(key, len, "exposure", 8) and kind == toml.TOML_KV_STR then
+			local p = ev.val_ptr as *const u8
+			local n = ev.val_len as usize
+			s.hidden = buf.bytes_eq(p, n, "hidden", 6)
+			if not s.hidden and not buf.bytes_eq(p, n, "codemode", 8) and not buf.bytes_eq(p, n, "deferred", 8) and not buf.bytes_eq(p, n, "direct", 6) then return false end
+		else return false end
+	end
+	local servers = r.servers.ptr as *Server
+	for i in 0 ..< r.servers.len / sizeof(Server) do
+		local entry = &servers[i]
+		if entry.disabled or entry.hidden then continue end
+		if entry.command.len == 0 then return false end
+		if r.names.len > 0 and not buf.buf_push_cstr(&r.names, ", ") then return false end
+		if not buf.buf_push_bytes(&r.names, entry.name.ptr, entry.name.len) then return false end
+	end
+	return true
+end
+
+export function registry_load(r: *Registry, home: *const buf.Buf, envp: *const u64): bool
+	registry_free(r)
+	r.envp = envp
+	if home.len == 0 or home.ptr[0] ~= 47 then return true end
+	local path: buf.Buf
+	local raw: buf.Buf
+	if not buf.buf_init(&path, 0) or not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&raw)
+	if not buf.buf_push_bytes(&path, home.ptr, home.len) or not buf.buf_push_cstr(&path, "/.abra/mcp.toml") or not buf.buf_ensure_nul(&path) then return false end
+	if host.fs_exists(path.ptr) == 0 then return true end
+	if buf.read_file_all(path.ptr, &raw) and parse_servers(r, &raw) then return true end
+	registry_free(r)
+	return false
+end
+
+function connect(s: *Server, envp: *const u64, ui: *progress.Progress): bool
+	local c = &s.client
+	if not mcp_init(c, MCP_TRANS_STDIO, MCP_EXPOSURE_CODEMODE) then return false end
+	c.progress = ui
+	if s.timeout > 0 then c.timeout_ms = s.timeout end
+	local exe = s.command.ptr as *const u8
+	local resolved: [4096]u8
+	local _slash, has_path = buf.bytes_find(exe, s.command.len, "/", 1, 0)
+	if not has_path then
+		if host.proc_find_on_path(exe, envp as **const u8, &resolved[0], 4096) == 0 then return false end
+		exe = &resolved[0]
+	end
+	local argv: buf.Buf
+	local caps: buf.Buf
+	if not buf.buf_init(&argv, 0) or not buf.buf_init(&caps, 0) then return false end
+	defer buf.buf_free(&argv)
+	defer buf.buf_free(&caps)
+	local arg = s.command.ptr as u64
+	if not buf.buf_push_bytes(&argv, &arg as *const u8, 8) then return false end
+	local pos: usize = 0
+	while pos < s.args.len do
+		arg = &s.args.ptr[pos] as u64
+		if not buf.buf_push_bytes(&argv, &arg as *const u8, 8) then return false end
+		pos += buf.cstr_len(arg as *const u8) + 1
+	end
+	arg = 0
+	return buf.buf_push_bytes(&argv, &arg as *const u8, 8) and mcp_connect_stdio(c, exe, argv.ptr as *const u64, s.cwd.ptr, envp) and mcp_initialize(c, &caps) == 0
+end
+
+// Empty tool means discovery. A broken transport is discarded; never replay a
+// call automatically, since it may already have produced side effects.
+export function invoke(r: *Registry, server: *const buf.Buf, tool: *const buf.Buf, args: *const buf.Buf, out: *buf.Buf, ui: *progress.Progress): bool
+	if not available(r, server.ptr, server.len) then
+		local _unknown = buf.buf_push_cstr(out, "MCP server unavailable. Configured servers: ") and buf.buf_push_bytes(out, r.names.ptr, r.names.len)
+		return false
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if args.len > 0 and (not json.json_parse(&doc, args.ptr, args.len) or doc.count == 0 or doc.toks[0].kind ~= json.JSON_OBJ) then
+		local _invalid = buf.buf_push_cstr(out, "MCP arguments must be a JSON object")
+		return false
+	end
+	local s = lookup(r, server.ptr, server.len)
+	local c = &s.client
+	c.progress = ui
+	defer do c.progress = 0 as *progress.Progress end
+	local result: buf.Buf
+	if not buf.buf_init(&result, 0) then return false end
+	defer buf.buf_free(&result)
+	local rc: i32 = -1
+	if c.connected ~= 0 or connect(s, r.envp, ui) then
+		if tool.len == 0 then rc = mcp_tools_list(c, &result)
+		else rc = mcp_tools_call(c, tool.ptr, tool.len, args.ptr, args.len, &result) end
+	end
+	if rc ~= 0 or not json.json_parse(&doc, result.ptr, result.len) or doc.count == 0 or doc.toks[0].kind ~= json.JSON_OBJ then
+		local _label = buf.buf_push_cstr(out, "MCP ") and buf.buf_push_bytes(out, server.ptr, server.len) and buf.buf_push_cstr(out, ": ")
+		if c.last_err.len > 0 then local _err = buf.buf_push_bytes(out, c.last_err.ptr, c.last_err.len)
+		else local _err = buf.buf_push_cstr(out, "could not start server or read a valid response") end
+		if rc ~= -2 then mcp_close(c) end
+		return false
+	end
+	if tool.len == 0 then return buf.buf_push_bytes(out, result.ptr, result.len) end
+	local failed, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "isError", 7))
+	local part = json.json_arr_get(&doc, json.json_obj_get(&doc, 0, "content", 7), 0)
+	while part >= 0 do
+		local text = json.json_obj_get(&doc, part, "text", 4)
+		if text >= 0 then
+			if out.len > 0 and not buf.buf_push_byte(out, 10) then return false end
+			if not json.json_unescape(&doc, text, out) then return false end
+		end
+		part = doc.toks[part as usize].next_sib
+	end
+	if out.len == 0 and not buf.buf_push_bytes(out, result.ptr, result.len) then return false end
+	return not (known and failed)
 end
 
 end

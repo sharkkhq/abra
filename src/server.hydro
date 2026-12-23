@@ -50,6 +50,7 @@ export struct ServerSession
 	cwd:        buf.Buf
 	model:      buf.Buf
 	messages:   buf.Buf
+	cards:      buf.Buf
 	msg_count:  u64
 	turns:      u64
 	in_tokens:  u64
@@ -68,6 +69,7 @@ export struct ServerSession
 	wire: buf.Buf
 	system: buf.Buf
 	no_plugins: bool
+	no_mcp: bool
 	no_context: bool
 	trust: bool
 	insecure: bool
@@ -76,6 +78,7 @@ export struct ServerSession
 	ephemeral: bool
 	attached: bool
 	owner_turn: bool
+	auto_title: bool
 	operation: u8
 	warm_wire: u8 // confirmed by the worker, never inferred from provider aliases
 	effort: u8    // pending bit for the next worker message
@@ -398,6 +401,7 @@ function _session_free_fields(s: *ServerSession)
 	buf.buf_free(&s.cwd)
 	buf.buf_free(&s.model)
 	buf.buf_free(&s.messages)
+	buf.buf_free(&s.cards)
 	buf.buf_free(&s.events)
 	buf.buf_free(&s.agent)
 	buf.buf_free(&s.endpoint)
@@ -617,7 +621,7 @@ function allocate_session(srv: *AbraServer, title_ptr: *const u8, title_len: usi
 	ok = ok and buf.buf_init(&slot.title, 0)
 	ok = ok and buf.buf_init(&slot.cwd, 0)
 	ok = ok and buf.buf_init(&slot.model, 0)
-	ok = ok and buf.buf_init(&slot.messages, 0)
+	ok = ok and buf.buf_init(&slot.messages, 0) and buf.buf_init(&slot.cards, 0)
 	if ok and new_id then
 		ok = _gen_session_id(srv, &slot.id)
 	end
@@ -689,8 +693,6 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 	ok = ok and buf.buf_push_u64(out, s.msg_count)
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, s.turns)
-	ok = ok and buf.buf_push_cstr(out, ",\"in_tokens\":" as *const u8)
-	ok = ok and buf.buf_push_u64(out, s.in_tokens)
 	ok = ok and buf.buf_push_cstr(out, ",\"out_tokens\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, s.out_tokens)
 	ok = ok and buf.buf_push_cstr(out, ",\"busy\":" as *const u8)
@@ -704,6 +706,9 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 		if s.messages.len > 0 then
 			ok = ok and buf.buf_push_bytes(out, s.messages.ptr as *const u8, s.messages.len)
 		end
+		if s.cards.len > 0 then
+			ok = ok and buf.buf_push_cstr(out, "],\"toolCards\":[") and buf.buf_push_bytes(out, s.cards.ptr, s.cards.len)
+		end
 		ok = ok and buf.buf_push_byte(out, 93)
 	end
 	ok = ok and buf.buf_push_byte(out, 125)
@@ -712,6 +717,8 @@ end
 
 function context_fields(s: *const ServerSession, out: *buf.Buf): bool
 	return buf.buf_push_cstr(out, ",\"contextWindow\":") and buf.buf_push_u64(out, s.window) and
+		buf.buf_push_cstr(out, ",\"in_tokens\":") and buf.buf_push_u64(out, s.in_tokens) and
+		buf.buf_push_cstr(out, ",\"cached_tokens\":") and buf.buf_push_u64(out, s.cached) and
 		buf.buf_push_cstr(out, ",\"contextUsed\":") and buf.buf_push_u64(out, s.used) and
 		buf.buf_push_cstr(out, ",\"folded\":") and buf.buf_push_u64(out, s.folded) and
 		buf.buf_push_cstr(out, ",\"cacheRead\":") and buf.buf_push_u64(out, s.cache_read)
@@ -783,7 +790,7 @@ function _session_seed(srv: *const AbraServer, s: *ServerSession, doc: *const js
 		not _json_str_field(doc, launch, "key", 3, &s.key, &present) or
 		not _json_str_field(doc, launch, "wire", 4, &s.wire, &present) or
 		not _json_str_field(doc, launch, "system", 6, &s.system, &present) then return false end
-	return _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noContext", &s.no_context) and
+	return _option(doc, "noPlugins", &s.no_plugins) and _option(doc, "noMcp", &s.no_mcp) and _option(doc, "noContext", &s.no_context) and
 		_option(doc, "trust", &s.trust) and _option(doc, "insecure", &s.insecure) and _option(doc, "reverse", &s.reverse)
 end
 
@@ -813,6 +820,7 @@ function catalog_save(srv: *AbraServer, exclude: *const ServerSession): bool
 			not buf.buf_push_cstr(&data, ",\"local\":") or not _bool(&data, s.local_client) or
 			not buf.buf_push_cstr(&data, ",\"privateConfig\":") or not _bool(&data, s.rebind or s.endpoint.len > 0 or s.system.len > 0) or
 			not buf.buf_push_cstr(&data, ",\"noPlugins\":") or not _bool(&data, s.no_plugins) or
+			not buf.buf_push_cstr(&data, ",\"noMcp\":") or not _bool(&data, s.no_mcp) or
 			not buf.buf_push_cstr(&data, ",\"noContext\":") or not _bool(&data, s.no_context) or not buf.buf_push_byte(&data, 125) then return false end
 	end
 	if not buf.buf_push_byte(&data, 93) or not pstore.save_private(srv.manifest.ptr, &data) then return false end
@@ -884,6 +892,7 @@ export function catalog_open(srv: *AbraServer, home: *const buf.Buf, managed: bo
 		s.local_client = flag(&doc, obj, "local")
 		s.rebind = flag(&doc, obj, "privateConfig")
 		s.no_plugins = flag(&doc, obj, "noPlugins"); s.no_context = flag(&doc, obj, "noContext")
+		s.no_mcp = flag(&doc, obj, "noMcp")
 		s.readonly = srv.readonly or flag(&doc, obj, "readOnly")
 		s.readonly_floor = s.local_client and s.readonly
 		s.code_mode = not s.readonly and (managed or srv.code_mode) and flag(&doc, obj, "codeMode")
@@ -908,7 +917,7 @@ function hydrate(s: *ServerSession): bool
 	if not session.session_open(&file, s.file.ptr) then return false end
 	defer session.session_close(&file)
 	local stats: journal.Stats
-	if not journal.restore(&file, &s.messages, &s.msg_count, &stats) then return false end
+	if not journal.restore_chat(&file, &s.messages, &s.msg_count, &stats, &s.cards) then return false end
 	s.turns = stats.turns; s.in_tokens = stats.input; s.out_tokens = stats.output; s.cached = stats.cached
 	s.interrupted = stats.interrupted; s.uncertain = stats.uncertain; s.boundary = stats.boundary
 	s.coarse = stats.coarse
@@ -1184,8 +1193,6 @@ function _build_prompt_result(sess: *const ServerSession, out_text: *const buf.B
 	ok = ok and buf.buf_push_json_str(out, out_text.ptr as *const u8, out_text.len)
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, sess.turns)
-	ok = ok and buf.buf_push_cstr(out, ",\"in_tokens\":" as *const u8)
-	ok = ok and buf.buf_push_u64(out, sess.in_tokens)
 	ok = ok and buf.buf_push_cstr(out, ",\"out_tokens\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, sess.out_tokens)
 	ok = ok and context_fields(sess, out)
@@ -1344,7 +1351,8 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 						_remove_session(srv, idx as usize)
 						local _busy = _send_error(fd, 409, "history in use"); return
 					end
-					if not _buf_assign(&sess.id, prev.id.ptr, prev.id.len) then
+					if not _buf_assign(&sess.id, prev.id.ptr, prev.id.len) or
+						(prev.title.len > 0 and not _buf_assign(&sess.title, prev.title.ptr, prev.title.len)) then
 						_remove_session(srv, idx as usize)
 						local _oom = _send_error(fd, 500, "oom"); return
 					end
@@ -1369,7 +1377,7 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 			local _io = _send_error(fd, 500, "cannot create journal"); return
 		end
 		unlock(sess)
-		if sess.file.len > 0 then buf.buf_free(&sess.messages); sess.cold = true end
+		if sess.file.len > 0 then buf.buf_free(&sess.messages); buf.buf_free(&sess.cards); sess.cold = true end
 	end
 
 	local b: buf.Buf
@@ -1527,6 +1535,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 			sess.used = 0; sess.folded = 0; sess.cache_read = 0
 			sess.allowance = 0; sess.rate = 0
 			buf.buf_clear(&sess.messages)
+			buf.buf_clear(&sess.cards)
 			buf.buf_clear(&sess.events)
 			sess.msg_count = 0
 			sess.turns = 0
@@ -1618,7 +1627,8 @@ function _handle_prompt(r: *const _PromptReq)
 	local detached = false
 	local cancel = false
 	local local_turn = false
-	if not _option(&doc, "stream", &stream_req) or not _option(&doc, "async", &detached) or not _option(&doc, "cancelOnDisconnect", &cancel) or
+	local auto_title = false
+	if not _option(&doc, "autoTitle", &auto_title) or not _option(&doc, "stream", &stream_req) or not _option(&doc, "async", &detached) or not _option(&doc, "cancelOnDisconnect", &cancel) or
 		not _option(&doc, "includeMessages", &fd.include_messages) or not _option(&doc, "localTurn", &local_turn) then
 		local _bad = _send_error(fd, 400, "invalid prompt options"); return
 	end
@@ -1641,6 +1651,7 @@ function _handle_prompt(r: *const _PromptReq)
 	if sess.rebind then local _bind = _send_error(fd, 409, "restore the original client provider settings before continuing"); return end
 	if not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then local _oom = _send_error(fd, 500, "oom"); return end
 	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached
+	sess.auto_title = auto_title and sess.title.len == 0
 	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
 	if detached then
 		fd.state = ACCEPT
@@ -2062,6 +2073,7 @@ function cool(s: *ServerSession)
 	end
 	if s.lease < 0 then
 		buf.buf_free(&s.messages)
+		buf.buf_free(&s.cards)
 		s.cold = true
 	end
 end
@@ -2091,6 +2103,7 @@ struct Commit
 	marker: u64
 	status: i64
 	appended: usize
+	cards: usize
 	answer: usize
 	count: u64
 	turns: u64
@@ -2139,15 +2152,17 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		if len == 0 then continue end
 		buf.buf_clear(&msg)
 		buf.buf_clear(&answer)
-		if not _recv_exact(fd, &s.operation, 1) or not _recv_exact(fd, &s.effort, 1) or
+		if not _recv_exact(fd, &s.operation, 1) or not _recv_exact(fd, &s.auto_title as *u8, 1) or not _recv_exact(fd, &s.effort, 1) or
 			not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
+		local old_cards = s.cards.len
 		local c: Commit
 		c.marker = 0
 		c.status = cb(srv.host_ctx, s, msg.ptr, len, fd, &answer) as i64
 		c.warm_wire = s.warm_wire as u64
-		if s.messages.len < old then return end
+		if s.messages.len < old or s.cards.len < old_cards then return end
 		c.appended = s.messages.len - old
+		c.cards = s.cards.len - old_cards
 		local added = ((s.messages.ptr as u64) + (old as u64)) as *const u8
 		c.answer = answer.len
 		c.count = s.msg_count
@@ -2163,6 +2178,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		if s.uncertain then c.uncertain = 1 end
 		if host.fd_write_all(fd, &c as *const u8, sizeof(Commit)) < 0 then return end
 		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
+		if c.cards > 0 and host.fd_write_all(fd, &s.cards.ptr[old_cards], c.cards) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
 		if c.status ~= 0 then return end
 	end
@@ -2197,7 +2213,7 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 	end
 	local w = s.worker as *Peer
 	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_byte(&w.output, s.operation) or
-		not buf.buf_push_byte(&w.output, s.effort) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
+		not buf.buf_push_byte(&w.output, s.auto_title as u8) or not buf.buf_push_byte(&w.output, s.effort) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
 		_retire(srv, s)
 		return false
 	end
@@ -2310,25 +2326,33 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			if n < sizeof(Commit) then break end
 			local c: Commit
 			host.mem_copy(&c as *u8, data, sizeof(Commit))
-			if n - sizeof(Commit) < c.appended or n - sizeof(Commit) - c.appended < c.answer then break end
+			local remaining = n - sizeof(Commit)
+			if remaining < c.appended or remaining - c.appended < c.cards or remaining - c.appended - c.cards < c.answer then break end
 			local delta = ((data as u64) + (sizeof(Commit) as u64)) as *const u8
+			local cards = ((delta as u64) + (c.appended as u64)) as *const u8
 			local text: buf.Buf
-			text.ptr = ((delta as u64) + (c.appended as u64)) as *u8
+			text.ptr = ((cards as u64) + (c.cards as u64)) as *u8
 			text.len = c.answer
 			text.cap = c.answer
 			local ok = c.status == 0 and not s.cancelling
 			// On a cooperative abort, retain completed calls and skipped tool
 			// records so the next prompt observes actions already taken.
 			if c.status == 0 or c.status == 1 then
-				if not buf.buf_push_bytes(&s.messages, delta, c.appended) then return false end
+				if not buf.buf_push_bytes(&s.messages, delta, c.appended) or not buf.buf_push_bytes(&s.cards, cards, c.cards) then return false end
 				if c.appended > 0 then
 					local skip: usize = 0
 					if delta[0] == 44 then skip = 1 end
 					local dst = s.listeners as *Peer
 					while (dst as u64) ~= 0 do
 						if dst.include_messages and dst.state == STREAM then
-							local _append = buf.buf_push_cstr(&dst.output, "event: messages\ndata: {\"append\":[") and
-								buf.buf_push_bytes(&dst.output, ((delta as u64) + (skip as u64)) as *const u8, c.appended - skip) and buf.buf_push_cstr(&dst.output, "]}\n\n")
+							if not buf.buf_push_cstr(&dst.output, "event: messages\ndata: {\"append\":[") or
+								not buf.buf_push_bytes(&dst.output, &delta[skip], c.appended - skip) then return false end
+							if c.cards > 0 then
+								local start: usize = 0
+								if cards[0] == 44 then start = 1 end
+								if not buf.buf_push_cstr(&dst.output, "],\"toolCards\":[") or not buf.buf_push_bytes(&dst.output, &cards[start], c.cards - start) then return false end
+							end
+							if not buf.buf_push_cstr(&dst.output, "]}\n\n") then return false end
 						end
 						dst = dst.next as *Peer
 					end
@@ -2358,7 +2382,20 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			break
 		end
 		if end_pos == 1 and data[0] == 33 then accepted(srv, s)
-		else _broadcast(srv, s, data, end_pos + 2) end
+		else
+			local prefix = "event: title\ndata: "
+			local skip = buf.cstr_len(prefix)
+			if s.auto_title and s.title.len == 0 and buf.bytes_starts_with(data, end_pos, prefix, skip) then
+				local doc: json.JsonDoc
+				json.json_doc_init(&doc)
+				defer json.json_doc_free(&doc)
+				local present: u32 = 0
+				if not json.json_parse(&doc, ((data as u64) + (skip as u64)) as *const u8, end_pos - skip) or
+					not _json_str_field(&doc, 0, "chatTitle", 9, &s.title, &present) or present == 0 then return false end
+				if s.file.len > 0 and not catalog_save(srv, 0 as *const ServerSession) then return false end
+			end
+			_broadcast(srv, s, data, end_pos + 2)
+		end
 		pos += end_pos + 2
 		p.head = 0
 	end

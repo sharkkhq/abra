@@ -18,6 +18,7 @@ export const TUI_ACT_QUIT: u32 = 2
 export const TUI_ACT_TAB_NEW: u32 = 10
 export const TUI_ACT_TAB_NEXT: u32 = 11
 export const TUI_ACT_TAB_PREV: u32 = 12
+export const TUI_ACT_TAB_CLOSE: u32 = 13
 export const TUI_ACT_TAB_GOTO_BASE: u32 = 20
 
 export const LINE_TAB_NEW: i32 = 10
@@ -53,6 +54,7 @@ const KEY_RESIZE: u32 = 19
 const KEY_WHEEL_UP: u32 = 20
 const KEY_WHEEL_DOWN: u32 = 21
 const KEY_HOVER: u32 = 22
+const KEY_SELECT: u32 = 23
 
 const MOD_SHIFT: u32 = 1
 const MOD_ALT: u32 = 2
@@ -95,8 +97,9 @@ export struct TuiState
 	kill_buf: buf.Buf
 	prev_pool: buf.Buf
 	prev_offs: buf.Buf
-	in_tokens: u64
+	context_used: u64
 	context_window: u64
+	in_tokens: u64
 	cached_tokens: u64
 	chai_on: u32
 	_pad: u32
@@ -107,10 +110,18 @@ export struct TuiState
 	spinner_elapsed_ms: u64
 	tx_count: u32
 	tx_scroll: u32
+	tx_anchor: u32 // one-based layout start; zero when following the tail or scrolling
+	tx_top: u32 // first visible visual row relative to the anchor
+	bottom_row: u32
+	bottom_col: u32
+	bottom_width: u32
 	last_stream_had_bytes: u32
 	alt_active: u32
 	tab_titles: buf.Buf
 	tab_flags: buf.Buf
+	tab_hits: buf.Buf
+	tab_hover: u32 // one-based, zero off the bar
+	tab_close: u32
 	tab_count: u32
 	tab_active: u32
 	busy_draft: buf.Buf
@@ -144,6 +155,13 @@ export struct TuiState
 	paste_match: u32
 	paste_saw_cr: u32
 	paste_pending: buf.Buf
+	// Mouse selection in one-based screen cells: 0 idle, 1 pressed, 2 dragging.
+	sel_state: u32
+	sel_row0: u32
+	sel_col0: u32
+	sel_row1: u32
+	sel_col1: u32
+	copied_ns: u64
 end
 
 struct Job
@@ -166,18 +184,37 @@ export struct TuiToolCard
 	output_len: usize
 	wall_ms: u64
 	is_error: u32
-	_pad: u32
+	negative: bool
 end
+
+const TAB_WIDTH: u32 = 32
 
 // Control bytes cannot occur at the start of sanitized transcript text.
 const TOOL_CLOSED: u8 = 2
 const TOOL_OPEN: u8 = 3
+const TOOL_FLAG_ERROR: u8 = 1
+const TOOL_FLAG_FULL: u8 = 2
+const TOOL_FLAG_NEGATIVE: u8 = 4
+
+struct TabHit
+	index: u32
+	first: u32
+	last: u32
+	close_col: u32
+end
+
+struct ToolCount
+	name: *const u8
+	len: usize
+	count: u64
+end
 
 struct ToolGroup
 	index: u32
 	row: u32
 	last: u32
 	visible: bool
+	detail: bool
 end
 
 const COMMAND_ROWS: usize = 8
@@ -692,6 +729,7 @@ export function tui_print_tool_card(
 	summary_ptr: *const u8,
 	summary_len: usize,
 	is_error: bool,
+	negative: bool,
 	wall_ms: u64
 )
 	local b: buf.Buf
@@ -702,11 +740,17 @@ export function tui_print_tool_card(
 	local _s1 = tui_begin_sync(&b)
 	if is_error then
 		local _ic = push_esc(&b, "[31m●")
+	elseif negative then
+		local _ic = push_esc(&b, "[2m○")
 	else
 		local _ic = push_esc(&b, "[32m●")
 	end
 	local _r1 = push_esc(&b, "[0m ")
-	local _t1 = push_esc(&b, "[1;32m")
+	if not is_error and negative then
+		local _t1 = push_esc(&b, "[2m")
+	else
+		local _t1 = push_esc(&b, "[1;32m")
+	end
 	local _t2 = tui_sanitize_into(&b, tool_ptr, tool_len, false)
 	local _t3 = push_esc(&b, "[0m")
 	if (summary_ptr as u64) ~= 0 and summary_len > 0 then
@@ -849,6 +893,7 @@ export function tui_init(t: *TuiState)
 	local _m = buf.buf_init(&t.spinner_label, 0)
 	local _n = buf.buf_init(&t.tab_titles, 0)
 	local _o = buf.buf_init(&t.tab_flags, 0)
+	local _hits = buf.buf_init(&t.tab_hits, 0)
 	local _p = buf.buf_init(&t.busy_draft, 0)
 	local _wrap = buf.buf_init(&t.busy_wrap, 0)
 	local _q = buf.buf_init(&t.queue_pool, 0)
@@ -958,6 +1003,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.spinner_label)
 	buf.buf_free(&t.tab_titles)
 	buf.buf_free(&t.tab_flags)
+	buf.buf_free(&t.tab_hits)
 	buf.buf_free(&t.busy_draft)
 	buf.buf_free(&t.busy_wrap)
 	buf.buf_free(&t.queue_pool)
@@ -1152,7 +1198,7 @@ export function tui_enter(t: *TuiState): bool
 		local _a2 = push_esc(&b, "[2J")
 		local _a3 = push_esc(&b, "[H")
 		local _p1 = push_esc(&b, "[?2004h")
-		local _mouse = push_esc(&b, "[?1000h") and push_esc(&b, "[?1006h")
+		local _mouse = push_esc(&b, "[?1002h") and push_esc(&b, "[?1006h")
 		local _p2 = push_esc(&b, "[>5u")
 		local _p3 = push_esc(&b, "[?u")
 		// Read the background asynchronously. Never delay the first frame.
@@ -1185,6 +1231,7 @@ export function tui_set_status(
 	t: *TuiState,
 	model_cstr: *const u8,
 	chai_on: bool,
+	used: u64,
 	in_tok: u64,
 	cached_tok: u64
 )
@@ -1197,6 +1244,7 @@ export function tui_set_status(
 	else
 		t.chai_on = 0
 	end
+	t.context_used = used
 	t.in_tokens = in_tok
 	t.cached_tokens = cached_tok
 end
@@ -1304,6 +1352,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 27 then return "/tab rename" end
 	if idx == 28 then return "/tab close" end
 	if idx == 29 then return "/context" end
+	if idx == 30 then return "/mcp" end
 	return ""
 end
 
@@ -1337,6 +1386,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 27 then return "rename current tab" end
 	if idx == 28 then return "close current tab" end
 	if idx == 29 then return "show working context and savings" end
+	if idx == 30 then return "list configured MCP servers" end
 	return "plugin command"
 end
 
@@ -2097,20 +2147,38 @@ function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *Ke
 		return
 	end
 
-	// SGR mouse: only wheel presses scroll. Ignore button release and motion.
+	// SGR mouse: wheel scrolls and plain motion hovers. A left press anchors a
+	// selection; releasing on the anchor is a click, dragging copies the text.
 	if plen >= 1 and pbuf[0] == 60 and (fin == 77 or fin == 109) then
 		ev.kind = KEY_NONE
 		local btn, pos = parse_u32_at(pbuf, plen, 1)
-		if fin == 77 and pos < plen and pbuf[pos] == 59 then
-			if (btn & 227) == 64 then ev.kind = KEY_WHEEL_UP end
-			if (btn & 227) == 65 then ev.kind = KEY_WHEEL_DOWN end
-			if btn == 35 or btn == 0 then
-				local col, sep = parse_u32_at(pbuf, plen, pos + 1)
-				if sep < plen and pbuf[sep] == 59 then
-					local row, stop = parse_u32_at(pbuf, plen, sep + 1)
-					if row > 0 and stop == plen then ev.kind = KEY_HOVER; ev.cp = row; ev.mouse_col = col; ev.mod_mask = btn end
-				end
+		if pos >= plen or pbuf[pos] ~= 59 then return end
+		if fin == 77 and (btn & 227) == 64 then ev.kind = KEY_WHEEL_UP; return end
+		if fin == 77 and (btn & 227) == 65 then ev.kind = KEY_WHEEL_DOWN; return end
+		local col, sep = parse_u32_at(pbuf, plen, pos + 1)
+		if sep >= plen or pbuf[sep] ~= 59 then return end
+		local row, stop = parse_u32_at(pbuf, plen, sep + 1)
+		if row == 0 or col == 0 or stop ~= plen then return end
+		if fin == 77 and btn == 35 then
+			ev.kind = KEY_HOVER; ev.cp = row; ev.mouse_col = col; ev.mod_mask = btn
+		elseif fin == 77 and btn == 0 then
+			t.sel_state = 1
+			t.sel_row0 = row; t.sel_col0 = col; t.sel_row1 = row; t.sel_col1 = col
+		elseif fin == 77 and btn == 32 and t.sel_state ~= 0 then
+			if row ~= t.sel_row1 or col ~= t.sel_col1 then
+				t.sel_row1 = row; t.sel_col1 = col; t.sel_state = 2
+				ev.kind = KEY_SELECT
 			end
+		elseif fin == 109 and btn == 0 and t.sel_state ~= 0 then
+			if row ~= t.sel_row0 or col ~= t.sel_col0 then t.sel_state = 2 end
+			t.sel_row1 = row; t.sel_col1 = col
+			if t.sel_state == 2 then
+				copy_selection(t)
+				ev.kind = KEY_SELECT
+			else
+				ev.kind = KEY_HOVER; ev.cp = row; ev.mouse_col = col; ev.mod_mask = 0
+			end
+			t.sel_state = 0
 		end
 		return
 	end
@@ -2681,7 +2749,34 @@ function editor_width(width: u32): u32
 	return width
 end
 
-function workspace_title(t: *const TuiState, line: *buf.Buf, width: u32)
+function push_ellipsized(line: *buf.Buf, name: *const u8, len: usize, room: u32): u32
+	local start = line.len
+	local used = push_trunc_str(line, name, len, room)
+	if line.len - start == len then return used end
+	line.len = start
+	if room <= 3 then return push_trunc_str(line, "...", 3, room) end
+	used = push_trunc_str(line, name, len, room - 3)
+	local _dots = buf.buf_push_cstr(line, "...")
+	return used + 3
+end
+
+// Record only the cells actually drawn. The close button replaces padding.
+function finish_tab(t: *TuiState, line: *buf.Buf, idx: u32, first: u32, used: u32, pad: u32)
+	local hit: TabHit
+	hit.index = idx
+	hit.first = first
+	hit.last = used + pad
+	hit.close_col = 0
+	if pad >= 2 and t.tab_hover == idx + 1 then
+		hit.close_col = used + 2
+		local _close = buf.buf_push_cstr(line, " ×")
+		pad -= 2
+	end
+	push_spaces(line, pad)
+	local _hit = buf.buf_push_bytes(&t.tab_hits, &hit as *const u8, sizeof(TabHit))
+end
+
+function workspace_title(t: *TuiState, line: *buf.Buf, width: u32)
 	buf.buf_clear(line)
 	local used: u32 = 0
 	if width >= 12 then
@@ -2690,7 +2785,15 @@ function workspace_title(t: *const TuiState, line: *buf.Buf, width: u32)
 	end
 	shade.paint(&t.palette, line, shade.ACCENT)
 	local _bold = push_esc(line, "[1m")
-	used += push_trunc_str(line, "Abra", 4, width - used)
+	local name, len = tab_title_at(t, t.tab_active)
+	if len == 0 then name = "New chat"; len = 8 end
+	local room = width - used
+	if room > TAB_WIDTH - 6 then room = TAB_WIDTH - 6 end
+	used += push_ellipsized(line, name, len, room)
+	workspace_path(t, line, width, used)
+end
+
+function workspace_path(t: *TuiState, line: *buf.Buf, width: u32, used: u32)
 	shade.paint(&t.palette, line, shade.SECONDARY)
 	local cwd: buf.Buf
 	if width >= used + 8 and t.cwd_label.len > 0 and buf.buf_init(&cwd, 0) then
@@ -2705,17 +2808,21 @@ function workspace_title(t: *const TuiState, line: *buf.Buf, width: u32)
 end
 
 function status_hint(t: *const TuiState, hint: *buf.Buf)
-	if t.tx_scroll > 0 then
+	if t.copied_ns > 0 and host.time_mono_ns() - t.copied_ns < 3000000000 then
+		local _copied = buf.buf_push_cstr(hint, "Copied to clipboard")
+	elseif t.tx_scroll > 0 then
 		local _scroll = buf.buf_push_cstr(hint, "↑ ") and buf.buf_push_u64(hint, t.tx_scroll as u64) and buf.buf_push_cstr(hint, " lines")
-	elseif t.in_tokens > 0 and not home_screen(t) then
-		push_tok_compact(hint, t.in_tokens)
+	elseif t.context_used > 0 and not home_screen(t) then
+		push_tok_compact(hint, t.context_used)
 		if t.context_window > 0 then
 			local _slash = buf.buf_push_byte(hint, 47)
 			push_tok_compact(hint, t.context_window)
 		end
-		local pct = (t.cached_tokens * 100) / t.in_tokens
-		if pct > 100 then pct = 100 end
-		local _cache = buf.buf_push_cstr(hint, " tokens · ") and buf.buf_push_u64(hint, pct) and buf.buf_push_cstr(hint, "% cached")
+		local _tokens = buf.buf_push_cstr(hint, " tokens")
+		if t.cached_tokens > 0 and t.cached_tokens <= t.in_tokens then
+			local pct = (t.cached_tokens * 100 + t.in_tokens / 2) / t.in_tokens
+			local _cache = buf.buf_push_cstr(hint, " · ") and buf.buf_push_u64(hint, pct) and buf.buf_push_cstr(hint, "% cached")
+		end
 	else
 		local _cmd = buf.buf_push_cstr(hint, "/ commands   @ files")
 	end
@@ -2815,7 +2922,6 @@ function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
 		return
 	end
 	t.tx_count = t.tx_count + 1
-	if t.tx_scroll > 0 then t.tx_scroll += 1 end
 end
 
 function tx_get_line(t: *const TuiState, idx: u32): (*const u8, usize)
@@ -3298,19 +3404,22 @@ function tab_flag_at(t: *const TuiState, idx: u32): u8
 	return 0
 end
 
-function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf)
+function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf, width: u32): u32
 	buf.buf_clear(out)
-	local _pad = buf.buf_push_cstr(out, "   ")
-	if t.tab_count > 1 then
-		local _num = buf.buf_push_u64(out, (idx + 1) as u64) and buf.buf_push_cstr(out, "  ")
-	end
-	local tp, tl = tab_title_at(t, idx)
-	if tl > 0 then
-		local _ts = push_trunc_str(out, tp, tl, 26)
-	else
-		local _td = buf.buf_push_cstr(out, "tab")
-	end
 	local fl = tab_flag_at(t, idx)
+	local marks: u32 = 0
+	if (fl & 1) ~= 0 then marks += 2 end
+	if (fl & 2) ~= 0 then marks += 2 end
+	local pad: u32 = 0
+	if width >= 12 + marks then
+		push_spaces(out, 3)
+		pad = 3
+	elseif width >= 4 + marks then pad = 2 end
+	local fixed = (out.len as u32) + pad + marks
+	local room: u32 = 0
+	if width > fixed then room = width - fixed end
+	local tp, tl = tab_title_at(t, idx)
+	local shown = push_ellipsized(out, tp, tl, room)
 	if (fl & 1) ~= 0 then
 		local _bs = buf.buf_push_byte(out, 32)
 		// '●' (E2 97 8F)
@@ -3321,38 +3430,42 @@ function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf)
 	if (fl & 2) ~= 0 then
 		local _ur = buf.buf_push_cstr(out, " *")
 	end
-	local _end = buf.buf_push_cstr(out, "   ")
+	push_spaces(out, room - shown)
+	return pad
 end
 
-function tab_width_at(widths: *const buf.Buf, idx: u32): u32
-	local off = (idx as usize) * 4
-	if off + 4 > widths.len then
-		return 0
+function tab_at_pointer(t: *const TuiState, ev: *const KeyEvent): (u32, bool)
+	if ev.cp == 1 then
+		local hits = t.tab_hits.ptr as *const TabHit
+		local i: usize = 0
+		while i < t.tab_hits.len / sizeof(TabHit) do
+			local hit = &hits[i]
+			if ev.mouse_col >= hit.first and ev.mouse_col <= hit.last then
+				return hit.index + 1, ev.mouse_col == hit.close_col
+			end
+			i += 1
+		end
 	end
-	local p = ((widths.ptr as u64) + (off as u64)) as *const u32
-	return p[0]
+	return 0, false
 end
 
-function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
+function tab_span(first: u32, end_idx: u32, count: u32): u32
+	local width = (end_idx - first) * (TAB_WIDTH + 1) - 1
+	if first > 0 then width += 2 end
+	if end_idx < count then width += 2 end
+	return width
+end
+
+function build_tab_bar(t: *TuiState, line: *buf.Buf, max_w: u32)
 	buf.buf_clear(line)
 	local count = t.tab_count
 	if count == 0 or max_w == 0 then
 		return
 	end
-	if count == 1 then
-		local name, n = tab_title_at(t, 0)
-		if buf.bytes_eq(name, n, "main", 4) then workspace_title(t, line, max_w); return end
-	end
 	local active = t.tab_active
 	if active >= count then
 		active = count - 1
 	end
-
-	local widths: buf.Buf
-	if not buf.buf_init(&widths, (count as usize) * 4) then
-		return
-	end
-	defer buf.buf_free(&widths)
 
 	local pill: buf.Buf
 	if not buf.buf_init(&pill, 128) then
@@ -3360,65 +3473,11 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 	end
 	defer buf.buf_free(&pill)
 
-	local all_w: u64 = 0
-	local i: u32 = 0
-	while i < count do
-		tab_format_plain(t, i, &pill)
-		local w = str_display_width(pill.ptr as *const u8, pill.len)
-		local wv: [1]u32
-		wv[0] = w
-		local _pw = buf.buf_push_bytes(&widths, &wv[0] as *const u8, 4)
-		if i > 0 then
-			all_w = all_w + 1
-		end
-		all_w = all_w + (w as u64)
-		i = i + 1
-	end
-
-	local win_start: u32 = 0
-	local win_end: u32 = count
-	local max_w64 = max_w as u64
-	if all_w > max_w64 then
-		win_start = active
-		win_end = active + 1
-		local cur_w: u64 = tab_width_at(&widths as *const buf.Buf, active) as u64
-		local expanded = true
-		while expanded do
-			expanded = false
-			if win_end < count then
-				local add_r: u64 = (tab_width_at(&widths as *const buf.Buf, win_end) as u64) + 1
-				local need_l: u64 = 0
-				if win_start > 0 then
-					need_l = 2
-				end
-				local need_r: u64 = 0
-				if win_end + 1 < count then
-					need_r = 2
-				end
-				if cur_w + add_r + need_l + need_r <= max_w64 then
-					cur_w = cur_w + add_r
-					win_end = win_end + 1
-					expanded = true
-				end
-			end
-			if win_start > 0 then
-				local add_l: u64 = (tab_width_at(&widths as *const buf.Buf, win_start - 1) as u64) + 1
-				local need_l2: u64 = 0
-				if win_start - 1 > 0 then
-					need_l2 = 2
-				end
-				local need_r2: u64 = 0
-				if win_end < count then
-					need_r2 = 2
-				end
-				if cur_w + add_l + need_l2 + need_r2 <= max_w64 then
-					cur_w = cur_w + add_l
-					win_start = win_start - 1
-					expanded = true
-				end
-			end
-		end
-	end
+	// Keep the active tab visible, reserving two cells per overflow arrow.
+	local win_start = active
+	local win_end = active + 1
+	while win_end < count and tab_span(win_start, win_end + 1, count) <= max_w do win_end += 1 end
+	while win_start > 0 and tab_span(win_start - 1, win_end, count) <= max_w do win_start -= 1 end
 
 	local show_left = win_start > 0
 	local show_right = win_end < count
@@ -3455,22 +3514,23 @@ function build_tab_bar(t: *const TuiState, line: *buf.Buf, max_w: u32)
 		if avail == 0 then
 			break
 		end
-		tab_format_plain(t, idx, &pill)
+		if avail > TAB_WIDTH then avail = TAB_WIDTH end
+		local pad = tab_format_plain(t, idx, &pill, avail)
 		if idx == active then
 			shade.paint(&t.palette, line, shade.FOCUS)
 			local _a1 = push_esc(line, "[1m")
-			local em1 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
-			local _a2 = push_esc(line, "[0m")
-			used = used + em1
 		else
 			local _i1 = push_esc(line, "[2m")
-			local em2 = push_trunc_str(line, pill.ptr as *const u8, pill.len, avail)
-			local _i2 = push_esc(line, "[0m")
-			used = used + em2
 		end
+		local first = used + 1
+		used += push_trunc_str(line, pill.ptr, pill.len, avail - pad)
+		finish_tab(t, line, idx, first, used, pad)
+		used += pad
+		local _reset = push_esc(line, "[0m")
 		idx = idx + 1
 	end
 
+	if count == 1 then workspace_path(t, line, max_w, used) end
 	if show_right and used + 2 <= max_w then
 		local _r1 = push_esc(line, "[2m")
 		local _r2 = buf.buf_push_byte(line, 32)
@@ -3553,14 +3613,201 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 	result = old
 end
 
-function tool_record(p: *const u8, n: usize): bool
-	return n >= 3 and (p[0] == TOOL_CLOSED or p[0] == TOOL_OPEN)
+function selection_reversed(t: *const TuiState): bool
+	return t.sel_row1 < t.sel_row0 or (t.sel_row1 == t.sel_row0 and t.sel_col1 < t.sel_col0)
 end
 
-function tool_detail(vis: *FrameLines, line: *buf.Buf, width: u32, p: *const u8, n: usize)
-	local i: usize = 2
+// Ordered (row, column) of the first selected cell.
+function selection_start(t: *const TuiState): (u32, u32)
+	if selection_reversed(t) then return t.sel_row1, t.sel_col1 end
+	return t.sel_row0, t.sel_col0
+end
+
+function selection_end(t: *const TuiState): (u32, u32)
+	if selection_reversed(t) then return t.sel_row0, t.sel_col0 end
+	return t.sel_row1, t.sel_col1
+end
+
+// Zero-based cell range [from, to) selected on a one-based screen row.
+function selection_span(row: u32, r0: u32, c0: u32, r1: u32, c1: u32): (u32, u32)
+	local from: u32 = 0
+	local to: u32 = 4294967295
+	if row == r0 then from = c0 - 1 end
+	if row == r1 then to = c1 end
+	return from, to
+end
+
+// Reverse-video the cells in [from, to), reapplying it after any SGR reset.
+function highlight_cells(out: *buf.Buf, p: *const u8, n: usize, from: u32, to: u32)
+	local i: usize = 0
+	local col: u32 = 0
+	local on = false
+	while i < n do
+		if p[i] == 27 then
+			local stop = ansi_end(p, n, i)
+			local _esc = buf.buf_push_bytes(out, ((p as u64) + (i as u64)) as *const u8, stop - i)
+			if on then local _rev = push_esc(out, "[7m") end
+			i = stop
+			continue
+		end
+		local cp, size = utf8_decode_at(p, n, i)
+		if size == 0 then break end
+		if not on and col >= from and col < to then
+			on = true
+			local _rev = push_esc(out, "[7m")
+		elseif on and col >= to then
+			on = false
+			local _off = push_esc(out, "[27m")
+		end
+		local _ch = buf.buf_push_bytes(out, ((p as u64) + (i as u64)) as *const u8, size)
+		col += cp_display_width(cp)
+		i += size
+	end
+	if on then local _off = push_esc(out, "[27m") end
+end
+
+function overlay_selection(t: *const TuiState, screen: *FrameLines)
+	local r0, c0 = selection_start(t)
+	local r1, c1 = selection_end(t)
+	local result: FrameLines
+	if not frame_init(&result) then return end
+	defer frame_free(&result)
+	local line: buf.Buf
+	if not buf.buf_init(&line, 256) then return end
+	defer buf.buf_free(&line)
+	local r: u32 = 0
+	while r < screen.count do
+		local p, n = frame_line_get(&screen.pool, &screen.offs, r)
+		if r + 1 >= r0 and r + 1 <= r1 then
+			local from, to = selection_span(r + 1, r0, c0, r1, c1)
+			buf.buf_clear(&line)
+			highlight_cells(&line, p, n, from, to)
+			frame_push_line(&result, line.ptr, line.len)
+		else
+			frame_push_line(&result, p, n)
+		end
+		r += 1
+	end
+	local old = screen[0]
+	screen[0] = result
+	result = old
+end
+
+// Plain text of the selected cells on the last flushed frame. Trailing blanks
+// are dropped and continuation rows lose their shared indentation.
+function selection_text(t: *const TuiState, out: *buf.Buf)
+	local r0, c0 = selection_start(t)
+	local r1, c1 = selection_end(t)
+	local rows: FrameLines
+	if not frame_init(&rows) then return end
+	defer frame_free(&rows)
+	local line: buf.Buf
+	if not buf.buf_init(&line, 256) then return end
+	defer buf.buf_free(&line)
+	local indent: usize = 4294967295
+	local r = r0
+	while r <= r1 and r <= t.prev_rows do
+		local p, n = frame_line_get(&t.prev_pool, &t.prev_offs, r - 1)
+		local from, to = selection_span(r, r0, c0, r1, c1)
+		buf.buf_clear(&line)
+		local i: usize = 0
+		local col: u32 = 0
+		while i < n and col < to do
+			if p[i] == 27 then i = ansi_end(p, n, i); continue end
+			local cp, size = utf8_decode_at(p, n, i)
+			if size == 0 then break end
+			if col >= from and (r ~= r0 or line.len > 0 or cp ~= 32) then
+				local _ch = buf.buf_push_bytes(&line, ((p as u64) + (i as u64)) as *const u8, size)
+			end
+			col += cp_display_width(cp)
+			i += size
+		end
+		while line.len > 0 and line.ptr[line.len - 1] == 32 do line.len -= 1 end
+		if r ~= r0 and line.len > 0 then
+			local lead: usize = 0
+			while line.ptr[lead] == 32 do lead += 1 end
+			if lead < indent then indent = lead end
+		end
+		frame_push_line(&rows, line.ptr, line.len)
+		r += 1
+	end
+	local k: u32 = 0
+	while k < rows.count do
+		local p, n = frame_line_get(&rows.pool, &rows.offs, k)
+		local skip: usize = 0
+		if k > 0 then
+			local _nl = buf.buf_push_byte(out, 10)
+			if n > 0 then skip = indent end
+		end
+		local _row = buf.buf_push_bytes(out, ((p as u64) + (skip as u64)) as *const u8, n - skip)
+		k += 1
+	end
+	while out.len > 0 and out.ptr[out.len - 1] == 10 do out.len -= 1 end
+end
+
+function push_base64(out: *buf.Buf, p: *const u8, n: usize): bool
+	local table: *const u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local i: usize = 0
+	while i < n do
+		local v = (p[i] as u32) << 16
+		if i + 1 < n then v = v | ((p[i + 1] as u32) << 8) end
+		if i + 2 < n then v = v | (p[i + 2] as u32) end
+		local q: [4]u8
+		q[0] = table[((v >> 18) & 63) as usize]
+		q[1] = table[((v >> 12) & 63) as usize]
+		q[2] = 61
+		q[3] = 61
+		if i + 1 < n then q[2] = table[((v >> 6) & 63) as usize] end
+		if i + 2 < n then q[3] = table[(v & 63) as usize] end
+		if not buf.buf_push_bytes(out, &q[0] as *const u8, 4) then return false end
+		i += 3
+	end
+	return true
+end
+
+// OSC 52 lets the terminal own the clipboard, including over SSH.
+function copy_selection(t: *TuiState)
+	local text: buf.Buf
+	if not buf.buf_init(&text, 256) then return end
+	defer buf.buf_free(&text)
+	selection_text(t, &text)
+	if text.len == 0 then return end
+	local b: buf.Buf
+	if not buf.buf_init(&b, text.len / 3 * 4 + 16) then return end
+	defer buf.buf_free(&b)
+	if push_esc(&b, "]52;c;") and push_base64(&b, text.ptr, text.len) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
+		t.copied_ns = host.time_mono_ns()
+	end
+end
+
+function tool_record(p: *const u8, n: usize): bool
+	return n >= 2 + sizeof(usize) and (p[0] == TOOL_CLOSED or p[0] == TOOL_OPEN)
+end
+
+function count_tool(counts: *buf.Buf, p: *const u8, n: usize): bool
+	local name = &p[2 + sizeof(usize)]
+	local len: usize = 0
+	host.mem_copy(&len as *u8, &p[2], sizeof(usize))
+	if len > n - 2 - sizeof(usize) then return false end
+	local entries = counts.ptr as *ToolCount
+	local i: usize = 0
+	while i < counts.len / sizeof(ToolCount) do
+		if buf.bytes_eq(entries[i].name, entries[i].len, name, len) then
+			entries[i].count += 1
+			return true
+		end
+		i += 1
+	end
+	local entry: ToolCount
+	entry.name = name; entry.len = len; entry.count = 1
+	return buf.buf_push_bytes(counts, &entry as *const u8, sizeof(ToolCount))
+end
+
+function tool_detail(palette: *const shade.Palette, vis: *FrameLines, line: *buf.Buf, width: u32, p: *const u8, n: usize)
+	local i: usize = 2 + sizeof(usize)
 	local summary = true
 	local indent = vis.indent
+	local full = (p[1] & TOOL_FLAG_FULL) ~= 0
 	while i < n do
 		local start = i
 		while i < n and p[i] ~= 10 do i += 1 end
@@ -3569,8 +3816,44 @@ function tool_detail(vis: *FrameLines, line: *buf.Buf, width: u32, p: *const u8,
 		if width > 6 then pad = 4 end
 		if summary then
 			if pad > 0 then pad -= 2 end
-			if p[1] ~= 0 then local _err = push_esc(line, "[31m× ") else local _ok = push_esc(line, "[32m✓ ") end
-			local _title = push_esc(line, "[0;1m")
+			if (p[1] & TOOL_FLAG_ERROR) ~= 0 then
+				local _err = push_esc(line, "[31m× ") and push_esc(line, "[0;1m")
+			elseif (p[1] & TOOL_FLAG_NEGATIVE) ~= 0 then
+				shade.paint(palette, line, shade.SECONDARY)
+				local _neg = buf.buf_push_cstr(line, "○ ")
+			else
+				local _ok = push_esc(line, "[32m✓ ") and push_esc(line, "[0;1m")
+			end
+			if not full then
+				if width <= pad + 2 then
+					local _end = push_esc(line, "[0m")
+					frame_push_line(vis, line.ptr, line.len)
+					return
+				end
+				local room = width - pad - 2
+				local title = ((p as u64) + (start as u64)) as *const u8
+				local used = push_trunc_str(line, title, i - start, room)
+				if i + 1 < n and room > used + 3 then
+					local _dim = push_esc(line, "[0;2m  ")
+					local preview = i + 1
+					local stop = preview
+					while stop < n and p[stop] ~= 10 do stop += 1 end
+					// Compact reads begin with a path and range. Preview the source;
+					// keep both headers when the user expands the call.
+					if stop < n and buf.bytes_starts_with(title, i - start, "read  ", 6) and buf.bytes_starts_with(&p[stop], n - stop, "\n[lines ", 8) then
+						stop += 1
+						while stop < n and p[stop] ~= 10 do stop += 1 end
+						if stop + 1 < n then preview = stop + 1; stop = preview end
+						while stop < n and p[stop] ~= 10 do stop += 1 end
+					end
+					local _preview = push_trunc_str(line, &p[preview], stop - preview, room - used - 2)
+				end
+				local _end = push_esc(line, "[0m")
+				vis.indent += pad
+				frame_push_line(vis, line.ptr, line.len)
+				vis.indent = indent
+				return
+			end
 		else
 			local _dim = push_esc(line, "[2m")
 		end
@@ -3586,12 +3869,16 @@ end
 function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u32
 	local head, _n = tx_get_line(t, first)
 	local expanded = head[0] == TOOL_OPEN
+	local counts: buf.Buf
+	local _counts = buf.buf_init(&counts, 0)
+	defer buf.buf_free(&counts)
 	local failures: u32 = 0
 	local end_idx = first
 	while end_idx < t.tx_count do
 		local p, n = tx_get_line(t, end_idx)
 		if not tool_record(p, n) then break end
-		if p[1] ~= 0 then failures += 1 end
+		if not count_tool(&counts, p, n) then return end_idx + 1 end
+		if (p[1] & TOOL_FLAG_ERROR) ~= 0 then failures += 1 end
 		end_idx += 1
 	end
 	local line: buf.Buf
@@ -3601,48 +3888,52 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 	group.index = first
 	group.row = vis.count
 	group.visible = false
-	local count = end_idx - first
-	local glyph: *const u8 = "▸ "
-	if expanded then glyph = "▾ " end
-	local _start = buf.buf_push_cstr(&line, glyph) and buf.buf_push_u64(&line, count as u64)
-	if count == 1 then local _one = buf.buf_push_cstr(&line, " tool call") else local _many = buf.buf_push_cstr(&line, " tool calls") end
+	group.detail = false
+	if expanded then local _minus = buf.buf_push_cstr(&line, "- ") else local _plus = buf.buf_push_cstr(&line, "+ ") end
+	local entries = counts.ptr as *const ToolCount
+	local j: usize = 0
+	while j < counts.len / sizeof(ToolCount) do
+		if j > 0 then local _sep = buf.buf_push_cstr(&line, " · ") end
+		local _count = buf.buf_push_u64(&line, entries[j].count) and buf.buf_push_byte(&line, 32)
+		local _name = buf.buf_push_bytes(&line, entries[j].name, entries[j].len)
+		j += 1
+	end
+	local failure_start = line.len
 	if failures > 0 then
 		local _err = buf.buf_push_cstr(&line, " · ") and buf.buf_push_u64(&line, failures as u64) and buf.buf_push_cstr(&line, " failed")
 	end
+	local failure_end = line.len
 	local used = str_display_width(line.ptr, line.len)
-	local hint: u32 = 0
-	if width > used + 20 then hint = 8 end
-	local last, size = tx_get_line(t, end_idx - 1)
-	if not expanded and width > used + hint + 3 then
-		local end_summary: usize = 2
-		while end_summary < size and last[end_summary] ~= 10 do end_summary += 1 end
-		local _sep = buf.buf_push_cstr(&line, "   ")
-		used += 3
-		local text = ((last as u64) + 2) as *const u8
-		local room = width - used - hint
-		if str_display_width(text, end_summary - 2) > room then
-			used += push_trunc_str(&line, text, end_summary - 2, room - 1) + 1
-			local _more = buf.buf_push_cstr(&line, "…")
-		else
-			used += push_trunc_str(&line, text, end_summary - 2, room)
-		end
-	end
-	if hint > 0 then
+	if width >= used + 8 then
 		push_spaces(&line, width - used - 6)
 		local _hint = buf.buf_push_cstr(&line, "ctrl+o")
 	end
 	local row: buf.Buf
 	local _init = buf.buf_init(&row, 0)
 	defer buf.buf_free(&row)
-	if failures > 0 then local _red = push_esc(&row, "[31m") else shade.paint(&t.palette, &row, shade.SECONDARY) end
-	local _text = push_trunc_str(&row, line.ptr, line.len, width)
+	shade.paint(&t.palette, &row, shade.SECONDARY)
+	local room = width
+	local failure_width = str_display_width(&line.ptr[failure_start], failure_end - failure_start)
+	if room > failure_width + 5 then room -= failure_width end
+	local filled = push_ellipsized(&row, line.ptr, failure_start, room)
+	if failures > 0 then
+		local _red = push_esc(&row, "[31m")
+		filled += push_trunc_str(&row, ((line.ptr as u64) + (failure_start as u64)) as *const u8, failure_end - failure_start, width - filled)
+		local _reset = push_esc(&row, "[0m")
+		shade.paint(&t.palette, &row, shade.SECONDARY)
+	end
+	local _text = push_trunc_str(&row, ((line.ptr as u64) + (failure_end as u64)) as *const u8, line.len - failure_end, width - filled)
 	local _end = push_esc(&row, "[0m")
 	frame_push_line(vis, row.ptr, row.len)
 	if expanded then
 		local i = first
 		while i < end_idx do
 			local p, n = tx_get_line(t, i)
-			tool_detail(vis, &line, width, p, n)
+			local item: ToolGroup
+			item.index = i; item.row = vis.count; item.detail = true; item.visible = false
+			tool_detail(&t.palette, vis, &line, width, p, n)
+			item.last = vis.count - 1
+			local _item = buf.buf_push_bytes(&t.tool_rows, &item as *const u8, sizeof(ToolGroup))
 			i += 1
 		end
 	end
@@ -3659,15 +3950,32 @@ function toggle_tools(t: *TuiState, row: u32)
 	while i > 0 do
 		i -= 1
 		local g = &groups[i]
-		if not g.visible or (row ~= 0 and row ~= g.row) then continue end
+		if not g.visible or (row == 0 and g.detail) or (row ~= 0 and row ~= g.row) then continue end
 		local p, n = tx_get_line(t, g.index)
 		if not tool_record(p, n) then return end
 		local tag = p as *u8
-		if tag[0] == TOOL_OPEN then tag[0] = TOOL_CLOSED else tag[0] = TOOL_OPEN end
-		t.tool_anchor = g.index + 1
+		if g.detail then tag[1] = tag[1] ^ TOOL_FLAG_FULL
+		elseif tag[0] == TOOL_OPEN then tag[0] = TOOL_CLOSED else tag[0] = TOOL_OPEN end
+		t.tool_anchor = g.index * 2 + 1 + (g.detail as u32)
 		t.tool_anchor_row = g.row
 		return
 	end
+end
+
+function bottom_button(t: *TuiState, screen: *FrameLines, width: u32)
+	local label: *const u8 = " Return to bottom "
+	if width < buf.cstr_len(label) as u32 then label = " Bottom " end
+	if width < buf.cstr_len(label) as u32 then label = "↓" end
+	local line: buf.Buf
+	if not buf.buf_init(&line, 64) then frame_push_line(screen, "", 0); return end
+	defer buf.buf_free(&line)
+	t.bottom_width = str_display_width(label, buf.cstr_len(label))
+	t.bottom_col = (width - t.bottom_width) / 2 + 1
+	t.bottom_row = screen.count + 1
+	push_spaces(&line, t.bottom_col - 1)
+	shade.paint(&t.palette, &line, shade.FOCUS)
+	local _button = push_esc(&line, "[1m") and buf.buf_push_cstr(&line, label) and push_esc(&line, "[0m")
+	frame_push_line(screen, line.ptr, line.len)
 end
 
 function compose_and_flush_screen(
@@ -3696,9 +4004,13 @@ function compose_and_flush_screen(
 	if dock_h > avail_rows then
 		dock_h = avail_rows
 	end
+	local dock_top = rows - dock_h
 	local pane_h = avail_rows - dock_h
+	local gap: u32 = 0
+	if not home_screen(t) and pane_h >= 3 then gap = 1; pane_h -= 2 end
+	local pane_top = top_bar_h + gap
 	t.job_row = 0
-	if t.shells + t.subagents > 0 and dock_h > 0 then t.job_row = top_bar_h + pane_h + 1 end
+	if t.shells + t.subagents > 0 and dock_h > 0 then t.job_row = dock_top + 1 end
 
 	local vis: FrameLines
 	if not frame_init(&vis) then
@@ -3713,8 +4025,12 @@ function compose_and_flush_screen(
 		// A collapsed run, regardless of call count, consumes one screen row.
 		local need_logical = pane_h + t.tx_scroll
 		local start_idx = t.tx_count
+		// A partial line can wrap, then become a committed line without adding
+		// a row. Keep the layout origin and viewport fixed across those changes.
+		local pinned = t.tx_scroll > 0 and t.tx_anchor > 0 and t.prev_cols == cols
+		if pinned then start_idx = t.tx_anchor - 1 end
 		local in_tools = false
-		while start_idx > 0 do
+		while not pinned and start_idx > 0 do
 			local p, n = tx_get_line(t, start_idx - 1)
 			local tool = tool_record(p, n)
 			if not tool or not in_tools then
@@ -3734,7 +4050,6 @@ function compose_and_flush_screen(
 			start_idx -= 1
 		end
 		local li = start_idx
-		if li == 0 and limit > 0 and rows >= 12 then frame_push_line(&vis, "", 0) end
 		while li < limit do
 			local lp, ll = transcript_line(t, li)
 			vis.indent = margin
@@ -3770,13 +4085,17 @@ function compose_and_flush_screen(
 		if vis.count > pane_h then
 			max_scroll = vis.count - pane_h
 		end
+		if pinned then
+			t.tx_scroll = 0
+			if t.tx_top < max_scroll then t.tx_scroll = max_scroll - t.tx_top end
+		end
 		local groups = t.tool_rows.ptr as *ToolGroup
 		local count = t.tool_rows.len / sizeof(ToolGroup)
 		local j: usize = 0
 		while t.tool_anchor > 0 and j < count do
-			if groups[j].index + 1 == t.tool_anchor then
+			if groups[j].index * 2 + 1 + (groups[j].detail as u32) == t.tool_anchor then
 				local wanted = max_scroll + t.tool_anchor_row
-				local base = top_bar_h + groups[j].row + 1
+				local base = pane_top + groups[j].row + 1
 				t.tx_scroll = 0
 				if wanted > base then t.tx_scroll = wanted - base end
 				break
@@ -3786,11 +4105,14 @@ function compose_and_flush_screen(
 		t.tool_anchor = 0
 		if t.tx_scroll > max_scroll then t.tx_scroll = max_scroll end
 		local top = max_scroll - t.tx_scroll
+		t.tx_anchor = 0
+		if t.tx_scroll > 0 then t.tx_anchor = start_idx + 1 end
+		t.tx_top = top
 		j = 0
 		while j < count do
 			local g = &groups[j]
 			g.visible = g.last >= top and g.row < top + pane_h
-			if g.row < top then g.row = 0 else g.row = top_bar_h + 1 + g.row - top end
+			if g.row < top then g.row = 0 else g.row = pane_top + 1 + g.row - top end
 			j += 1
 		end
 	else
@@ -3803,10 +4125,11 @@ function compose_and_flush_screen(
 	end
 	defer frame_free(&screen)
 
+	buf.buf_clear(&t.tab_hits)
 	if top_bar_h > 0 then
 		local tab_line: buf.Buf
 		if buf.buf_init(&tab_line, 256) then
-			build_tab_bar(t as *const TuiState, &tab_line, max_w)
+			build_tab_bar(t, &tab_line, max_w)
 			frame_push_line(&screen, tab_line.ptr as *const u8, tab_line.len)
 			buf.buf_free(&tab_line)
 		else
@@ -3814,6 +4137,7 @@ function compose_and_flush_screen(
 		end
 	end
 
+	if gap > 0 then frame_push_line(&screen, "", 0) end
 	if pane_h > 0 then
 		if vis.count <= pane_h then
 			// Top-align transcript when it fits above the dock
@@ -3838,13 +4162,18 @@ function compose_and_flush_screen(
 		end
 	end
 
+	t.bottom_row = 0
+	if gap > 0 then
+		if t.tx_scroll > 0 then bottom_button(t, &screen, max_w)
+		else frame_push_line(&screen, "", 0) end
+	end
 	local di: u32 = 0
 	while di < dock_h do
 		local dp, dl = frame_line_get(&dock.pool as *const buf.Buf, &dock.offs as *const buf.Buf, di)
 		frame_push_line(&screen, dp, dl)
 		di = di + 1
 	end
-	local abs_row = top_bar_h + pane_h + dock_cur_row + 1
+	local abs_row = dock_top + dock_cur_row + 1
 	local abs_col = dock_cur_col + 1
 	local show_cursor = true
 	if (rc.dialog as u64) ~= 0 then
@@ -3855,6 +4184,7 @@ function compose_and_flush_screen(
 		abs_col = (cols - dialog_width(cols)) / 2 + rc.dialog_col + 1
 		show_cursor = rc.dialog_cursor
 	end
+	if t.sel_state == 2 then overlay_selection(t, &screen) end
 
 	local b: buf.Buf
 	if not buf.buf_init(&b, screen.pool.len + 512) then
@@ -3995,21 +4325,30 @@ end
 export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 	if (card as u64) == 0 then return end
 	if t.raw_active == 0 then
-		tui_print_tool_card(card.tool_ptr, card.tool_len, card.arg_ptr, card.arg_len, card.is_error ~= 0, card.wall_ms)
+		tui_print_tool_card(card.tool_ptr, card.tool_len, card.arg_ptr, card.arg_len, card.is_error ~= 0, card.negative, card.wall_ms)
 		if card.is_error ~= 0 or buf.bytes_eq(card.tool_ptr, card.tool_len, "!", 1) then
 			tui_append_lines(t, card.output, card.output_len, false)
 		end
 		return
 	end
-	// One record per completed call: fold state, failure flag, single-line
-	// summary, newline, sanitized result. Tab snapshots retain the fold state.
+	// Keep the sanitized name length separate from the display text: ACP
+	// tool names may contain spaces. Tab snapshots retain the fold state.
 	local line: buf.Buf
 	if not buf.buf_init(&line, card.tool_len + card.output_len + 96) then return end
 	defer buf.buf_free(&line)
 	local tag = TOOL_CLOSED
-	if buf.bytes_eq(card.tool_ptr, card.tool_len, "!", 1) then tag = TOOL_OPEN end
-	if not buf.buf_push_byte(&line, tag) or not buf.buf_push_byte(&line, card.is_error as u8) then return end
+	local flags: u8 = 0
+	if card.is_error ~= 0 then flags = TOOL_FLAG_ERROR
+	elseif card.negative then flags = TOOL_FLAG_NEGATIVE end
+	if buf.bytes_eq(card.tool_ptr, card.tool_len, "!", 1) then tag = TOOL_OPEN; flags = flags | TOOL_FLAG_FULL end
+	if not buf.buf_push_byte(&line, tag) or not buf.buf_push_byte(&line, flags) then return end
+	local name_len: usize = 0
+	if not buf.buf_push_bytes(&line, &name_len as *const u8, sizeof(usize)) then return end
+	local start = line.len
 	if not tui_sanitize_into(&line, card.tool_ptr, card.tool_len, false) then return end
+	if line.len == start then local _tool = buf.buf_push_cstr(&line, "tool") end
+	name_len = line.len - start
+	host.mem_copy(&line.ptr[2], &name_len as *const u8, sizeof(usize))
 	if card.arg_len > 0 then
 		if not buf.buf_push_cstr(&line, "  ") or not tui_sanitize_into(&line, card.arg_ptr, card.arg_len, false) then return end
 	end
@@ -4262,13 +4601,15 @@ function render_composer_frame(
 	// Collapse decorative rows first on short terminals.
 	local padded = rows - top_h >= 14 and width >= 28
 	local commands = (cl as u64) ~= 0 and cl.mode == 1 and rc.popup_dismissed == 0 and cl.count > 0
-	local metadata = eff_rows >= 3 and width >= 10
+	local metadata = eff_rows >= 3 and width >= 10 and (home or eff_rows >= 5)
 	local chrome: u32 = 0
 	if metadata then chrome += 1 end
 	if padded then chrome += 4 end
 	local max_vis = (eff_rows * 30) / 100
 	if max_vis < 3 then max_vis = 3 end
-	if max_vis > eff_rows - chrome then max_vis = eff_rows - chrome end
+	local room = eff_rows - chrome
+	if not home and room >= 4 then room -= 3 end // One transcript row and both gaps.
+	if max_vis > room then max_vis = room end
 	rc.max_vis = max_vis
 
 	local frame: FrameLines
@@ -4316,6 +4657,7 @@ function render_composer_frame(
 		if padded and above > 1 then gap = 1 end
 		// Keep the cursor and hit testing tied to choices, never the hints.
 		local room = (above + below - gap) as usize
+		if not home and room > 3 then room -= 3 end
 		local show = cl.count
 		if commands and show > COMMAND_ROWS then show = COMMAND_ROWS end
 		if show > room then show = room end
@@ -4409,7 +4751,16 @@ function render_dialog(t: *TuiState, dialog: *const FrameLines, row: u32, col: u
 	render_composer_frame(t, &t.busy_draft, t.busy_cursor, 0 as *const CompList, &t.busy_wrap, &rc)
 end
 
+function click_chat(t: *TuiState, ev: *const KeyEvent)
+	if ev.cp == t.bottom_row and ev.mouse_col >= t.bottom_col and ev.mouse_col < t.bottom_col + t.bottom_width then
+		t.tx_scroll = 0
+	else
+		toggle_tools(t, ev.cp)
+	end
+end
+
 function scroll_chat(t: *TuiState, up: bool, step: u32)
+	t.tx_anchor = 0
 	if up then
 		t.tx_scroll += step
 	elseif t.tx_scroll > step then
@@ -4743,7 +5094,9 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 		toggle_tools(t, 0)
 		return false
 	elseif ev.kind == KEY_HOVER and ev.mod_mask == 0 then
-		toggle_tools(t, ev.cp)
+		click_chat(t, ev)
+		return false
+	elseif ev.kind == KEY_SELECT then
 		return false
 	elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
 		scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
@@ -4846,6 +5199,31 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	return false
 end
 
+function thinking_phrase(elapsed_ms: u64): *const u8
+	local phase = (elapsed_ms / 4000) % 5
+	if phase == 1 then return "mulling it over" end
+	if phase == 2 then return "connecting the dots" end
+	if phase == 3 then return "pondering" end
+	if phase == 4 then return "piecing it together" end
+	return "thinking"
+end
+
+function push_thinking(line: *buf.Buf, elapsed_ms: u64, width: u32): u32
+	local phrase = thinking_phrase(elapsed_ms)
+	local n = buf.cstr_len(phrase) as u32
+	local phase = ((elapsed_ms % 4000) / 120) as u32 % (n + 5)
+	// The built-in phrases are ASCII. Clip cells before adding color escapes.
+	local i: u32 = 0
+	while i < n and i < width do
+		if i + 2 == phase then local _center = push_esc(line, "[1;92m")
+		elseif i + 1 == phase or i + 3 == phase then local _edge = push_esc(line, "[0;92m")
+		elseif i == 0 or i == phase then local _base = push_esc(line, "[0;32m") end
+		local _char = buf.buf_push_byte(line, phrase[i as usize])
+		i += 1
+	end
+	return i
+end
+
 function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 	buf.buf_clear(line)
 	if t.subagents + t.shells > 0 then
@@ -4874,12 +5252,15 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 	local text: buf.Buf
 	if not buf.buf_init(&text, 128) then return end
 	defer buf.buf_free(&text)
-	if streaming then
-		local _s = buf.buf_push_cstr(&text, "streaming")
-	elseif t.spinner_label.len > 0 then
-		local _l = push_trunc_str(&text, t.spinner_label.ptr, t.spinner_label.len, max_w / 3)
+	local used: u32 = 0
+	if not streaming and t.spinner_label.len == 0 then
+		used = push_thinking(line, t.spinner_elapsed_ms, max_w)
 	else
-		local _w = buf.buf_push_cstr(&text, "working")
+		push_spinner(line, t.spinner_frame)
+		local _space = buf.buf_push_byte(line, 32)
+		used = 2
+		if streaming then local _s = buf.buf_push_cstr(&text, "streaming")
+		else local _l = push_trunc_str(&text, t.spinner_label.ptr, t.spinner_label.len, max_w / 3) end
 	end
 	if t.spinner_elapsed_ms >= 100 then
 		local _sep = buf.buf_push_cstr(&text, " · ")
@@ -4904,10 +5285,9 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 		local _hint = buf.buf_push_cstr(&text, " · enter to queue")
 	end
 	local _hint = buf.buf_push_cstr(&text, " · esc to interrupt")
-	push_spinner(line, t.spinner_frame)
-	if max_w > 2 then
-		local _dim = push_esc(line, "[0;2m ")
-		local _shown = push_trunc_str(line, text.ptr, text.len, max_w - 2)
+	if max_w > used then
+		local _dim = push_esc(line, "[0;2m")
+		local _shown = push_trunc_str(line, text.ptr, text.len, max_w - used)
 	end
 	local _reset = push_esc(line, "[0m")
 end
@@ -5060,7 +5440,8 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	host.mem_zero(&rc as *u8, sizeof(RenderCtx))
 	local tracking = false
 	defer do
-		if tracking then send_esc_now("[?1003l"); send_esc_now("[?1000h") end
+		t.tab_hover = 0
+		if tracking then send_esc_now("[?1003l"); send_esc_now("[?1002h") end
 	end
 
 	local hc = hist_count(t as *const TuiState)
@@ -5073,12 +5454,30 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		if t.literal_draft then comp_clear(&cl) else comp_update(out, cursor, &cl) end
 		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
 		local hover = cl.mode == 1 and rc.popup_rows > 0
-		if hover ~= tracking then
-			if hover then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1000h") end
-			tracking = hover
+		local motion = hover or t.tab_hits.len > 0
+		if motion ~= tracking then
+			if motion then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1002h") end
+			tracking = motion
 		end
 
-		read_key_event(t, &ev)
+		// Moving within a tab or across the transcript needs no new frame.
+		while true do
+			read_key_event(t, &ev)
+			if ev.kind ~= KEY_HOVER or t.job_open then break end
+			local tab, close = tab_at_pointer(t, &ev)
+			if ev.mod_mask == 0 and tab > 0 then
+				if close then
+					t._pad = t._pad | 1
+					t.tab_close = tab - 1
+					return TUI_ACT_TAB_CLOSE
+				elseif tab - 1 ~= t.tab_active then
+					t._pad = t._pad | 1
+					return TUI_ACT_TAB_GOTO_BASE + tab - 1
+				end
+			end
+			if tab ~= t.tab_hover then t.tab_hover = tab; break end
+			if ev.mod_mask == 0 or hover then break end
+		end
 
 		if t.job_open and activity_key(t, &ev) then continue end
 		if ev.kind == KEY_RESIZE then
@@ -5094,8 +5493,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			if hover and ev.cp >= rc.popup_top and ev.cp < rc.popup_top + rc.popup_rows and ev.mouse_col > margin and ev.mouse_col <= margin + width then
 				cl.selected = rc.popup_first + ((ev.cp - rc.popup_top) as usize)
 			elseif ev.mod_mask == 0 then
-				toggle_tools(t, ev.cp)
+				click_chat(t, &ev)
 			end
+			continue
+		elseif ev.kind == KEY_SELECT then
 			continue
 		elseif ev.kind == KEY_WHEEL_UP or ev.kind == KEY_WHEEL_DOWN then
 			if hover then
@@ -5291,7 +5692,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 						step_up = half_u
 					end
 				end
-				t.tx_scroll = t.tx_scroll + step_up
+				scroll_chat(t, true, step_up)
 			end
 			continue
 		elseif ev.kind == KEY_PGDN then
@@ -5321,11 +5722,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 						step_dn = half_d
 					end
 				end
-				if t.tx_scroll > step_dn then
-					t.tx_scroll = t.tx_scroll - step_dn
-				else
-					t.tx_scroll = 0
-				end
+				scroll_chat(t, false, step_dn)
 			end
 			continue
 		elseif ev.kind == KEY_ALT_CHAR then
@@ -5468,6 +5865,10 @@ function push_spinner(line: *buf.Buf, frame: u32)
 	local _dot = push_esc(line, style)
 end
 
+export function tui_thinking(t: *TuiState)
+	tui_spinner_tick(t, "", 0, 0)
+end
+
 export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: usize, elapsed_ms: u64)
 	local _sc = handle_sigcont_if_needed(t)
 	if t.progress_active == 0 then
@@ -5495,15 +5896,14 @@ export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: 
 	local _s1 = tui_begin_sync(&b)
 	local _cr = buf.buf_push_byte(&b, 13)
 	local _el = push_esc(&b, "[2K")
-	local _c1 = push_esc(&b, "[32m")
-	push_spinner(&b, t.spinner_frame)
-	local _c2 = push_esc(&b, "[0m ")
 	if (label_ptr as u64) ~= 0 and label_len > 0 then
+		push_spinner(&b, t.spinner_frame)
+		local _c2 = push_esc(&b, "[0m ")
 		local _lb = tui_sanitize_into(&b, label_ptr, label_len, false)
 	else
-		local _lb = buf.buf_push_cstr(&b, "thinking")
+		local _used = push_thinking(&b, elapsed_ms, t.cols)
 	end
-	local _c3 = push_esc(&b, "[2m")
+	local _c3 = push_esc(&b, "[0;2m")
 	if elapsed_ms >= 100 then
 		local _e1 = buf.buf_push_cstr(&b, " · ")
 		push_duration_s(&b, elapsed_ms)
@@ -5802,7 +6202,7 @@ export function tui_menu_add_cstr(m: *TuiMenu, label: *const u8, desc: *const u8
 	return tui_menu_add(m, label, llen, desc, dlen)
 end
 
-function menu_get_label(m: *const TuiMenu, idx: usize): (*const u8, usize)
+export function menu_get_label(m: *const TuiMenu, idx: usize): (*const u8, usize)
 	local base = (m.entries.ptr as u64) + ((idx * 32) as u64)
 	local rec = base as *const u64
 	local off = rec[0] as usize

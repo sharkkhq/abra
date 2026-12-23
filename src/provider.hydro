@@ -26,6 +26,8 @@ export const PROV_COPILOT_OAUTH: u32 = 6
 
 export const TOOL_FLAG_SUBAGENT: u32 = 1
 export const TOOL_FLAG_READONLY: u32 = 2
+export const TOOL_FLAG_MCP: u32 = 4
+const TOOL_COUNT: u32 = 8
 
 // Absent is distinct from false: many compatible servers reject unknown keys.
 export const CALLS_AUTO: u16 = 0
@@ -516,6 +518,8 @@ function _should_emit_tool(which: u32, enable_chai: bool, tool_flags: u32): bool
 		return enable_chai
 	elseif which == 6 then
 		return (tool_flags & TOOL_FLAG_SUBAGENT) ~= 0
+	elseif which == 7 then
+		return (tool_flags & TOOL_FLAG_MCP) ~= 0
 	end
 	return false
 end
@@ -523,7 +527,7 @@ end
 function _last_emitted_tool(enable_chai: bool, tool_flags: u32): u32
 	local last: u32 = 0
 	local i: u32 = 0
-	while i < 7 do
+	while i < TOOL_COUNT do
 		if _should_emit_tool(i, enable_chai, tool_flags) then
 			last = i
 		end
@@ -550,11 +554,14 @@ function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Run Python 3.12 with tools.* and api(). Chain predictable steps, loop or filter results locally. Print only relevant evidence.\"")
 	elseif which == 6 then
 		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents.\"" as *const u8)
+	elseif which == 7 then
+		return buf.buf_push_cstr(out, "\"name\":\"mcp\",\"description\":\"List configured MCP servers with {}, discover tools with {server}, or call one with {server, tool, arguments}.\"")
 	end
 	return false
 end
 
 function _emit_tool_params(out: *buf.Buf, which: u32): bool
+	if which == 7 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}}}") end
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"numbered\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},\"offset\":{\"type\":\"integer\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines (default 2000).\"},\"numbered\":{\"type\":\"boolean\"},\"outline\":{\"type\":\"boolean\",\"description\":\"Symbol signatures only.\"}}}")
 	elseif which == 1 then
@@ -562,7 +569,7 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"string\"}},\"required\":[\"command\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"string\"},\"expected_exit_codes\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"Additional normal probe results (0-123), not failures.\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
@@ -574,6 +581,7 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 end
 
 function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
+	if which == 7 then return _emit_tool_params(out, which) end
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"paths\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"STRING\"}},\"ranges\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"offset\":{\"type\":\"INTEGER\"},\"limit\":{\"type\":\"INTEGER\"},\"numbered\":{\"type\":\"BOOLEAN\"}},\"required\":[\"path\"]}},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Max lines (default 2000).\"},\"numbered\":{\"type\":\"BOOLEAN\"},\"outline\":{\"type\":\"BOOLEAN\",\"description\":\"Symbol signatures only.\"}}}")
 	elseif which == 1 then
@@ -581,7 +589,7 @@ function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
 	elseif which == 2 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"content\":{\"type\":\"STRING\"}},\"required\":[\"path\",\"content\"]}" as *const u8)
 	elseif which == 3 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"STRING\"}},\"required\":[\"command\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"command\":{\"type\":\"STRING\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Seconds.\"},\"cwd\":{\"type\":\"STRING\"},\"expected_exit_codes\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"INTEGER\"},\"description\":\"Additional normal probe results (0-123), not failures.\"}},\"required\":[\"command\"]}" as *const u8)
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\"},\"path\":{\"type\":\"STRING\"},\"glob\":{\"type\":\"STRING\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
@@ -598,7 +606,7 @@ function _emit_tools_openai(out: *buf.Buf, enable_chai: bool, tool_flags: u32): 
 	end
 	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < 7 do
+	while i < TOOL_COUNT do
 		if _should_emit_tool(i, enable_chai, tool_flags) then
 			if emitted > 0 then
 				if not buf.buf_push_byte(out, 44) then
@@ -647,7 +655,7 @@ function _emit_input_schemas(out: *buf.Buf, enable_chai: bool, tool_flags: u32, 
 	local last = _last_emitted_tool(enable_chai, tool_flags)
 	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < 7 do
+	while i < TOOL_COUNT do
 		if _should_emit_tool(i, enable_chai, tool_flags) then
 			if emitted > 0 then
 				if not buf.buf_push_byte(out, 44) then
@@ -687,7 +695,7 @@ function _emit_tools_responses(out: *buf.Buf, enable_chai: bool, tool_flags: u32
 	end
 	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < 7 do
+	while i < TOOL_COUNT do
 		if _should_emit_tool(i, enable_chai, tool_flags) then
 			if emitted > 0 then
 				if not buf.buf_push_byte(out, 44) then
@@ -722,7 +730,7 @@ function _emit_tools_gemini(out: *buf.Buf, enable_chai: bool, tool_flags: u32): 
 	end
 	local emitted: u32 = 0
 	local i: u32 = 0
-	while i < 7 do
+	while i < TOOL_COUNT do
 		if _should_emit_tool(i, enable_chai, tool_flags) then
 			if emitted > 0 then
 				if not buf.buf_push_byte(out, 44) then
@@ -886,6 +894,17 @@ function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
 	return false
 end
 
+function _array_has(doc: *const json.JsonDoc, array: i32, value: *const u8): bool
+	local item = json.json_arr_get(doc, array, 0)
+	local len = buf.cstr_len(value)
+	while item >= 0 do
+		local p, n = json.json_raw_slice(doc, item)
+		if buf.bytes_eq(p, n, value, len) then return true end
+		item = doc.toks[item as usize].next_sib
+	end
+	return false
+end
+
 // Only the selected model may set scheduling policy. In particular, neither
 // max_tokens (output) nor a generic 'tools' capability implies either limit.
 function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
@@ -916,17 +935,49 @@ function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
 			cfg.calls_mode = CALLS_SINGLE
 			if on then cfg.calls_mode = CALLS_MULTI end
 		end
-	elseif idx < 0 then
-		local param = json.json_arr_get(doc, _json_get(doc, item, "supported_parameters"), 0)
-		while param >= 0 do
-			local name, size = json.json_raw_slice(doc, param)
-			if buf.bytes_eq(name, size, "parallel_tool_calls", 19) then cfg.calls_mode = CALLS_MULTI; break end
-			param = doc.toks[param as usize].next_sib
-		end
+	elseif idx < 0 and _array_has(doc, _json_get(doc, item, "supported_parameters"), "parallel_tool_calls") then
+		cfg.calls_mode = CALLS_MULTI
 	end
 end
 
-function _catalog(cfg: *ProviderCfg, body: *const buf.Buf)
+export function valid_model_id(p: *const u8, n: usize): bool
+	if n == 0 then return false end
+	local i: usize = 0
+	while i < n do
+		if p[i] <= 32 or p[i] == 127 then return false end
+		i += 1
+	end
+	return true
+end
+
+function deepseek_model(p: *const u8, n: usize): bool
+	return buf.bytes_eq(p, n, "deepseek-flash", 14) or buf.bytes_eq(p, n, "deepseek-v4-pro", 15) or
+		buf.bytes_eq(p, n, "deepseek-v4-flash", 17) or buf.bytes_eq(p, n, "deepseek-v4-flash-vision-exp", 28)
+end
+
+export function deepseek_efforts(p: *const u8, n: usize): u32
+	if not deepseek_model(p, n) then return 0 end
+	return acp.acp_effort_bit("none", 4) | acp.acp_effort_bit("low", 3) | acp.acp_effort_bit("high", 4) | acp.acp_effort_bit("max", 3)
+end
+
+// Keep the qualified ID in settings and sessions, but use the base ID for
+// both capability lookup and inference. Other compatible IDs are opaque.
+export function wire_model(wire: u32, model: *const u8, len: usize): (usize, usize)
+	if wire == PROV_OPENAI_COMPAT then
+		local base, level = acp.split_effort(model, len)
+		if level > 0 and deepseek_model(model, base) then return base, level end
+	end
+	return len, 0
+end
+
+// Documented capacity when a proxy omits the catalog fields.
+export function default_window(cfg: *const ProviderCfg): u64
+	local base, _level = wire_model(cfg.kind, cfg.model.ptr, cfg.model.len)
+	if deepseek_model(cfg.model.ptr, base) then return 1048576 end
+	return 1000000
+end
+
+function _catalog(cfg: *ProviderCfg, body: *const buf.Buf, ids: *buf.Buf)
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -934,6 +985,7 @@ function _catalog(cfg: *ProviderCfg, body: *const buf.Buf)
 	local models = _json_get(&doc, 0, "data")
 	if models < 0 then models = _json_get(&doc, 0, "models") end
 	if models < 0 then models = 0 end
+	local base, _level = wire_model(cfg.kind, cfg.model.ptr, cfg.model.len)
 	local i = json.json_arr_get(&doc, models, 0)
 	local id: buf.Buf
 	if not buf.buf_init(&id, 0) then return end
@@ -945,7 +997,19 @@ function _catalog(cfg: *ProviderCfg, body: *const buf.Buf)
 		if _json_field_str(&doc, i, field, &id) then
 			local start: usize = 0
 			if cfg.kind == PROV_GEMINI and buf.bytes_starts_with(id.ptr, id.len, "models/", 7) then start = 7 end
-			if buf.bytes_eq(((id.ptr as u64) + (start as u64)) as *const u8, id.len - start, cfg.model.ptr, cfg.model.len) then
+			local model = ((id.ptr as u64) + (start as u64)) as *const u8
+			local n = id.len - start
+			if (ids as u64) ~= 0 then
+				local usable = valid_model_id(model, n)
+				if cfg.kind == PROV_GEMINI then
+					local methods = _json_get(&doc, i, "supportedGenerationMethods")
+					usable = usable and (methods < 0 or _array_has(&doc, methods, "generateContent"))
+				end
+				if usable and (not buf.buf_push_bytes(ids, model, n) or not buf.buf_push_byte(ids, 10)) then
+					buf.buf_clear(ids)
+					return
+				end
+			elseif buf.bytes_eq(model, n, cfg.model.ptr, base) then
 				_model_caps(cfg, &doc, i)
 				return
 			end
@@ -966,19 +1030,24 @@ export function discover_model(cfg: *ProviderCfg)
 	cfg.model_checked = true
 	if cfg.kind == PROV_ACP or cfg.kind == PROV_COPILOT_OAUTH then return end
 	if cfg.kind == PROV_GITHUB_COPILOT and not copilot_exchange_token(cfg) then return end
+	local _status = fetch_catalog(cfg, 0 as *buf.Buf)
+end
+
+// Setup collects model IDs; inference only needs the selected model's metadata.
+export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	local url: buf.Buf
 	local headers: buf.Buf
-	if not buf.buf_init(&url, 0) then return end
+	if not buf.buf_init(&url, 0) then return 0 end
 	defer buf.buf_free(&url)
-	if not buf.buf_init(&headers, 0) then return end
+	if not buf.buf_init(&headers, 0) then return 0 end
 	defer buf.buf_free(&headers)
-	if not _base_url(cfg, &url) then return end
+	if not _base_url(cfg, &url) then return 0 end
 	// OpenAI's official catalog currently publishes IDs only.
-	if buf.bytes_eq(url.ptr, url.len, "https://api.openai.com/v1", 25) then return end
+	if (ids as u64) == 0 and buf.bytes_eq(url.ptr, url.len, "https://api.openai.com/v1", 25) then return 0 end
 	local path: *const u8 = "/models"
 	if cfg.kind == PROV_ANTHROPIC then path = "/v1/models"
 	elseif cfg.kind == PROV_GEMINI then path = "/v1beta/models" end
-	if not buf.buf_push_cstr(&url, path) or not _build_headers(cfg, &headers) then return end
+	if not buf.buf_push_cstr(&url, path) or not _build_headers(cfg, &headers) then return 0 end
 	if cfg.insecure_tls == 0 and cfg.ca_pem.len == 0 and buf.bytes_starts_with(url.ptr, url.len, "https:", 6) then
 		local _ca = http.http_load_system_ca(&cfg.ca_pem)
 	end
@@ -997,7 +1066,9 @@ export function discover_model(cfg: *ProviderCfg)
 	local resp: http.HttpResp
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
-	if http.http_request_pooled(&cfg.conn, &opts, &resp, 0, 0) == 0 and resp.status_code == 200 then _catalog(cfg, &resp.body) end
+	if http.http_request_pooled(&cfg.conn, &opts, &resp, 0, 0) ~= 0 then return 0 end
+	if resp.status_code == 200 then _catalog(cfg, &resp.body, ids) end
+	return resp.status_code
 end
 
 export function copilot_exchange_token(cfg: *ProviderCfg): bool
@@ -1145,7 +1216,16 @@ function _build_body_openai(
 ): bool
 	buf.buf_clear(out)
 	local ok = buf.buf_push_cstr(out, "{\"model\":" as *const u8)
-	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr as *const u8, cfg.model.len)
+	local base, level = wire_model(cfg.kind, cfg.model.ptr, cfg.model.len)
+	ok = ok and buf.buf_push_json_str(out, cfg.model.ptr, base)
+	if level > 0 then
+		local effort = ((cfg.model.ptr as u64) + ((cfg.model.len - level) as u64)) as *const u8
+		if buf.bytes_eq(effort, level, "none", 4) then
+			ok = ok and buf.buf_push_cstr(out, ",\"thinking\":{\"type\":\"disabled\"}")
+		else
+			ok = ok and buf.buf_push_cstr(out, ",\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":") and buf.buf_push_json_str(out, effort, level)
+		end
+	end
 	ok = ok and buf.buf_push_cstr(out, ",\"messages\":[{\"role\":\"system\",\"content\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(out, sys_ptr, sys_len)
 	ok = ok and buf.buf_push_byte(out, 125)
@@ -3605,10 +3685,10 @@ export function provider_complete(
 				return false
 			end
 		end
-		if acp_client.first_prompt and acp_client.model_window > 0 then cfg.model_window = acp_client.model_window end
 		acp_client.timing = &out.timing
 		local acp_ok = acp.acp_client_prompt(acp_client, &areq)
 		acp_client.timing = 0 as *progress.RequestTiming
+		if acp_client.model_window > 0 then cfg.model_window = acp_client.model_window end
 		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then cfg.aborted = 1 end
 		out.prompt_tokens = areq.prompt_tokens
 		out.completion_tokens = areq.completion_tokens

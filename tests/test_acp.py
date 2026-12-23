@@ -164,6 +164,8 @@ def peer():
                 update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
                 update('agent_thought_chunk', content=dict(type='text', text='private'))
                 update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
+                if text.endswith('split events'):
+                    update('agent_message_chunk', content=dict(type='text', text='Before tools.'))
                 args = dict(ServerName='abra', ToolName='read', Arguments=dict(path='sample.txt'))
                 update('tool_call', rawInput=args, toolCallId='r', status='in_progress')
                 update('tool_call', name='grep', rawInput=dict(pattern='example', path='src'), toolCallId='g', status='in_progress')
@@ -461,6 +463,21 @@ def main():
         assert [(e['tool'], e['output']) for e in records if e['type'] == 'tool_result'] == [('grep', 'matched line'), ('read', 'result')]
         assert events['tool_call']['tool'] == 'grep'
         assert 'usage_update' in events and events['assistant_message']['text'] == 'ack'
+        subprocess.run([*cmd, '--provider', 'acp', '-p', 'split events'], cwd=work, env=env,
+                       timeout=10, check=True, capture_output=True)
+        from test_steering import Terminal
+        tty = Terminal([*cmd, '--standalone', '--no-plugins'], work)
+        try:
+            tty.expect(b'What would you like')
+            tty.send(b'/resume\rsplit events\r')
+            tty.expect(b'Before tools.')
+            tty.expect('+ 1 grep · 1 read'.encode())
+            tty.expect(b'ack')
+            tty.send(b'\x0f')
+            tty.expect(b'matched line')
+            tty.expect(b'sample.txt')
+        finally:
+            tty.close()
         short = subprocess.run([*cmd, '--provider', 'acp', '-p', 'truncated'], cwd=work,
                                env=env, timeout=10, capture_output=True, text=True)
         assert short.returncode and 'max_tokens' in short.stderr

@@ -55,14 +55,16 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 | `GET /tools` | Default native tool schemas, including `inputSchema`. |
 | `GET /sessions` | Metadata array without transcripts. |
 | `POST /sessions` | Create with `{}` or the options below. Returns `201` with session metadata. |
-| `GET /sessions/:id` | Metadata and committed `messages` in conversation order. |
+| `GET /sessions/:id` | Metadata and committed `messages` in conversation order. Optional `toolCards` contains display-only ACP completions (`message`: number of preceding messages, `offset`: byte offset in the assistant reply, `name`, `target`, `output`, `failed`, `wall_ms`) or native outcome annotations (`native:true`, `message`: zero-based tool result index in `messages`, `failed`, `wall_ms`). Either can include `negative:true` for a probe miss. |
 | `PATCH /sessions/:id` | Change options, `{"reset":true}` to clear messages, counters and replay, or `{"reload":true}` to rebuild worker context on next use. Returns the updated session. |
 | `DELETE /sessions/:id` | Remove the live binding and release its worker. Project history is unaffected. |
-| `GET /sessions/:id/context` | Working estimate `contextUsed`, effective `contextWindow`, `advertisedWindow` (zero if unknown), `parallelToolCalls` (true, false, or null for unspecified), `original`, `folded`, `cacheRead`, `boundary`, `messages` (count), `nodes`, `leaf`, `journalBytes`. |
+| `GET /sessions/:id/context` | Working context `contextUsed` (live ACP reading when available, otherwise estimated), effective `contextWindow`, `advertisedWindow` (zero if unknown), `parallelToolCalls` (true, false, or null for unspecified), `original`, `folded`, `cacheRead`, `in_tokens`, `cached_tokens`, `boundary`, `messages` (count), `nodes`, `leaf`, `journalBytes`. |
 | `POST /sessions/:id/compact` | `{}` → same metrics after a deterministic reduction. Preserves history. |
 | `GET /sessions/:id/capabilities` | Tools, agents, skills and plugin commands for this working directory and permission set. |
 
 Session options: `title`, absolute server-side `cwd`, `model`, `agent` (empty to clear), and boolean `readOnly`, `codeMode`, `subagents`. On creation, `messages` can seed a conversation from a previous response. Preserve assistant tool calls, IDs and matching tool results together. A foreground server's `--readonly`, `--code-mode hybrid|off` and `--subagents` / `--no-subagents` govern what sessions may enable. A terminal launched with `--readonly` stays read-only. Session metadata also includes `id`, `attached` (managed terminal), `busy`, `updatedMs`, `msg_count`, `turns`, `in_tokens` and `out_tokens`.
+
+`in_tokens` and `cached_tokens` are cumulative session counters, also included in session details and prompt results. Divide `cached_tokens` by `in_tokens` for the input cache hit rate. `cacheRead` applies to the individual working prompt when known. ACP turn totals can exceed `contextWindow` because a turn may include many model requests.
 
 Use `ephemeral:true` at creation for temporary work. A positive `contextWindow` on creation or PATCH overrides the model window estimate. A bound conversation's `cwd` must remain in its project; create a different session to switch projects. `durable`, `cold`, `interrupted`, `uncertain` and `needsBinding` report persistence state. For cold sessions list metadata can be stale; fetch the ID to load the current branch. A writer already holding that journal can return `409`.
 
@@ -70,14 +72,14 @@ The first context inspection, compaction or prompt may fetch the provider's mode
 
 ## Driving turns
 
-`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text.
+`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text. The TUI sets `"autoTitle":true` to request a short model-generated title on the first turn of an unnamed session. This uses the same model response, not a second request.
 
 For example, `{"skill":"abra","message":"plugins: Add a /hello command"}` sends the bundled plugin reference and the request in one turn. To display the reference without calling a model, `POST /sessions/:id/tool` with `{"name":"read","arguments":{"path":"skill:abra/plugins"}}`. Use `skill:abra` for the topic index.
 
 Choose one response style:
 
 - Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
-- `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...]}` with this turn's new records on the submitting stream.
+- `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...], toolCards?:[...]}` with this turn's new records on the submitting stream.
 - `"async":true`: receive `202` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
 
 `GET /sessions/:id/events` replays the current or most recent turn, follows it live if busy, then closes. Send `Last-Event-ID` with the last complete SSE `id` string to resume after that frame. IDs are opaque; keep them as strings. The next prompt, idle eviction or restart can expire the replay. On `409`, fetch the committed session. Without a cursor replace the partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
@@ -85,14 +87,17 @@ Choose one response style:
 | SSE event | Data |
 | --- | --- |
 | `prompt` | `{message}` before inference. |
+| `title` | `{chatTitle}` when the model supplies a session name. |
 | `delta` | `{text}` to append. |
 | `request_metrics` | Timing, outcome and token counts for one native generation or ACP prompt. |
-| `tool_call`, `tool_call_update` | Activity, target, status and results. ACP may emit additional session updates. |
+| `tool_call`, `tool_call_update` | Activity, target, status and results. A probe miss is `completed` with `negative:true`. ACP may emit additional session updates. |
 | `activity` | Native process preview: `{activity, id, parent?, data}`. See below. |
 | `error` | `{error}` including `cancelled`. |
 | `done` | Final result with counters and `ok`. `text` is the final answer; avoid appending it again after deltas. |
 
-For a live process view, track `activity` events by numeric `id` within a turn. `activity` is `subagent` or `shell` at start (`data` is the task or command), `output` for preview chunks to append, and `done` or `failed` at exit. A shell launched inside a subagent carries its `parent` ID. Remove remaining children when a parent ends and clear the list at the turn's `done` event. Count process starts, not `tool_call` events: one batch can launch many processes. Previews may omit high-volume output; use the completed tool result for the transcript. ACP providers report their own tool updates instead.
+For a live process view, track `activity` events by numeric `id` within a turn. `activity` is `subagent` or `shell` at start (`data` is the task or command), `output` for preview chunks to append, and `done` or `failed` at exit. A shell launched inside a subagent carries its `parent` ID. Remove remaining children when a parent ends and clear the list at the turn's `done` event. Count process starts: one tool batch can launch many processes. Previews may omit high-volume output; use the completed tool result for the transcript.
+
+For Copilot ACP, Abra's MCP server sends `tool_call` and `tool_call_update` with `source:"mcp"` and a matching string `toolCallId`. Completions include `wall_ms`, `status` and `rawOutput`. Shell and subagent previews arrive as separate `activity` events. Abra suppresses matching delayed ACP copies. Other ACP events retain the provider's format.
 
 `POST /sessions/:id/abort` with `{}` requests cancellation. Wait for `done` or `busy:false` before submitting another turn. Completed tool effects can remain. `"cancelOnDisconnect":true` opts a synchronous prompt into cancellation when the client disconnects. `POST /sessions/:id/steer` asks the native loop to finish the current tool or batch and skip unstarted calls. Send the next message after the turn settles. ACP controls its own response boundary.
 
@@ -110,7 +115,7 @@ Abra tool completions include `outcome`: `completed`, `no_match`, `validation_fa
 
 | Method and path | Behavior |
 | --- | --- |
-| `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode, outcome}`. Uses the session's native dispatcher and permissions. Direct calls do not add messages. |
+| `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode, outcome}`. Uses the session's native dispatcher and permissions. For `bash`, `expected_exit_codes` can declare additional normal probe statuses (integers 0–123). Probe misses return `isError:false` with the original `exitCode`. Direct calls do not add messages. |
 | `POST /sessions/:id/command` | `{"line":"/plugin-name args"}` → `{notices, stdout, stderr}` for a registered plugin command. Plugin dialogs require the terminal. |
 | `POST /sessions/:id/save` | `{}` → `{id, leaf}` for the current committed position. Repeated saves of an unchanged branch reuse the same journal. Store both fields. |
 | `GET /sessions/:id/history` | Project history, newest first: `[{id, title, updatedMs}]`. |

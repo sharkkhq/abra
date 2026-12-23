@@ -61,6 +61,8 @@ def test(cmd, work):
         setup = [next_reply(proc.stdout, pending, deadline) for _ in init]
         assert setup[0]['result']['protocolVersion'] == '2025-06-18'
         assert setup[2]['result']['isError'] is False
+        bash = next(t for t in setup[1]['result']['tools'] if t['name'] == 'bash')
+        assert 'expected_exit_codes' in bash['inputSchema']['properties']
 
         shell_ids = list(range(10, 27))
         messages = []
@@ -113,6 +115,15 @@ def test(cmd, work):
 
         phase = [dict(jsonrpc='2.0', id='init2', method='initialize', params={}),
                  rpc('fail', 'bash', command='printf failed; exit 7'),
+                 rpc('lookup', 'bash', command='command -v abra_missing_example'),
+                 rpc('search', 'bash', command='grep -E "absent|other$" source'),
+                 rpc('redirect', 'bash', command='test -f source > absent/output'),
+                 rpc('syntax', 'bash', command='test -f source &&'),
+                 rpc('missing', 'bash', command='grep needle absent'),
+                 rpc('required', 'bash', command='test -f source && false'),
+                 rpc('probe', 'bash', command='printf absent; exit 75', expected_exit_codes=[0, 7, 75]),
+                 rpc('invalid', 'bash', command='touch invalid', expected_exit_codes=[1, '7']),
+                 rpc('reserved', 'bash', command='touch invalid', expected_exit_codes=[127]),
                  rpc('timeout', 'bash', command='(sleep 1.05; touch late) & wait', timeout=1),
                  rpc('exit124', 'bash', command='(sleep .1; touch expected) >/dev/null 2>&1 & exit 124'),
                  rpc('success', 'bash', command='printf success'),
@@ -129,6 +140,12 @@ def test(cmd, work):
         order = [row['id'] for row in rows]
         assert len(order) == len(by_id) == len(phase)
         assert 'failed' in content(by_id['fail']) and by_id['fail']['result']['isError']
+        for key in ('lookup', 'search'):
+            assert not by_id[key]['result']['isError'] and '[exit 1 |' in content(by_id[key])
+        assert not by_id['probe']['result']['isError'] and 'absent\n[exit 75 |' in content(by_id['probe'])
+        for key in ('missing', 'required', 'redirect', 'syntax', 'timeout', 'exit124', 'invalid', 'reserved'):
+            assert by_id[key]['result']['isError'], by_id[key]
+        assert not (root / 'invalid').exists()
         assert '[timed out after 1s]' in content(by_id['timeout'])
         assert not (root / 'late').exists() and (root / 'expected').exists()
         assert '[exit 124' in content(by_id['exit124']) and 'timed out' not in content(by_id['exit124'])

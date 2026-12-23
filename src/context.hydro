@@ -31,17 +31,6 @@ end
 
 region text
 
-// A scheduling hint for providers without advertised window metadata. A
-// session override always wins, including models with larger native windows.
-export function default_window(model: *const buf.Buf): u64
-	// Documented capacity when a proxy omits the DeepSeek catalog fields.
-	if buf.bytes_eq(model.ptr, model.len, "deepseek-flash", 14) or buf.bytes_eq(model.ptr, model.len, "deepseek-v4-pro", 15) or
-		buf.bytes_eq(model.ptr, model.len, "deepseek-v4-flash", 17) or buf.bytes_eq(model.ptr, model.len, "deepseek-v4-flash-vision-exp", 28) then return 1048576 end
-	if buf.bytes_starts_with(model.ptr, model.len, "claude-", 7) then return 200000 end
-	if buf.bytes_starts_with(model.ptr, model.len, "gemini-", 7) then return 1000000 end
-	return 128000
-end
-
 export function free(st: *State)
 	local inputs = st.inputs.ptr as *Input
 	while st.inputs.len > 0 do
@@ -94,18 +83,23 @@ function estimate(st: *const State, bytes: usize): u64
 	return ((bytes as u64) * rate + 1023) / 1024
 end
 
+export function working(st: *const State, length: usize, fixed: usize): u64
+	return estimate(st, fixed + tail_extra(st, st.consumed) + st.prefix.len + length - st.consumed + 2)
+end
+
 export function pressure(st: *const State, length: usize, fixed: usize, window: u64): bool
 	if st.consumed > length or (st.boundary > 0 and st.consumed == 0) then return true end
 	local trigger = window - window / 8
 	if st.cached == 0 then trigger -= window / 6 end
-	return estimate(st, fixed + tail_extra(st, st.consumed) + st.prefix.len + length - st.consumed + 2) > trigger
+	return working(st, length, fixed) > trigger
 end
 
 export function observe(st: *State, bytes: usize, prompt: u64, cached: u64)
 	if bytes == 0 or prompt == 0 or prompt > 18446744073709551615 / 1024 then return end
 	local sample = prompt * 1024 / (bytes as u64)
-	// Some compatible endpoints report only a delta or a placeholder count.
-	// Do not let implausibly low samples disable pressure detection.
+	// A delta can hide pressure, and cumulative usage can exceed one token
+	// per byte. Neither is a useful sample for calibrating future requests.
+	if sample > 1024 then return end
 	if sample >= 128 then
 		if st.rate == 0 then st.rate = sample else st.rate = st.rate - st.rate / 4 + sample / 4 end
 	end
@@ -276,7 +270,7 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	st.window = window
 	st.original = estimate(st, system_len + st.extra + messages.len + 2)
 	local limit = window - window / 8
-	local projected = estimate(st, system_len + tail_extra(st, st.consumed) + st.prefix.len + messages.len - st.consumed + 2)
+	local projected = working(st, messages.len, system_len)
 	// Cached prefixes are worth keeping longer. On ordinary turns this is
 	// just a size check and two copies, independent of folded history size.
 	local rebuild = st.boundary > 0 and st.consumed == 0

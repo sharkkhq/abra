@@ -105,7 +105,7 @@ abra/config.asm: src/config.hydro src/buf.hydro src/prompts.hydro asm/host.asm |
 abra/prompts.asm: src/prompts.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/mcp.asm: src/mcp.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
+abra/mcp.asm: src/mcp.hydro src/buf.hydro src/http.hydro src/json.hydro src/progress.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/tool_server.asm: src/tool_server.hydro src/buf.hydro src/json.hydro src/tools.hydro src/rpc.hydro src/progress.hydro asm/host.asm | abra
@@ -126,7 +126,7 @@ abra/provider.asm: src/provider.hydro src/acp.hydro src/buf.hydro src/json.hydro
 abra/providers_store.asm: src/providers_store.hydro src/buf.hydro src/provider.hydro src/acp.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/codemode.asm: src/codemode.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra
+abra/codemode.asm: src/codemode.hydro src/mcp.hydro src/buf.hydro src/tools.hydro asm/chai_bridge.asm asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/plugins.asm: src/plugins.hydro src/buf.hydro src/json.hydro src/tui.hydro src/provider.hydro src/providers_store.hydro asm/chai_bridge.asm asm/host.asm | abra
@@ -183,6 +183,11 @@ test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 	@mkdir -p $(BUILD_DIR)/test-home
 	HOME=$(abspath $(BUILD_DIR))/test-home ./$(BUILD_DIR)/test_suite_x64
 	HOME=$(abspath $(BUILD_DIR))/test-home $(QEMU_A64) ./$(BUILD_DIR)/test_suite_a64
+
+.PHONY: test-mcp
+test-mcp: cli
+	python3 tests/test_mcp.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_mcp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-acp: cli
 	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64

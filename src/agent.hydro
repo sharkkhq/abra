@@ -18,6 +18,7 @@ import "config.hydro" as cfgmod
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
+import "mcp.hydro" as mcp
 import "tool_server.hydro" as tool_server
 import "codemode.hydro" as cm
 import "plugins.hydro" as plugins
@@ -36,12 +37,14 @@ export const MODE_RPC:   u32 = 3
 
 export struct SessionTab
 	title:      buf.Buf
+	preview:    buf.Buf
 	remote_id:  buf.Buf
 	server_options: buf.Buf
 	link_fd: i64
 	cwd:        buf.Buf
 	model_spec: buf.Buf
 	messages:   buf.Buf
+	cards:      buf.Buf
 	tx_pool:    buf.Buf
 	tx_offs:    buf.Buf
 	draft:      buf.Buf
@@ -77,6 +80,7 @@ struct _RemoteSseCtx
 	saw_delta: u32
 	saw_done:  u32
 	saw_error: u32
+	reported:  bool
 	out_final: *buf.Buf
 end
 
@@ -102,6 +106,7 @@ struct _BashBatchMeta
 	has_cwd:   u32
 	blocked:   u32
 	_pad:      u32
+	expected:  tools.ExitCodes
 end
 
 export struct AgentState
@@ -126,6 +131,8 @@ export struct AgentState
 	sys_prompt:       buf.Buf
 	sys_override:     buf.Buf
 	messages:         buf.Buf // comma-separated JSON objects (no outer [])
+	cards:            buf.Buf // display-only completions, separate from provider history
+	peer_text:        *const buf.Buf
 	journal_failed: bool
 	uncertain: bool
 	view: context.State
@@ -154,6 +161,10 @@ export struct AgentState
 	tabs:               buf.Buf // growable array of SessionTab
 	tab_count:          usize
 	active_tab:         usize
+	naming:             bool
+	title_text:         *buf.Buf
+	peer_title:         buf.Buf
+	saved_title:        u32
 	sse_out_fd:         i64
 	activity:           tool_server.Output
 	activity_seq:       u64
@@ -176,6 +187,9 @@ export struct AgentState
 	in_serve:           u32
 	acp_reverse:        u32
 	acp_cli:            acp.AcpClient
+	mcp_servers:        mcp.Registry
+	no_mcp:             bool
+	mcp_invalid:        bool
 end
 
 region text
@@ -254,12 +268,14 @@ function tab_free_fields(t: *SessionTab)
 		return
 	end
 	buf.buf_free(&t.title)
+	buf.buf_free(&t.preview)
 	unlink_tab(t)
 	buf.buf_free(&t.remote_id)
 	buf.buf_free(&t.server_options)
 	buf.buf_free(&t.cwd)
 	buf.buf_free(&t.model_spec)
 	buf.buf_free(&t.messages)
+	buf.buf_free(&t.cards)
 	buf.buf_free(&t.tx_pool)
 	buf.buf_free(&t.tx_offs)
 	buf.buf_free(&t.draft)
@@ -302,6 +318,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
 	ok = ok and buf.buf_init(&a.tabs, 0)
+	ok = ok and buf.buf_init(&a.peer_title, 0)
 	ok = ok and buf.buf_init(&a.self_exe, 64)
 	if not ok then
 		return false
@@ -376,6 +393,7 @@ function agent_free(a: *AgentState)
 		a.has_session = 0
 	end
 	cm.codemode_ctx_free(&a.cm_ctx)
+	mcp.registry_free(&a.mcp_servers)
 	acp.acp_client_free(&a.acp_cli)
 	pstore.provider_store_free(&a.prov_store)
 	buf.buf_free(&a.prov_store_path)
@@ -383,6 +401,7 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.model_options)
 	clear_pending_calls(a)
 	buf.buf_free(&a.pending_calls)
+	buf.buf_free(&a.peer_title)
 	prov.provider_cfg_free(&a.p_cfg)
 	buf.buf_free(&a.safe_envp)
 	buf.buf_free(&a.cwd)
@@ -390,6 +409,7 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.sys_prompt)
 	buf.buf_free(&a.sys_override)
 	buf.buf_free(&a.messages)
+	buf.buf_free(&a.cards)
 	buf.buf_free(&a.sess_path)
 	buf.buf_free(&a.active_agent_name)
 	buf.buf_free(&a.active_agent_body)
@@ -434,6 +454,12 @@ function sync_tool_flags(a: *AgentState)
 			a.p_cfg.tool_flags = prov.TOOL_FLAG_SUBAGENT
 		end
 	end
+	a.cm_ctx.mcp_servers = &a.mcp_servers
+	a.mcp_invalid = false
+	if a.readonly_mode == 0 and not a.no_mcp then
+		a.mcp_invalid = not mcp.registry_load(&a.mcp_servers, &a.home, a.safe_envp.ptr as *const u64)
+		if a.mcp_servers.names.len > 0 then a.p_cfg.tool_flags = a.p_cfg.tool_flags | prov.TOOL_FLAG_MCP end
+	else mcp.registry_free(&a.mcp_servers) end
 end
 
 function agent_reset_acp_session(a: *AgentState)
@@ -459,8 +485,10 @@ function sync_acp_client(a: *AgentState): bool
 			agent_reset_acp_session(a)
 		end
 		a.acp_cli.copilot = copilot
+		a.acp_cli.default_tier = a.window > 0 and a.window < 1000000
 		a.acp_cli.interactive = a.tui_st.raw_active ~= 0 or a.shared_worker
 		a.acp_cli.chai_enabled = a.p_cfg.enable_chai
+		a.acp_cli.mcp_enabled = (a.p_cfg.tool_flags & prov.TOOL_FLAG_MCP) ~= 0
 		a.acp_cli.subagents = subagents
 		a.acp_cli.parent_model = &a.p_cfg.model
 		a.acp_cli.trust_project = a.trust_project
@@ -511,6 +539,11 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 			return false
 		end
 	end
+	if a.mcp_servers.names.len > 0 then
+		if not buf.buf_push_cstr(&a.sys_prompt, "\nAvailable MCP servers: ") or not buf.buf_push_bytes(&a.sys_prompt, a.mcp_servers.names.ptr, a.mcp_servers.names.len) or
+			not buf.buf_push_cstr(&a.sys_prompt, ". Use mcp with {server} to discover tools, then {server, tool, arguments} to call one.\n") then return false end
+		if a.p_cfg.enable_chai ~= 0 and not buf.buf_push_cstr(&a.sys_prompt, "In Chai use api(server) and tools.mcp(server, tool, json_arguments_string).\n") then return false end
+	end
 	if a.active_agent_body.len > 0 then
 		if not buf.buf_push_cstr(&a.sys_prompt, "\n\n# Active Agent: ") then
 			return false
@@ -559,17 +592,24 @@ function open_history(a: *AgentState, path: *const u8): bool
 	defer buf.buf_free(&messages)
 	local count: u64 = 0
 	local stats: journal.Stats
-	if not journal.restore(&next, &messages, &count, &stats) or (a.automatic and count == 0) then return false end
+	local cards: buf.Buf
+	if not buf.buf_init(&cards, 0) then return false end
+	defer buf.buf_free(&cards)
+	if not journal.restore_chat(&next, &messages, &count, &stats, &cards) or (a.automatic and count == 0) then return false end
 	if a.automatic and (not tab_buf_copy(&a.sess_path, path, buf.cstr_len(path)) or not buf.buf_ensure_nul(&a.sess_path)) then return false end
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	agent_reset_acp_session(a)
+	mcp.disconnect(&a.mcp_servers)
 	a.session = next
+	a.saved_title = stats.title_id
+	if a.tab_count > 0 then reset_tab_title(a, stats.title_id) end
 	if a.shared and a.tab_count > 0 then unlink_tab(tab_at(a, a.active_tab)) end
 	a.has_session = 1
 	accepted = true
 	local old = a.messages
 	a.messages = messages
 	messages = old
+	old = a.cards; a.cards = cards; cards = old
 	a.msg_count = count
 	context.free(&a.view)
 	a.view.boundary = stats.boundary
@@ -585,15 +625,41 @@ function open_history(a: *AgentState, path: *const u8): bool
 	return true
 end
 
+function replay_text(t: *tui.TuiState, text: *const buf.Buf, first: usize, stop: usize)
+	if first >= stop then return end
+	tui.tui_stream_begin(t)
+	tui.tui_stream_delta(t, &text.ptr[first], stop - first)
+	tui.tui_stream_end(t)
+end
+
+function append_tool_card(t: *tui.TuiState, name: *const u8, n: usize, target: *const buf.Buf, output: *const buf.Buf, failed: bool, negative: bool, ms: u64)
+	local card: tui.TuiToolCard
+	host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
+	card.tool_ptr = name; card.tool_len = n
+	card.arg_ptr = target.ptr; card.arg_len = target.len
+	card.output = output.ptr; card.output_len = output.len
+	card.wall_ms = ms
+	if failed then card.is_error = 1 end
+	card.negative = negative
+	tui.tui_append_tool_call(t, &card)
+end
+
+function replay_tool_card(t: *tui.TuiState, doc: *const json.JsonDoc, record: i32, name: *const buf.Buf, target: *const buf.Buf, output: *const buf.Buf)
+	local failed, _valid = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "failed", 6))
+	local negative, _known = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "negative", 8))
+	append_tool_card(t, name.ptr, name.len, target, output, failed, negative, positive_field(doc, record, "wall_ms", 0))
+end
+
 // Replay display records through the normal sanitizers. Never run a saved
 // command, tool, plugin or provider while reconstructing the transcript.
 function replay_history(a: *AgentState)
 	local t = &a.tui_st
 	if t.raw_active == 0 then return end
 	local data: buf.Buf
-	if not buf.buf_init(&data, a.messages.len + 2) then return end
+	if not buf.buf_init(&data, a.messages.len + a.cards.len + 7) then return end
 	defer buf.buf_free(&data)
-	if not buf.buf_push_byte(&data, 91) or not buf.buf_push_bytes(&data, a.messages.ptr, a.messages.len) or not buf.buf_push_byte(&data, 93) then return end
+	if not buf.buf_push_cstr(&data, "[[") or not buf.buf_push_bytes(&data, a.messages.ptr, a.messages.len) or
+		not buf.buf_push_cstr(&data, "],[") or not buf.buf_push_bytes(&data, a.cards.ptr, a.cards.len) or not buf.buf_push_cstr(&data, "]]") then return end
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -614,30 +680,45 @@ function replay_history(a: *AgentState)
 	defer buf.buf_free(&args)
 	defer buf.buf_free(&target)
 	local call: i32 = -1
-	local i = json.json_arr_get(&doc, 0, 0)
-	while i >= 0 do
+	local pos: u64 = 0
+	local saved = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 1), 0)
+	local i = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 0), 0)
+	while i >= 0 or saved >= 0 do
 		local role, n = json.json_raw_slice(&doc, json.json_obj_get(&doc, i, "role", 4))
 		local _body = extract_str_arg(&doc, i, "content", 7, &text)
+		local start: usize = 0
+		local native: i32 = -1
+		while saved >= 0 and (i < 0 or positive_field(&doc, saved, "message", 0) <= pos) do
+			if json.json_obj_get(&doc, saved, "native", 6) >= 0 then
+				native = saved
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			local offset = positive_field(&doc, saved, "offset", 0) as usize
+			if buf.bytes_eq(role, n, "assistant", 9) and offset > start and offset <= text.len then
+				replay_text(t, &text, start, offset)
+				start = offset
+			end
+			local _name_ok = extract_str_arg(&doc, saved, "name", 4, &name)
+			local _target_ok = extract_str_arg(&doc, saved, "target", 6, &target)
+			local _output = extract_str_arg(&doc, saved, "output", 6, &args)
+			replay_tool_card(t, &doc, saved, &name, &target, &args)
+			saved = doc.toks[saved as usize].next_sib
+		end
+		if i < 0 then break end
+		pos += 1
 		if buf.bytes_eq(role, n, "user", 4) then
+			preview_title(a, text.ptr, text.len)
 			tui.commit_prompt_to_transcript(t, &text)
 		elseif buf.bytes_eq(role, n, "assistant", 9) then
-			if text.len > 0 then
-				tui.tui_stream_begin(t)
-				tui.tui_stream_delta(t, text.ptr, text.len)
-				tui.tui_stream_end(t)
-			end
+			replay_text(t, &text, start, text.len)
 			call = json.json_arr_get(&doc, json.json_obj_get(&doc, i, "tool_calls", 10), 0)
 		elseif call >= 0 and buf.bytes_eq(role, n, "tool", 4) then
 			local fn = json.json_obj_get(&doc, call, "function", 8)
 			local _nm = extract_str_arg(&doc, fn, "name", 4, &name)
 			local _ag = extract_str_arg(&doc, fn, "arguments", 9, &args)
 			extract_tool_target(name.ptr, name.len, args.ptr, args.len, &target)
-			local card: tui.TuiToolCard
-			host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
-			card.tool_ptr = name.ptr; card.tool_len = name.len
-			card.arg_ptr = target.ptr; card.arg_len = target.len
-			card.output = text.ptr; card.output_len = text.len
-			tui.tui_append_tool_call(t, &card)
+			replay_tool_card(t, &doc, native, &name, &target, &text)
 			call = doc.toks[call as usize].next_sib
 		end
 		i = doc.toks[i as usize].next_sib
@@ -708,6 +789,9 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 			if eok then
 				eok = buf.buf_push_byte(&enriched, 10)
 			end
+			if eok and a.naming then
+				eok = buf.buf_push_cstr(&enriched, "Only for this first request, start the reply with one plain line: Abra-Title: <2-5 words naming the user's goal below>. Then answer normally.\nCurrent request:\n")
+			end
 			if eok then
 				eok = buf.buf_push_bytes(&enriched, eff_ptr, eff_len)
 			end
@@ -728,6 +812,10 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 		return false
 	end
 	if not ensure_history(a) or not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
+	if a.msg_count == 0 and a.has_session ~= 0 and a.mode == MODE_TUI then
+		local t = tab_at(a, a.active_tab)
+		if (t as u64) ~= 0 and t.title.len > 0 and not save_record(a, sess.REC_SESSION_INFO, journal.CHAT_TITLE, t.title.ptr, t.title.len) then return false end
+	end
 	// The control loop may acknowledge a detached request only after sync.
 	if a.sse_out_fd >= 0 and a.has_session ~= 0 and host.fd_write_all(a.sse_out_fd, "!\n\n", 3) ~= 3 then return false end
 	if not content_ok and eff_ptr as u64 == text_ptr as u64 then return agent_append_msg_raw(a, obj.ptr, obj.len) end
@@ -834,6 +922,18 @@ function agent_append_tool_result(a: *AgentState, id_ptr: *const u8, id_len: usi
 	end
 	if not save_record(a, sess.REC_TOOL_RESULT, sess.FLAG_MESSAGE_JSON, obj.ptr, obj.len) then return false end
 	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+// Native results already carry their output in provider history. Save only
+// non-success display state, keyed by the result's position, not its text.
+function append_native_result(a: *AgentState, id: *const u8, n: usize, out: *const tools.ToolOut): bool
+	if not agent_append_tool_result(a, id, n, out.text.ptr, out.text.len) then return false end
+	if out.is_error == 0 and not out.negative then return true end
+	local card: buf.Buf
+	if not buf.buf_init(&card, 0) then return false end
+	defer buf.buf_free(&card)
+	return buf.buf_push_cstr(&card, "{\"native\":true,\"message\":") and buf.buf_push_u64(&card, a.msg_count - 1) and
+		append_card_outcome(a, &card, out)
 end
 
 // Helper: extract unescaped string arg from JSON object into `out` (NUL-terminated)
@@ -1165,6 +1265,13 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
 		return
 	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "mcp", 3) then
+		if extract_str_arg(&doc, 0, "server", 6, out) and json.json_obj_get(&doc, 0, "tool", 4) >= 0 then
+			local _name = buf.buf_push_byte(out, 46) and json.json_unescape(&doc, json.json_obj_get(&doc, 0, "tool", 4), out)
+		end
+		truncate_target_line(out)
+		return
+	end
 	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) then
 		local paths_idx = read_batch(&doc)
 		if paths_idx >= 0 then
@@ -1413,6 +1520,23 @@ function tool_sig_repeated(a: *AgentState, name_ptr: *const u8, name_len: usize,
 	return a.repeat_count >= 4
 end
 
+function parse_exit_codes(doc: *const json.JsonDoc, codes: *tools.ExitCodes): bool
+	codes.lo = 0; codes.hi = 0
+	local arr = json.json_obj_get(doc, 0, "expected_exit_codes", 19)
+	if arr < 0 then return true end
+	if doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
+	local i = json.json_arr_get(doc, arr, 0)
+	while i >= 0 do
+		if doc.toks[i as usize].kind ~= json.JSON_NUM then return false end
+		local code, valid = json.json_as_i64_loose(doc, i)
+		if not valid or code < 0 or code > 123 then return false end
+		local bit = (1 as u64) << ((code as u64) % 64)
+		if code < 64 then codes.lo = codes.lo | bit else codes.hi = codes.hi | bit end
+		i = doc.toks[i as usize].next_sib
+	end
+	return true
+end
+
 // Validate before appending to native history as well as before MCP serialization.
 function validate_read(out: *tools.ToolOut)
 	if out.text.len > 0 and not codec.utf8_validate(out.text.ptr, out.text.len) then
@@ -1422,7 +1546,7 @@ function validate_read(out: *tools.ToolOut)
 	end
 end
 
-// Dispatch one tool call (`read`, `write`, `edit`, `bash`, `grep`, `subagent`, `chai`) with case-insensitive name
+// Dispatch one tool call with a case-insensitive name.
 // normalization, loose arg coercion, and signature-level repeat-loop detection.
 function dispatch_tool(
 	a: *AgentState,
@@ -1467,7 +1591,31 @@ function dispatch_tool(
 	defer buf.buf_free(&s2)
 	defer buf.buf_free(&s3)
 
-	if buf.bytes_ieq(name_ptr, name_len, "read", 4) then
+	if buf.bytes_ieq(name_ptr, name_len, "mcp", 3) then
+		local started = host.time_mono_ns()
+		defer do out.wall_ms = (host.time_mono_ns() - started) / 1000000 end
+		if (a.p_cfg.tool_flags & prov.TOOL_FLAG_MCP) == 0 then
+			out.is_error = 1
+			local _off = buf.buf_push_cstr(&out.text, "No MCP servers enabled")
+			return
+		end
+		local input = json.json_obj_get(&doc, 0, "arguments", 9)
+		local tool = json.json_obj_get(&doc, 0, "tool", 4)
+		if input < 0 and tool < 0 and json.json_obj_get(&doc, 0, "server", 6) < 0 then
+			local _list = buf.buf_push_bytes(&out.text, a.mcp_servers.names.ptr, a.mcp_servers.names.len)
+			return
+		end
+		if not extract_str_arg(&doc, 0, "server", 6, &s1) or (tool >= 0 and not json.json_unescape(&doc, tool, &s2)) or
+			(input >= 0 and (doc.toks[input as usize].kind ~= json.JSON_OBJ or s2.len == 0)) then
+			out.is_error = 1
+			local _bad = buf.buf_push_cstr(&out.text, "Expected {server} or {server, tool, arguments: {...}}")
+			return
+		end
+		local p, n = json.json_raw_slice(&doc, input)
+		out.failure = 0
+		if not buf.buf_push_bytes(&s3, p, n) or not mcp.invoke(&a.mcp_servers, &s1, &s2, &s3, &out.text, out.progress) then out.is_error = 1 end
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "read", 4) then
 		local offset = positive_field(&doc, 0, "offset", 1)
 		local limit = positive_field(&doc, 0, "limit", 2000)
 		local outline_mode = false
@@ -1690,7 +1838,13 @@ function dispatch_tool(
 		if extract_path_arg(&doc, 0, "cwd", 3, &s2) and s2.len > 0 then
 			cwd_p = s2.ptr as *const u8
 		end
-		local _b = tools.tool_bash(s1.ptr as *const u8, s1.len, cwd_p, tmo, a.safe_envp.ptr as *const u64, out)
+		local expected: tools.ExitCodes
+		if not parse_exit_codes(&doc, &expected) then
+			out.is_error = 1
+			local _bad = buf.buf_push_cstr(&out.text, "Error: expected_exit_codes must be an array of integers from 0 to 123")
+			return
+		end
+		local _b = tools.tool_bash_expected(s1.ptr, s1.len, cwd_p, tmo, a.safe_envp.ptr as *const u64, out, &expected)
 		// Append exit code footer cleanly so the model always sees exact exit status
 		local _f1 = buf.buf_push_cstr(&out.text, "\n[exit ")
 		local _f2 = buf.buf_push_i64(&out.text, out.exit_code as i64)
@@ -1851,6 +2005,7 @@ function dispatch_tool(
 		scfg.max_parallel = a.settings.subagents_max_parallel
 		scfg.trust_project = a.trust_project
 		scfg.default_ro = a.settings.subagents_readonly_default
+		scfg.no_mcp = a.no_mcp
 		local _sbr = tools.tool_subagent_batch(&scfg as *const tools.SubagentCfg, tasks_buf.ptr as *const tools.SubagentTask, task_count, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "chai", 4) or buf.bytes_ieq(name_ptr, name_len, "python", 6) or buf.bytes_ieq(name_ptr, name_len, "code", 4) then
@@ -1896,6 +2051,7 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 			buf.buf_clear(&out.text)
 			out.is_error = 1
 			out.failure = tools.INTERNAL
+			out.negative = false
 			local _error = buf.buf_push_cstr(&out.text, "Tool output is not valid UTF-8")
 		end
 		show_tool_result(a, name, n, &target, out)
@@ -2022,6 +2178,59 @@ function _child_stream_cb(ctx: u64, ptr: *const u8, len: usize): i32
 	return 0
 end
 
+function accept_chat_title(a: *AgentState, ptr: *const u8, len: usize): bool
+	if not a.naming then return true end
+	local name: buf.Buf
+	if not buf.buf_init(&name, 0) then return false end
+	defer buf.buf_free(&name)
+	if not tui.tui_sanitize_into(&name, ptr, len, false) then return false end
+	local start: usize = 0
+	while start < name.len and name.ptr[start] == 32 do start += 1 end
+	while name.len > start and name.ptr[name.len - 1] == 32 do name.len -= 1 end
+	if name.len == start then return true end
+	local p = ((name.ptr as u64) + (start as u64)) as *const u8
+	local n = name.len - start
+	// Copilot can derive a session name from the first (system) prompt block.
+	if n <= a.sys_prompt.len and buf.bytes_ieq(a.sys_prompt.ptr, n, p, n) then return true end
+	if not save_record(a, sess.REC_SESSION_INFO, journal.CHAT_TITLE, p, n) then return false end
+	a.naming = false
+	if a.sse_out_fd < 0 then return show_chat_title(a, p, n) end
+	local event: buf.Buf
+	if not buf.buf_init(&event, 0) then return false end
+	defer buf.buf_free(&event)
+	return buf.buf_push_cstr(&event, "{\"chatTitle\":") and buf.buf_push_json_str(&event, p, n) and
+		buf.buf_push_byte(&event, 125) and server.server_sse_send(a.sse_out_fd, "title", event.ptr, event.len)
+end
+
+// Providers append each delta to reply.text before the callback. Hold only a
+// possible opening header, then strip it from both the stream and history.
+function _title_stream_cb(ctx: u64, ptr: *const u8, len: usize): i32
+	local a = ctx as *AgentState
+	local text = a.title_text
+	if (text as u64) ~= 0 then
+		local prefix = "Abra-Title:"
+		local size = buf.cstr_len(prefix)
+		local check = size
+		if check > text.len then check = text.len end
+		if buf.bytes_eq(text.ptr, check, prefix, check) then
+			local stop, found = buf.bytes_find(text.ptr, text.len, "\n", 1, text.len - len)
+			if not found and len > 0 then return 0 end
+			if not found then stop = text.len end
+			if stop >= size then
+				local name = ((text.ptr as u64) + (size as u64)) as *const u8
+				if not accept_chat_title(a, name, stop - size) then return 1 end
+				if found then stop += 1 end
+				text.len -= stop
+				host.mem_copy(text.ptr, ((text.ptr as u64) + (stop as u64)) as *const u8, text.len)
+			end
+		end
+		a.title_text = 0 as *buf.Buf
+		ptr = text.ptr; len = text.len
+	end
+	if a.mode == MODE_TUI then return _tui_stream_cb(ctx, ptr, len) end
+	return _server_stream_cb(ctx, ptr, len)
+end
+
 function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	local a = ctx_u as *AgentState
 	if progress.tick(a.p_cfg.progress) then
@@ -2103,19 +2312,9 @@ function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *bu
 		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0, outcome)
 	elseif a.mode == MODE_TUI then
 		tui.tui_spinner_clear(&a.tui_st)
-		local card: tui.TuiToolCard
-		host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
-		card.tool_ptr = name
-		card.tool_len = n
-		card.arg_ptr = target.ptr
-		card.arg_len = target.len
-		card.output = out.text.ptr
-		card.output_len = out.text.len
-		card.is_error = out.is_error
-		card.wall_ms = out.wall_ms
-		tui.tui_append_tool_call(&a.tui_st, &card)
+		append_tool_card(&a.tui_st, name, n, target, &out.text, out.is_error ~= 0, out.negative, out.wall_ms)
 	elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
-		tui.tui_print_tool_card(name, n, out.text.ptr, out.text.len, out.is_error ~= 0, out.wall_ms)
+		tui.tui_print_tool_card(name, n, out.text.ptr, out.text.len, out.is_error ~= 0, out.negative, out.wall_ms)
 	end
 end
 
@@ -2171,6 +2370,26 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 	return 0
 end
 
+// A peer can interleave tools with chunks of a single assistant message.
+function save_peer_card(a: *AgentState, name: *const buf.Buf, target: *const buf.Buf, out: *const tools.ToolOut): bool
+	local card: buf.Buf
+	if not buf.buf_init(&card, 0) then return false end
+	defer buf.buf_free(&card)
+	return buf.buf_push_cstr(&card, "{\"message\":") and buf.buf_push_u64(&card, a.msg_count) and
+		buf.buf_push_cstr(&card, ",\"offset\":") and buf.buf_push_u64(&card, a.peer_text.len as u64) and
+		buf.buf_push_cstr(&card, ",\"name\":") and buf.buf_push_json_str(&card, name.ptr, name.len) and
+		buf.buf_push_cstr(&card, ",\"target\":") and buf.buf_push_json_str(&card, target.ptr, target.len) and
+		buf.buf_push_cstr(&card, ",\"output\":") and buf.buf_push_json_str(&card, out.text.ptr, out.text.len) and
+		append_card_outcome(a, &card, out)
+end
+
+function append_card_outcome(a: *AgentState, card: *buf.Buf, out: *const tools.ToolOut): bool
+	if out.negative and not buf.buf_push_cstr(card, ",\"negative\":true") then return false end
+	return json_switch(card, ",\"failed\":", out.is_error ~= 0) and buf.buf_push_cstr(card, ",\"wall_ms\":") and
+		buf.buf_push_u64(card, out.wall_ms) and buf.buf_push_byte(card, 125) and
+		save_record(a, sess.REC_CUSTOM, journal.TOOL_CARD, card.ptr, card.len) and journal.append(&a.cards, card.ptr, card.len)
+end
+
 // ACP tool updates describe work already in progress. Never dispatch them a second time.
 function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local a = ctx as *AgentState
@@ -2178,8 +2397,13 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local _ki = buf.buf_init(&kind, 0)
 	defer buf.buf_free(&kind)
 	if not extract_str_arg(doc, idx, "sessionUpdate", 13, &kind) then return end
+	if a.naming and buf.bytes_eq(kind.ptr, kind.len, "session_info_update", 19) then
+		// Session metadata is a fallback, never a replacement for the reply header.
+		if extract_str_arg(doc, idx, "title", 5, &kind) and kind.len > 0 and not tab_buf_copy(&a.peer_title, kind.ptr, kind.len) then a.p_cfg.aborted = 1 end
+		return
+	end
 	if buf.bytes_eq(kind.ptr, kind.len, "agent_thought_chunk", 19) then
-		if a.mode == MODE_TUI then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0) end
+		if a.mode == MODE_TUI then tui.tui_thinking(&a.tui_st) end
 		return
 	end
 	local usage = buf.bytes_eq(kind.ptr, kind.len, "usage_update", 12)
@@ -2195,12 +2419,16 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	if a.sse_out_fd >= 0 then
 		local raw, len = json.json_raw_slice(doc, idx)
 		if not server.server_sse_send(a.sse_out_fd, kind.ptr, raw, len) then a.p_cfg.aborted = 1 end
-		return
+		if usage then return end
 	end
 	if usage then
 		local used, valid = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "used", 4))
 		if a.mode == MODE_TUI and valid and used > 0 then
-			tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, used as u64, a.total_cached_tok)
+			a.tui_st.context_window = a.view.window
+			tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, used as u64, a.total_in_tok, a.total_cached_tok)
+			if a.pending_calls.len == 0 and a.tui_st.shells + a.tui_st.subagents == 0 and a.tui_st.last_stream_had_bytes == 0 then
+				tui.tui_thinking(&a.tui_st)
+			end
 		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 			local raw, len = json.json_raw_slice(doc, idx)
 			local _u = rpc.rpc_emit_event_text("usage_update", raw, len)
@@ -2219,6 +2447,13 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if n > 0 then extract_tool_target(name.ptr, name.len, args, n, &target) end
 	elseif not extract_str_arg(doc, idx, "name", 4, &name) then
 		local _title = extract_str_arg(doc, idx, "title", 5, &name)
+	end
+	// Copilot qualifies MCP tool names (abra-bash). Strip the server prefix so
+	// display, target extraction and live shell activity see the native name.
+	if name.len > 5 and buf.bytes_starts_with(name.ptr, name.len, "abra-", 5) then
+		local j: usize = 5
+		while j < name.len do name.ptr[j - 5] = name.ptr[j]; j += 1 end
+		name.len -= 5
 	end
 	if target.len == 0 and input >= 0 then
 		local raw, size = json.json_raw_slice(doc, input)
@@ -2256,6 +2491,8 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		tools.tool_out_init(&out)
 		defer tools.tool_out_free(&out)
 		if failed then out.is_error = 1 end
+		local negative, _known = json.json_as_bool_loose(doc, json.json_obj_get(doc, idx, "negative", 8))
+		out.negative = not failed and negative
 		local label, size = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "outcome", 7))
 		if buf.bytes_eq(label, size, "no_match", 8) then out.negative = not failed
 		elseif buf.bytes_eq(label, size, "timed_out", 9) then out.timed_out = true
@@ -2289,13 +2526,19 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 			if start then tool_activity(a, name.ptr, name.len, target.ptr, target.len) end
 			return
 		end
+		if (a.peer_text as u64) ~= 0 and not save_peer_card(a, &name, &target, &out) then
+			a.p_cfg.aborted = 1
+			if not a.journal_failed then print_stderr("abra: could not save tool summary.\n") end
+			return
+		end
+		if a.sse_out_fd >= 0 then return end
 		if a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
 			tui.tui_stream_end(&a.tui_st)
 			tui.tui_stream_begin(&a.tui_st)
 		end
 		show_tool_result(a, name.ptr, name.len, &target, &out)
-		if a.mode == MODE_TUI then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0) end
-	elseif start then
+		if a.mode == MODE_TUI then tui.tui_thinking(&a.tui_st) end
+	elseif start and a.sse_out_fd < 0 then
 		if a.mode == MODE_TUI or a.live_child then
 			tool_activity(a, name.ptr, name.len, target.ptr, target.len)
 		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
@@ -2429,7 +2672,7 @@ function display_model(out: *buf.Buf, p: *const u8, n: usize): bool
 end
 
 function model_parts(p: *const u8, n: usize): (usize, usize)
-	local base, level = acp.copilot_split_effort(p, n)
+	local base, level = acp.split_effort(p, n)
 	if level > 0 then return base, level end
 	local b, l = acp.acp_split_effort_variant(p, n)
 	return b, l
@@ -2467,8 +2710,7 @@ function sync_tui_status(a: *AgentState)
 	tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len)
 	tui.tui_set_agent(&a.tui_st, &a.active_agent_name)
 	a.tui_st.context_window = a.view.window
-	if a.view.used > 0 then tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.view.used, a.view.cached)
-	else tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.total_in_tok, a.total_cached_tok) end
+	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.view.used, a.total_in_tok, a.total_cached_tok)
 end
 
 function append_tui_banner(a: *AgentState)
@@ -2477,14 +2719,31 @@ function append_tui_banner(a: *AgentState)
 	end
 end
 
-function notify_model_switched(a: *AgentState)
+function remember_model(a: *AgentState, spec: *const buf.Buf)
+	if a.remote_mode ~= 0 then return end
+	local path: buf.Buf
+	local _init = buf.buf_init(&path, 0)
+	defer buf.buf_free(&path)
+	if not prov.valid_model_id(spec.ptr, spec.len) or not pstore.provider_store_ensure_dir(a.envp) or
+		not pstore.last_model_path(a.envp, &path) or not pstore.save_private(path.ptr, spec) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Could not save the model selection to ~/.abra/last-model.")
+	end
+end
+
+function notify_model_switched(a: *AgentState, spec: *const u8, len: usize)
 	local lbl: buf.Buf
 	if not buf.buf_init(&lbl, 128) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
 		return
 	end
 	defer buf.buf_free(&lbl)
-	local _pl = provider_status_label(a, &lbl)
+	// Keep the selected provider ID even if several providers share an endpoint.
+	if len > a.p_cfg.model.len then
+		local _spec = buf.buf_push_bytes(&lbl, spec, len)
+	else
+		local _label = provider_status_label(a, &lbl)
+	end
+	remember_model(a, &lbl)
 	local msg: buf.Buf
 	if not buf.buf_init(&msg, lbl.len + 32) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Model switched.")
@@ -2499,10 +2758,15 @@ end
 function window_size(a: *AgentState): u64
 	if a.window > 0 then return a.window end
 	if a.p_cfg.model_window > 0 then return a.p_cfg.model_window end
-	return context.default_window(&a.p_cfg.model)
+	return prov.default_window(&a.p_cfg)
 end
 
 function prepare_model(a: *AgentState): bool
+	// Older journals calibrated a single transcript against an entire ACP
+	// tool loop. Discard that calibration before the first replay or preview.
+	if a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH or a.view.rate > 1024 then
+		a.view.rate = 0; a.view.cached = 0
+	end
 	if not a.p_cfg.model_checked and a.p_cfg.kind == prov.PROV_COPILOT_OAUTH and pstore.load_seat_models(&a.prov_store, a.envp) then
 		a.p_cfg.model_window = pstore.seat_window(&a.prov_store, &a.p_cfg.model)
 	end
@@ -2583,6 +2847,7 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		a.view.original = preview.original; a.view.used = preview.used; a.view.window = preview.window; a.view.folded = preview.folded
 		if not _fits then a.view.used = preview.original end
 	end
+	if a.acp_cli.session_active ~= 0 and a.acp_cli.context_used > 0 then a.view.used = a.acp_cli.context_used end
 	local parallel: *const u8 = "null"
 	if a.p_cfg.calls_mode == prov.CALLS_SINGLE then parallel = "false"
 	elseif a.p_cfg.calls_mode == prov.CALLS_MULTI then parallel = "true" end
@@ -2593,6 +2858,8 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		buf.buf_push_cstr(report, ",\"original\":") and buf.buf_push_u64(report, a.view.original) and
 		buf.buf_push_cstr(report, ",\"folded\":") and buf.buf_push_u64(report, a.view.folded) and
 		buf.buf_push_cstr(report, ",\"cacheRead\":") and buf.buf_push_u64(report, a.view.cached) and
+		buf.buf_push_cstr(report, ",\"in_tokens\":") and buf.buf_push_u64(report, a.total_in_tok) and
+		buf.buf_push_cstr(report, ",\"cached_tokens\":") and buf.buf_push_u64(report, a.total_cached_tok) and
 		buf.buf_push_cstr(report, ",\"boundary\":") and buf.buf_push_u64(report, a.view.boundary) and
 		buf.buf_push_cstr(report, ",\"messages\":") and buf.buf_push_u64(report, a.msg_count) and
 		buf.buf_push_cstr(report, ",\"nodes\":") and buf.buf_push_u64(report, a.session.node_count as u64) and
@@ -2605,6 +2872,8 @@ function read_metrics(a: *AgentState, doc: *const json.JsonDoc)
 	a.view.window = session_counter(doc, "contextWindow")
 	a.view.folded = session_counter(doc, "folded")
 	a.view.cached = session_counter(doc, "cacheRead")
+	a.total_in_tok = session_counter(doc, "in_tokens")
+	a.total_cached_tok = session_counter(doc, "cached_tokens")
 end
 
 function show_context(a: *AgentState, force: bool, tree: bool)
@@ -2639,6 +2908,14 @@ end
 
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+	if a.mode == MODE_TUI then
+		local t = tab_at(a, a.active_tab)
+		if (t as u64) ~= 0 and a.msg_count == 0 and a.turn_count == 0 then
+			preview_title(a, prompt_ptr, prompt_len)
+			a.naming = t.title.len == 0
+		end
+	end
+	defer do a.naming = false end
 	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
 	if a.journal_failed then return -2 end
 	local rc = run_turn(a, prompt_ptr, prompt_len, out_final)
@@ -2784,7 +3061,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		prov.llm_reply_init(&reply)
 		if a.mode == MODE_TUI then
 			tui.tui_stream_begin(&a.tui_st)
-			tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
+			tui.tui_thinking(&a.tui_st)
 			a.p_cfg.stream_cb_fn = _tui_stream_cb as u64
 			a.p_cfg.stream_cb_ctx = a as u64
 		elseif a.sse_out_fd >= 0 then
@@ -2801,16 +3078,31 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		// An external ACP loop may invoke tools outside the native dispatcher.
 		// Bracket its effectful interval so a killed peer cannot appear settled.
-		local external = a.has_session ~= 0 and a.readonly_mode == 0 and (a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH)
+		local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+		local external = a.has_session ~= 0 and a.readonly_mode == 0 and peer
 		if external and not save_record(a, sess.REC_CUSTOM, journal.DIRECT_START, "acp", 3) then
 			prov.llm_reply_free(&reply); return -1
 		end
+		if a.naming then
+			buf.buf_clear(&a.peer_title)
+			a.title_text = &reply.text
+			a.p_cfg.stream_cb_fn = _title_stream_cb as u64
+		end
+		if peer and (a.has_session ~= 0 or a.sse_out_fd >= 0) then a.peer_text = &reply.text end
 		local ok = prov.provider_complete(
 			&a.p_cfg,
 			a.sys_prompt.ptr as *const u8, a.sys_prompt.len,
 			msg_arr.ptr as *const u8, msg_arr.len,
 			&reply
 		)
+		a.peer_text = 0 as *const buf.Buf
+		if (a.title_text as u64) ~= 0 then
+			if ok and reply.text.len > 0 and _title_stream_cb(a as u64, reply.text.ptr, 0) ~= 0 then a.p_cfg.aborted = 1 end
+			a.title_text = 0 as *buf.Buf
+		end
+		if a.naming and a.peer_title.len > 0 and ok and a.p_cfg.aborted == 0 and not accept_chat_title(a, a.peer_title.ptr, a.peer_title.len) then
+			a.p_cfg.aborted = 1
+		end
 		local wall_ms = (host.time_mono_ns() - t0) / 1000000
 		request_metrics(a, &reply, t0, wall_ms, ok, warm)
 		if a.mode == MODE_TUI then
@@ -2850,14 +3142,11 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
 		a.view.window = window_size(a)
-		if not warm then context.observe(&a.view, fixed_context(a) + msg_arr.len, reply.prompt_tokens, reply.cached_tokens)
-		elseif reply.prompt_tokens > 0 then a.view.used = reply.prompt_tokens; a.view.cached = reply.cached_tokens end
+		// ACP usage sums every model request inside the peer's tool loop.
+		// Keep it in accounting only, even on a cold or read-only turn.
+		if not peer then context.observe(&a.view, fixed_context(a) + msg_arr.len, reply.prompt_tokens, reply.cached_tokens) end
 		a.total_out_tok = a.total_out_tok + reply.completion_tokens
 		a.total_cached_tok = a.total_cached_tok + reply.cached_tokens
-		if a.mode == MODE_TUI then
-			sync_tui_status(a)
-		end
-
 		local tc_cnt = prov.llm_reply_tc_count(&reply)
 		if a.live_child and reply.text.len > 0 then
 			if not a.child_streamed then job_event(a as u64, host.proc_getpid(), progress.OUTPUT, reply.text.ptr, reply.text.len) end
@@ -2870,6 +3159,13 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				return -1
 			end
 		end
+		if peer then
+			if a.acp_cli.context_used == 0 then
+				a.acp_cli.context_used = context.working(&a.view, a.messages.len, fixed_context(a) + a.acp_cli.tool_bytes)
+			end
+			a.view.used = a.acp_cli.context_used
+		end
+		if a.mode == MODE_TUI then sync_tui_status(a) end
 		// Only close the external interval after its result is durable.
 		if external then
 			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled or (reply.text.len == 0 and tc_cnt == 0) then a.uncertain = true
@@ -2997,6 +3293,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 								bb_m.has_cwd = 0
 								bb_m.blocked = 0
 								bb_m._pad = 0
+								bb_parse_ok = parse_exit_codes(&bb_doc, &bb_m.expected)
 								if not buf.buf_push_bytes(&bb_pool, bb_cmd.ptr as *const u8, bb_cmd.len) or not buf.buf_push_byte(&bb_pool, 0) then
 									bb_parse_ok = false
 								end
@@ -3072,6 +3369,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 									bb_tasks[bb_to].cwd_cstr = bb_wp
 									bb_tasks[bb_to].timeout_sec = bb_mm.timeout_s
 									bb_tasks[bb_to]._pad = 0
+									bb_tasks[bb_to].expected = bb_mm.expected
 								end
 								bb_mk = bb_mk + 1
 							end
@@ -3113,7 +3411,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 								if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
 									extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
 								end
-								if not agent_append_tool_result(a, bb_ide, bb_tce.id_len, bb_outp.text.ptr as *const u8, bb_outp.text.len) then
+								if not append_native_result(a, bb_ide, bb_tce.id_len, bb_outp) then
 									buf.buf_free(&bb_targ)
 									bb_append_err = true
 									break
@@ -3167,7 +3465,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			tout.progress = a.p_cfg.progress
 			local admitted = admit_tools(a, i + 1)
 			if admitted then dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout) end
-			if not admitted or not agent_append_tool_result(a, id_p, tc.id_len, tout.text.ptr as *const u8, tout.text.len) then
+			if not admitted or not append_native_result(a, id_p, tc.id_len, &tout) then
 				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
 				prov.llm_reply_free(&reply)
@@ -3201,6 +3499,7 @@ function print_help()
 	print_stdout("  abra --mode json -p \"<prompt>\"          Streaming JSONL events on stdout\n")
 	print_stdout("  abra --mode rpc                         Bidirectional JSONL RPC on stdin/stdout\n")
 	print_stdout("  abra mcp [--readonly] [--subagents]     Serve Abra tools over MCP stdio\n")
+	print_stdout("  abra mcp list | tools <server>          List configured servers or discover tools\n")
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra server start|status|stop          Manage the shared per-user server\n")
@@ -3229,6 +3528,7 @@ function print_help()
 	print_stdout("  --agent <name>            Activate named agent (.abra/.agents/.claude/agents)\n")
 	print_stdout("  --no-context-files        Skip hierarchical AGENTS.md/NOTES.md\n")
 	print_stdout("  --no-plugins              Disable Chai plugins\n")
+	print_stdout("  --no-mcp                  Disable configured MCP servers\n")
 	print_stdout("  --subagents               Enable subagent tool in -p mode (on by default in TUI/serve)\n")
 	print_stdout("  --no-subagents            Disable subagent tool\n")
 	print_stdout("  --readonly                Read-only mode (only read & grep tools enabled)\n")
@@ -3428,20 +3728,6 @@ function save_provider_store(a: *AgentState): bool
 	return pstore.provider_store_save(&a.prov_store as *const pstore.ProviderStore, a.prov_store_path.ptr as *const u8)
 end
 
-function is_builtin_provider(name: *const u8, len: usize): bool
-	return buf.bytes_ieq(name, len, "deepseek", 8)
-		or buf.bytes_ieq(name, len, "openai", 6)
-		or buf.bytes_ieq(name, len, "openai-responses", 16)
-		or buf.bytes_ieq(name, len, "anthropic", 9)
-		or buf.bytes_ieq(name, len, "gemini", 6)
-		or buf.bytes_ieq(name, len, "google", 6)
-		or buf.bytes_ieq(name, len, "github-copilot", 14)
-		or buf.bytes_ieq(name, len, "copilot", 7)
-		or buf.bytes_ieq(name, len, "copilot-oauth", 13)
-		or buf.bytes_ieq(name, len, "acp", 3)
-		or buf.bytes_ieq(name, len, "acp-gemini", 10)
-end
-
 // A provider-qualified model overrides --provider, but never a caller-supplied
 // HTTP endpoint or key. Bare model names stay on the explicitly chosen wire.
 function resolve_cli_model(a: *AgentState, spec: *const buf.Buf, forced_provider: bool)
@@ -3454,41 +3740,6 @@ function resolve_cli_model(a: *AgentState, spec: *const buf.Buf, forced_provider
 			not buf.bytes_ieq(spec.ptr, n, "copilot-oauth", 13) then return end
 	end
 	if pstore.provider_store_resolve_model(&a.prov_store, spec.ptr, spec.len, a.envp, &a.p_cfg) then a.provider_configured = 1 end
-end
-
-function preset_fill(preset_id: u32, p: *pstore.SavedProvider)
-	pstore.saved_provider_init(p)
-	if preset_id == 0 then
-		p.wire = prov.PROV_OPENAI_COMPAT
-		local _n0 = buf.buf_push_cstr(&p.name, "deepseek")
-		local _u0 = buf.buf_push_cstr(&p.base_url, "https://api.deepseek.com/v1")
-		local _m0 = buf.buf_push_cstr(&p.default_model, "deepseek-flash")
-		local _e0 = buf.buf_push_cstr(&p.api_key_env, "DEEPSEEK_API_KEY")
-	elseif preset_id == 1 then
-		p.wire = prov.PROV_OPENAI_COMPAT
-		local _n1 = buf.buf_push_cstr(&p.name, "openai")
-		local _u1 = buf.buf_push_cstr(&p.base_url, "https://api.openai.com/v1")
-		local _m1 = buf.buf_push_cstr(&p.default_model, "gpt-5")
-		local _e1 = buf.buf_push_cstr(&p.api_key_env, "OPENAI_API_KEY")
-	elseif preset_id == 2 then
-		p.wire = prov.PROV_ANTHROPIC
-		local _n2 = buf.buf_push_cstr(&p.name, "anthropic")
-		local _u2 = buf.buf_push_cstr(&p.base_url, "https://api.anthropic.com")
-		local _m2 = buf.buf_push_cstr(&p.default_model, "claude-sonnet-4-5")
-		local _e2 = buf.buf_push_cstr(&p.api_key_env, "ANTHROPIC_API_KEY")
-	elseif preset_id == 3 then
-		p.wire = prov.PROV_GEMINI
-		local _n3 = buf.buf_push_cstr(&p.name, "gemini")
-		local _u3 = buf.buf_push_cstr(&p.base_url, "https://generativelanguage.googleapis.com")
-		local _m3 = buf.buf_push_cstr(&p.default_model, "gemini-2.5-flash")
-		local _e3 = buf.buf_push_cstr(&p.api_key_env, "GEMINI_API_KEY")
-	else
-		p.wire = prov.PROV_GITHUB_COPILOT
-		local _n4 = buf.buf_push_cstr(&p.name, "github-copilot")
-		local _u4 = buf.buf_push_cstr(&p.base_url, "https://api.githubcopilot.com")
-		local _m4 = buf.buf_push_cstr(&p.default_model, "gpt-4o")
-		local _e4 = buf.buf_push_cstr(&p.api_key_env, "COPILOT_GITHUB_TOKEN")
-	end
 end
 
 function format_saved_desc(a: *const AgentState, p: *const pstore.SavedProvider, out: *buf.Buf)
@@ -3511,6 +3762,10 @@ function notify_provider_active(a: *AgentState, name: *const u8, name_len: usize
 		return
 	end
 	defer buf.buf_free(&msg)
+	if buf.buf_push_bytes(&msg, name, name_len) and buf.buf_push_byte(&msg, 47) and buf.buf_push_bytes(&msg, model, model_len) then
+		remember_model(a, &msg)
+	end
+	buf.buf_clear(&msg)
 	local _p1 = buf.buf_push_cstr(&msg, "Provider switched to ")
 	if (name as u64) ~= 0 and name_len > 0 then
 		local _p2 = display_provider(&msg, name, name_len)
@@ -3653,7 +3908,7 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		end_i = end_i - 1
 	end
 	if start >= end_i then
-		handle_cmd_provider(a)
+		handle_cmd_provider(a, false)
 		return
 	end
 	local np = ((name as u64) + (start as u64)) as *const u8
@@ -3665,19 +3920,11 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		return
 	end
 	if sidx >= 0 then
-		if pstore.provider_store_apply(&a.prov_store, sidx as usize, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-			local _sa = pstore.provider_store_set_active(&a.prov_store, np, nl)
-			local _sv = save_provider_store(a)
-			local _sy = sync_acp_client(a)
-			notify_provider_active(a, np, nl, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
-		else
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
-		end
+		activate_provider(a, pstore.provider_store_at(&a.prov_store, sidx as usize))
 		return
 	end
 
-	if is_builtin_provider(np, nl) then
+	if buf.bytes_ieq(np, nl, "acp", 3) or buf.bytes_ieq(np, nl, "acp-gemini", 10) or buf.bytes_ieq(np, nl, "copilot-oauth", 13) then
 		buf.buf_clear(&a.prov_store.active_name)
 		buf.buf_clear(&a.p_cfg.base_url)
 		buf.buf_clear(&a.p_cfg.model)
@@ -3691,77 +3938,116 @@ function handle_cmd_provider_direct(a: *AgentState, name: *const u8, len: usize)
 		return
 	end
 
-	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider. Run /provider to add one.")
+	run_preset_provider_wizard(a, np, nl)
 end
 
-function run_preset_provider_wizard(a: *AgentState, preset_id: u32)
-	local entry: pstore.SavedProvider
-	preset_fill(preset_id, &entry)
-	defer pstore.saved_provider_free(&entry)
-
-	local _u0 = buf.buf_ensure_nul(&entry.base_url)
-	local _m0 = buf.buf_ensure_nul(&entry.default_model)
-	local _e0 = buf.buf_ensure_nul(&entry.api_key_env)
-
-	if not tui.tui_input(&a.tui_st, "Base URL", entry.base_url.ptr as *const u8, false, &entry.base_url) then
+function activate_provider(a: *AgentState, entry: *const pstore.SavedProvider)
+	if pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) < 0 and not pstore.provider_store_upsert(&a.prov_store, entry) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to add provider. Check the provider details.")
 		return
 	end
-	if entry.base_url.len == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Base URL cannot be empty.")
+	if not pstore.saved_provider_apply(entry, a.envp, &a.p_cfg) or not sync_acp_client(a) or
+		not pstore.provider_store_set_active(&a.prov_store, entry.name.ptr, entry.name.len) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply provider.")
 		return
 	end
-	if not tui.tui_input(&a.tui_st, "Default model", entry.default_model.ptr as *const u8, false, &entry.default_model) then
-		return
-	end
-	if entry.default_model.len == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Default model cannot be empty.")
-		return
-	end
-	if not tui.tui_input(&a.tui_st, "API key (masked · empty = use env var)", entry.api_key_env.ptr as *const u8, true, &entry.api_key) then
-		return
-	end
-
-	if not pstore.provider_store_upsert(&a.prov_store, &entry as *const pstore.SavedProvider) then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to save provider (invalid characters).")
-		return
-	end
-	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
-	local saved_ok = save_provider_store(a)
-	local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
-	local idx = pstore.provider_store_find(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
-	if idx >= 0 then
-		if pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-		end
-	end
-	if not saved_ok then
+	a.provider_configured = 1
+	if not save_provider_store(a) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.toml.")
 		return
 	end
-	notify_provider_active(a, entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	notify_provider_active(a, entry.name.ptr, entry.name.len, a.p_cfg.model.ptr, a.p_cfg.model.len)
+end
+
+function run_preset_provider_wizard(a: *AgentState, name: *const u8, len: usize)
+	local entry: pstore.SavedProvider
+	pstore.saved_provider_init(&entry)
+	defer pstore.saved_provider_free(&entry)
+	if not pstore.provider_builtin_defaults(name, len, &entry.wire, &entry.base_url, &entry.default_model, &entry.api_key_env) or
+		not buf.buf_push_bytes(&entry.name, name, len) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider. Run /provider to add one.")
+		return
+	end
+	local _key, key_len = buf.env_get(a.envp, entry.api_key_env.ptr, entry.api_key_env.len)
+	if key_len == 0 then
+		local title: buf.Buf
+		local _init = buf.buf_init(&title, 0)
+		defer buf.buf_free(&title)
+		if not display_provider(&title, name, len) or not buf.buf_push_cstr(&title, " API key (masked)") or not buf.buf_ensure_nul(&title) then return end
+		if not tui.tui_input(&a.tui_st, title.ptr, entry.api_key_env.ptr, true, &entry.api_key) then return end
+		if entry.api_key.len == 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter an API key or set the provider's environment variable.")
+			return
+		end
+	end
+	activate_provider(a, &entry)
+end
+
+function custom_provider_name(url: *const buf.Buf, name: *buf.Buf): bool
+	local parts: [12]u32
+	if not host.url_parse(url.ptr, url.len, &parts[0]) or parts[3] == 0 or
+		(not buf.bytes_ieq(url.ptr, parts[1] as usize, "http", 4) and not buf.bytes_ieq(url.ptr, parts[1] as usize, "https", 5)) then return false end
+	local i: usize = 0
+	while i < url.len do
+		local c = url.ptr[i]
+		if c <= 32 or c == 127 or c == 63 or c == 35 or c == 64 then return false end
+		i += 1
+	end
+	return buf.buf_push_bytes(name, ((url.ptr as u64) + (parts[2] as u64)) as *const u8, parts[3] as usize)
+end
+
+function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bool
+	// Probe with only the new endpoint's credentials, leaving the live route intact on Esc.
+	local cfg: prov.ProviderCfg
+	prov.provider_cfg_init(&cfg)
+	defer prov.provider_cfg_free(&cfg)
+	if not pstore.saved_provider_apply(entry, a.envp, &cfg) then return false end
+	if entry.api_key_env.len > 0 and cfg.api_key.len == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "API key environment variable is empty or unset.")
+		return false
+	end
+	local ids: buf.Buf
+	local _init = buf.buf_init(&ids, 0)
+	defer buf.buf_free(&ids)
+	cfg.insecure_tls = a.p_cfg.insecure_tls
+	a.ui_progress.cancelled = false
+	cfg.progress = &a.ui_progress
+	tui.tui_spinner_tick(&a.tui_st, "Looking up models", 17, 0)
+	local status = prov.fetch_catalog(&cfg, &ids)
+	if cfg.api_key.len > 0 then host.mem_zero(cfg.api_key.ptr, cfg.api_key.len) end
+	tui.tui_spinner_clear(&a.tui_st)
+	if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
+	if a.ui_progress.cancelled then return false end
+	if status == 401 or status == 403 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Model lookup denied. Check your API key and permissions.")
+		return false
+	end
+	if ids.len == 0 then
+		if not tui.tui_input(&a.tui_st, "Model list unavailable", "Enter a model ID", false, &entry.default_model) then return false end
+		if prov.valid_model_id(entry.default_model.ptr, entry.default_model.len) then return true end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter a model ID without spaces.")
+		return false
+	end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local start: usize = 0
+	while start < ids.len do
+		local stop, found = buf.bytes_find(ids.ptr, ids.len, "\n", 1, start)
+		if not found or not tui.tui_menu_add(&menu, ((ids.ptr as u64) + (start as u64)) as *const u8, stop - start, "", 0) then return false end
+		start = stop + 1
+	end
+	local choice: i32 = 0
+	if menu.count > 1 then choice = tui.tui_select(&a.tui_st, "Select Model", &menu, 0, true) end
+	if choice < 0 then return false end
+	local model, len = tui.menu_get_label(&menu, choice as usize)
+	return buf.buf_push_bytes(&entry.default_model, model, len)
 end
 
 function run_custom_provider_wizard(a: *AgentState)
 	local entry: pstore.SavedProvider
 	pstore.saved_provider_init(&entry)
 	defer pstore.saved_provider_free(&entry)
-
-	if not tui.tui_input(&a.tui_st, "Provider name", "e.g. openrouter, ollama, groq", false, &entry.name) then
-		return
-	end
-	if entry.name.len == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Provider name cannot be empty.")
-		return
-	end
-	local ni: usize = 0
-	while ni < entry.name.len do
-		local nc = entry.name.ptr[ni]
-		if nc < 32 or nc == 127 then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Provider name contains invalid control characters.")
-			return
-		end
-		ni = ni + 1
-	end
 
 	local wire_menu: tui.TuiMenu
 	tui.tui_menu_init(&wire_menu)
@@ -3770,37 +4056,25 @@ function run_custom_provider_wizard(a: *AgentState)
 	local _w1 = tui.tui_menu_add_cstr(&wire_menu, "anthropic", "Anthropic Messages (/v1/messages)")
 	local _w2 = tui.tui_menu_add_cstr(&wire_menu, "openai-responses", "OpenAI Responses (/responses)")
 	local _w3 = tui.tui_menu_add_cstr(&wire_menu, "gemini", "Google Gemini GenerateContent")
-	local _w4 = tui.tui_menu_add_cstr(&wire_menu, "github-copilot", "GitHub Copilot token exchange")
 
-	local wchoice = tui.tui_select(&a.tui_st, "Wire protocol", &wire_menu as *const tui.TuiMenu, 0, false)
-	if wchoice < 0 then
+	local wchoice = tui.tui_select(&a.tui_st, "API type", &wire_menu, 0, false)
+	if wchoice < 0 then return end
+	local wire, len = tui.menu_get_label(&wire_menu, wchoice as usize)
+	entry.wire = pstore.wire_cstr_to_kind(wire, len)
+	if not tui.tui_input(&a.tui_st, "Base URL", "https://api.example.com/v1", false, &entry.base_url) then return end
+	if not custom_provider_name(&entry.base_url, &entry.name) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter an HTTP or HTTPS base URL without credentials, query or fragment.")
 		return
 	end
-
-	if wchoice == 1 then
-		entry.wire = prov.PROV_ANTHROPIC
-		local _u1 = buf.buf_push_cstr(&entry.base_url, "https://api.anthropic.com")
-	elseif wchoice == 2 then
-		entry.wire = prov.PROV_OPENAI_RESPONSES
-		local _u2 = buf.buf_push_cstr(&entry.base_url, "https://api.openai.com/v1")
-	elseif wchoice == 3 then
-		entry.wire = prov.PROV_GEMINI
-		local _u3 = buf.buf_push_cstr(&entry.base_url, "https://generativelanguage.googleapis.com")
-	elseif wchoice == 4 then
-		entry.wire = prov.PROV_GITHUB_COPILOT
-		local _u4 = buf.buf_push_cstr(&entry.base_url, "https://api.githubcopilot.com")
-	else
-		entry.wire = prov.PROV_OPENAI_COMPAT
-		local _u0 = buf.buf_push_cstr(&entry.base_url, "https://api.openai.com/v1")
+	if pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) >= 0 then
+		if not tui.tui_input(&a.tui_st, "Provider name already in use", "Choose a unique name", false, &entry.name) then return end
+		local _slash, qualified = buf.bytes_find(entry.name.ptr, entry.name.len, "/", 1, 0)
+		if entry.name.len == 0 or qualified or pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) >= 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Choose a unique provider name without slashes.")
+			return
+		end
 	end
-
-	if not tui.tui_input(&a.tui_st, "Base URL", "https://api.example.com/v1", false, &entry.base_url) then
-		return
-	end
-	if not tui.tui_input(&a.tui_st, "Default model", "e.g. deepseek-flash", false, &entry.default_model) then
-		return
-	end
-	if not tui.tui_input(&a.tui_st, "API key (masked · empty = use env var)", "sk-...", true, &entry.api_key) then
+	if not tui.tui_input(&a.tui_st, "API key (masked · empty for env or none)", "sk-...", true, &entry.api_key) then
 		return
 	end
 	if entry.api_key.len == 0 then
@@ -3809,24 +4083,7 @@ function run_custom_provider_wizard(a: *AgentState)
 		end
 	end
 
-	if not pstore.provider_store_upsert(&a.prov_store, &entry as *const pstore.SavedProvider) then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to save provider.")
-		return
-	end
-	local _sa = pstore.provider_store_set_active(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
-	local saved_ok = save_provider_store(a)
-	local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
-	local idx = pstore.provider_store_find(&a.prov_store, entry.name.ptr as *const u8, entry.name.len)
-	if idx >= 0 then
-		if pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-		end
-	end
-	if not saved_ok then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.toml.")
-		return
-	end
-	notify_provider_active(a, entry.name.ptr as *const u8, entry.name.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+	if choose_provider_model(a, &entry) then activate_provider(a, &entry) end
 end
 
 function run_remove_provider_wizard(a: *AgentState)
@@ -3893,7 +4150,7 @@ function add_provider_choice(menu: *tui.TuiMenu, name: *const buf.Buf, desc: *co
 	end
 end
 
-function handle_cmd_provider(a: *AgentState)
+function handle_cmd_provider(a: *AgentState, adding: bool)
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
@@ -3904,6 +4161,8 @@ function handle_cmd_provider(a: *AgentState)
 
 	local init_sel: i32 = 0
 	local saved_cnt = a.prov_store.count
+	local title: *const u8 = "Providers"
+	if adding then saved_cnt = 0; title = "Add Provider" end
 	local i: usize = 0
 	while i < saved_cnt do
 		local p = pstore.provider_store_at(&a.prov_store, i)
@@ -3915,28 +4174,30 @@ function handle_cmd_provider(a: *AgentState)
 		i = i + 1
 	end
 
-	local preset_map: [5]u32
+	local presets: [6]*const u8
+	presets[0] = "deepseek"
+	presets[1] = "openai"
+	presets[2] = "anthropic"
+	presets[3] = "gemini"
+	presets[4] = "openrouter"
+	presets[5] = "github-copilot"
 	local preset_cnt: usize = 0
-	local pi: u32 = 0
-	while pi < 5 do
-		local tmp: pstore.SavedProvider
-		preset_fill(pi, &tmp)
-		if pstore.provider_store_find(&a.prov_store, tmp.name.ptr as *const u8, tmp.name.len) < 0 then
-			preset_map[preset_cnt] = pi
-			preset_cnt = preset_cnt + 1
+	local pi: usize = 0
+	while pi < 6 do
+		local name = presets[pi]
+		local len = buf.cstr_len(name)
+		if pstore.provider_store_find(&a.prov_store, name, len) < 0 then
+			presets[preset_cnt] = name
+			preset_cnt += 1
 			buf.buf_clear(&desc)
-			local _d1 = buf.buf_push_cstr(&desc, "preset · ")
-			local _d2 = buf.buf_push_cstr(&desc, pstore.wire_kind_to_cstr(tmp.wire))
-			local _d3 = buf.buf_push_cstr(&desc, " · ")
-			local _d4 = display_model(&desc, tmp.default_model.ptr, tmp.default_model.len)
-			if tmp.wire == prov.PROV_GITHUB_COPILOT then
+			if buf.bytes_eq(name, len, "github-copilot", 14) then
 				local _manual = tui.tui_menu_add_cstr(&menu, "GitHub Copilot · manual token", "configure the HTTP provider")
 			else
-				add_provider_choice(&menu, &tmp.name, &desc)
+				if not display_provider(&desc, name, len) or not tui.tui_menu_add(&menu, desc.ptr, desc.len, "Add API key", 11) then return end
+				tui.tui_menu_alias(&menu, name, len)
 			end
 		end
-		pstore.saved_provider_free(&tmp)
-		pi = pi + 1
+		pi += 1
 	end
 
 	local oauth_idx = menu.count as i32
@@ -3950,32 +4211,17 @@ function handle_cmd_provider(a: *AgentState)
 	local add_idx = menu.count as i32
 	local _add = tui.tui_menu_add_cstr(&menu, "+ Add Custom Provider", "")
 	menu.action = menu.count
-	local choice = tui.tui_select(&a.tui_st, "Providers", &menu as *const tui.TuiMenu, init_sel, true)
+	local choice = tui.tui_select(&a.tui_st, title, &menu, init_sel, true)
 	if choice < 0 then
 		return
 	end
 
 	local cu = choice as usize
 	if cu < saved_cnt then
-		local p = pstore.provider_store_at(&a.prov_store, cu)
-		local nm: buf.Buf
-		if not buf.buf_init(&nm, p.name.len + 1) then
-			return
-		end
-		defer buf.buf_free(&nm)
-		local _cp = buf.buf_push_bytes(&nm, p.name.ptr as *const u8, p.name.len)
-		if pstore.provider_store_apply(&a.prov_store, cu, a.envp, &a.p_cfg) then
-			a.provider_configured = 1
-			local _sa = pstore.provider_store_set_active(&a.prov_store, nm.ptr as *const u8, nm.len)
-			local _sv = save_provider_store(a)
-			local _sy3 = sync_acp_client(a)
-			notify_provider_active(a, nm.ptr as *const u8, nm.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
-		else
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to apply saved provider.")
-		end
+		activate_provider(a, pstore.provider_store_at(&a.prov_store, cu))
 	elseif cu < saved_cnt + preset_cnt then
-		local pid = preset_map[cu - saved_cnt]
-		run_preset_provider_wizard(a, pid)
+		local name = presets[cu - saved_cnt]
+		run_preset_provider_wizard(a, name, buf.cstr_len(name))
 	elseif choice == oauth_idx then
 		handle_cmd_copilot(a)
 	elseif choice == add_idx then
@@ -3991,7 +4237,7 @@ struct _ModelOption
 	provider_len: usize
 	levels: u32
 	plain: bool
-	copilot: bool
+	qualified_effort: bool
 end
 
 function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u8
@@ -4022,7 +4268,7 @@ end
 
 // One record per provider/model. A saved default may precede the other variants
 // by many entries, so collect levels by base name, independent of catalog order.
-function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, copilot_levels: u32): bool
+function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, efforts: u32): bool
 	local sp = spec.ptr as *const u8
 	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
 	local o: _ModelOption
@@ -4030,10 +4276,10 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 	o.base_len = spec.len
 	o.provider_len = 0
 	if prefixed and slash + 1 < spec.len then o.provider_len = slash end
-	o.levels = copilot_levels
-	o.copilot = copilot_levels ~= 0
+	o.levels = efforts
+	o.qualified_effort = efforts ~= 0
 	o.plain = true
-	if acp_wire or (not prefixed and not o.copilot) then
+	if acp_wire or (not prefixed and not o.qualified_effort) then
 		local prefix: usize = 0
 		if prefixed then prefix = slash + 1 end
 		local base, level = acp.acp_split_effort_variant(((sp as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
@@ -4043,6 +4289,8 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 			local suffix = ((sp as u64) + ((o.base_len + 1) as u64)) as *const u8
 			o.levels = acp.acp_effort_bit(suffix, level)
 		end
+	end
+	if acp_wire or not prefixed or efforts ~= 0 then
 		local options = recs.ptr as *_ModelOption
 		local i: usize = 0
 		while i < recs.len / sizeof(_ModelOption) do
@@ -4064,6 +4312,16 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 	options[pos] = o
 	recs.len += sizeof(_ModelOption)
 	return true
+end
+
+function active_deepseek(a: *AgentState, spec: *buf.Buf): (usize, u32)
+	if a.remote_mode ~= 0 or a.provider_configured == 0 or a.p_cfg.kind ~= prov.PROV_OPENAI_COMPAT then return 0, 0 end
+	local base, _level = prov.wire_model(a.p_cfg.kind, a.p_cfg.model.ptr, a.p_cfg.model.len)
+	local levels = prov.deepseek_efforts(a.p_cfg.model.ptr, base)
+	if levels == 0 or not provider_status_label(a, spec) then return 0, 0 end
+	local prefix = spec.len - a.p_cfg.model.len
+	spec.len = prefix + base
+	return prefix, levels
 end
 
 function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
@@ -4103,14 +4361,14 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 				// Older servers only advertise the provider name.
 				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
 			end
-			local levels: u32 = 0
-			if buf.bytes_eq(wp, wn, "copilot-oauth", 13) then
-				levels = acp.effort_options(&doc, json.json_obj_get(&doc, ei, "efforts", 7))
-			end
+			local levels = acp.effort_options(&doc, json.json_obj_get(&doc, ei, "efforts", 7))
 			if not _model_add(is_acp, pool, recs, &tmp, levels) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
+	// An endpoint supplied on the command line need not have a saved entry.
+	local _prefix, active_levels = active_deepseek(a, &tmp)
+	if active_levels ~= 0 then return _model_add(false, pool, recs, &tmp, active_levels) end
 	return true
 end
 
@@ -4181,7 +4439,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
 	local _slash, qualified = buf.bytes_find(cur_ptr, cur_len, "/", 1, 0)
-	local cp_base, cp_level = acp.copilot_split_effort(cur_ptr, cur_len)
+	local effort_base, effort_len = acp.split_effort(cur_ptr, cur_len)
 	local matches: usize = 0
 	local i: usize = 0
 	while i < count do
@@ -4208,8 +4466,8 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			matches += 1
 		elseif opt.levels ~= 0 and cur_len > n + 1 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
 			local level: usize = 0
-			if opt.copilot and n == cp_base then level = cp_level
-			elseif not opt.copilot and cur_ptr[n] == 45 then level = cur_len - n - 1 end
+			if opt.qualified_effort and n == effort_base then level = effort_len
+			elseif not opt.qualified_effort and cur_ptr[n] == 45 then level = cur_len - n - 1 end
 			local bit = acp.acp_effort_bit(((cur_ptr as u64) + ((cur_len - level) as u64)) as *const u8, level)
 			if (opt.levels & bit) ~= 0 then
 				init_sel = (menu_base + i) as i32
@@ -4239,11 +4497,12 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
 		menu.action = menu.count
 		if mode == PICK_SESSION and a.remote_mode == 0 then
-			local _provider = tui.tui_menu_add_cstr(&menu, "+ Add Custom Provider", "")
+			local _provider = tui.tui_menu_add_cstr(&menu, "+ Add Provider", "")
+			tui.tui_menu_alias(&menu, "Add Custom Provider", 19)
 			menu.action = menu.count
 		end
 		choice = tui.tui_select(&a.tui_st, title, &menu, init_sel, true)
-		if choice == custom_idx + 1 then run_custom_provider_wizard(a); return 0 end
+		if choice == custom_idx + 1 then handle_cmd_provider(a, true); return 0 end
 	end
 	if choice < 0 then return 0 end
 	if mode == PICK_SUBAGENT and choice == 0 then
@@ -4289,7 +4548,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unsupported effort. Use /effort to see available levels.")
 			return 0
 		end
-		return set_model_effort(out_spec, sel.copilot, ctz32(bit))
+		return set_model_effort(out_spec, sel.qualified_effort, ctz32(bit))
 	end
 	local emenu: tui.TuiMenu
 	tui.tui_menu_init(&emenu)
@@ -4317,12 +4576,12 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local effort = tui.tui_select(&a.tui_st, pretty.ptr, &emenu, init_eff, true)
 	if effort < 0 or (effort as usize) >= emenu.count then return 0 end
 	if (effort as usize) < offset then return 1 end
-	return set_model_effort(out_spec, sel.copilot, picks[(effort as usize) - offset])
+	return set_model_effort(out_spec, sel.qualified_effort, picks[(effort as usize) - offset])
 end
 
-function set_model_effort(out_spec: *buf.Buf, copilot: bool, rank: u32): i32
+function set_model_effort(out_spec: *buf.Buf, qualified: bool, rank: u32): i32
 	local delimiter: *const u8 = "-"
-	if copilot then delimiter = "#effort=" end
+	if qualified then delimiter = "#effort=" end
 	if not buf.buf_push_cstr(out_spec, delimiter) or not buf.buf_push_cstr(out_spec, acp.acp_effort_name(rank)) or not buf.buf_ensure_nul(out_spec) then return 0 end
 	return 1
 end
@@ -4387,7 +4646,7 @@ function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usiz
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote model update failed.")
 		return false
 	end
-	notify_model_switched(a)
+	notify_model_switched(a, model_ptr, model_len)
 	return true
 end
 
@@ -4436,7 +4695,7 @@ function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): boo
 		local _rb = agent_rebuild_system_prompt(a)
 		sync_acp_client(a)
 		sync_tui_status(a)
-		notify_model_switched(a)
+		notify_model_switched(a, spec.ptr, spec.len)
 		return true
 	end
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch to ACP provider.")
@@ -4457,10 +4716,23 @@ function handle_cmd_model(a: *AgentState, requested: *const u8)
 	local spec_len = out_spec.len
 	if a.remote_mode ~= 0 then
 		remote_sync_model(a, spec_ptr, spec_len)
+		return
+	end
+	// Changing only effort must retain CLI endpoint/key overrides.
+	local current: buf.Buf
+	if not buf.buf_init(&current, 0) then return end
+	defer buf.buf_free(&current)
+	local prefix, levels = active_deepseek(a, &current)
+	local selected, _effort = acp.split_effort(spec_ptr, spec_len)
+	if levels ~= 0 and buf.bytes_eq(current.ptr, current.len, spec_ptr, selected) then
+		local model = ((spec_ptr as u64) + (prefix as u64)) as *const u8
+		if tab_buf_copy(&a.p_cfg.model, model, spec_len - prefix) and buf.buf_ensure_nul(&a.p_cfg.model) then
+			notify_model_switched(a, spec_ptr, spec_len)
+		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to change effort.") end
 	elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, spec_ptr, spec_len, a.envp, &a.p_cfg) then
 		a.provider_configured = 1
 		sync_acp_client(a)
-		notify_model_switched(a)
+		notify_model_switched(a, spec_ptr, spec_len)
 	elseif pick == 3 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider or model. Use <provider>/<model>.")
 	else
@@ -5246,6 +5518,7 @@ function run_rpc_loop(a: *AgentState): i64
 			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "get_state", 9, true, a.p_cfg.model.ptr as *const u8)
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "reload", 6) then
 			agent_reset_acp_session(a)
+			sync_tool_flags(a)
 			if a.no_plugins == 0 then
 				local _rp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
 			end
@@ -5297,23 +5570,42 @@ function tab_buf_copy(dst: *buf.Buf, src_ptr: *const u8, src_len: usize): bool
 	return true
 end
 
-function _push_sanitized_tab_title(dst: *buf.Buf, ptr: *const u8, len: usize)
-	local pushed: usize = 0
-	local i: usize = 0
-	while i < len do
-		local b = ptr[i]
-		if b >= 32 and b ~= 127 then
-			local _pb = buf.buf_push_byte(dst, b)
-			pushed = pushed + 1
-		elseif b == 9 or b == 10 or b == 13 then
-			local _ps = buf.buf_push_byte(dst, 32)
-			pushed = pushed + 1
-		end
-		i = i + 1
+function show_chat_title(a: *AgentState, p: *const u8, n: usize): bool
+	local t = tab_at(a, a.active_tab)
+	if (t as u64) == 0 then return false end
+	if t.title.len > 0 then return true end
+	if not tab_buf_copy(&t.title, p, n) then return false end
+	buf.buf_clear(&t.preview)
+	tabs_sync_tui(a)
+	return true
+end
+
+function reset_tab_title(a: *AgentState, record: u32)
+	local t = tab_at(a, a.active_tab)
+	buf.buf_clear(&t.title)
+	buf.buf_clear(&t.preview)
+	if record ~= 0 and not sess.session_read_payload(&a.session, record, &t.title) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot read saved chat title.")
 	end
-	if pushed == 0 then
-		local _fb = buf.buf_push_cstr(dst, "tab")
-	end
+	tabs_sync_tui(a)
+end
+
+// Keep the opening line local: the session catalog should never get a raw prompt.
+function preview_title(a: *AgentState, p: *const u8, n: usize)
+	local t = tab_at(a, a.active_tab)
+	if (t as u64) == 0 or t.title.len > 0 or t.preview.len > 0 then return end
+	local start: usize = 0
+	while start < n and p[start] <= 32 do start += 1 end
+	local stop = start
+	while stop < n and p[stop] ~= 10 and p[stop] ~= 13 do stop += 1 end
+	if tui.tui_sanitize_into(&t.preview, ((p as u64) + (start as u64)) as *const u8, stop - start, false) then tabs_sync_tui(a) end
+end
+
+function push_tab_name(dst: *buf.Buf, t: *const SessionTab)
+	local before = dst.len
+	if t.title.len > 0 then local _title = tui.tui_sanitize_into(dst, t.title.ptr, t.title.len, false)
+	else local _preview = buf.buf_push_bytes(dst, t.preview.ptr, t.preview.len) end
+	if dst.len == before then local _empty = buf.buf_push_cstr(dst, "New chat") end
 end
 
 function tabs_sync_tui(a: *AgentState)
@@ -5338,11 +5630,7 @@ function tabs_sync_tui(a: *AgentState)
 		if i > 0 then
 			local _nl = buf.buf_push_byte(&titles, 10)
 		end
-		if (t as u64) ~= 0 and t.title.len > 0 then
-			_push_sanitized_tab_title(&titles, t.title.ptr as *const u8, t.title.len)
-		else
-			local _tf = buf.buf_push_cstr(&titles, "tab")
-		end
+		push_tab_name(&titles, t)
 		local fl: u8 = 0
 		if (t as u64) ~= 0 then
 			fl = (t.flags & 255) as u8
@@ -5372,12 +5660,7 @@ function tab_append_empty(a: *AgentState, title_ptr: *const u8, title_len: usize
 		tab_free_fields(slot)
 		return -1
 	end
-	if title_len > 0 and (title_ptr as u64) ~= 0 then
-		local _st = tab_buf_copy(&slot.title, title_ptr, title_len)
-	else
-		local _s1 = buf.buf_push_cstr(&slot.title, "tab ")
-		local _s2 = buf.buf_push_u64(&slot.title, (a.tab_count + 1) as u64)
-	end
+	if not tab_buf_copy(&slot.title, title_ptr, title_len) then tab_free_fields(slot); return -1 end
 	local _sc = tab_buf_copy(&slot.cwd, a.cwd.ptr as *const u8, a.cwd.len)
 	if a.provider_configured ~= 0 or a.remote_mode ~= 0 then
 		local _sm = provider_status_label(a, &slot.model_spec)
@@ -5431,6 +5714,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 		return
 	end
 	local _sm = tab_buf_copy(&t.messages, a.messages.ptr as *const u8, a.messages.len)
+	local _cards = tab_buf_copy(&t.cards, a.cards.ptr, a.cards.len)
 	t.msg_count = a.msg_count
 	t.boundary = a.view.boundary; t.used = a.view.used; t.window = a.view.window
 	t.coarse = a.view.coarse
@@ -5457,6 +5741,7 @@ end
 
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	agent_reset_acp_session(a)
+	mcp.disconnect(&a.mcp_servers)
 	if idx >= a.tab_count then
 		return
 	end
@@ -5466,6 +5751,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 		return
 	end
 	local _lm = tab_buf_copy(&a.messages, t.messages.ptr as *const u8, t.messages.len)
+	local _cards = tab_buf_copy(&a.cards, t.cards.ptr, t.cards.len)
 	if a.automatic then swap_tab_history(a, t) end
 	a.msg_count = t.msg_count
 	context.free(&a.view)
@@ -5553,7 +5839,9 @@ function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draf
 	context.free(&a.view)
 	a.tui_st.literal_draft = false
 	agent_reset_acp_session(a)
+	mcp.disconnect(&a.mcp_servers)
 	buf.buf_clear(&a.messages)
+	buf.buf_clear(&a.cards)
 	a.msg_count = 0
 	a.turn_count = 0
 	a.total_in_tok = 0
@@ -5586,6 +5874,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		a.tui_st.literal_draft = false
 		agent_reset_acp_session(a)
 		buf.buf_clear(&a.messages)
+		buf.buf_clear(&a.cards)
 		a.msg_count = 0
 		a.turn_count = 0
 		a.total_in_tok = 0
@@ -5596,12 +5885,15 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		end
 		local t0 = tab_at(a, 0)
 		if (t0 as u64) ~= 0 then
+			buf.buf_clear(&t0.title)
+			buf.buf_clear(&t0.preview)
 			if a.remote_mode ~= 0 and t0.remote_id.len > 0 then
 				local _d0 = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, t0.remote_id.ptr as *const u8, t0.remote_id.len)
 				buf.buf_clear(&t0.remote_id)
 				local _c0 = remote_tab_create(a, t0.title.ptr as *const u8, t0.title.len, t0.model_spec.ptr as *const u8, t0.model_spec.len, &t0.remote_id)
 			end
 			buf.buf_clear(&t0.messages)
+			buf.buf_clear(&t0.cards)
 			buf.buf_clear(&t0.tx_pool)
 			buf.buf_clear(&t0.tx_offs)
 			buf.buf_clear(&t0.draft)
@@ -5666,18 +5958,19 @@ function tab_rename_active(a: *AgentState, name_ptr: *const u8, name_len: usize)
 	if (t as u64) == 0 then
 		return
 	end
-	local _cp = tab_buf_copy(&t.title, np, nl)
-	if a.remote_mode ~= 0 and t.remote_id.len > 0 then
+	if (a.shared or a.remote_mode ~= 0) and t.remote_id.len > 0 then
 		local jb: buf.Buf
-		if buf.buf_init(&jb, nl + 32) then
-			local ok = buf.buf_push_cstr(&jb, "{\"title\":")
-			ok = ok and buf.buf_push_json_str(&jb, np, nl)
-			ok = ok and buf.buf_push_byte(&jb, 125)
-			if ok then
-				local _ps = client.client_patch_session(&a.remote_cli as *const client.RemoteClient, t.remote_id.ptr as *const u8, t.remote_id.len, jb.ptr as *const u8, jb.len)
-			end
-			buf.buf_free(&jb)
+		local _init = buf.buf_init(&jb, 0)
+		defer buf.buf_free(&jb)
+		if not buf.buf_push_cstr(&jb, "{\"title\":") or not buf.buf_push_json_str(&jb, np, nl) or not buf.buf_push_byte(&jb, 125) or
+			not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, jb.ptr, jb.len) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to rename remote chat.")
+			return
 		end
+	elseif not save_record(a, sess.REC_SESSION_INFO, journal.CHAT_TITLE, np, nl) then return end
+	if not tab_buf_copy(&t.title, np, nl) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to rename chat.")
+		return
 	end
 	tabs_sync_tui(a)
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Renamed active tab.")
@@ -5703,13 +5996,7 @@ function handle_cmd_tabs(a: *AgentState, draft: *buf.Buf)
 		local t = tab_at(a, i)
 		buf.buf_clear(&lbl)
 		buf.buf_clear(&desc)
-		local _n1 = buf.buf_push_u64(&lbl, (i + 1) as u64)
-		local _n2 = buf.buf_push_cstr(&lbl, ". ")
-		if (t as u64) ~= 0 and t.title.len > 0 then
-			local _n3 = buf.buf_push_bytes(&lbl, t.title.ptr as *const u8, t.title.len)
-		else
-			local _n4 = buf.buf_push_cstr(&lbl, "tab")
-		end
+		push_tab_name(&lbl, t)
 		if i == a.active_tab then
 			local _n5 = buf.buf_push_cstr(&lbl, " *")
 		end
@@ -5982,6 +6269,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if not tab_buf_copy(&a.p_cfg.cache_key, s.id.ptr, s.id.len) then return -1 end
 		if s.local_client then
 			if s.no_plugins then a.no_plugins = 1 end
+			if s.no_mcp then a.no_mcp = true end
 			if s.no_context then a.no_context_files = 1 end
 			if s.trust then a.trust_project = 1 end
 			if s.reverse then a.acp_reverse = 1 end
@@ -6021,6 +6309,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		// Fork provides a private copy. Keep a single growing transcript here.
 		buf.buf_free(&a.messages)
 		a.messages = s.messages
+		a.cards = s.cards
 		a.msg_count = s.msg_count
 		a.turn_count = s.turns
 		a.total_in_tok = s.in_tokens
@@ -6040,7 +6329,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			if not context_report(a, s.operation == server.COMPACT, out_text) then return -1 end
 			s.used = a.view.used; s.window = a.view.window; s.boundary = a.view.boundary; s.folded = a.view.folded
 			s.coarse = a.view.coarse
-			s.allowance = a.view.allowance; s.rate = a.view.rate
+			s.allowance = a.view.allowance; s.rate = a.view.rate; s.cache_read = a.view.cached
 			return 0
 		end
 		local direct = a.has_session ~= 0 and (s.operation == server.TOOL or s.operation == server.COMMAND)
@@ -6058,6 +6347,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	local old = a.messages.len
 	a.steering = false
 	a.sse_out_fd = sse_fd
+	a.naming = s.auto_title and a.msg_count == 0
 	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
 		a.ui_progress.on_tick = _client_disconnected
 		a.ui_progress.on_activity = job_event
@@ -6075,6 +6365,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		elseif a.p_cfg.kind == prov.PROV_ACP then s.warm_wire = server.WARM_AGY end
 	end
 	s.messages = a.messages
+	s.cards = a.cards
 	s.msg_count = a.msg_count
 	s.turns = a.turn_count
 	s.in_tokens = a.total_in_tok
@@ -6368,6 +6659,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 			else print_stderr("Expected --code-mode hybrid|off\n"); return 2 end
 		elseif buf.bytes_eq(arg, alen, "--trust", 7) then
 			a.trust_project = 1
+		elseif buf.bytes_eq(arg, alen, "--no-mcp", 8) then
+			a.no_mcp = true
 		elseif buf.bytes_eq(arg, alen, "--no-plugins", 12) then
 			a.no_plugins = 1
 		elseif buf.bytes_eq(arg, alen, "--subagents", 11) then
@@ -6508,7 +6801,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		return 0
 	end
 	local sidx0: i32 = -1
-	if srv.session_count == 0 then sidx0 = server.server_session_create(&srv, "main", 4, a.cwd.ptr, a.cwd.len) end
+	if srv.session_count == 0 then sidx0 = server.server_session_create(&srv, "", 0, a.cwd.ptr, a.cwd.len) end
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
 		if (s0 as u64) ~= 0 and a.provider_configured ~= 0 then
@@ -6521,6 +6814,14 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		return 1
 	end
 	return 0
+end
+
+function mirror_cards(a: *AgentState, doc: *const json.JsonDoc): bool
+	local arr = json.json_obj_get(doc, 0, "toolCards", 9)
+	if arr < 0 then return true end
+	local p, n = json.json_raw_slice(doc, arr)
+	if doc.toks[arr as usize].kind ~= json.JSON_ARR or n < 2 then return false end
+	return doc.toks[arr as usize].size == 0 or journal.append(&a.cards, &p[1], n - 2)
 end
 
 // The server owns the journal. The terminal mirrors committed display state.
@@ -6554,9 +6855,13 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	defer buf.buf_free(&tmp)
 
 	if receive_activity(ctx.a, &doc, &tmp) then return 0 end
+	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "chatTitle", 9, &tmp) then
+		if not show_chat_title(ctx.a, tmp.ptr, tmp.len) then return 1 end
+		return 0
+	end
 	local appended = json.json_obj_get(&doc, 0, "append", 6)
 	if appended >= 0 and ctx.a.shared then
-		if not mirror_turn(ctx.a, &doc, json.json_arr_get(&doc, appended, 0)) then ctx.saw_error = 1 end
+		if not mirror_turn(ctx.a, &doc, json.json_arr_get(&doc, appended, 0)) or not mirror_cards(ctx.a, &doc) then ctx.saw_error = 1 end
 		return 0
 	end
 	if json.json_obj_get(&doc, 0, "sessionUpdate", 13) >= 0 then
@@ -6577,13 +6882,6 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			local tv, tok = json.json_as_i64_loose(&doc as *const json.JsonDoc, ti)
 			if tok and tv >= 0 then
 				ctx.a.turn_count = tv as u64
-			end
-		end
-		local ii = json.json_obj_get(&doc as *const json.JsonDoc, 0, "in_tokens", 9)
-		if ii >= 0 then
-			local iv, iok = json.json_as_i64_loose(&doc as *const json.JsonDoc, ii)
-			if iok and iv >= 0 then
-				ctx.a.total_in_tok = iv as u64
 			end
 		end
 		local oi = json.json_obj_get(&doc as *const json.JsonDoc, 0, "out_tokens", 10)
@@ -6609,6 +6907,8 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 
 	if extract_str_arg(&doc as *const json.JsonDoc, 0, "error", 5, &tmp) and tmp.len > 0 then
+		if ctx.reported and buf.bytes_eq(tmp.ptr, tmp.len, "prompt failed", 13) then return 0 end
+		ctx.reported = true
 		ctx.saw_error = 1
 		if ctx.to_tui ~= 0 then
 			tui.tui_append_notice(&ctx.a.tui_st, tui.TUI_NOTIFY_ERR, tmp.ptr as *const u8, tmp.len)
@@ -6680,27 +6980,12 @@ function remote_populate_tabs(a: *AgentState)
 								if mod_b.len > 0 then
 									local _cm = tab_buf_copy(&t.model_spec, mod_b.ptr as *const u8, mod_b.len)
 								end
-								local ti = json.json_obj_get(&doc as *const json.JsonDoc, oidx, "turns", 5)
-								if ti >= 0 then
-									local tv, tok = json.json_as_i64_loose(&doc as *const json.JsonDoc, ti)
-									if tok and tv >= 0 then
-										t.turns = tv as u64
-									end
-								end
-								local ii = json.json_obj_get(&doc as *const json.JsonDoc, oidx, "in_tokens", 9)
-								if ii >= 0 then
-									local iv, iok = json.json_as_i64_loose(&doc as *const json.JsonDoc, ii)
-									if iok and iv >= 0 then
-										t.in_tokens = iv as u64
-									end
-								end
-								local oi = json.json_obj_get(&doc as *const json.JsonDoc, oidx, "out_tokens", 10)
-								if oi >= 0 then
-									local ov, ook = json.json_as_i64_loose(&doc as *const json.JsonDoc, oi)
-									if ook and ov >= 0 then
-										t.out_tokens = ov as u64
-									end
-								end
+								t.turns = positive_field(&doc, oidx, "turns", 0)
+								t.in_tokens = positive_field(&doc, oidx, "in_tokens", 0)
+								t.out_tokens = positive_field(&doc, oidx, "out_tokens", 0)
+								t.used = positive_field(&doc, oidx, "contextUsed", 0)
+								t.window = positive_field(&doc, oidx, "contextWindow", 0)
+								t.cached_tokens = positive_field(&doc, oidx, "cached_tokens", 0)
 							end
 						end
 					end
@@ -6716,10 +7001,10 @@ function remote_populate_tabs(a: *AgentState)
 	end
 
 	if a.tab_count == 0 then
-		local tidx0 = tab_append_empty(a, "main", 4)
+		local tidx0 = tab_append_empty(a, "", 0)
 		if tidx0 >= 0 then
 			local t0 = tab_at(a, tidx0 as usize)
-			local _cs = remote_tab_create(a, "main", 4, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, &t0.remote_id)
+			local _cs = remote_tab_create(a, "", 0, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, &t0.remote_id)
 		end
 	end
 	if a.tab_count > 0 then
@@ -6729,6 +7014,8 @@ function remote_populate_tabs(a: *AgentState)
 			a.turn_count = t0.turns
 			a.total_in_tok = t0.in_tokens
 			a.total_out_tok = t0.out_tokens
+			a.total_cached_tok = t0.cached_tokens
+			a.view.used = t0.used; a.view.window = t0.window
 			if t0.model_spec.len > 0 then
 				local _cm0 = tab_buf_copy(&a.p_cfg.model, t0.model_spec.ptr as *const u8, t0.model_spec.len)
 				local _cm0n = buf.buf_ensure_nul(&a.p_cfg.model)
@@ -6738,9 +7025,7 @@ function remote_populate_tabs(a: *AgentState)
 end
 
 function session_counter(doc: *const json.JsonDoc, key: *const u8): u64
-	local n, ok = json.json_as_i64_loose(doc, json.json_obj_get(doc, 0, key, buf.cstr_len(key)))
-	if ok and n > 0 then return n as u64 end
-	return 0
+	return positive_field(doc, 0, key, 0)
 end
 
 // Fetch only the selected remote tab. A local tab also mirrors messages
@@ -6761,14 +7046,14 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	len -= 2
 	local count = doc.toks[arr as usize].size as u64
 	a.turn_count = session_counter(&doc, "turns")
-	a.total_in_tok = session_counter(&doc, "in_tokens")
 	a.total_out_tok = session_counter(&doc, "out_tokens")
 	read_metrics(a, &doc)
 	local _title = extract_str_arg(&doc, 0, "title", 5, &t.title)
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
 	local same_prefix = len >= a.messages.len and buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, a.messages.len)
 	if not same_prefix or count ~= a.msg_count then
-		if not tab_buf_copy(&a.messages, ptr, len) then return false end
+		buf.buf_clear(&a.cards)
+		if not mirror_cards(a, &doc) or not tab_buf_copy(&a.messages, ptr, len) then return false end
 		a.msg_count = count
 		replay_history(a)
 	end
@@ -6812,8 +7097,7 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 	defer buf.buf_free(&body)
 	defer buf.buf_free(&label)
 	if a.provider_configured ~= 0 then local _model = provider_status_label(a, &label) end
-	local ok = buf.buf_push_cstr(&body, "{\"title\":") and buf.buf_push_json_str(&body, t.title.ptr, t.title.len)
-	ok = ok and buf.buf_push_cstr(&body, ",\"cwd\":") and buf.buf_push_json_str(&body, a.cwd.ptr, a.cwd.len)
+	local ok = buf.buf_push_cstr(&body, "{\"cwd\":") and buf.buf_push_json_str(&body, a.cwd.ptr, a.cwd.len)
 	ok = ok and buf.buf_push_cstr(&body, ",\"model\":") and buf.buf_push_json_str(&body, label.ptr, label.len)
 	ok = ok and buf.buf_push_cstr(&body, ",\"agent\":") and buf.buf_push_json_str(&body, a.active_agent_name.ptr, a.active_agent_name.len)
 	ok = ok and json_switch(&body, ",\"readOnly\":", a.readonly_mode ~= 0) and json_switch(&body, ",\"codeMode\":", a.p_cfg.enable_chai ~= 0)
@@ -6825,7 +7109,9 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 		if buf.bytes_eq(t.server_options.ptr, t.server_options.len, body.ptr, body.len) then return true end
 		if not buf.buf_push_byte(&body, 125) or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then return false end
 	else
-		ok = json_switch(&body, ",\"noPlugins\":", a.no_plugins ~= 0) and json_switch(&body, ",\"noContext\":", a.no_context_files ~= 0)
+		ok = buf.buf_push_cstr(&body, ",\"title\":") and buf.buf_push_json_str(&body, t.title.ptr, t.title.len)
+		ok = ok and json_switch(&body, ",\"noPlugins\":", a.no_plugins ~= 0) and json_switch(&body, ",\"noContext\":", a.no_context_files ~= 0)
+		ok = ok and json_switch(&body, ",\"noMcp\":", a.no_mcp)
 		ok = ok and json_switch(&body, ",\"ephemeral\":", a.no_session ~= 0)
 		ok = ok and json_switch(&body, ",\"trust\":", a.trust_project ~= 0) and json_switch(&body, ",\"reverse\":", a.acp_reverse ~= 0)
 		ok = ok and json_switch(&body, ",\"insecure\":", a.p_cfg.insecure_tls ~= 0)
@@ -6900,19 +7186,19 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 
 	local started_ns = host.time_mono_ns()
 	tui.tui_stream_begin(&a.tui_st)
-	if a.shared then tui.tui_spinner_tick(&a.tui_st, "thinking", 8, 0)
-	else tui.tui_spinner_tick(&a.tui_st, "remote", 6, 0) end
+	tui.tui_thinking(&a.tui_st)
 	local rctx: _RemoteSseCtx
 	rctx.a = a
 	rctx.to_tui = 1
 	rctx.saw_delta = 0
 	rctx.saw_done = 0
 	rctx.saw_error = 0
+	rctx.reported = false
 	rctx.out_final = out_final
 	local ok = client.client_send_prompt_sse(
 		&a.remote_cli as *const client.RemoteClient,
 		t.remote_id.ptr as *const u8, t.remote_id.len,
-		prompt_ptr, prompt_len,
+		prompt_ptr, prompt_len, a.naming,
 		_remote_sse_cb as u64,
 		(&rctx as *_RemoteSseCtx) as u64
 	)
@@ -6932,7 +7218,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
 		if a.ui_progress.cancelled then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
-		else
+		elseif not rctx.reported then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
 		end
 		return -1
@@ -7128,6 +7414,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			if tkl > 0 then
 				host.mem_zero(tkp, tkl)
 			end
+		elseif buf.bytes_eq(arg, alen, "--no-mcp", 8) then
+			a.no_mcp = true
 		elseif buf.bytes_eq(arg, alen, "--no-plugins", 12) then
 			a.no_plugins = 1
 		elseif buf.bytes_eq(arg, alen, "--subagents", 11) then
@@ -7169,6 +7457,28 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 
 	if mcp_mode then
+		if argc >= 3 and (argv[2] as *const u8)[0] ~= 45 then
+			sync_tool_flags(&a)
+			if a.mcp_invalid then print_stderr("Invalid or unsupported ~/.abra/mcp.toml\n"); return 1 end
+			local op = argv[2] as *const u8
+			if buf.bytes_eq(op, buf.cstr_len(op), "list", 4) then
+				local _names = host.fd_write_all(1, a.mcp_servers.names.ptr, a.mcp_servers.names.len)
+				print_stdout("\n")
+				return 0
+			end
+			if argc ~= 4 or not buf.bytes_eq(op, buf.cstr_len(op), "tools", 5) then print_stderr("Usage: abra mcp list | tools <server>\n"); return 2 end
+			local name: buf.Buf
+			name.ptr = argv[3] as *u8; name.len = buf.cstr_len(name.ptr); name.cap = 0
+			local empty: buf.Buf
+			local result: buf.Buf
+			local _init = buf.buf_init(&empty, 0) and buf.buf_init(&result, 0)
+			defer buf.buf_free(&result)
+			local ok = mcp.invoke(&a.mcp_servers, &name, &empty, &empty, &result, 0 as *progress.Progress)
+			local _line = buf.buf_push_byte(&result, 10)
+			local _write = host.fd_write_all(1, result.ptr, result.len)
+			if not ok then return 1 end
+			return 0
+		end
 		return run_tool_server(&a)
 	end
 	if not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
@@ -7201,6 +7511,16 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
 		resolve_cli_model(&a, &cli_model, prov_len > 0)
+	elseif not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
+		a.mode == MODE_TUI and a.is_subagent == 0 and connect_url_len == 0 then
+		local path: buf.Buf
+		local _path = buf.buf_init(&path, 0)
+		defer buf.buf_free(&path)
+		if pstore.last_model_path(a.envp, &path) and host.fs_exists(path.ptr) ~= 0 then
+			if buf.read_file_all(path.ptr, &cli_model) and prov.valid_model_id(cli_model.ptr, cli_model.len) then
+				resolve_cli_model(&a, &cli_model, true)
+			else print_stderr("Warning: cannot read model selection from ~/.abra/last-model.\n") end
+		end
 	end
 	if req_agent_len > 0 then
 		if not apply_agent_by_name(&a, req_agent, req_agent_len, not explicit_model) then
@@ -7297,11 +7617,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			rctx.saw_delta = 0
 			rctx.saw_done = 0
 			rctx.saw_error = 0
+			rctx.reported = false
 			rctx.out_final = &final
 			local rok = client.client_send_prompt_sse(
 				&a.remote_cli as *const client.RemoteClient,
 				rid.ptr as *const u8, rid.len,
-				prompt_arg.ptr as *const u8, prompt_arg.len,
+				prompt_arg.ptr as *const u8, prompt_arg.len, false,
 				_remote_sse_cb as u64,
 				(&rctx as *_RemoteSseCtx) as u64
 			)
@@ -7334,9 +7655,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if a.remote_mode ~= 0 then
 		remote_populate_tabs(&a)
 	else
-		local _t0 = tab_append_empty(&a, "main", 4)
+		local _t0 = tab_append_empty(&a, "", 0)
+		if _t0 < 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
 		a.active_tab = 0
-		if a.shared and (_t0 < 0 or not shared_session(&a, tab_at(&a, 0))) then
+		if a.saved_title ~= 0 then reset_tab_title(&a, a.saved_title) end
+		if a.shared and not shared_session(&a, tab_at(&a, 0)) then
 			print_stderr("Failed to register shared Abra session.\n")
 			return 1
 		end
@@ -7400,6 +7723,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				tab_switch(&a, (a.active_tab + a.tab_count - 1) % a.tab_count, &line)
 			end
 			continue
+		elseif act == tui.TUI_ACT_TAB_CLOSE then
+			local _closed = tab_close(&a, a.tui_st.tab_close as usize, &line)
+			continue
 		elseif act >= tui.TUI_ACT_TAB_GOTO_BASE then
 			local gidx = (act - tui.TUI_ACT_TAB_GOTO_BASE) as usize
 			if gidx < a.tab_count then
@@ -7443,12 +7769,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			card.output = shout.text.ptr
 			card.output_len = shout.text.len
 			card.wall_ms = shout.wall_ms
-			if shout.exit_code ~= 0 then
-				card.is_error = 1
-			else
-				card.is_error = 0
-			end
-			card._pad = 0
+			card.is_error = shout.is_error
+			card.negative = shout.negative
 			tui.tui_append_tool_call(&a.tui_st, &card as *const tui.TuiToolCard)
 			tools.tool_out_free(&shout)
 			continue
@@ -7456,7 +7778,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new tab · Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
@@ -7466,7 +7788,14 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			tui.tui_clear_transcript(&a.tui_st)
 			append_tui_banner(&a)
 			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
+			if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
+			elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
+			else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
+			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			agent_reset_acp_session(&a)
+			sync_tool_flags(&a)
 			prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
 			if a.shared then buf.buf_clear(&tab_at(&a, a.active_tab).server_options) end
 			buf.buf_clear(&a.model_options)
@@ -7483,7 +7812,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(line.ptr, line.len, "/pivot", 6) then
 			if a.remote_mode ~= 0 then
 				local t = tab_at(&a, a.active_tab)
-				if (t as u64) == 0 or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, "{\"reset\":true}", 14) then
+				local reset = "{\"reset\":true,\"title\":\"\"}"
+				if (t as u64) == 0 or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, reset, buf.cstr_len(reset)) then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote conversation reset failed.")
 					continue
 				end
@@ -7494,10 +7824,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				continue
 			end
 			buf.buf_clear(&a.messages)
+			buf.buf_clear(&a.cards)
 			a.msg_count = 0
 			a.turn_count = 0; a.total_in_tok = 0; a.total_out_tok = 0; a.total_cached_tok = 0
 			a.uncertain = false
 			if a.shared then unlink_tab(tab_at(&a, a.active_tab)) end
+			reset_tab_title(&a, 0)
 			agent_reset_acp_session(&a)
 			context.free(&a.view)
 			// Rotate session prompt_cache_key for the fresh pivoted conversation
@@ -7536,6 +7868,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local prior: [8]u8
 			local known = sess.project_id(&a.cwd, &prior[0])
 			if host.fs_chdir(ndir) == 0 then
+				mcp.disconnect(&a.mcp_servers)
 				buf.buf_clear(&a.cwd)
 				local tmp_c: [4096]u8
 				if host.fs_getcwd(&tmp_c[0], 4096) > 0 then
@@ -7546,9 +7879,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 					if a.automatic and (not known or not sess.project_id(&a.cwd, &project[0]) or
 						not buf.bytes_eq(&project[0], 8, &prior[0], 8)) then
 						detach_history(&a)
+						reset_tab_title(&a, 0)
 						context.free(&a.view)
 						agent_reset_acp_session(&a)
 						buf.buf_clear(&a.messages)
+						buf.buf_clear(&a.cards)
 						a.msg_count = 0; a.turn_count = 0
 						a.total_in_tok = 0; a.total_out_tok = 0; a.total_cached_tok = 0
 						tui.tui_clear_transcript(&a.tui_st)
@@ -7567,7 +7902,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			handle_cmd_copilot(&a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
-			handle_cmd_provider(&a)
+			handle_cmd_provider(&a, false)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) then
 			handle_cmd_provider_direct(&a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
@@ -7606,7 +7941,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mspec, mlen, a.envp, &a.p_cfg) then
 					a.provider_configured = 1
 					sync_acp_client(&a)
-					notify_model_switched(&a)
+					notify_model_switched(&a, mspec, mlen)
 				elseif a.provider_configured == 0 then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No provider configured — run /provider first.")
 				else

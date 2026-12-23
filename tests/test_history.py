@@ -24,7 +24,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                          function=dict(name='read', arguments='{"path":"notes.txt"}'))])
             reason = 'tool_calls'
         else:
-            delta = dict(content=f'**ANSWER_{len(self.server.turns)}**')
+            title = 'Abra-Title: Active branch\n' if last['content'].endswith('keep this') else ''
+            delta = dict(content=title + f'**ANSWER_{len(self.server.turns)}**')
             reason = 'stop'
         chunk = json.dumps(dict(choices=[dict(delta=delta, finish_reason=reason)]))
         body = f'data: {chunk}\n\ndata: [DONE]\n\n'.encode()
@@ -89,7 +90,7 @@ def exercise(cmd, work, srv):
         options = tty.expect(b'Esc cancel')
         assert b'inspect notes' in options and b'independent' not in options and b'private' not in options
         tty.send(b'inspect\r')
-        tty.expect(b'1 tool call')
+        tty.expect(b'+ 1 read')
         tty.expect(b'from subdirectory')
         rows = '\n'.join(tty.redraw(108))
         assert 'inspect notes' in rows and 'different topic' not in rows and 'ANSWER_3' in rows and '**ANSWER' not in rows, rows
@@ -166,7 +167,15 @@ def exercise(cmd, work, srv):
             tty.expect(' · example · '.encode())
     finally:
         tty.close()
+    tty = Terminal([*base, '--standalone', '--continue'], work)
+    try:
+        tty.expect(b'Follow up')
+        rows = tty.redraw(108)
+        assert rows[0].strip().startswith('Active branch') and 'Abra-Title:' not in ''.join(rows), rows
+    finally:
+        tty.close()
     run('--continue', '-p', 'verify active')
+    assert 'Active branch' not in str(srv.turns[-1])
     assert [m['content'] for m in srv.turns[-1] if m['role'] == 'user'] == ['keep this', 'still here', 'verify active']
     (work / 'override').write_text('LAUNCH_ONLY_SYSTEM_DATA')
     run('--session', 'explicit.abra', '--system-prompt', 'override', '-p', 'explicit history')
