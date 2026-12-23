@@ -101,13 +101,15 @@ def exercise(cmd, root):
 
     paged = next(x for x in by_text if "[showing lines 2-2" in x)
     assert "1: [user] 2: 第二行" in paged and "contains NEEDLE" not in paged, paged
-    assert " of 8]" in paged, paged
+    # The saved tool message includes the path, range and truncation marker.
+    assert " of 11] [continue: session:1-5 offset=3 limit=1]" in paged, paged
 
     huge = next(x for x in by_text if "[continue: session:3@" in x)
-    assert huge.count("3: [tool]") == 1 and "offset=1" in huge and "limit=10" in huge, huge
+    assert huge.startswith("3: [tool] 1: huge.txt\n3: [tool] 2: [lines 1-1 of 1]\n3: [tool] 3: 界")
+    assert huge.count("3: [tool]") == 3 and "offset=3 limit=10" in huge, huge[-120:]
     assert huge.encode("utf-8")[-1:] == b"\n"
 
-    mixed = next(x for x in by_text if "=== ordinary.txt ===" in x)
+    mixed = next(x for x in by_text if x.startswith("ordinary.txt\n[lines 1-1 of 1]"))
     assert "ordinary file content" in mixed and "=== session:2 ===" in mixed, mixed
     assert "tool_calls" in mixed and '"name":"read"' in mixed, mixed
 
