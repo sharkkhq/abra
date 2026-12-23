@@ -71,13 +71,10 @@ def backpressure(cmd, work):
                 proc.stdin.flush()
                 reply = next_reply(reader, pending, time.monotonic() + 5)
                 assert reply['id'] == req['id'] and not reply['result'].get('isError')
-            os.close(rd)
-            rd = -1
             proc.stdin.close()
             assert proc.wait(timeout=5) == 0 and os.get_blocking(retained)
     finally:
-        if rd >= 0:
-            os.close(rd)
+        os.close(rd)
         os.close(wr)
         os.close(retained)
         if proc.poll() is None:

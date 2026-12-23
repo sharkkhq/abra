@@ -113,7 +113,8 @@ def test(cmd, work):
 
         phase = [dict(jsonrpc='2.0', id='init2', method='initialize', params={}),
                  rpc('fail', 'bash', command='printf failed; exit 7'),
-                 rpc('timeout', 'bash', command='printf started; sleep 4', timeout=1),
+                 rpc('timeout', 'bash', command='(sleep 1.05; touch late) & wait', timeout=1),
+                 rpc('exit124', 'bash', command='(sleep .1; touch expected) >/dev/null 2>&1 & exit 124'),
                  rpc('success', 'bash', command='printf success'),
                  rpc(1000, 'read', path='state'),
                  rpc('write', 'write', path='state', content='middle'),
@@ -129,6 +130,8 @@ def test(cmd, work):
         assert len(order) == len(by_id) == len(phase)
         assert 'failed' in content(by_id['fail']) and by_id['fail']['result']['isError']
         assert '[timed out after 1s]' in content(by_id['timeout'])
+        assert not (root / 'late').exists() and (root / 'expected').exists()
+        assert '[exit 124' in content(by_id['exit124']) and 'timed out' not in content(by_id['exit124'])
         assert content(by_id['success']).startswith('success')
         assert 'old' in content(by_id[1000]) and 'after' in content(by_id['last'])
         assert order.index('timeout') < order.index('write') < order.index('edit') < order.index('last')

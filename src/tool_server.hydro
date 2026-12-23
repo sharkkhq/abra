@@ -677,7 +677,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 			tout.worker_owner = s.owner
 		end
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
-		s.timed_out = tout.exit_code == 124
+		s.timed_out = tout.timed_out
 		if not ok then
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
 		end
@@ -784,8 +784,13 @@ export function tool_server_run(
 		buf.buf_clear(&line)
 	end
 	if s.watch_input and poll.remove(&s.loop, 0) < 0 then return false end
-	while (s.jobs as u64) ~= 0 or s.output.queued.len > 0 or activity.queued.len > 0 do
+	while (s.jobs as u64) ~= 0 or s.output.queued.len > 0 do
 		if pump(&s, -1) < 0 then return false end
+	end
+	// The activity reader is optional. Let an active reader catch up, but
+	// don't hold the MCP process open after the client has all its replies.
+	while activity.queued.len > 0 and host.poll_fd_write(activity.fd, progress.WAIT_MS) > 0 do
+		if not flush(activity) then break end
 	end
 	return true
 end

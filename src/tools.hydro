@@ -19,6 +19,7 @@ export struct ToolOut
 	truncated: u32
 	worker_owner: i32 // Nonzero inside an isolated MCP process group; owns spill files.
 	progress: *progress.Progress // optional caller hook, preserved across _out_reset
+	timed_out: bool
 end
 
 export struct EditPatch
@@ -134,6 +135,7 @@ region text
 
 export function tool_out_init(o: *ToolOut)
 	o.worker_owner = 0
+	o.timed_out = false
 	o.progress = 0 as *progress.Progress
 	local _d2 = buf.buf_init(&o.text, 0)
 	local _d4 = buf.buf_init(&o.spill_path, 0)
@@ -158,6 +160,7 @@ end
 // ============================================================================
 
 function _out_reset(o: *ToolOut)
+	o.timed_out = false
 	buf.buf_clear(&o.text)
 	buf.buf_clear(&o.spill_path)
 	o.exit_code = 0
@@ -1332,6 +1335,24 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	out.truncated = 1
 end
 
+function timeout_process(pid: i64, fd: i64, out: *ToolOut)
+	out.timed_out = true
+	local group = pid
+	if out.worker_owner ~= 0 then
+		// The worker must deliver the timeout response. Mask TERM only in
+		// this single-use worker, after the tool has inherited its signals.
+		local term: u64 = 1 << 14
+		if host.proc_sigmask(0, &term, 0 as *u64, 8) == 0 then group = host.proc_getpid() end
+	end
+	local _term = host.proc_kill(0 - group, 15)
+	if _term < 0 then local _leader = host.proc_kill(pid, 15) end
+	local _grace = host.sleep_ns(100000000)
+	if out.worker_owner == 0 then local _kill = host.proc_kill(0 - pid, 9) end
+	local _child = host.proc_kill(pid, 9)
+	local _close = host.fs_close(fd)
+	local _wait = host.proc_wait(pid, 0)
+end
+
 function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64, envp: *const u64): bool
 	local _group = host.proc_kill(0 - pid, 9)
 	local _child = host.proc_kill(pid, 9)
@@ -1537,13 +1558,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 		end
 	end
 	if timed_out then
-		local _d70 = host.proc_kill(0 - pid, 15)
-		local _d71 = host.proc_kill(pid, 15)
-		local _d72 = host.sleep_ns(100000000)
-		local _d74 = host.proc_kill(0 - pid, 9)
-		local _d75 = host.proc_kill(pid, 9)
-		local _d78 = host.fs_close(out_r)
-		local _d76 = host.proc_wait(pid, 0)
+		timeout_process(pid, out_r, out)
 		if cap.len > 0 and cap.ptr[cap.len - 1] ~= 10 then
 			_p_ch(&cap, 10)
 		end
@@ -2330,13 +2345,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	end
 
 	if timed_out then
-		local _g12 = host.proc_kill(0 - pid, 15)
-		local _g13 = host.proc_kill(pid, 15)
-		local _g14 = host.sleep_ns(100000000)
-		local _g15 = host.proc_kill(0 - pid, 9)
-		local _g16 = host.proc_kill(pid, 9)
-		local _g17 = host.fs_close(out_r)
-		local _g18 = host.proc_wait(pid, 0)
+		timeout_process(pid, out_r, out)
 		if cap.len > 0 and cap.ptr[cap.len - 1] ~= 10 then
 			_p_ch(&cap, 10)
 		end

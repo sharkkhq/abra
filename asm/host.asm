@@ -281,6 +281,8 @@ alias proc_kill = osproc.kill
 alias proc_getpid = osproc.getpid
 // hydro: function proc_sigpipe_set(ignore: u64): i64
 alias proc_sigpipe_set = osproc.sigpipe_set
+// hydro: function proc_sigmask(how: i32, set: *const u64, old: *u64, size: usize): i64
+alias proc_sigmask = osproc.rt_sigprocmask
 // hydro: function proc_exit(code: i64)
 alias proc_exit = osproc.exit
 // hydro: function proc_fcntl(fd: i32, cmd: i32, arg: u64): i64
