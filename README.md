@@ -45,7 +45,7 @@ abra server restart  # replace the shared server and print its new URL
 abra --standalone    # private terminal session, no server
 ```
 
-Use **`/restart`** in a shared terminal to restart the server from the binary on disk without closing clients. All shared terminals show **Attempting to reconnect...** while reconnecting. Drafts stay editable and inactive tabs reconnect when selected. Restarting interrupts running turns; check any unfinished work and send a prompt to continue. Abra does not resend interrupted prompts. After `abra server stop`, clients wait for a new server; press Esc to cancel the wait. Standalone and explicit `--connect` clients cannot restart the shared service.
+Use **`/restart`** in a shared terminal to restart the server from the binary on disk without closing clients. All shared terminals show **Attempting to reconnect...** while reconnecting. Drafts stay editable and inactive tabs reconnect when selected. Restarting interrupts running turns; check any unfinished work and send a prompt to continue. Abra does not resend interrupted prompts. After `abra server stop`, clients wait for a new server; press Esc to cancel the wait. Standalone and explicit `--connect` clients cannot restart the shared service. If a `--connect` prompt loses its connection, the terminal retries the session at the original URL with the original credentials.
 
 The default port is **7742**. If it is occupied, Abra warns and asks the OS for a free port. Use the reported URL. `abra serve --host 127.0.0.1 --port 0` starts a separate foreground server on an automatically chosen port. `abra --connect URL` still targets an explicit server. One-shot, RPC, MCP and child-agent invocations remain independent by default.
 

@@ -198,6 +198,42 @@ def restart_catalog(cmd, root):
         manage('stop')
 
 
+def reconnect_remote(cmd, root, provider):
+    env = dict(PATH=os.environ['PATH'], HOME=str(root))
+    with socket.create_server(('127.0.0.1', 0)) as reserved:
+        port = reserved.getsockname()[1]
+    url = f'http://127.0.0.1:{port}'
+
+    def start():
+        proc = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', str(port), '--token', 'test-only',
+                                 '--provider', 'openai', '--base-url', f'http://127.0.0.1:{provider.server_port}/v1',
+                                 '--api-key', 'mock-value'], cwd=root, env=env, stderr=subprocess.PIPE, text=True)
+        assert proc.stderr.readline().strip().endswith(url)
+        return proc
+
+    proc = start()
+    tty = Terminal([*cmd, '--connect', url, '--token', 'test-only'], root)
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'before\r')
+        tty.expect(b'reply before')
+        tty.expect(b'Follow up')
+        proc.terminate()
+        proc.wait(timeout=5)
+        tty.send(b'do-not-retry\r')
+        tty.expect(b'Attempting to reconnect...')
+        proc = start()
+        tty.expect(b'Reconnected. Send a prompt to continue.')
+        tty.send(b'after\r')
+        tty.expect(b'reply after')
+        history = [m['content'] for m in provider.last_messages if m['role'] == 'user']
+        assert history == ['before', 'after'], history
+    finally:
+        tty.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def exercise(cmd, root, provider):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
     skill = root / 'project/.abra/skills/example'
@@ -351,6 +387,8 @@ if __name__ == '__main__':
         try:
             exercise(cmd, Path(tmp), server)
             shared_clients(cmd, Path(tmp), server)
+            with tempfile.TemporaryDirectory() as remote:
+                reconnect_remote(cmd, Path(remote), server)
         finally:
             server.shutdown()
     with tempfile.TemporaryDirectory() as tmp:
