@@ -2628,6 +2628,54 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 	return rc
 end
 
+function stamp(b: *buf.Buf, field: *const u8, started: u64, at: u64): bool
+	if not buf.buf_push_cstr(b, field) then return false end
+	if at == 0 or at < started then return buf.buf_push_cstr(b, "null") end
+	return buf.buf_push_u64(b, (at - started) / 1000000)
+end
+
+// Emit once per provider call, including errors. Keep observations out of
+// the transcript, the prompt prefix and plain -p output.
+function request_metrics(a: *AgentState, r: *const prov.LlmReply, started: u64, elapsed: u64, ok: bool, warm: bool)
+	if a.sse_out_fd < 0 and a.mode ~= MODE_JSON and a.mode ~= MODE_RPC and (a.mode ~= MODE_PRINT or a.verbose == 0 or a.live_child) then return end
+	local b: buf.Buf
+	if not buf.buf_init(&b, 0) then return end
+	defer buf.buf_free(&b)
+	local m = &r.timing
+	local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	local state: *const u8 = "completed"
+	if a.p_cfg.aborted ~= 0 then state = "cancelled"
+	elseif not ok or r.is_error ~= 0 then state = "failed" end
+	local valid = buf.buf_push_cstr(&b, "{\"type\":\"request_metrics\",\"scope\":")
+	if peer then valid = valid and buf.buf_push_cstr(&b, "\"acp_turn\"") and json_switch(&b, ",\"warm\":", warm)
+	else valid = valid and buf.buf_push_cstr(&b, "\"generation\",\"retries\":") and buf.buf_push_u64(&b, m.retries) and
+		buf.buf_push_cstr(&b, ",\"http_status\":") and buf.buf_push_u64(&b, r.http_status as u64) end
+	local wire = pstore.wire_kind_to_cstr(a.p_cfg.kind)
+	valid = valid and buf.buf_push_cstr(&b, ",\"wire\":") and buf.buf_push_json_str(&b, wire, buf.cstr_len(wire)) and
+		buf.buf_push_cstr(&b, ",\"model\":") and buf.buf_push_json_str(&b, a.p_cfg.model.ptr, a.p_cfg.model.len) and
+		buf.buf_push_cstr(&b, ",\"status\":") and buf.buf_push_json_str(&b, state, buf.cstr_len(state)) and
+		buf.buf_push_cstr(&b, ",\"request\":") and buf.buf_push_u64(&b, a.turn_count) and
+		stamp(&b, ",\"sent_ms\":", started, m.sent) and stamp(&b, ",\"first_byte_ms\":", started, m.first_byte) and
+		stamp(&b, ",\"first_text_ms\":", started, m.first_text) and stamp(&b, ",\"first_tool_ms\":", started, m.first_tool) and
+		stamp(&b, ",\"tool_ready_ms\":", started, m.tool_ready) and buf.buf_push_cstr(&b, ",\"duration_ms\":") and buf.buf_push_u64(&b, elapsed) and
+		buf.buf_push_cstr(&b, ",\"tool_calls\":") and buf.buf_push_u64(&b, m.tools) and
+		buf.buf_push_cstr(&b, ",\"input_tokens\":") and buf.buf_push_u64(&b, r.prompt_tokens) and
+		buf.buf_push_cstr(&b, ",\"cached_tokens\":") and buf.buf_push_u64(&b, r.cached_tokens) and
+		buf.buf_push_cstr(&b, ",\"uncached_tokens\":")
+	if r.prompt_tokens >= r.cached_tokens then valid = valid and buf.buf_push_u64(&b, r.prompt_tokens - r.cached_tokens)
+	else valid = valid and buf.buf_push_cstr(&b, "null") end
+	valid = valid and
+		buf.buf_push_cstr(&b, ",\"output_tokens\":") and buf.buf_push_u64(&b, r.completion_tokens) and
+		buf.buf_push_cstr(&b, ",\"reasoning_tokens\":")
+	if m.has_reasoning then valid = valid and buf.buf_push_u64(&b, m.reasoning_tokens)
+	else valid = valid and buf.buf_push_cstr(&b, "null") end
+	if not valid or not buf.buf_push_byte(&b, 125) then return end
+	if a.sse_out_fd >= 0 then local _s = server.server_sse_send(a.sse_out_fd, "request_metrics", b.ptr, b.len)
+	elseif a.mode == MODE_PRINT then
+		if buf.buf_push_byte(&b, 10) then local _v = host.fd_write_all(2, b.ptr, b.len) end
+	else local _emit = rpc.rpc_emit_line(b.ptr, b.len) end
+end
+
 function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	defer clear_pending_calls(a)
 	defer tui.tui_jobs_finish(&a.tui_st)
@@ -2736,6 +2784,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			&reply
 		)
 		local wall_ms = (host.time_mono_ns() - t0) / 1000000
+		request_metrics(a, &reply, t0, wall_ms, ok, warm)
 		if a.mode == MODE_TUI then
 			tui.tui_set_progress(&a.tui_st, false)
 			tui.tui_spinner_clear(&a.tui_st)

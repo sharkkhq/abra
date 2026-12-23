@@ -30,8 +30,8 @@ def peer():
             if params['configId'] in ('reasoning_effort', 'thought_level'):
                 assert params['configId'] == ('reasoning_effort' if sys.argv[1] == '--acp' else 'thought_level')
                 flag = Path.home() / 'reject'
-                if flag.exists():
-                    flag.unlink()
+                if flag.exists() or model == 'auto':
+                    flag.unlink(missing_ok=True)
                     print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='rejected'))), flush=True)
                     continue
                 effort = params['value']
@@ -47,7 +47,7 @@ def peer():
 
 def exercise(cmd, root, copilot):
     provider, base, sep = ('copilot-oauth', 'mai-code-2', '#effort=') if copilot else ('acp', 'gemini-4-neon', '-')
-    other = 'auto' if copilot else 'gemini-4-hydrogen'
+    other = 'second-capable' if copilot else 'gemini-4-hydrogen'
     for name in ('copilot', 'agy'):
         script = root / name
         script.write_text(f'#!{sys.executable}\n' + Path(__file__).read_text())
@@ -55,7 +55,7 @@ def exercise(cmd, root, copilot):
     env = dict(HOME=str(root), PATH=str(root), PYTHONPATH=str(Path(__file__).resolve().parent))
     (root / '.abra').mkdir()
     if copilot:
-        (root / '.abra/copilot-models').write_text('mai-code-2\t124\t262144\nauto\t0\t262144\n')
+        (root / '.abra/copilot-models').write_text('mai-code-2\t124\t262144\nsecond-capable\t24\t262144\nauto\t0\t262144\n')
     def spec(level, name=base):
         return provider + '/' + name + (sep + level if level else '')
     def calls():
@@ -68,6 +68,9 @@ def exercise(cmd, root, copilot):
     assert [r['text'] for r in map(json.loads, run.stdout.splitlines()) if r['type'] == 'assistant_message'] == ['high', 'low'], run
     first, second = calls()
     assert first['pid'] == second['pid'] and second['text'] == 'second' and second['changes'] == 1
+    metrics = [e for e in map(json.loads, run.stdout.splitlines()) if e['type'] == 'request_metrics']
+    assert [m['warm'] for m in metrics] == [False, True], metrics
+    assert all(m['first_tool_ms'] is None and m['first_text_ms'] is not None for m in metrics)
 
     server = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local', '--provider', provider,
                                '--no-plugins', '--subagents'], env=env, cwd=root, stderr=subprocess.PIPE, text=True)
@@ -97,8 +100,12 @@ def exercise(cmd, root, copilot):
         before = calls()
         request(path + '/prompt', dict(message='reject'), status=500)
         assert calls() == before
+        replay = request(path + '/events', stream=True)
+        failed, = [e for e in (json.loads(l[5:]) for l in replay.splitlines() if l.startswith('data:')) if e.get('type') == 'request_metrics']
+        assert failed['status'] == 'failed' and failed['sent_ms'] is None and failed['first_text_ms'] is None
         recovered = turn('high')['pid']
         assert recovered != fresh['pid']
+        assert 'Previous Abra conversation' in calls()[-1]['text']
         patch(reload=True, model=spec('low'))
         reset = turn('low')['pid']
         assert reset != recovered
@@ -110,6 +117,11 @@ def exercise(cmd, root, copilot):
             new = turn(level)
             assert new['pid'] != changed['pid'] and spec(level, other) in new['args']
             changed = new
+        if copilot:
+            before = calls()
+            patch(model=spec('medium', 'auto'), subagents=False)
+            request(path + '/prompt', dict(message='unsupported'), status=500)
+            assert calls() == before
     finally:
         server.terminate()
         server.wait(timeout=5)

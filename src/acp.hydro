@@ -62,6 +62,7 @@ export struct AcpClient
 	on_update:       function(u64, *const json.JsonDoc, i32)
 	tool_target:     function(*const u8, usize, *const u8, usize, *buf.Buf)
 	update_ctx:      u64
+	timing:          *progress.RequestTiming // borrowed only during session/prompt
 	progress:        *progress.Progress
 	next_terminal:   u64
 	cwd:             buf.Buf
@@ -1904,6 +1905,7 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 				local saved: json.JsonDoc
 				json.json_doc_init(&saved)
 				defer json.json_doc_free(&saved)
+				_observe_tool(c, false)
 				if c.on_update ~= nil and json.json_parse(&saved, m.start.ptr, m.start.len) then c.on_update(c.update_ctx, &saved, 0) end
 				m.executed = true
 				return false
@@ -1951,10 +1953,19 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 	end
 	if direct then m.executed = true; buf.buf_free(&m.start); return false end
 	if not m.executed then
+		if (c.timing as u64) ~= 0 and c.timing.first_tool == 0 then c.timing.first_tool = host.time_mono_ns() end
 		local p, size = json.json_raw_slice(doc, idx)
 		if not buf.buf_push_bytes(&m.start, p, size) then return false end
 	end
 	return buf.buf_push_bytes(&m.id, id, n)
+end
+
+function _observe_tool(c: *AcpClient, ready: bool)
+	if (c.timing as u64) == 0 then return end
+	local now = host.time_mono_ns()
+	if c.timing.first_tool == 0 then c.timing.first_tool = now end
+	if ready and c.timing.tool_ready == 0 then c.timing.tool_ready = now end
+	c.timing.tools += 1
 end
 
 function _activity_drain(c: *AcpClient): bool
@@ -1977,7 +1988,10 @@ function _activity_drain(c: *AcpClient): bool
 				if _get(&doc, 0, "activity") >= 0 then
 					progress.activity(c.progress, 0, progress.RELAY, c.activity_rx.ptr, c.activity_rx.len)
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
-					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then local _seen = _mirror(c, &doc, 0, true) end
+					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then
+						local _seen = _mirror(c, &doc, 0, true)
+						_observe_tool(c, true)
+					end
 					c.on_update(c.update_ctx, &doc, 0)
 				end
 			end
@@ -2047,6 +2061,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			_read_usage(req, &doc, _get(&doc, meta, "turnUsage"))
 		elseif _str_eq_tok(&doc, kind, "tool_call", 9) or _str_eq_tok(&doc, kind, "tool_call_update", 16) then
 			if _mirror(c, &doc, update, false) then return 0 end
+			if _str_eq_tok(&doc, kind, "tool_call", 9) then _observe_tool(c, false) end
 		end
 		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end
 		return 0
@@ -2063,6 +2078,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		_set_error_cstr(c, "stream decode failed" as *const u8)
 		return -1
 	end
+	if tmp.len > 0 and (c.timing as u64) ~= 0 and c.timing.first_text == 0 then c.timing.first_text = host.time_mono_ns() end
 	if not buf.buf_push_bytes(req.out_text, tmp.ptr as *const u8, tmp.len) then
 		_set_error_cstr(c, "stream decode failed" as *const u8)
 		return -1
@@ -2127,6 +2143,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		_terminate_child(c)
 		return false
 	end
+	if (c.timing as u64) ~= 0 then c.timing.sent = host.time_mono_ns() end
 	local event: poll.PollEvent
 	local chunk: [8192]u8
 	local line: buf.Buf
@@ -2200,6 +2217,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
+		if (c.timing as u64) ~= 0 and c.timing.first_byte == 0 then c.timing.first_byte = host.time_mono_ns() end
 		if not buf.buf_push_bytes(&c.rx, &chunk[0] as *const u8, nr as usize) then
 			local _oc = _send_cancel(c)
 			_set_error_cstr(c, "out of memory" as *const u8)

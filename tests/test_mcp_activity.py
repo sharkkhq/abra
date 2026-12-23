@@ -51,6 +51,11 @@ def mirrored(cmd, work):
     proc = subprocess.run([*cmd, '--no-session', '--provider', 'copilot-oauth', '--mode', 'json', 'test'],
                           cwd=work, env=env, text=True, capture_output=True, timeout=15, check=True)
     results = [e for e in map(json.loads, proc.stdout.splitlines()) if e['type'] == 'tool_result']
+    metrics, = [e for e in map(json.loads, proc.stdout.splitlines()) if e['type'] == 'request_metrics']
+    assert metrics['scope'] == 'acp_turn' and metrics['tool_calls'] == 3, metrics
+    assert metrics['sent_ms'] <= metrics['first_tool_ms'] <= metrics['tool_ready_ms'] <= metrics['duration_ms']
+    assert metrics['first_byte_ms'] <= metrics['first_text_ms'] <= metrics['duration_ms']
+    assert metrics['reasoning_tokens'] is None and not metrics['warm']
     assert len(results) == 3 and sum(e['isError'] for e in results) == 1, str(results)[:250]
     assert 'rejected' in proc.stdout and 'duplicate' not in proc.stdout
 

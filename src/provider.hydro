@@ -56,8 +56,9 @@ export struct LlmReply
 	cached_tokens: u64
 	http_status: u32
 	is_error: u32
+	timing: progress.RequestTiming
 end
-const assert(sizeof(LlmReply) == 176)
+const assert(sizeof(LlmReply) == 176 + sizeof(progress.RequestTiming))
 
 export struct ProviderCfg
 	kind: u32
@@ -250,6 +251,7 @@ export function llm_reply_free(r: *LlmReply)
 end
 
 function _reply_reset(r: *LlmReply)
+	host.mem_zero(&r.timing as *u8, sizeof(progress.RequestTiming))
 	buf.buf_clear(&r.text)
 	buf.buf_clear(&r.reasoning)
 	buf.buf_clear(&r.tc_pool)
@@ -470,7 +472,11 @@ function _push_tool_call(out: *LlmReply, p: *const TcParts): bool
 	if not buf.buf_push_bytes(&out.tc_pool, p.args_ptr, p.args_len) then
 		return false
 	end
-	return buf.buf_push_bytes(&out.tc_items, &item as *const u8, sizeof(ToolCallItem))
+	if not buf.buf_push_bytes(&out.tc_items, &item as *const u8, sizeof(ToolCallItem)) then return false end
+	if out.timing.tool_ready == 0 then out.timing.tool_ready = host.time_mono_ns() end
+	if out.timing.first_tool == 0 then out.timing.first_tool = out.timing.tool_ready end
+	out.timing.tools += 1
+	return true
 end
 
 function _ensure_args_object(args_buf: *buf.Buf): bool
@@ -2114,10 +2120,23 @@ function _fill_error_from_doc(doc: *const json.JsonDoc, out: *LlmReply): bool
 	return _fill_error_from_obj(doc, 0, out)
 end
 
+function _reasoning_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
+	local details = _json_get(doc, usage, "completion_tokens_details")
+	if details < 0 then details = _json_get(doc, usage, "output_tokens_details") end
+	local idx = _json_get(doc, details, "reasoning_tokens")
+	if idx < 0 then idx = _json_get(doc, usage, "thoughtsTokenCount") end
+	local value, valid = json.json_as_i64_loose(doc, idx)
+	if valid and value >= 0 then
+		out.timing.reasoning_tokens = value as u64
+		out.timing.has_reasoning = true
+	end
+end
+
 function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
 	if usage < 0 then
 		return
 	end
+	_reasoning_usage(doc, usage, out)
 	out.prompt_tokens = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
 	out.completion_tokens = _json_field_u64(doc, usage, "completion_tokens" as *const u8)
 	local cached = _json_field_u64(doc, usage, "prompt_cache_hit_tokens" as *const u8)
@@ -2283,6 +2302,7 @@ function _capture_responses_usage(doc: *const json.JsonDoc, usage: i32, out: *Ll
 	if usage < 0 then
 		return
 	end
+	_reasoning_usage(doc, usage, out)
 	local pt = _json_field_u64(doc, usage, "input_tokens" as *const u8)
 	if pt == 0 then
 		pt = _json_field_u64(doc, usage, "prompt_tokens" as *const u8)
@@ -2537,6 +2557,7 @@ function _parse_gemini(doc: *const json.JsonDoc, out: *LlmReply): bool
 	end
 
 	local um = _json_get(doc, 0, "usageMetadata" as *const u8)
+	if um >= 0 then _reasoning_usage(doc, um, out) end
 	if um >= 0 then
 		out.prompt_tokens = _json_field_u64(doc, um, "promptTokenCount" as *const u8)
 		out.completion_tokens = _json_field_u64(doc, um, "candidatesTokenCount" as *const u8)
@@ -2628,7 +2649,9 @@ function _tc_find_slot(accs: *buf.Buf, index: u32): i32
 	return -1
 end
 
-function _tc_get_or_add(accs: *buf.Buf, index: u32): i32
+function _tc_get_or_add(st: *SseStream, index: u32): i32
+	if st.out.timing.first_tool == 0 then st.out.timing.first_tool = host.time_mono_ns() end
+	local accs = &st.tc_accs
 	local found = _tc_find_slot(accs, index)
 	if found >= 0 then
 		return found
@@ -2737,6 +2760,7 @@ function _sse_emit_text_delta(st: *SseStream, idx: i32): i32
 		return 1
 	end
 	if st.delta_buf.len > 0 then
+		if st.out.timing.first_text == 0 then st.out.timing.first_text = host.time_mono_ns() end
 		if not buf.buf_push_bytes(&st.out.text, st.delta_buf.ptr as *const u8, st.delta_buf.len) then
 			_sse_fail(st, "stream decode failed" as *const u8)
 			return 1
@@ -2794,7 +2818,7 @@ function _sse_dispatch_openai(st: *SseStream): i32
 							local tci = json.json_arr_get(&st.doc, tcs, k)
 							if tci >= 0 then
 								local idx_u = _json_field_u32_or(&st.doc, tci, "index" as *const u8, k)
-								local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+								local slot = _tc_get_or_add(st, idx_u)
 								if slot < 0 then
 									_sse_fail(st, "stream tool-call allocation failed" as *const u8)
 									return 1
@@ -2878,7 +2902,7 @@ function _sse_dispatch_anthropic(st: *SseStream): i32
 				local cbp = st.tmp_buf.ptr as *const u8
 				local cbl = st.tmp_buf.len
 				if buf.bytes_eq(cbp, cbl, "tool_use" as *const u8, 8) then
-					local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+					local slot = _tc_get_or_add(st, idx_u)
 					if slot < 0 then
 						_sse_fail(st, "stream tool-call allocation failed" as *const u8)
 						return 1
@@ -3016,7 +3040,7 @@ function _sse_dispatch_responses(st: *SseStream): i32
 		if item >= 0 then
 			buf.buf_clear(&st.tmp_buf)
 			if _json_field_str(&st.doc, item, "type" as *const u8, &st.tmp_buf) and buf.bytes_eq(st.tmp_buf.ptr as *const u8, st.tmp_buf.len, "function_call" as *const u8, 13) then
-				local slot = _tc_get_or_add(&st.tc_accs, idx_u)
+				local slot = _tc_get_or_add(st, idx_u)
 				if slot < 0 then
 					_sse_fail(st, "stream tool-call allocation failed" as *const u8)
 					return 1
@@ -3299,6 +3323,9 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 	local last_rc: i32 = 0
 	while true do
 		last_rc = http.http_request_pooled(&cfg.conn, opts, &resp, cb_fn_u, state_u)
+		out.timing.sent = resp.sent_ns
+		out.timing.first_byte = resp.first_byte_ns
+		out.timing.retries = retry as u64
 		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
 			cfg.aborted = 1
 			state.aborted = 1
@@ -3577,7 +3604,9 @@ export function provider_complete(
 			end
 		end
 		if acp_client.first_prompt and acp_client.model_window > 0 then cfg.model_window = acp_client.model_window end
+		acp_client.timing = &out.timing
 		local acp_ok = acp.acp_client_prompt(acp_client, &areq)
+		acp_client.timing = 0 as *progress.RequestTiming
 		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then cfg.aborted = 1 end
 		out.prompt_tokens = areq.prompt_tokens
 		out.completion_tokens = areq.completion_tokens
@@ -3710,6 +3739,9 @@ export function provider_complete(
 	local retry: u32 = 0
 	while true do
 		local rc = http.http_request_pooled(&cfg.conn, &opts, &resp, 0 as u64, 0 as u64)
+		out.timing.sent = resp.sent_ns
+		out.timing.first_byte = resp.first_byte_ns
+		out.timing.retries = retry as u64
 		if rc < 0 then
 			buf.buf_clear(&out.error_msg)
 			local _p1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
@@ -3796,6 +3828,7 @@ export function provider_complete(
 		out.is_error = 1
 		return false
 	end
+	if out.text.len > 0 and out.timing.first_text == 0 then out.timing.first_text = host.time_mono_ns() end
 	if cfg.stream_cb_fn ~= 0 then
 		local crc = host.call_stream_cb(cfg.stream_cb_fn, cfg.stream_cb_ctx, out.text.ptr as *const u8, out.text.len)
 		if crc ~= 0 then

@@ -1,0 +1,91 @@
+"""Measure real streaming boundaries, warm sessions, usage and HTTP retries locally."""
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from test_server import api
+
+
+class Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        obj = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        messages = obj['messages']
+        assert 'request_metrics' not in str(messages)
+        if self.server.retry:
+            self.server.retry = False
+            self.send_error(429)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.wfile.write(b': keepalive\n\n')
+
+        def emit(delta, finish=None, **usage):
+            data = dict(choices=[dict(delta=delta, finish_reason=finish)], usage=usage)
+            self.wfile.write(('data: ' + json.dumps(data) + '\n\n').encode())
+
+        time.sleep(.04)
+        if messages[-1]['role'] == 'user' and messages[-1]['content'].endswith('call'):
+            emit(dict(tool_calls=[dict(index=0, id='r', type='function', function=dict(name='read', arguments='{'))]))
+            time.sleep(.04)
+            emit(dict(tool_calls=[dict(index=0, function=dict(arguments='"path":"sample"}'))]), 'tool_calls',
+                 prompt_tokens=100, completion_tokens=20, prompt_tokens_details=dict(cached_tokens=65),
+                 completion_tokens_details=dict(reasoning_tokens=3))
+        else:
+            emit(dict(content='text'), 'stop', prompt_tokens=140, completion_tokens=1)
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+def test(cmd, root, mock):
+    env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    (root / 'sample').write_text('private source\n')
+    args = ['--provider', 'openai', '--base-url', f'http://127.0.0.1:{mock.server_port}/v1', '--api-key', 'fixture-key']
+    mock.retry = True
+    def run(*flags):
+        return subprocess.run([*cmd, *args, '--no-session', *flags], cwd=root, env=env, text=True,
+                              capture_output=True, check=True, timeout=12)
+    result = run('--mode', 'json', 'call')
+    first, last = [e for e in map(json.loads, result.stdout.splitlines()) if e['type'] == 'request_metrics']
+    assert first['scope'] == 'generation' and first['retries'] == 1 and first['http_status'] == 200, first
+    assert first['first_text_ms'] is None and first['tool_calls'] == 1
+    assert first['sent_ms'] <= first['first_byte_ms'] < first['first_tool_ms'] < first['tool_ready_ms'] <= first['duration_ms'], first
+    assert first['uncached_tokens'] == 35 and first['cached_tokens'] == 65 and first['reasoning_tokens'] == 3
+    assert last['first_tool_ms'] is None and last['tool_ready_ms'] is None and last['reasoning_tokens'] is None
+    assert last['first_byte_ms'] < last['first_text_ms'] <= last['duration_ms'] and last['retries'] == 0, last
+    assert 'private source' not in str(first) and 'fixture-key' not in result.stdout
+    assert run('-p', 'simple').stdout.strip() == 'text'
+    assert 'request_metrics' in run('--verbose', '-p', 'simple').stderr
+    proc = subprocess.Popen([*cmd, 'serve', '--token', 'local', '--port', '0', *args], cwd=root, env=env,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        url = proc.stderr.readline().split()[-1]
+        path = 'sessions/' + api(url, 'local', 'sessions', {'ephemeral': True}, status=201)['id']
+        stream = api(url, 'local', path + '/prompt', {'message': 'call'}, stream=True)
+        assert stream.count('event: request_metrics\n') == 2 and 'event: done' in stream, stream[:500]
+        assert 'request_metrics' not in str(api(url, 'local', path)['messages'])
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+if __name__ == '__main__':
+    command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            test(command, Path(tmp), server)
+        finally:
+            server.shutdown()
+    print('PASS request timings:', *command)

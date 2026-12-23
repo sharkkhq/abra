@@ -58,8 +58,10 @@ export struct HttpResp
 	content_length: u64
 	headers:        buf.Buf
 	body:           buf.Buf
+	sent_ns:        u64
+	first_byte_ns:  u64
 end
-const assert(sizeof(HttpResp) == 72)
+const assert(sizeof(HttpResp) == 88)
 
 export struct HttpReqOpts
 	method:            *const u8
@@ -956,6 +958,8 @@ export function http_resp_init(r: *HttpResp)
 		return
 	end
 	r.status_code = 0
+	r.sent_ns = 0
+	r.first_byte_ns = 0
 	r.is_chunked = 0
 	r.has_clen = 0
 	r.content_enc = 0
@@ -1254,6 +1258,8 @@ function _http_request_impl(
 	end
 
 	out.status_code = 0
+	out.sent_ns = 0
+	out.first_byte_ns = 0
 	out.is_chunked = 0
 	out.has_clen = 0
 	out.content_enc = 0
@@ -1593,6 +1599,8 @@ function _http_request_impl(
 			return _ERR_SEND
 		end
 
+		out.sent_ns = host.time_mono_ns()
+		out.first_byte_ns = 0
 		// Receive response, parse headers, decode body (chunked or raw)
 		local is_head = buf.bytes_ieq(opts.method, opts.method_len, "HEAD" as *const u8, 4)
 		local saw_eof = false
@@ -1621,6 +1629,7 @@ function _http_request_impl(
 				saw_eof = true
 				break
 			end
+			if out.first_byte_ns == 0 then out.first_byte_ns = host.time_mono_ns() end
 			if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
 				return _ERR_OOM
 			end
