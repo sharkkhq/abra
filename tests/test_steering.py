@@ -198,6 +198,9 @@ def plugin_commands(cmd, work):
         plugin.unlink()
         tty.send(b'/reload\r')
         tty.expect(b'Reloaded system prompt')
+        rows = tty.redraw(108)
+        reload_row = next(i for i, row in enumerate(rows) if 'Reloaded system prompt' in row)
+        assert not rows[reload_row - 1].strip() and 'ran /probe39' in rows[reload_row - 2], rows
         tty.send(b'/probe39\r')
         tty.expect(b'Unknown or malformed command')
     finally:
@@ -684,7 +687,7 @@ def provider(cmd, work, version=None, scenario='abort'):
                 name='bash', arguments=json.dumps(dict(command='exec >/dev/null 2>&1; sleep 20'))))
                 for i in range(1 if scenario == 'redirect' else 2)]
             replies.put(dict(tool_calls=calls))
-            tty.expect(b'exec >' if scenario == 'redirect' else b'bash (parallel)')
+            tty.expect(b'1 shell' if scenario == 'redirect' else b'2 shells')
             tty.send(b'\x1b')
             tty.expect(b'[aborted]', 3)
             tty.send(b'next turn\r')
@@ -785,7 +788,8 @@ def provider(cmd, work, version=None, scenario='abort'):
                          ('bash', {'command': 'sleep 0.8; echo running-complete'}),
                          ('write', {'path': 'stale', 'content': 'do not write'})])]
             replies.put(dict(tool_calls=calls))
-            tty.expect(b'sleep 0.8')
+            assert b'sleep 0.8' not in tty.expect(b'1 shell')
+            assert b'sleep 0.8' not in tty.expect(b'esc to interrupt')
             tty.send(b'change direction\r')
             tty.expect(b'queued 1')
             turn = requests.get(timeout=5)
