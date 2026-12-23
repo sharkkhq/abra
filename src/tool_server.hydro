@@ -24,11 +24,13 @@ struct Job
 	id: buf.Buf
 	frame: buf.Buf
 	activity_id: buf.Buf
-	shell_pid: i64
+	active: buf.Buf
+	token: buf.Buf
 	replied: bool
 end
 
 struct Pending
+	token: buf.Buf
 	key: buf.Buf
 	line: buf.Buf
 end
@@ -52,6 +54,8 @@ struct Server
 	activity: *Output
 	loop: poll.Poller
 	jobs: *Job
+	next_progress: u64
+	progress_count: u64
 	pending: buf.Buf
 	head: usize
 	blocked: bool
@@ -376,11 +380,14 @@ function release(s: *Server, j: *Job)
 	buf.buf_free(&j.frame)
 	buf.buf_free(&j.id)
 	buf.buf_free(&j.activity_id)
+	buf.buf_free(&j.active)
+	buf.buf_free(&j.token)
 	local _free = host.vm_free(j as *u8, sizeof(Job))
 end
 
 function consume(s: *Server)
 	local items = s.pending.ptr as *Pending
+	buf.buf_free(&items[s.head].token)
 	buf.buf_free(&items[s.head].key)
 	buf.buf_free(&items[s.head].line)
 	s.head += 1
@@ -408,12 +415,13 @@ end
 
 // Parent keeps a stable poll token and an owned wire ID until EOF. A fork
 // failure occurs before dispatch, so the caller may safely fall back to serial.
-function launch(s: *Server, doc: *const json.JsonDoc, id: i32, reading: bool): bool
+function launch(s: *Server, doc: *const json.JsonDoc, id: i32, token: i32, reading: bool): bool
 	local j = host.vm_alloc(sizeof(Job)) as *Job
 	if (j as u64) == 0 then return false end
 	host.mem_zero(j as *u8, sizeof(Job))
 	local pair: [2]i32
-	if not request_key(&j.id, doc, id) or host.local_pair(&pair[0]) < 0 then
+	if not request_key(&j.id, doc, id) or (token >= 0 and not push_id(&j.token, doc, token)) or host.local_pair(&pair[0]) < 0 then
+		buf.buf_free(&j.token)
 		buf.buf_free(&j.id)
 		local _free = host.vm_free(j as *u8, sizeof(Job))
 		return false
@@ -454,6 +462,7 @@ function launch(s: *Server, doc: *const json.JsonDoc, id: i32, reading: bool): b
 	local _child = host.fs_close(pair[1] as i64)
 	if j.pid <= 0 then
 		local _parent = host.fs_close(j.fd)
+		buf.buf_free(&j.token)
 		buf.buf_free(&j.id)
 		local _free = host.vm_free(j as *u8, sizeof(Job))
 		return false
@@ -469,7 +478,8 @@ end
 function forward_activity(s: *Server, j: *Job)
 	local p = j.frame.ptr
 	local n = j.frame.len
-	if buf.bytes_starts_with(p, n, "{\"sessionUpdate\":\"tool_call\",", 29) or buf.bytes_starts_with(p, n, "{\"activity\":\"shell\"", 19) then
+	if buf.bytes_starts_with(p, n, "{\"sessionUpdate\":\"tool_call\",", 29) or
+		(buf.bytes_starts_with(p, n, "{\"activity\":", 12) and not buf.bytes_starts_with(p, n, "{\"activity\":\"output\"", 20)) then
 		local doc: json.JsonDoc
 		json.json_doc_init(&doc)
 		defer json.json_doc_free(&doc)
@@ -478,11 +488,22 @@ function forward_activity(s: *Server, j: *Job)
 			if id >= 0 then local _copy = push_id(&j.activity_id, &doc, id)
 			else
 				local pid, valid = json.json_as_i64_loose(&doc, json.json_obj_get(&doc, 0, "id", 2))
-				if valid then j.shell_pid = pid end
+				local event = json.json_obj_get(&doc, 0, "activity", 8)
+				if valid and (tok_str_eq(&doc, event, "shell", 5) or tok_str_eq(&doc, event, "subagent", 8)) then
+					local _track = buf.buf_push_bytes(&j.active, &pid as *const u8, sizeof(i64))
+				elseif valid then
+					local ids = j.active.ptr as *i64
+					for i in 0 ..< j.active.len / sizeof(i64) do
+						if ids[i] == pid then
+							j.active.len -= sizeof(i64)
+							ids[i] = ids[j.active.len / sizeof(i64)]
+							break
+						end
+					end
+				end
 			end
 		end
-	elseif buf.bytes_starts_with(p, n, "{\"sessionUpdate\":", 17) then buf.buf_clear(&j.activity_id)
-	elseif not buf.bytes_starts_with(p, n, "{\"activity\":\"output\"", 20) then j.shell_pid = 0 end
+	elseif buf.bytes_starts_with(p, n, "{\"sessionUpdate\":", 17) then buf.buf_clear(&j.activity_id) end
 	local _sent = send(s.activity, p, n)
 end
 
@@ -490,9 +511,10 @@ function interrupt(s: *Server, j: *Job, reason: *const u8, outcome: *const u8)
 	stop(j)
 	if s.activity.fd < 0 then return end
 	local b = &s.resp
-	if j.shell_pid > 0 then
+	local ids = j.active.ptr as *i64
+	for i in 0 ..< j.active.len / sizeof(i64) do
 		buf.buf_clear(b)
-		local _end = buf.buf_push_cstr(b, "{\"activity\":\"failed\",\"id\":") and buf.buf_push_i64(b, j.shell_pid) and
+		local _end = buf.buf_push_cstr(b, "{\"activity\":\"failed\",\"id\":") and buf.buf_push_i64(b, ids[i]) and
 			buf.buf_push_cstr(b, ",\"data\":\"\"}\n") and send(s.activity, b.ptr, b.len)
 	end
 	if j.activity_id.len > 0 then
@@ -561,6 +583,31 @@ function receive(s: *Server, j: *Job): bool
 	return start == n as usize or buf.buf_push_bytes(&j.frame, &chunk[start], (n as usize) - start)
 end
 
+// MCP clients can renew their idle deadline on progress. Keep the same
+// token and increasing counter across the queue-to-worker transition.
+function notify_progress(s: *Server, token: *const buf.Buf): bool
+	if token.len == 0 then return true end
+	local b = &s.resp
+	buf.buf_clear(b)
+	return buf.buf_push_cstr(b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":") and
+		buf.buf_push_bytes(b, token.ptr, token.len) and buf.buf_push_cstr(b, ",\"progress\":") and
+		buf.buf_push_u64(b, s.progress_count) and buf.buf_push_cstr(b, "}}\n") and write_resp(s)
+end
+
+function notify_waiting(s: *Server): bool
+	s.progress_count += 1
+	local j = s.jobs
+	while (j as u64) ~= 0 do
+		if not j.replied and not notify_progress(s, &j.token) then return false end
+		j = j.next
+	end
+	local items = s.pending.ptr as *Pending
+	for i in s.head ..< s.pending.len / sizeof(Pending) do
+		if items[i].line.len > 0 and not notify_progress(s, &items[i].token) then return false end
+	end
+	return true
+end
+
 // Returns 1 for input, 0 after servicing another channel, -1 on disconnect.
 function pump(s: *Server, timeout: i32): i32
 	local ev: poll.PollEvent
@@ -582,12 +629,12 @@ end
 
 // A barrier stops tool admission, not protocol input. Retain the validated
 // requests behind it so pings and cancellations can still make progress.
-function enqueue(s: *Server, doc: *const json.JsonDoc, id: i32): bool
+function enqueue(s: *Server, doc: *const json.JsonDoc, id: i32, token: i32): bool
 	if not buf.buf_reserve(&s.pending, sizeof(Pending)) then return false end
 	local item = &s.pending.ptr[s.pending.len] as *Pending
 	host.mem_zero(item as *u8, sizeof(Pending))
 	s.pending.len += sizeof(Pending)
-	return request_key(&item.key, doc, id) and buf.buf_push_bytes(&item.line, doc.src, doc.src_len)
+	return (token < 0 or push_id(&item.token, doc, token)) and request_key(&item.key, doc, id) and buf.buf_push_bytes(&item.line, doc.src, doc.src_len)
 end
 
 function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming: bool): bool
@@ -763,15 +810,24 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 
 		// Pipelining declares independence. All stateful and unknown tools
 		// execute in the owner, between fully drained groups of workers.
-		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i) end
+		local meta = json.json_obj_get(&doc, p_i, "_meta", 5)
+		local token = json.json_obj_get(&doc, meta, "progressToken", 13)
+		if token >= 0 then
+			local t = json.json_tok_get(&doc, token)
+			if t.kind ~= json.JSON_STR and t.kind ~= json.JSON_NUM then token = -1 end
+		end
+		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i, token) end
 		local reading = buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
-		local parallel = reading or buf.bytes_eq(name_buf.ptr, name_buf.len, "fetch", 5) or
+		local delegation = buf.bytes_eq(name_buf.ptr, name_buf.len, "subagent", 8)
+		local parallel = reading or delegation or buf.bytes_eq(name_buf.ptr, name_buf.len, "fetch", 5) or
 			buf.bytes_eq(name_buf.ptr, name_buf.len, "search", 6) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4)
-		if parallel and launch(s, &doc, id_i, reading) then
+		if parallel and launch(s, &doc, id_i, token, reading) then
 			if not s.worker then return true end
+		elseif delegation then
+			return send_error(s, &doc, id_i, -32603, "Cannot start subagent worker")
 		elseif (s.jobs as u64) ~= 0 then
 			s.blocked = true
-			return resuming or enqueue(s, &doc, id_i)
+			return resuming or enqueue(s, &doc, id_i, token)
 		end
 		local tout: tools.ToolOut
 		tools.tool_out_init(&tout)
@@ -877,6 +933,16 @@ export function tool_server_run(
 		local resuming = s.pending.len > 0 and not s.blocked
 		local buffered = resuming or (not eof and (rpc.has_input(&rx) or not s.watch_input))
 		local wait: i32 = -1
+		if (s.jobs as u64) ~= 0 then
+			local now = host.time_mono_ns()
+			if now >= s.next_progress then
+				if s.next_progress ~= 0 and not notify_waiting(&s) then return false end
+				s.next_progress = now + 10000000000
+			end
+			wait = ((s.next_progress - now + 999999) / 1000000) as i32
+		else
+			s.next_progress = 0
+		end
 		if buffered then wait = 0 end
 		local ready = pump(&s, wait)
 		if ready < 0 then return false end

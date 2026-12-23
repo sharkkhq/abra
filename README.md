@@ -193,7 +193,9 @@ Direct ACP filesystem and terminal requests are disabled by default. `--acp-reve
 
 ### Parallel MCP requests
 
-`abra mcp` runs pipelined `read`, `grep`, `fetch`, `search`, and `bash` requests concurrently on Linux. Send one JSON-RPC request per line, give each outstanding request a unique ID, and match replies by ID. A quick read can return while an earlier shell is still running. `write`, `edit`, and stateful tools wait for earlier calls to finish and complete before later tools start. Abra starts workers on demand and falls back to ordered execution if it cannot allocate another worker.
+`abra mcp` runs pipelined `read`, `grep`, `fetch`, `search`, `bash`, and enabled `subagent` requests concurrently on Linux. Send one JSON-RPC request per line, give each outstanding request a unique ID, and match replies by ID. A quick read can return while an earlier shell or subagent is still running. `write`, `edit`, and stateful tools wait for earlier calls to finish and complete before later tools start. If worker allocation fails, delegation reports an error rather than blocking the server; other tools fall back to ordered execution.
+
+Clients that supply `params._meta.progressToken` receive `notifications/progress` while a worker runs or a call waits in the queue. This renews Copilot's idle timeout even if a subagent is quiet. It doesn't override explicit execution deadlines or clients with fixed total timeouts.
 
 **Only pipeline independent work.** Shell commands can change files. Wait for a generator to finish before reading its output, and avoid running builds that write to the same directory concurrently. Use `notifications/cancelled` with `params.requestId` to stop an active parallel call. Closing stdin lets accepted calls finish; closing the reply pipe stops the workers. Run `make test-mcp-parallel` to exercise ordering, cancellation, live activity and process cleanup on x64 and ARM64.
 

@@ -1,5 +1,6 @@
 """The agent's activity pipe and MCP stdout must each carry whole records."""
 import fcntl
+import http.server
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ import tempfile
 import threading
 import time
 
-from test_mcp_parallel import line, next_reply, rpc
+from test_activity import Provider, setup
+from test_mcp_parallel import content, line, next_reply, rpc
 
 
 def copilot():
@@ -36,7 +38,7 @@ def copilot():
             for name in ['denied', 'file-1', 'file-0']:
                 update('tool_call', title='abra-read', rawInput=dict(path=name), toolCallId=name, status='pending')
                 update('tool_call_update', toolCallId=name, status='failed' if name == 'denied' else 'completed',
-                       rawOutput='rejected' if name == 'denied' else 'duplicate')
+                       rawOutput={'message': 'MCP error -32001: Request timed out'} if name == 'denied' else 'duplicate')
             update('agent_message_chunk', content=dict(type='text', text='done'))
             result = dict(stopReason='end_turn')
         print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
@@ -57,7 +59,7 @@ def mirrored(cmd, work):
     assert metrics['first_byte_ms'] <= metrics['first_text_ms'] <= metrics['duration_ms']
     assert metrics['reasoning_tokens'] is None and not metrics['warm']
     assert len(results) == 3 and sum(e['isError'] for e in results) == 1, str(results)[:250]
-    assert 'rejected' in proc.stdout and 'duplicate' not in proc.stdout
+    assert 'MCP error -32001: Request timed out' in proc.stdout and 'duplicate' not in proc.stdout
 
 
 def test(cmd, work):
@@ -130,6 +132,78 @@ def backpressure(cmd, work):
             proc.wait()
 
 
+class DelegationProvider(Provider):
+    def do_POST(self):
+        try:
+            super().do_POST()
+        except (BrokenPipeError, ConnectionResetError):
+            # Cancelled children close their streams before the gate opens.
+            if not self.server.release.is_set():
+                raise
+
+
+def delegation(cmd, work, server):
+    setup(work, server)
+    rd, wr = os.pipe()
+    proc = subprocess.Popen([*cmd, 'mcp', '--subagents', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
+                            cwd=work, env={'HOME': str(work), 'PATH': os.environ['PATH']},
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    pending, events = bytearray(), bytearray()
+    deadline = time.monotonic() + 25
+
+    def send(*calls):
+        proc.stdin.write(b''.join(map(line, calls)))
+        proc.stdin.flush()
+
+    def reply():
+        return next_reply(proc.stdout, pending, deadline)
+
+    try:
+        with os.fdopen(rd, 'rb') as activity:
+            task = dict(prompt='Check parser', model='fixture/example', readonly=True)
+            batch = rpc('batch', 'subagent', tasks=[task, task])
+            token = 'review-"1'
+            batch['params']['_meta'] = dict(progressToken=token)
+            send(dict(jsonrpc='2.0', id=0, method='initialize'), batch)
+            assert reply()['id'] == 0
+            children = set()
+            while len(children) < 2:
+                event = next_reply(activity, events, deadline)
+                if event.get('activity') == 'subagent':
+                    children.add(event['id'])
+            send(rpc(1, 'read', path='build.sh'), dict(jsonrpc='2.0', id=2, method='ping'))
+            assert {reply()['id'], reply()['id']} == {1, 2}
+            write = rpc(3, 'write', path='after', content='ok')
+            write['params']['_meta'] = dict(progressToken=0)
+            send(write)
+            updates = [reply(), reply()]
+            assert all(u['method'] == 'notifications/progress' and u['params']['progress'] > 0 for u in updates)
+            assert {u['params']['progressToken'] for u in updates} == {token, 0}
+            assert not (work / 'after').exists()
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='batch')))
+            assert reply()['id'] == 3
+            while children:
+                event = next_reply(activity, events, deadline)
+                if event.get('activity') == 'failed':
+                    pid = event['id']
+                    children.remove(pid)
+                    while Path(f'/proc/{pid}').exists():
+                        assert time.monotonic() < deadline, f'leaked subagent {pid}'
+                        time.sleep(.01)
+            server.release.set()
+            send(rpc(4, 'subagent', tasks=[task]))
+            assert 'Parser ready.' in content(reply())
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+    finally:
+        server.release.set()
+        os.close(wr)
+        if proc.poll() is None:
+            proc.stdout.close()
+            proc.wait(timeout=5)
+        server.shutdown()
+
+
 def cancel_one(cmd, work):
     rd, wr = os.pipe()
     proc = subprocess.Popen([*cmd, 'mcp', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
@@ -185,4 +259,6 @@ if __name__ == '__main__':
         backpressure(command, Path(tmp))
         cancel_one(command, Path(tmp))
         mirrored(command, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as server:
+        delegation(command, Path(tmp), server)
     print('PASS MCP activity framing:', *command)

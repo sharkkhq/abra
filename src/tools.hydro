@@ -3959,7 +3959,7 @@ function _subagent_fail_slot(slot: *SubSlot, msg: *const u8, code: i64)
 	slot.truncated = 0
 end
 
-function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask, envp_child: *const u64, slot: *SubSlot, live: bool): bool
+function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask, envp_child: *const u64, slot: *SubSlot, live: bool, in_worker: bool): bool
 	slot.pid = -1
 	slot.rfd = -1
 	slot.exit_code = 0
@@ -4086,6 +4086,7 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 	// A live child writes display-only events to stdout and its final answer
 	// to the diagnostic pipe. Never feed the live stream back to the model.
 	if live then args[4] = 150 end
+	if in_worker then args[4] -= 128 end // Keep the batch in the MCP worker's cancellation group.
 	args[5] = (&fds_out[0]) as u64
 
 	slot.start_ns = host.time_mono_ns()
@@ -4300,7 +4301,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		while spawn_j < wave_sz do
 			local gidx_s = wave_start + spawn_j
 			local tptr = ((tasks as u64) + ((gidx_s as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
-			if _subagent_spawn_slot(cfg, tptr, env_buf.ptr as *const u64, &slots[spawn_j], progress.watching(out.progress)) then
+			if _subagent_spawn_slot(cfg, tptr, env_buf.ptr as *const u64, &slots[spawn_j], progress.watching(out.progress), out.worker_owner ~= 0) then
 				local label = tptr.desc_ptr
 				local size = tptr.desc_len
 				if size == 0 then label = tptr.prompt_ptr; size = tptr.prompt_len end
