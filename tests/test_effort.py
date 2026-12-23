@@ -21,7 +21,7 @@ def peer():
         if method == 'initialize':
             result = dict(protocolVersion=1, agentCapabilities={})
         elif method == 'session/new':
-            args = params['mcpServers'][0]['args']
+            args = params['mcpServers'][0]['args'] if params['mcpServers'] else []
             result = dict(sessionId=session)
         elif method == 'session/set_model':
             model = params['modelId']

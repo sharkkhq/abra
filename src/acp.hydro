@@ -273,10 +273,43 @@ function _extract_id(doc: *const json.JsonDoc): (*const u8, usize)
 	return p, n
 end
 
+function _model_is_gemini(p: *const u8, n: usize): bool
+	return n > 7 and buf.bytes_ieq(p, 7, "gemini-", 7)
+end
+
+function _native_call_ok(doc: *const json.JsonDoc, args: i32): bool
+	if not _str_eq_tok(doc, _get(doc, args, "TypeName"), "self", 4) then return false end
+	local workspace = _get(doc, args, "Workspace")
+	if workspace >= 0 and not _str_eq_tok(doc, workspace, "inherit", 7) then return false end
+	local model = _get(doc, args, "Model")
+	if model < 0 or _str_eq_tok(doc, model, "inherit", 7) or _str_eq_tok(doc, model, "flash_lite", 10) or
+		_str_eq_tok(doc, model, "flash", 5) or _str_eq_tok(doc, model, "pro", 3) then return true end
+	local p, n = json.json_raw_slice(doc, model)
+	return buf.bytes_starts_with(p, n, "Gemini ", 7) or buf.bytes_starts_with(p, n, "Orchestrator (", 14)
+end
+
+function _native_delegation_allowed(c: *AcpClient): bool
+	if c.copilot or not c.native_tasks or c.readonly_mode ~= 0 or c.subagents == 0 then
+		return false
+	end
+	if c.current_model.len > 0 then
+		return _model_is_gemini(c.current_model.ptr as *const u8, c.current_model.len)
+	end
+	if c.session_active == 0 and (c.parent_model as u64) ~= 0 and c.parent_model.len > 0 then
+		return _model_is_gemini(c.parent_model.ptr as *const u8, c.parent_model.len)
+	end
+	return false
+end
+
 // Only the Abra MCP server runs the same dispatcher and tool policy as this session.
+// agy may also invoke its native subagent for eligible Gemini assignments.
 function _allow_tool(c: *AcpClient, doc: *const json.JsonDoc, call: i32): bool
 	local args = _get(doc, call, "rawInput")
-	if not _str_eq_tok(doc, _get(doc, call, "name"), "call_mcp_tool", 13) or
+	local call_name = _get(doc, call, "name")
+	if _str_eq_tok(doc, call_name, "invoke_subagent", 15) then
+		return _native_delegation_allowed(c) and _native_call_ok(doc, args)
+	end
+	if not _str_eq_tok(doc, call_name, "call_mcp_tool", 13) or
 		not _str_eq_tok(doc, _get(doc, args, "ServerName"), "abra", 4) then
 		return false
 	end
@@ -1366,9 +1399,9 @@ export function effort_options(doc: *const json.JsonDoc, items: i32): u32
 	return levels
 end
 
-// Copilot reports reasoning_effort for the selected model only. Inspect each
-// enabled ID in this disposable session, without sending any prompts.
-function _copilot_levels(c: *AcpClient, model: *const buf.Buf, window: *u64): (u32, bool)
+// Copilot and agy report per-model effort options for the selected model only.
+// Inspect each enabled ID in this disposable session, without sending any prompts.
+function _probe_levels(c: *AcpClient, model: *const buf.Buf, window: *u64): (u32, bool)
 	local result: buf.Buf
 	if not buf.buf_init(&result, 0) then return 0, false end
 	defer buf.buf_free(&result)
@@ -1379,9 +1412,13 @@ function _copilot_levels(c: *AcpClient, model: *const buf.Buf, window: *u64): (u
 	if not json.json_parse(&doc, result.ptr, result.len) then return 0, false end
 	local selected = _config_option(&doc, 0, "model")
 	if not _str_eq_tok(&doc, _get(&doc, selected, "currentValue"), model.ptr, model.len) then return 0, true end
-	if window[0] == 0 then window[0] = _tier_window(&doc, 0, true) end
-	if window[0] == 0 then window[0] = _tier_window(&doc, 0, false) end
-	local effort = _config_option(&doc, 0, "reasoning_effort")
+	if c.copilot then
+		if window[0] == 0 then window[0] = _tier_window(&doc, 0, true) end
+		if window[0] == 0 then window[0] = _tier_window(&doc, 0, false) end
+	end
+	local key: *const u8 = "thought_level"
+	if c.copilot then key = "reasoning_effort" end
+	local effort = _config_option(&doc, 0, key)
 	if effort < 0 then return 0, true end
 	return effort_options(&doc, _get(&doc, effort, "options")), true
 end
@@ -1396,20 +1433,55 @@ function _model_window(doc: *const json.JsonDoc, item: i32): u64
 	return n
 end
 
-function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf): bool
+function _catalog_window(doc: *const json.JsonDoc, items: i32, model: *const u8, len: usize, allow_variants: bool): u64
+	if len == 0 then return 0 end
+	local i = json.json_arr_get(doc, items, 0)
+	while i >= 0 do
+		local p, n = json.json_raw_slice(doc, _get(doc, i, "modelId"))
+		local matched = n == len and buf.bytes_eq(p, n, model, len)
+		if not matched and allow_variants and n > len + 1 and p[len] == 45 and buf.bytes_starts_with(p, n, model, len) then
+			local suffix = ((p as u64) + ((len + 1) as u64)) as *const u8
+			matched = acp_effort_bit(suffix, n - len - 1) ~= 0
+		end
+		if matched then
+			local w = _model_window(doc, i)
+			if w > 0 then return w end
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+	return 0
+end
+
+function _acp_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf): bool
 	if not json.json_unescape(doc, _get(doc, 0, "sessionId"), &c.session_id) or c.session_id.len == 0 then return false end
-	local configurable = _config_option(doc, 0, "model") >= 0
+	local model_opt = _config_option(doc, 0, "model")
+	local configurable = model_opt >= 0
 	local models = _get(doc, 0, "models")
-	local items = _get(doc, models, "availableModels")
+	local avail = _get(doc, models, "availableModels")
+	local items = avail
+	local id_key: *const u8 = "modelId"
+	local from_config = false
+	if not c.copilot and configurable then
+		local opts = _get(doc, model_opt, "options")
+		if json.json_arr_get(doc, opts, 0) >= 0 then
+			items = opts
+			id_key = "value"
+			from_config = true
+		end
+	end
 	local i = json.json_arr_get(doc, items, 0)
 	local name: buf.Buf
 	local _n = buf.buf_init(&name, 0)
 	defer buf.buf_free(&name)
 	while i >= 0 do
-		local meta = _get(doc, i, "_meta")
-		local state = _get(doc, meta, "copilotEnablement")
+		local enabled = true
+		if c.copilot then
+			local meta = _get(doc, i, "_meta")
+			local state = _get(doc, meta, "copilotEnablement")
+			enabled = state < 0 or _str_eq_tok(doc, state, "enabled", 7)
+		end
 		buf.buf_clear(&name)
-		if (state < 0 or _str_eq_tok(doc, state, "enabled", 7)) and json.json_unescape(doc, _get(doc, i, "modelId"), &name) and name.len > 0 then
+		if enabled and json.json_unescape(doc, _get(doc, i, id_key), &name) and name.len > 0 then
 			local valid = true
 			local j: usize = 0
 			while j < name.len do
@@ -1427,8 +1499,9 @@ function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf
 			if valid then
 				local levels: u32 = 0
 				local window = _model_window(doc, i)
+				if window == 0 and from_config then window = _catalog_window(doc, avail, name.ptr, name.len, true) end
 				if configurable then
-					local bits, ok = _copilot_levels(c, &name, &window)
+					local bits, ok = _probe_levels(c, &name, &window)
 					if not ok then return false end
 					levels = bits
 				end
@@ -1443,11 +1516,11 @@ function _copilot_catalog(c: *AcpClient, doc: *const json.JsonDoc, out: *buf.Buf
 	return out.len > 0
 end
 
-export function copilot_models(envp: *const u64, cwd: *const u8, ui: *progress.Progress, out: *buf.Buf): bool
+export function discover_models(copilot: bool, envp: *const u64, cwd: *const u8, ui: *progress.Progress, out: *buf.Buf): bool
 	local c: AcpClient
 	acp_client_init(&c, envp)
 	defer acp_client_free(&c)
-	c.copilot = true
+	c.copilot = copilot
 	c.progress = ui
 	c.seat_models = out
 	buf.buf_clear(out)
@@ -1473,6 +1546,7 @@ function _resolve_exe(c: *AcpClient): bool
 	if plen > 0 then
 		return buf.buf_push_bytes(&c.exe_override, &path_buf[0] as *const u8, plen) and buf.buf_ensure_nul(&c.exe_override)
 	end
+	if (c.seat_models as u64) ~= 0 then return false end
 	return buf.buf_push_cstr(&c.exe_override, "agy" as *const u8) and buf.buf_ensure_nul(&c.exe_override)
 end
 
@@ -1638,7 +1712,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		local catalog: json.JsonDoc
 		json.json_doc_init(&catalog)
 		defer json.json_doc_free(&catalog)
-		return json.json_parse(&catalog, result.ptr, result.len) and _copilot_catalog(c, &catalog, c.seat_models)
+		return json.json_parse(&catalog, result.ptr, result.len) and _acp_catalog(c, &catalog, c.seat_models)
 	end
 	// The provider launches this process, so /proc/self/exe would refer to the provider.
 	ok = ok and buf.buf_push_cstr(&params, ",\"mcpServers\":[{\"name\":\"abra\",\"command\":\"/proc/")
@@ -1682,7 +1756,11 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		local built = buf.buf_init(&instructions, 0)
 		defer buf.buf_free(&instructions)
 		ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
-		ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+		if _native_delegation_allowed(c) then
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
+		else
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+		end
 		ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
 	end
 	ok = ok and buf.buf_push_byte(&params, 125)
@@ -1703,13 +1781,8 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	c.model_window = 0
 	if (c.parent_model as u64) ~= 0 then
 		local id = c.parent_model
-		local n, _level = acp_split_effort_variant(id.ptr, id.len)
-		if c.copilot then local base, _rank = split_effort(id.ptr, id.len); n = base end
-		local i = json.json_arr_get(&doc, _get(&doc, _get(&doc, 0, "models"), "availableModels"), 0)
-		while i >= 0 do
-			if _str_eq_tok(&doc, _get(&doc, i, "modelId"), id.ptr, n) then c.model_window = _model_window(&doc, i); break end
-			i = doc.toks[i as usize].next_sib
-		end
+		local n, _level = effort_parts(c.copilot, id.ptr, id.len)
+		c.model_window = _catalog_window(&doc, _get(&doc, _get(&doc, 0, "models"), "availableModels"), id.ptr, n, not c.copilot)
 	end
 	json.json_doc_free(&doc)
 	if not ok or c.session_id.len == 0 then
@@ -1741,8 +1814,8 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	return true
 end
 
-// Canonical ACP model catalog reported by `agy models` / ACP session/new.
-// Keep this list in sync with the real agent; effort variants are not invented.
+// Offline fallback ACP model catalog matching `agy models` / ACP session/new.
+// Used when live discovery and ~/.abra/agy-models cache are unavailable.
 export function acp_catalog_count(): usize
 	return 23
 end
@@ -1839,12 +1912,12 @@ export function split_effort(ptr: *const u8, len: usize): (usize, usize)
 end
 
 export function effort_parts(copilot: bool, ptr: *const u8, len: usize): (usize, usize)
-	if copilot then
-		local base, level = split_effort(ptr, len)
+	local base, level = split_effort(ptr, len)
+	if copilot or level > 0 then
 		return base, level
 	end
-	local base, level = acp_split_effort_variant(ptr, len)
-	return base, level
+	local vbase, vlevel = acp_split_effort_variant(ptr, len)
+	return vbase, vlevel
 end
 
 // Zero means reconnect: the provider/base changed or the new selection

@@ -286,11 +286,11 @@ def model_picker(cmd, work, remote=False):
     args = [*cmd, '--no-plugins']
     if remote:
         server = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'local-test'],
-                                  env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
+                                  env=dict(HOME=str(work), PATH='/nonexistent'), cwd=work,
                                   stderr=subprocess.PIPE, text=True)
         url = server.stderr.readline().strip().split()[-1]
         args += ['--connect', url, '--token', 'local-test']
-    tty = Terminal(args, work)
+    tty = Terminal(args, work, path='/nonexistent')
     try:
         tty.expect('Gemini 4 Hydrogen · medium'.encode())
         tty.send(b'/model\r')
@@ -322,7 +322,7 @@ def model_picker(cmd, work, remote=False):
             tty = Terminal([*args, '--model', 'custom/gemini-4-hydrogen-medium'], work)
             tty.expect('Gemini 4 Hydrogen · medium'.encode())
             tty.close()
-            tty = Terminal(args, work)
+            tty = Terminal(args, work, path='/nonexistent')
             tty.expect('Gemini 4 Neon · low'.encode())
         tty.send(b'/model\rorchestrator-neon\r')
         tty.expect(b'Switched model -> custom/Gemini Pro Orchestrator Neon')

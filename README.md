@@ -179,7 +179,7 @@ With subagents disabled, changing to an explicit effort on the same model can re
 
 ## Gemini through Antigravity ACP
 
-Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.1). Abra starts `agy acp` and registers the running Abra binary as a local stdio MCP server. Linux `/proc` must be available.
+Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.3). Abra starts `agy acp` and registers the running Abra binary as a local stdio MCP server. Linux `/proc` must be available.
 
 ```bash
 ./build/abra_x64 --provider acp
@@ -188,6 +188,10 @@ Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.1).
 ```
 
 In the TUI, `/acp` selects Neon High. `/acp hydrogen`, `/acp carbon`, `/acp helium`, and `/model acp/<model>` switch models. Abra forwards its system prompt, project context, and plugin prompt changes, and supplies conversation history when it starts a fresh ACP session. Tool updates appear in the TUI and event streams. `agy` handles authentication, Gemini requests, and the internal agent loop.
+
+`abra acp models` refreshes `~/.abra/agy-models` and prints one model ID per line. Discovery checks effort options in a disposable ACP session without sending a prompt. The local picker and foreground server discover missing catalogs automatically. Offline, Abra uses the last valid cache or the built-in list. Use `/acp refresh` in standalone mode, or run `abra acp models` on the server host and restart the shared server. Both `acp/gemini-4-neon#effort=high` and the legacy `acp/gemini-4-neon-high` work.
+
+For writable Gemini sessions with unrestricted subagents, Abra asks `agy` to delegate Gemini work to native `self` agents in the current workspace. Cross-provider work, named Abra agents and read-only tasks still use Abra MCP. A subagent model override, read-only default, parallelism limit or timeout keeps delegation guidance on MCP. These settings govern Abra's dispatcher, not a sandbox: `agy` can start native agents without requesting client approval.
 
 **Permissions:** Abra disables default `agy` customizations, asks Gemini to use the `abra` MCP server, and grants one-time permission only for enabled Abra tools. The server uses Abra's native `read`, `grep`, `fetch`, `search`, `edit`, `write`, and `bash` dispatcher. `--readonly` exposes only `read` and `grep` and requests plan mode. `--subagents` and `--code-mode hybrid` enable their respective tools in writable print sessions. Subagents launched through MCP inherit a filtered environment; configure providers accordingly.
 

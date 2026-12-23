@@ -28,8 +28,9 @@ export struct ProviderStore
 	count: usize
 	active_name: buf.Buf
 	seat_models: buf.Buf // enabled Copilot IDs and effort masks, separate from providers.toml
+	acp_models: buf.Buf  // discovered Antigravity ACP IDs and effort masks, separate from providers.toml
 end
-const assert(sizeof(ProviderStore) == 80)
+const assert(sizeof(ProviderStore) == 104)
 
 struct _ModelsAcc
 	wire: u32
@@ -128,6 +129,7 @@ export function provider_store_free(s: *ProviderStore)
 	buf.buf_free(&s.items)
 	buf.buf_free(&s.active_name)
 	buf.buf_free(&s.seat_models)
+	buf.buf_free(&s.acp_models)
 	s.count = 0
 end
 
@@ -800,27 +802,38 @@ function _seat_record(p: *const u8, n: usize, window: *u64): (usize, u32)
 	return i, mask as u32
 end
 
-export function seat_window(s: *const ProviderStore, model: *const buf.Buf): u64
-	local base, _effort = acp.split_effort(model.ptr, model.len)
+function _cached_window(rows: *const buf.Buf, base: *const u8, base_len: usize): u64
 	local pos: usize = 0
-	while pos < s.seat_models.len do
+	while pos < rows.len do
 		local start = pos
-		while pos < s.seat_models.len and s.seat_models.ptr[pos] ~= 10 do pos += 1 end
-		local id = ((s.seat_models.ptr as u64) + (start as u64)) as *const u8
+		while pos < rows.len and rows.ptr[pos] ~= 10 do pos += 1 end
+		local id = ((rows.ptr as u64) + (start as u64)) as *const u8
 		local window: u64 = 0
 		local size, _mask = _seat_record(id, pos - start, &window)
-		if size > 0 and buf.bytes_eq(id, size, model.ptr, base) then return window end
+		if size > 0 and buf.bytes_eq(id, size, base, base_len) then return window end
 		pos += 1
 	end
 	return 0
 end
 
-export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
-	if s.seat_models.len > 0 then return true end
+export function seat_window(s: *const ProviderStore, model: *const buf.Buf): u64
+	local base, _effort = acp.split_effort(model.ptr, model.len)
+	return _cached_window(&s.seat_models, model.ptr, base)
+end
+
+export function acp_window(s: *const ProviderStore, model: *const buf.Buf): u64
+	local base, level = acp.effort_parts(false, model.ptr, model.len)
+	local window = _cached_window(&s.acp_models, model.ptr, base)
+	if window == 0 and level > 0 and model.ptr[base] == 45 then return _cached_window(&s.acp_models, model.ptr, model.len) end
+	return window
+end
+
+function _load_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const u8): bool
+	if dst.len > 0 then return true end
 	local path: buf.Buf
 	if not buf.buf_init(&path, 0) then return false end
 	defer buf.buf_free(&path)
-	if not _home_join(envp, ".abra/copilot-models", &path) then return false end
+	if not _home_join(envp, rel_path, &path) then return false end
 	local ids: buf.Buf
 	if not buf.buf_init(&ids, 0) then return false end
 	defer buf.buf_free(&ids)
@@ -834,18 +847,34 @@ export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
 		if n == 0 then return false end
 		i += 1
 	end
-	return buf.buf_push_bytes(&s.seat_models, ids.ptr, ids.len)
+	return buf.buf_push_bytes(dst, ids.ptr, ids.len)
+end
+
+export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
+	return _load_cached_models(&s.seat_models, envp, ".abra/copilot-models")
+end
+
+export function load_acp_models(s: *ProviderStore, envp: *const u64): bool
+	return _load_cached_models(&s.acp_models, envp, ".abra/agy-models")
 end
 
 export function last_model_path(envp: *const u64, path: *buf.Buf): bool
 	return _home_join(envp, ".abra/last-model", path)
 end
 
-export function save_seat_models(s: *const ProviderStore, envp: *const u64): bool
+function _save_cached_models(src: *const buf.Buf, envp: *const u64, rel_path: *const u8): bool
 	local path: buf.Buf
 	if not buf.buf_init(&path, 0) then return false end
 	defer buf.buf_free(&path)
-	return s.seat_models.len > 0 and provider_store_ensure_dir(envp) and _home_join(envp, ".abra/copilot-models", &path) and save_private(path.ptr, &s.seat_models)
+	return src.len > 0 and provider_store_ensure_dir(envp) and _home_join(envp, rel_path, &path) and save_private(path.ptr, src)
+end
+
+export function save_seat_models(s: *const ProviderStore, envp: *const u64): bool
+	return _save_cached_models(&s.seat_models, envp, ".abra/copilot-models")
+end
+
+export function save_acp_models(s: *const ProviderStore, envp: *const u64): bool
+	return _save_cached_models(&s.acp_models, envp, ".abra/agy-models")
 end
 
 export function save_private(path_cstr: *const u8, out: *const buf.Buf): bool
@@ -1122,6 +1151,15 @@ export function copilot_oauth_index(s: *ProviderStore): i32
 	local i: usize = 0
 	while i < s.count do
 		if provider_store_at(s, i).wire == prov.PROV_COPILOT_OAUTH then return i as i32 end
+		i += 1
+	end
+	return -1
+end
+
+export function acp_index(s: *ProviderStore): i32
+	local i: usize = 0
+	while i < s.count do
+		if provider_store_at(s, i).wire == prov.PROV_ACP then return i as i32 end
 		i += 1
 	end
 	return -1
@@ -1568,6 +1606,20 @@ function _models_acc_emit_cstr(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u
 	return _models_acc_emit(a, out, prov_ptr, prov_len, model_cstr, buf.cstr_len(model_cstr))
 end
 
+function _emit_cached_models(acc: *_ModelsAcc, out: *buf.Buf, rows: *const buf.Buf, prov_ptr: *const u8, prov_len: usize): bool
+	local start: usize = 0
+	while start < rows.len do
+		local stop = start
+		while stop < rows.len and rows.ptr[stop] ~= 10 do stop += 1 end
+		local model = ((rows.ptr as u64) + (start as u64)) as *const u8
+		local id_len, mask = _seat_record(model, stop - start, &acc.window)
+		acc.copilot_levels = mask
+		if id_len == 0 or not _models_acc_emit(acc, out, prov_ptr, prov_len, model, id_len) then return false end
+		start = stop + 1
+	end
+	return true
+end
+
 function _emit_acp_models(acc: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, prov_len: usize): bool
 	local n = acp.acp_catalog_count()
 	local i: usize = 0
@@ -1608,16 +1660,9 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 		acc.copilot_levels = 0
 		acc.window = 0
 		if p.wire == prov.PROV_COPILOT_OAUTH then
-			local start: usize = 0
-			while start < s.seat_models.len do
-				local stop = start
-				while stop < s.seat_models.len and s.seat_models.ptr[stop] ~= 10 do stop += 1 end
-				local model = ((s.seat_models.ptr as u64) + (start as u64)) as *const u8
-				local id_len, mask = _seat_record(model, stop - start, &acc.window)
-				acc.copilot_levels = mask
-				if id_len == 0 or not _models_acc_emit(&acc, out, nptr, nlen, model, id_len) then return false end
-				start = stop + 1
-			end
+			if not _emit_cached_models(&acc, out, &s.seat_models, nptr, nlen) then return false end
+		elseif p.wire == prov.PROV_ACP and s.acp_models.len > 0 then
+			if not _emit_cached_models(&acc, out, &s.acp_models, nptr, nlen) then return false end
 		elseif nlen > 0 then
 			if p.default_model.len > 0 then
 				if not _models_acc_emit(&acc, out, nptr, nlen, p.default_model.ptr as *const u8, p.default_model.len) then

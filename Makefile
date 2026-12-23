@@ -200,6 +200,8 @@ test-mcp: cli
 test-acp: cli
 	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_acp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+	python3 tests/test_acp_discovery.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_acp_discovery.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 .PHONY: test-model-interaction
 test-model-interaction: cli

@@ -18,8 +18,9 @@ def send(**fields):
     print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
 
 
-def permission(sid, tool, allowed, server='abra', name='call_mcp_tool'):
-    call = dict(name=name, rawInput=dict(ServerName=server, ToolName=tool))
+def permission(sid, tool, allowed, server='abra', name='call_mcp_tool', raw=None):
+    raw_input = dict(ServerName=server, ToolName=tool) if raw is None else raw
+    call = dict(name=name, rawInput=raw_input)
     options = [dict(kind='allow_always', optionId='always'), dict(kind='allow_once', optionId='just-once')]
     send(id='"grant"', method='session/request_permission',
          params=dict(sessionId=sid, toolCall=call, options=options))
@@ -95,6 +96,8 @@ def peer():
     assert '--include-default-customizations=false' in sys.argv
     sid = str(os.getpid())
     mcp_server = None
+    guidance = ''
+    native_guidance = False
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req['method'], req['params']
@@ -103,6 +106,9 @@ def peer():
             reverse = bool(params['clientCapabilities'].get('fs'))
             result = {'protocolVersion': 1, 'agentCapabilities': {}}
         elif method == 'session/new':
+            if not params['mcpServers']:
+                send(id=req['id'], result={'sessionId': sid})
+                continue
             server, = params['mcpServers']
             mcp_server = server
             assert server['name'] == 'abra' and server['args'][0] == 'mcp'
@@ -110,6 +116,7 @@ def peer():
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
             guidance = params['_meta']['antigravity']['systemPrompt']['append']
+            native_guidance = 'invoke_subagent' in guidance
             if guidance.startswith('You are Abra,') and 'one tool call per response' not in guidance:
                 assert ('MCP runs read, grep, fetch, search, bash and enabled subagents concurrently' in guidance) != readonly
                 assert 'Adjacent bash' not in guidance
@@ -133,6 +140,19 @@ def peer():
             permission(sid, 'bash', False, server='other')
             permission(sid, 'read', False, name='run_command')
             permission(sid, 'unknown', False)
+            if text.endswith(('native on', 'native off', 'native restricted')):
+                native = text.endswith('native on')
+                assert native_guidance == native, guidance
+                raw = dict(TypeName='self', Role='Code Reviewer', Prompt='Review src/agent.hydro')
+                permission(sid, None, native, name='invoke_subagent', raw=raw)
+                for model in ('inherit', 'flash', 'Gemini Hydrogen (Medium)'):
+                    permission(sid, None, native, name='invoke_subagent', raw=dict(raw, Model=model))
+                for override in (dict(Model='claude-opus-5-5'), dict(Workspace='branch'), dict(TypeName='other')):
+                    permission(sid, None, False, name='invoke_subagent', raw=dict(raw, **override))
+                permission(sid, None, False, name='define_subagent', raw=dict(Name='x', Description='x', SystemPrompt='x'))
+                if text.endswith(('native on', 'native restricted')):
+                    permission(sid, None, True, name='call_mcp_tool', raw=dict(
+                        ServerName='abra', ToolName='subagent', Arguments=dict(tasks=[dict(prompt='x')])))
             if not reverse:
                 send(id=101, method='terminal/create', params=dict(sessionId=sid, command='true'))
                 assert 'error' in json.loads(sys.stdin.readline())
@@ -452,6 +472,32 @@ def interactive(cmd, work, env):
     assert last.endswith('reopen') and 'quiet-turn' not in last
 
 
+def native_delegation(cmd, work, env):
+    settings = work / '.abra' / 'settings.toml'
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    model = ['--model', 'acp/gemini-4-neon-high']
+
+    def run(prompt, *flags):
+        r = subprocess.run([*cmd, *flags, *model, '-p', prompt], cwd=work, env=env,
+                           capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and r.stdout.strip() == 'ack', (prompt, flags, r.returncode, r.stdout, r.stderr)
+
+    run('native on', '--subagents')
+    run('native off')
+    run('native off', '--no-subagents')
+    run('native off', '--subagents', '--readonly')
+    for setting in ('readonly_default = true', 'max_parallel = 2', 'timeout_sec = 10',
+                    'default_model = "other/model"'):
+        settings.write_text('[subagents]\n' + setting + '\n')
+        try:
+            run('native restricted', '--subagents')
+        finally:
+            settings.unlink()
+    r = subprocess.run([*cmd, '--subagents', '--model', 'acp/claude-opus-5-5-high', '-p', 'native off'],
+                       cwd=work, env=env, capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0 and r.stdout.strip() == 'ack', (r.returncode, r.stdout, r.stderr)
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
@@ -459,6 +505,7 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
         history(cmd, work, env)
+        native_delegation(cmd, work, env)
         recall_acp(cmd, work, env)
         interactive(cmd, work, env)
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
