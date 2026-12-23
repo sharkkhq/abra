@@ -514,7 +514,7 @@ function _append_read_sibling_hint(path: *const u8, out: *buf.Buf)
 	if base == 0 then local _dotdir = buf.buf_push_cstr(&dir, ".")
 	elseif not buf.buf_push_bytes(&dir, path, base) then return end
 	if not buf.buf_ensure_nul(&dir) then return end
-	local fd = host.fs_open_ro(dir.ptr)
+	local fd = host.fs_open_existing(-100, dir.ptr, 1) as i64
 	if fd < 0 then return end
 	defer do local _close = host.fs_close(fd) end
 	local block: [8192]u8
@@ -537,7 +537,7 @@ function _append_read_sibling_hint(path: *const u8, out: *buf.Buf)
 			if reclen < 20 or pos + reclen > size then return end
 			local dtype = ent[18]
 			pos += reclen
-			if dtype ~= 8 then continue end // suggest regular files only
+			if dtype ~= 8 and dtype ~= 0 then continue end // regular file or unknown
 			local name = ((ent as u64) + 19) as *const u8
 			local name_len = buf.cstr_len(name)
 			local name_dot: usize = name_len
@@ -549,6 +549,13 @@ function _append_read_sibling_hint(path: *const u8, out: *buf.Buf)
 			local exact_same = name_len == n - base and buf.bytes_ieq(name, name_len, target, name_len)
 			if not exact_same and (exact or stem == 0 or name_dot ~= stem or not buf.bytes_ieq(name, stem, target, stem)) then continue end
 			if not codec.utf8_validate(name, name_len) then continue end
+			if dtype == 0 then
+				local candidate = host.fs_open_existing(fd as i32, name, 0)
+				if candidate < 0 then continue end
+				local mode = host.fs_owned_mode(candidate)
+				local _closed = host.fs_close(candidate as i64)
+				if mode < 0 or (mode & 61440) ~= 32768 then continue end
+			end
 			if found.len > 0 and exact_same == exact then ambiguous = true; continue end
 			exact = exact_same; ambiguous = false
 			buf.buf_clear(&found)
@@ -561,6 +568,17 @@ function _append_read_sibling_hint(path: *const u8, out: *buf.Buf)
 		local _found = buf.buf_push_bytes(out, found.ptr, found.len)
 		_p_str(out, "?\n")
 	end
+end
+
+// Reserve space for a visible marker when a single line or a batch header
+// would exceed the existing result budget. Keep UTF-8 boundaries intact.
+export function trim_read(out: *ToolOut, maxb: usize)
+	if out.text.len <= maxb then return end
+	out.truncated = 1
+	local take = maxb
+	if take >= 13 then take -= 13 end
+	out.text.len = take - buf.utf8_incomplete_tail(out.text.ptr, take)
+	if maxb >= 13 then _p_str(&out.text, "\n[truncated]\n") end
 end
 
 export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_lines: u64,
@@ -669,7 +687,9 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 				_p_u64(&out.text, line_no)
 				_p_str(&out.text, ": " as *const u8)
 				local seg = ((fb.ptr as u64) + (pos as u64)) as *const u8
-				local _d34 = buf.buf_push_bytes(&out.text, seg, content_len)
+				local take = content_len
+				if take > maxb then take = maxb end
+				if not buf.buf_push_bytes(&out.text, seg, take) then out.is_error = 1 end
 				_p_ch(&out.text, 10)
 			end
 			emitted += 1
@@ -699,19 +719,9 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 		_p_str(&out.text, "]\n")
 		if emitted > 0 then
 			local take = last_byte - first_byte
-			local room: usize = 0
-			if out.text.len < maxb then room = maxb - out.text.len end
-			local partial = take > room
-			if partial then
-				out.truncated = 1
-				if room >= 13 then room -= 13 end
-				take = room
-				local cut = ((fb.ptr as u64) + (first_byte as u64)) as *const u8
-				take -= buf.utf8_incomplete_tail(cut, take)
-			end
+			if take > maxb then take = maxb end
 			local seg = ((fb.ptr as u64) + (first_byte as u64)) as *const u8
 			if not buf.buf_push_bytes(&out.text, seg, take) then out.is_error = 1 end
-			if partial and out.text.len + 13 <= maxb then _p_str(&out.text, "\n[truncated]\n") end
 		end
 	elseif offset > 1 or last_no < total then
 		local a = offset
@@ -728,6 +738,7 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 		_p_u64(&out.text, total)
 		_p_str(&out.text, "]\n" as *const u8)
 	end
+	trim_read(out, maxb)
 	if last_no < total then
 		out.truncated = 1
 	end
@@ -855,7 +866,9 @@ function _append_edit_context(fb: *const buf.Buf, hit: usize, hit_line: u64, out
 		while lend < fb.len and fb.ptr[lend] ~= 10 do
 			lend += 1
 		end
-		if lend > pos then
+		if lend == pos then
+			_p_u64(out, cur_line); _p_str(out, ": \n")
+		else
 			local clen = lend - pos
 			if clen > 0 and fb.ptr[pos + clen - 1] == 13 then
 				clen -= 1
@@ -891,8 +904,8 @@ function _append_edit_context(fb: *const buf.Buf, hit: usize, hit_line: u64, out
 			end
 			if clen > 0 then
 				local seg = ((fb.ptr as u64) + (slice_start as u64)) as *const u8
-				if not codec.utf8_validate(seg, clen) then _p_str(out, "[binary]\n"); return end
-				local _hp = buf.buf_push_bytes(out, seg, clen)
+				if codec.utf8_validate(seg, clen) then local _hp = buf.buf_push_bytes(out, seg, clen)
+				else _p_str(out, "[binary]") end
 			end
 			if trailing_trunc then
 				_p_str(out, "..." as *const u8)

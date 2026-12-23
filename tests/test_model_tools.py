@@ -87,6 +87,10 @@ def main(cmd):
         payload = wide.split('\n', 2)[2]
         payload.encode('utf-8')
         assert payload.endswith('\n[truncated]\n') and len(wide.encode()) <= 65536
+        wide, _ = call(cmd, work, {'path': 'wide.txt', 'numbered': True})
+        assert wide.startswith('1: µ') and wide.endswith('\n[truncated]\n') and len(wide.encode()) <= 65536
+        batch, _ = call(cmd, work, {'paths': ['wide.txt'] * 4})
+        assert batch.endswith('\n[truncated]\n') and len(batch.encode()) <= 196608
 
         print('[PASS] model read regressions')
 
