@@ -65,6 +65,7 @@ export struct ServerSession
 	agent: buf.Buf
 	// Private local-client launch overrides are never part of session JSON.
 	endpoint: buf.Buf
+	launch_prefix: buf.Buf // original provider plus slash; private, never persisted
 	key: buf.Buf
 	wire: buf.Buf
 	system: buf.Buf
@@ -405,6 +406,7 @@ function _session_free_fields(s: *ServerSession)
 	buf.buf_free(&s.events)
 	buf.buf_free(&s.agent)
 	buf.buf_free(&s.endpoint)
+	buf.buf_free(&s.launch_prefix)
 	if s.key.len > 0 then host.mem_zero(s.key.ptr, s.key.len) end
 	buf.buf_free(&s.key)
 	buf.buf_free(&s.wire)
@@ -1330,6 +1332,14 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 		local _se5 = _send_error(fd, 500, "oom" as *const u8)
 		return
 	end
+	if sess.endpoint.len > 0 then
+		local slash, qualified = buf.bytes_find(sess.model.ptr, sess.model.len, "/", 1, 0)
+		if not qualified or slash == 0 or not buf.buf_push_bytes(&sess.launch_prefix, sess.model.ptr, slash + 1) then
+			_remove_session(srv, idx as usize)
+			local _bad = _send_error(fd, 400, "private endpoint requires a qualified model")
+			return
+		end
+	end
 	if sess.local_client and not sess.ephemeral then
 		local binding = json.json_obj_get(&doc, 0, "local", 5)
 		local history: buf.Buf
@@ -1506,17 +1516,6 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	local change: u8 = 0
 	if pm ~= 0 then
 		next.model = model_b
-		// Private launch overrides belong to the original provider. Drop them
-		// transactionally before resolving a newly selected provider.
-		if sess.endpoint.len > 0 then
-			local slash, qualified = buf.bytes_find(sess.model.ptr, sess.model.len, "/", 1, 0)
-			if qualified and not buf.bytes_starts_with(model_b.ptr, model_b.len, sess.model.ptr, slash + 1) then
-				next.endpoint.len = 0
-				next.key.len = 0
-				next.wire.len = 0
-				next.insecure = false
-			end
-		end
 		if not reset_session and not reload then change = compatible_effort(sess, &next) end
 		if change ~= 0 then next.effort = change; next.window = sess.window
 		else next.window = next.configured_window; next.used = 0; next.cache_read = 0 end
@@ -1528,7 +1527,6 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 		sess[0] = previous
 		local _io = _send_error(fd, 500, "session metadata write failed"); return
 	end
-	if previous.key.len > 0 and sess.key.len == 0 then host.mem_zero(previous.key.ptr, previous.key.len) end
 	agent = previous.agent
 	if pt ~= 0 then title_b = previous.title end
 	if pc ~= 0 then cwd_b = previous.cwd end

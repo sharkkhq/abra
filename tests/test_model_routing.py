@@ -150,6 +150,8 @@ def run_mode(cmd, root, deepseek, subq, mode):
         url = banner.split()[-1]
         args += ['--connect', url, '--token', 'routing-local']
     elif mode == 'override':
+        config = root / '.abra/providers.toml'
+        config.write_text(config.read_text().replace('deepseek-local', 'saved-key'))
         args += ['--provider', 'deepseek', '--base-url', deepseek.base_url+'/v1', '--api-key', 'deepseek-local']
     elif mode != 'managed':
         raise ValueError(mode)
@@ -180,6 +182,14 @@ def run_mode(cmd, root, deepseek, subq, mode):
         tty.send(b'follow up two\r')
         tty.expect(b'subq:/v1/responses:subq-savant-latest#2', 10)
         assert_subq_request(subq, 2)
+        if mode == 'override':
+            tty.expect(b'Follow up')
+            tty.send(b'/model deepseek/deepseek-flash\r')
+            tty.expect(b'Switched model -> DeepSeek/DeepSeek Flash')
+            tty.send(b'back to launch provider\r')
+            tty.expect(b'deepseek:/v1/chat/completions:deepseek-flash#1', 10)
+            assert_deepseek_request(deepseek, 1)
+            return
         if mode == 'connect':
             # A local resolution would strip 'subq/' and select the earlier alias.
             subprocess.run([*args, '--model', 'subq/subq-savant-latest', '-p', 'remote'],

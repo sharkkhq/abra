@@ -6272,7 +6272,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			if s.no_context then a.no_context_files = 1 end
 			if s.trust then a.trust_project = 1 end
 			if s.reverse then a.acp_reverse = 1 end
-			if s.insecure then a.p_cfg.insecure_tls = 1 end
+			if s.insecure and s.endpoint.len == 0 then a.p_cfg.insecure_tls = 1 end
 			if s.system.len > 0 then local _sys = tab_buf_copy(&a.sys_override, s.system.ptr, s.system.len) end
 			load_user_settings(a)
 			if a.prov_store_path.len > 0 then
@@ -6280,16 +6280,12 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 				local _env = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 			end
 		end
-		if s.endpoint.len > 0 then
+		if s.endpoint.len > 0 and buf.bytes_starts_with(s.model.ptr, s.model.len, s.launch_prefix.ptr, s.launch_prefix.len) then
 			// A per-client endpoint can only use the key supplied with it.
 			// Never redirect a credential from the server's provider store.
-			local slash, found = buf.bytes_find(s.model.ptr, s.model.len, "/", 1, 0)
-			local start: usize = 0
-			buf.buf_clear(&a.p_cfg.provider_name)
-			if found then
-				start = slash + 1
-				if not buf.buf_push_bytes(&a.p_cfg.provider_name, s.model.ptr, slash) then return -1 end
-			end
+			local start = s.launch_prefix.len
+			if start == 0 or start >= s.model.len or not tab_buf_copy(&a.p_cfg.provider_name, s.model.ptr, start - 1) then return -1 end
+			if s.insecure then a.p_cfg.insecure_tls = 1 end
 			a.p_cfg.kind = pstore.wire_cstr_to_kind(s.wire.ptr, s.wire.len)
 			prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
 			if not tab_buf_copy(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
@@ -7511,6 +7507,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	if connect_url_len > 0 then
 		// The server owns its default and provider catalog. Preserve qualification.
+		if prov_len > 0 and not explicit_model then print_stderr("With --connect, specify --model provider/model.\n"); return 2 end
 		buf.buf_clear(&a.p_cfg.model)
 		if explicit_model then
 			local _slash, qualified = buf.bytes_find(cli_model.ptr, cli_model.len, "/", 1, 0)

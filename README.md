@@ -128,7 +128,7 @@ Shell and grep output can spill to private `~/.abra/artifacts/` logs, including 
 
 Abra is the assistant name. The standard system prompt tells the assistant which `provider/model` is selected for this turn. A custom `--system-prompt` replaces that guidance. To verify a route independently of generated text, use `--verbose -p` or inspect [request metrics](docs/HTTP.md#request-metrics-and-tool-outcomes). The requested model and the model reported by the service can differ when using an alias such as `latest` or `auto`.
 
-With `--connect`, specify `--model provider/model` to start a new chat on that route. Without a selection, the client uses the server's sessions and defaults. Switching providers in a managed session drops the previous provider's private endpoint and key overrides.
+With `--connect`, specify `--model provider/model` to start a new chat on that route. Without a selection, the client uses the server's sessions and defaults. Private launch endpoint and key overrides apply only to the original provider in a managed session.
 
 ### Tool batching and provider capabilities
 
