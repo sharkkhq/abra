@@ -7,6 +7,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
+import "acp.hydro" as acp
 import "session.hydro" as session
 import "journal.hydro" as journal
 import "std/os/net.asm" as osnet
@@ -21,6 +22,9 @@ export const HISTORY: u8 = 5
 export const SAVE: u8 = 6
 export const CONTEXT: u8 = 7
 export const COMPACT: u8 = 8
+
+export const WARM_AGY: u8 = 1
+export const WARM_COPILOT: u8 = 2
 
 export struct ServerSession
 	id:         buf.Buf
@@ -73,6 +77,8 @@ export struct ServerSession
 	attached: bool
 	owner_turn: bool
 	operation: u8
+	warm_wire: u8 // confirmed by the worker, never inferred from provider aliases
+	effort: u8    // pending bit for the next worker message
 	readonly_floor: bool
 	readonly: bool
 	code_mode: bool
@@ -1406,6 +1412,18 @@ function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_
 	local _sr = _send_json_body(fd, 200, &b)
 end
 
+function compatible_effort(s: *const ServerSession, next: *const ServerSession): u8
+	if s.worker == 0 or s.warm_wire == 0 or next.readonly ~= s.readonly or next.code_mode ~= s.code_mode or
+		next.subagents ~= s.subagents or next.configured_window ~= s.configured_window or
+		not buf.bytes_eq(s.cwd.ptr, s.cwd.len, next.cwd.ptr, next.cwd.len) or
+		not buf.bytes_eq(s.agent.ptr, s.agent.len, next.agent.ptr, next.agent.len) or
+		buf.bytes_eq(s.model.ptr, s.model.len, next.model.ptr, next.model.len) then return 0 end
+	local sep, qualified = buf.bytes_find(s.model.ptr, s.model.len, "/", 1, 0)
+	local start = sep + 1
+	if not qualified or start >= s.model.len or start >= next.model.len or not buf.bytes_starts_with(next.model.ptr, next.model.len, s.model.ptr, start) then return 0 end
+	return acp.effort_change(s.warm_wire == WARM_COPILOT, &s.model.ptr[start], s.model.len - start, &next.model.ptr[start], next.model.len - start)
+end
+
 function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_len: usize, body_ptr: *const u8, body_len: usize)
 	local idx = _find_session(srv, id_ptr, id_len)
 	if idx < 0 then
@@ -1477,7 +1495,13 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	end
 	if pt ~= 0 then next.title = title_b end
 	if pc ~= 0 then next.cwd = cwd_b end
-	if pm ~= 0 then next.model = model_b; next.window = next.configured_window; next.used = 0; next.cache_read = 0 end
+	local change: u8 = 0
+	if pm ~= 0 then
+		next.model = model_b
+		if not reset_session and not reload then change = compatible_effort(sess, &next) end
+		if change ~= 0 then next.effort = change; next.window = sess.window
+		else next.window = next.configured_window; next.used = 0; next.cache_read = 0 end
+	end
 	next.updated_ms = host.time_real_ns() / 1000000
 	local previous = sess[0]
 	sess[0] = next
@@ -1489,8 +1513,8 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 	if pt ~= 0 then title_b = previous.title end
 	if pc ~= 0 then cwd_b = previous.cwd end
 	if pm ~= 0 then model_b = previous.model end
-	if pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "contextWindow", 13) >= 0 or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
-		json.json_obj_get(&doc, 0, "codeMode", 8) >= 0 or json.json_obj_get(&doc, 0, "subagents", 9) >= 0 then _retire(srv, sess) end
+	if change == 0 and (pc ~= 0 or pm ~= 0 or reset_session or reload or json.json_obj_get(&doc, 0, "contextWindow", 13) >= 0 or json.json_obj_get(&doc, 0, "agent", 5) >= 0 or json.json_obj_get(&doc, 0, "readOnly", 8) >= 0 or
+		json.json_obj_get(&doc, 0, "codeMode", 8) >= 0 or json.json_obj_get(&doc, 0, "subagents", 9) >= 0) then _retire(srv, sess) end
 	if reset_session then
 			if sess.lease >= 0 then
 				local file: session.Session
@@ -2082,6 +2106,7 @@ struct Commit
 	allowance: u64
 	rate: u64
 	uncertain: u64
+	warm_wire: u64
 end
 
 function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
@@ -2114,11 +2139,13 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		if len == 0 then continue end
 		buf.buf_clear(&msg)
 		buf.buf_clear(&answer)
-		if not _recv_exact(fd, &s.operation, 1) or not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
+		if not _recv_exact(fd, &s.operation, 1) or not _recv_exact(fd, &s.effort, 1) or
+			not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
 		local c: Commit
 		c.marker = 0
 		c.status = cb(srv.host_ctx, s, msg.ptr, len, fd, &answer) as i64
+		c.warm_wire = s.warm_wire as u64
 		if s.messages.len < old then return end
 		c.appended = s.messages.len - old
 		local added = ((s.messages.ptr as u64) + (old as u64)) as *const u8
@@ -2147,6 +2174,7 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 	if not inspect and s.file.len == 0 and not s.ephemeral and srv.home.len > 0 then _retire(srv, s) end
 	if s.worker == 0 and (s.file.len > 0 or not inspect) and not register(srv, s) then return false end
 	if s.worker == 0 then
+		s.effort = 0; s.warm_wire = 0
 		local pair: [2]i32
 		if host.local_pair(&pair[0]) < 0 then return false end
 		local pid = host.proc_fork()
@@ -2168,10 +2196,12 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 		s.worker = worker as u64
 	end
 	local w = s.worker as *Peer
-	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_byte(&w.output, s.operation) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
+	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_byte(&w.output, s.operation) or
+		not buf.buf_push_byte(&w.output, s.effort) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
 		_retire(srv, s)
 		return false
 	end
+	s.effort = 0
 	s.busy = 1
 	s.cancelling = false
 	if s.operation <= SKILL then
@@ -2310,6 +2340,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				s.coarse = c.coarse ~= 0
 				s.allowance = c.allowance; s.rate = c.rate
 				s.uncertain = c.uncertain ~= 0
+				s.warm_wire = c.warm_wire as u8
 			end
 			if not ok then text.len = 0 end
 			if c.status < 0 and s.file.len > 0 then
