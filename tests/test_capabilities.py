@@ -172,6 +172,19 @@ def run(cmd, root, mock):
     subprocess.run([*cmd,'--no-session','--no-plugins','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     assert mock.requests[-1]['messages'][0]['content']=='Custom only'
 
+    policy = root/'.abra/settings.toml'
+    policy.write_text('[code_mode]\nchai = true\ninsist = true\n')
+    for flags, active in [([],True), (['--readonly'],False), (['--code-mode','off'],False),
+                          (['--system-prompt','system'],True)]:
+        subprocess.run([*cmd,'--no-session','--no-plugins',*flags,'-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+        body = mock.requests[-1]
+        prompt = body['messages'][0]['content']
+        assert prompt.count('use the chai tool first') == int(active), prompt
+        assert ('chai' in [t['function']['name'] for t in body['tools']]) == active
+        if '--system-prompt' in flags:
+            assert prompt.startswith('Custom only\n')
+    policy.unlink()
+
     # Model assignments come from Allonsy. Generic guidance appears once.
     plugin = root/'.abra/plugins/allonsy/plugin.py'
     plugin.parent.mkdir(parents=True)

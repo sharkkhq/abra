@@ -15,7 +15,7 @@ export struct AbraSettings
 	subagents_timeout_sec:      u32   // default 300
 	subagents_readonly_default: u32   // default 0
 	default_code_mode_chai:     u32   // default 0
-	_pad:                       u32
+	insist_code_mode:           u32
 	subagents_default_model:    buf.Buf
 end
 const assert(sizeof(AbraSettings) == 48)
@@ -366,7 +366,7 @@ export function settings_init(s: *AbraSettings)
 	s.subagents_timeout_sec = 300
 	s.subagents_readonly_default = 0
 	s.default_code_mode_chai = 0
-	s._pad = 0
+	s.insist_code_mode = 0
 	local _bm = buf.buf_init(&s.subagents_default_model, 0)
 end
 
@@ -380,7 +380,7 @@ export function settings_free(s: *AbraSettings)
 	s.subagents_timeout_sec = 0
 	s.subagents_readonly_default = 0
 	s.default_code_mode_chai = 0
-	s._pad = 0
+	s.insist_code_mode = 0
 end
 
 export function settings_default_path(home_ptr: *const u8, home_len: usize, out: *buf.Buf): bool
@@ -538,6 +538,8 @@ export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
 			elseif sec == SEC_CODE_MODE then
 				if kind == toml.TOML_KV_BOOL and _settings_key_eq(kptr, klen, "chai" as *const u8) then
 					s.default_code_mode_chai = _settings_bool_u32(ev.int_val)
+				elseif kind == toml.TOML_KV_BOOL and _settings_key_eq(kptr, klen, "insist") then
+					s.insist_code_mode = _settings_bool_u32(ev.int_val)
 				end
 			elseif sec == SEC_ROOT then
 				if kind == toml.TOML_KV_BOOL then
@@ -682,6 +684,7 @@ export function settings_save(s: *const AbraSettings, home_ptr: *const u8, home_
 
 	local ok = buf.buf_push_cstr(&out, "[code_mode]\nchai = " as *const u8)
 	ok = ok and _push_toml_bool(&out, s.default_code_mode_chai)
+	ok = ok and buf.buf_push_cstr(&out, "\ninsist = ") and _push_toml_bool(&out, s.insist_code_mode)
 	ok = ok and buf.buf_push_cstr(&out, "\n\n[subagents]\nenabled = " as *const u8)
 	ok = ok and _push_toml_bool(&out, s.subagents_enabled)
 	ok = ok and buf.buf_push_cstr(&out, "\nmax_parallel = " as *const u8)

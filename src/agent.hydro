@@ -512,6 +512,7 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	buf.buf_clear(&a.sys_prompt)
 	a.prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
 	a.prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	local insist = a.settings.insist_code_mode ~= 0 and a.p_cfg.enable_chai ~= 0 and a.readonly_mode == 0
 	if a.sys_override.len > 0 then
 		if not buf.buf_push_bytes(&a.sys_prompt, a.sys_override.ptr as *const u8, a.sys_override.len) then
 			return false
@@ -529,7 +530,7 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 		end
 		if a.readonly_mode ~= 0 then flags = flags | 8 end
 		if a.prompt_single then flags = flags | 16 end
-		if a.p_cfg.enable_chai ~= 0 then flags = flags | 32 end
+		if a.p_cfg.enable_chai ~= 0 and not insist then flags = flags | 32 end
 		if a.prompt_acp then flags = flags | 64 end
 		if not cfgmod.build_system_prompt(
 			a.home.ptr as *const u8, a.home.len,
@@ -539,6 +540,7 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 			return false
 		end
 	end
+	if insist and not buf.buf_push_cstr(&a.sys_prompt, "\nCode Mode: When tools are needed, use the chai tool first. Run searches, reads, edits and checks through tools.* inside Chai. Combine predictable steps in one Python script, check results before continuing, and print only evidence needed for the next decision. Use api('read') for signatures. Call a native tool directly only when Chai cannot perform the operation.\n") then return false end
 	if a.mcp_servers.names.len > 0 then
 		if not buf.buf_push_cstr(&a.sys_prompt, "\nAvailable MCP servers: ") or not buf.buf_push_bytes(&a.sys_prompt, a.mcp_servers.names.ptr, a.mcp_servers.names.len) or
 			not buf.buf_push_cstr(&a.sys_prompt, ". Use mcp with {server} to discover tools, then {server, tool, arguments} to call one.\n") then return false end
