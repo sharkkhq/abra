@@ -1,0 +1,211 @@
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "std/enc/codec.asm" as codec
+import "buf.hydro" as buf
+import "http.hydro" as http
+import "tools.hydro" as tools
+
+region text
+
+function starts(p: *const u8, n: usize, s: *const u8): bool
+	local size = buf.cstr_len(s)
+	return n >= size and buf.bytes_ieq(p, size, s, size)
+end
+
+// Extract text without building a DOM. Skip raw-text elements through their
+// closing tag, not just the first '>' in their contents.
+export function clean(p: *const u8, n: usize, dst: *buf.Buf, html: bool, budget: usize): bool
+	local i: usize = 0
+	local gap: u8 = 0
+	local hidden: usize = 0
+	local size: usize = 0
+	while i < n and dst.len <= budget do
+		local c = p[i]
+		if size > 0 then
+			if c ~= 60 or i + 2 + size >= n or p[i + 1] ~= 47 or not buf.bytes_ieq(&p[i + 2], size, &p[hidden], size) or
+				(p[i + 2 + size] > 32 and p[i + 2 + size] ~= 62) then i += 1; continue end
+			size = 0
+		end
+		if html and c == 60 and i + 1 < n and (p[i + 1] == 33 or p[i + 1] == 47 or
+			(p[i + 1] >= 65 and p[i + 1] <= 90) or (p[i + 1] >= 97 and p[i + 1] <= 122)) then
+			if starts(&p[i], n - i, "<!--") then
+				local pos, found = buf.bytes_find(p, n, "-->", 3, i + 4)
+				if not found then break end
+				i = pos + 3
+				continue
+			end
+			i += 1
+			local closing = p[i] == 47
+			if closing then i += 1 end
+			local tag = i
+			while i < n and p[i] > 32 and p[i] ~= 62 and p[i] ~= 47 do i += 1 end
+			local len = i - tag
+			if len > 0 then
+				local t = &p[tag]
+				if not closing and (buf.bytes_ieq(t, len, "script", 6) or buf.bytes_ieq(t, len, "style", 5) or
+					buf.bytes_ieq(t, len, "svg", 3) or buf.bytes_ieq(t, len, "template", 8) or buf.bytes_ieq(t, len, "noscript", 8) or
+					buf.bytes_ieq(t, len, "iframe", 6)) then hidden = tag; size = len end
+				if buf.bytes_ieq(t, len, "p", 1) or buf.bytes_ieq(t, len, "br", 2) or buf.bytes_ieq(t, len, "div", 3) or
+					buf.bytes_ieq(t, len, "li", 2) or buf.bytes_ieq(t, len, "tr", 2) or buf.bytes_ieq(t, len, "title", 5) or
+					(len == 2 and (t[0] == 104 or t[0] == 72)) then gap = 10
+				elseif gap == 0 then gap = 32 end
+			end
+			local quote: u8 = 0
+			while i < n do
+				local ch = p[i]; i += 1
+				if quote ~= 0 then
+					if ch == quote then quote = 0 end
+				elseif ch == 34 or ch == 39 then quote = ch
+				elseif ch == 62 then break end
+			end
+			continue
+		end
+		if html and c == 38 then
+			if starts(&p[i], n - i, "&amp;") then c = 38; i += 4
+			elseif starts(&p[i], n - i, "&lt;") then c = 60; i += 3
+			elseif starts(&p[i], n - i, "&gt;") then c = 62; i += 3
+			elseif starts(&p[i], n - i, "&quot;") then c = 34; i += 5
+			elseif starts(&p[i], n - i, "&#39;") then c = 39; i += 4
+			elseif starts(&p[i], n - i, "&nbsp;") then c = 32; i += 5 end
+		end
+		if c < 32 or c == 127 or (html and c == 32) then
+			if c == 10 or c == 13 then gap = 10
+			elseif (c == 9 or c == 32) and gap == 0 then gap = 32 end
+			i += 1; continue
+		end
+		if gap ~= 0 and dst.len > 0 and not buf.buf_push_byte(dst, gap) then return false end
+		gap = 0
+		if dst.len > budget then break end
+		if c >= 128 then
+			local cp, width = codec.utf8_decode_next(&p[i], n - i)
+			if width == 0 or width > n - i then return false end
+			if cp >= 160 and cp ~= 1564 and cp <= 1114111 and not (cp >= 8203 and cp <= 8207) and not (cp >= 8232 and cp <= 8238) and
+				not (cp >= 8288 and cp <= 8303) and cp ~= 65279 then
+				if not buf.buf_push_bytes(dst, &p[i], width) then return false end
+			end
+			i += width
+		else
+			if c ~= p[i] then
+				if not buf.buf_push_byte(dst, c) then return false end
+				i += 1
+			else
+				local first = i
+				i += 1
+				while i < n and i - first <= budget - dst.len and p[i] >= 32 and p[i] < 127 do
+					if html and (p[i] == 32 or p[i] == 38 or p[i] == 60) then break end
+					i += 1
+				end
+				if not buf.buf_push_bytes(dst, &p[first], i - first) then return false end
+			end
+		end
+	end
+	return true
+end
+
+function header(h: *buf.Buf, key: *const u8): (*const u8, usize)
+	local k = buf.cstr_len(key)
+	local i: usize = 0
+	while i < h.len do
+		local start = i
+		while i < h.len and h.ptr[i] ~= 10 do i += 1 end
+		if i - start > k and buf.bytes_ieq(&h.ptr[start], k, key, k) then
+			start += k
+			while start < i and h.ptr[start] <= 32 do start += 1 end
+			while i > start and h.ptr[i - 1] <= 32 do i -= 1 end
+			return &h.ptr[start], i - start
+		end
+		i += 1
+	end
+	return 0 as *const u8, 0
+end
+
+function redirect(url: *buf.Buf, p: *const u8, n: usize): bool
+	if n == 0 then return false end
+	local keep: usize = 0
+	if not starts(p, n, "https://") and not starts(p, n, "http://") then
+		local parts: [12]u32
+		if not host.url_parse(url.ptr, url.len, &parts[0]) then return false end
+		keep = (parts[1] as usize) + 1
+		if not starts(p, n, "//") then
+			keep += 2
+			while keep < url.len and url.ptr[keep] ~= 47 and url.ptr[keep] ~= 63 and url.ptr[keep] ~= 35 do keep += 1 end
+			if p[0] ~= 47 then
+				local base = keep
+				while keep < url.len and url.ptr[keep] ~= 63 and url.ptr[keep] ~= 35 do keep += 1 end
+				if p[0] ~= 63 then
+					while keep > base and url.ptr[keep - 1] ~= 47 do keep -= 1 end
+					if keep == base then
+						url.len = base
+						if not buf.buf_push_byte(url, 47) then return false end
+						keep += 1
+					end
+				end
+			end
+		end
+	elseif starts(url.ptr, url.len, "https://") and starts(p, n, "http://") then return false end
+	url.len = keep
+	return buf.buf_push_bytes(url, p, n)
+end
+
+function fail(out: *tools.ToolOut, msg: *const u8): bool
+	out.is_error = 1
+	buf.buf_clear(&out.text)
+	local _msg = buf.buf_push_cstr(&out.text, msg)
+	return false
+end
+
+export function run(p: *const u8, n: usize, out: *tools.ToolOut): bool
+	local url: buf.Buf
+	local ca: buf.Buf
+	local _u = buf.buf_init(&url, 0)
+	local _c = buf.buf_init(&ca, 0)
+	defer buf.buf_free(&url)
+	defer buf.buf_free(&ca)
+	if n == 0 or n > 8192 then return fail(out, "Invalid fetch URL length") end
+	if not buf.buf_push_bytes(&url, p, n) then return fail(out, "Cannot allocate URL") end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local opts: http.HttpReqOpts
+	host.mem_zero(&opts as *u8, sizeof(http.HttpReqOpts))
+	opts.method = "GET"; opts.method_len = 3
+	opts.progress = out.progress
+	local hops: usize = 0
+	while true do
+		if starts(url.ptr, url.len, "https://") and ca.len == 0 and not http.http_load_system_ca(&ca) then return fail(out, "Cannot load system CA bundle") end
+		opts.ca_pem_ptr = ca.ptr; opts.ca_pem_len = ca.len
+		opts.url = url.ptr; opts.url_len = url.len
+		local rc = http.http_request_safe(&opts, &resp)
+		if rc == -1 then return fail(out, "Expected a public HTTP(S) URL on its standard port without credentials") end
+		if rc == http.HTTP_ERR_ABORTED then return fail(out, "Fetch cancelled") end
+		if rc == http.HTTP_ERR_BLOCKED then return fail(out, "Blocked non-public address") end
+		if rc == http.HTTP_ERR_LIMIT then return fail(out, "Response exceeds fetch budget") end
+		if rc == http.HTTP_ERR_TIMEOUT then return fail(out, "Fetch timed out") end
+		if rc ~= 0 then
+			local _e = fail(out, "Fetch failed: transport ")
+			local _code = buf.buf_push_i64(&out.text, rc as i64)
+			return false
+		end
+		local status = resp.status_code
+		if status == 301 or status == 302 or status == 303 or status == 307 or status == 308 then
+			local loc, len = header(&resp.headers, "Location:")
+			if hops >= 10 or not redirect(&url, loc, len) then return fail(out, "Unsafe or excessive redirects") end
+			hops += 1; continue
+		end
+		if status < 200 or status >= 300 then
+			local _e = fail(out, "Fetch failed: HTTP ")
+			local _code = buf.buf_push_u64(&out.text, status as u64)
+			return false
+		end
+		break
+	end
+	local mime, m = header(&resp.headers, "Content-Type:")
+	local html = starts(mime, m, "text/html") or starts(mime, m, "application/xhtml+xml")
+	if not html and not starts(mime, m, "text/") and not starts(mime, m, "application/json") then return fail(out, "Unsupported content type") end
+	if not clean(resp.body.ptr, resp.body.len, &out.text, html, 32768) or out.text.len == 0 then return fail(out, "No readable text") end
+	tools.trim_read(out, 32768)
+	return true
+end
+
+end

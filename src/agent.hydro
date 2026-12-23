@@ -19,6 +19,8 @@ import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
 import "mcp.hydro" as mcp
+import "fetch.hydro" as fetch
+import "search.hydro" as search
 import "tool_server.hydro" as tool_server
 import "codemode.hydro" as cm
 import "plugins.hydro" as plugins
@@ -1270,7 +1272,15 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
 		return
 	end
-	if buf.bytes_ieq(tool_ptr, tool_len, "mcp", 3) then
+	if buf.bytes_ieq(tool_ptr, tool_len, "fetch", 5) then
+		local _url = extract_str_arg(&doc, 0, "url", 3, out)
+		truncate_target_line(out)
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "search", 6) then
+		local _query = extract_str_arg(&doc, 0, "query", 5, out)
+		truncate_target_line(out)
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "mcp", 3) then
 		if extract_str_arg(&doc, 0, "server", 6, out) and json.json_obj_get(&doc, 0, "tool", 4) >= 0 then
 			local _name = buf.buf_push_byte(out, 46) and json.json_unescape(&doc, json.json_obj_get(&doc, 0, "tool", 4), out)
 		end
@@ -1596,7 +1606,29 @@ function dispatch_tool(
 	defer buf.buf_free(&s2)
 	defer buf.buf_free(&s3)
 
-	if buf.bytes_ieq(name_ptr, name_len, "mcp", 3) then
+	local fetching = buf.bytes_ieq(name_ptr, name_len, "fetch", 5)
+	if fetching or buf.bytes_ieq(name_ptr, name_len, "search", 6) then
+		local started = host.time_mono_ns()
+		defer do out.wall_ms = (host.time_mono_ns() - started) / 1000000 end
+		if fetching then
+			if not extract_str_arg(&doc, 0, "url", 3, &s1) then
+				out.is_error = 1
+				local _bad = buf.buf_push_cstr(&out.text, "Error: fetch requires url")
+				return
+			end
+			out.failure = 0
+			if not fetch.run(s1.ptr, s1.len, out) then out.is_error = 1 end
+		else
+			if not extract_str_arg(&doc, 0, "query", 5, &s1) then
+				out.is_error = 1
+				local _bad = buf.buf_push_cstr(&out.text, "Error: search requires query")
+				return
+			end
+			out.failure = 0
+			if not search.run(s1.ptr, s1.len, a.envp, out) then out.is_error = 1 end
+		end
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "mcp", 3) then
 		local started = host.time_mono_ns()
 		defer do out.wall_ms = (host.time_mono_ns() - started) / 1000000 end
 		if (a.p_cfg.tool_flags & prov.TOOL_FLAG_MCP) == 0 then

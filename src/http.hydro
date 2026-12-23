@@ -26,6 +26,20 @@ const _ERR_OOM: i32 = -8
 const _ERR_CA: i32 = -9
 export const HTTP_ERR_ABORTED: i32 = -10
 const _ERR_TLS_RETRY12: i32 = -11
+export const HTTP_ERR_BLOCKED: i32 = -12
+export const HTTP_ERR_LIMIT: i32 = -13
+export const HTTP_ERR_TIMEOUT: i32 = -14
+
+// Bounds for safe/public fetch mode. Provider requests keep their growable,
+// unbounded behavior through http_request/http_request_pooled.
+const _SAFE_MAX_URL: usize = 8192
+const _SAFE_MAX_REQ_HEADERS: usize = 16384
+const _SAFE_MAX_REQ_BODY: usize = 1048576
+const _SAFE_MAX_HEADER_BLOCK: usize = 65536
+const _SAFE_MAX_BODY: usize = 2097152
+const _SAFE_TOTAL_MS: u64 = 10000
+const _SAFE_IDLE_MS: u64 = 4000
+const _SAFE_CONNECT_MS: u64 = 4000
 
 const _TLS_CONN_ALLOC_SZ: usize = ((sizeof(tls.TlsConn) + 4095) / 4096) * 4096
 const assert(_TLS_CONN_ALLOC_SZ >= sizeof(tls.TlsConn))
@@ -128,6 +142,55 @@ function _contains_ci(hay: *const u8, hlen: usize, needle: *const u8, nlen: usiz
 	end
 	return false
 end
+
+// Public unicast IPv4 guard. `ip_net` is network-order with the first octet in
+// the low byte (matching net_resolve_ipv4 / net_tcp_connect). Rejects loopback,
+// RFC1918, CGNAT, link-local/cloud metadata, multicast, reserved and documentation
+// ranges. Safe fetch checks this on the resolved address actually passed to connect.
+export function http_ipv4_public(ip_net: u32): bool
+	local b0: u32 = ip_net & 0xFF
+	local b1: u32 = (ip_net >> 8) & 0xFF
+	local b2: u32 = (ip_net >> 16) & 0xFF
+	if b0 == 0 then return false end
+	if b0 == 10 then return false end
+	if b0 == 100 and b1 >= 64 and b1 <= 127 then return false end
+	if b0 == 127 then return false end
+	if ip_net == 0x10813FA8 then return false end // Azure platform virtual IP
+	if b0 == 169 and b1 == 254 then return false end
+	if b0 == 172 and b1 >= 16 and b1 <= 31 then return false end
+	if b0 == 192 and b1 == 0 and (b2 == 0 or b2 == 2) then return false end
+	if b0 == 192 and b1 == 88 and b2 == 99 then return false end
+	if b0 == 192 and b1 == 168 then return false end
+	if b0 == 198 and (b1 == 18 or b1 == 19) then return false end
+	if b0 == 198 and b1 == 51 and b2 == 100 then return false end
+	if b0 == 203 and b1 == 0 and b2 == 113 then return false end
+	if b0 >= 224 then return false end
+	return true
+end
+
+// Safe mode only accepts ASCII DNS hostnames / dotted IPv4 literals. Bracketed
+// IPv6, userinfo, ports and control bytes cannot slip past the connected-IP guard.
+function _safe_host_ok(host_ptr: *const u8, host_len: usize): bool
+	if host_len == 0 or host_len > 253 then return false end
+	if host_ptr[0] == 46 or host_ptr[host_len - 1] == 46 then return false end
+	local prev_dot = true
+	local i: usize = 0
+	while i < host_len do
+		local c = host_ptr[i]
+		if c == 46 then
+			if prev_dot then return false end
+			prev_dot = true
+		else
+			if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) then
+				return false
+			end
+			prev_dot = false
+		end
+		i += 1
+	end
+	return true
+end
+
 
 // 64-bit FNV-1a hash for matching caller-supplied CA bundles on HTTPS pool reuse.
 function _fnv1a64(ptr: *const u8, len: usize): u64
@@ -642,10 +705,17 @@ struct _BlockingIO
 	len: usize
 	notify: i64
 	result: i64
+	idle_ms: u64
+	total_deadline_ms: u64
 end
 
 function _perform_io(job: *_BlockingIO): i64
-	if (job.config as u64) ~= 0 then return tls.client_handshake_fd(job.conn, job.fd as i32, job.config) end
+	if (job.config as u64) ~= 0 then
+		if job.total_deadline_ms ~= 0 then
+			return tls.client_handshake_fd_timed(job.conn, job.fd as i32, job.config, job.idle_ms as u32, job.total_deadline_ms)
+		end
+		return tls.client_handshake_fd(job.conn, job.fd as i32, job.config)
+	end
 	if (job.conn as u64) == 0 then return host.net_send_all(job.fd, job.data, job.len) as i64 end
 	local sent: usize = 0
 	while sent < job.len do
@@ -702,8 +772,8 @@ end
 
 // The resolver owns its socket. Isolate cache misses so Esc can interrupt
 // a lost DNS reply without leaving a worker referencing the caller's memory.
-function _resolve(name: *const u8, ui: *progress.Progress): i64
-	if (ui as u64) == 0 then return host.net_resolve_ipv4(name) end
+function _resolve(name: *const u8, ui: *progress.Progress, deadline: u64): i64
+	if deadline == 0 and (ui as u64) == 0 then return host.net_resolve_ipv4(name) end
 	local pipe: [2]i32
 	if host.pipe_create(&pipe[0]) < 0 then return -1 end
 	local rd = pipe[0] as i64
@@ -720,6 +790,7 @@ function _resolve(name: *const u8, ui: *progress.Progress): i64
 	if pid < 0 then return -1 end
 	local ready: u32 = 0
 	while not progress.tick(ui) do
+		if deadline ~= 0 and host.time_mono_ns() >= deadline then break end
 		local rc = host.poll_fds(&rd, 1, progress.WAIT_MS, &ready)
 		if rc == 0 or rc == -4 then continue end
 		if rc < 0 then break end
@@ -733,11 +804,16 @@ function _resolve(name: *const u8, ui: *progress.Progress): i64
 	return -1
 end
 
-function _connect(ip: u32, port: u16, ui: *progress.Progress): i64
-	if (ui as u64) == 0 then return host.net_tcp_connect(ip, port) end
+function _connect(ip: u32, port: u16, ui: *progress.Progress, deadline: u64): i64
+	if deadline ~= 0 then
+		if not http_ipv4_public(ip) then return HTTP_ERR_BLOCKED as i64 end
+		local limit = host.time_mono_ns() + _SAFE_CONNECT_MS * 1000000
+		if limit < deadline then deadline = limit end
+	elseif (ui as u64) == 0 then return host.net_tcp_connect(ip, port) end
 	local fd = host.net_tcp_connect_nonblock(ip, port)
 	if fd < 0 then return fd end
 	while not progress.tick(ui) do
+		if deadline ~= 0 and host.time_mono_ns() >= deadline then break end
 		local rc = host.poll_fd_write(fd, progress.WAIT_MS)
 		if rc == -4 or rc == 0 then continue end
 		if rc > 0 and host.net_socket_error(fd) == 0 and host.net_set_nonblock(fd, 0) == 0 then return fd end
@@ -754,7 +830,9 @@ function _open_tls(
 	host_ptr: *const u8,
 	host_len: usize,
 	opts: *const HttpReqOpts,
-	force_tls12: bool
+	force_tls12: bool,
+	safe_deadline_ms: u64,
+	safe_idle_ms: u64
 ): (*tls.TlsConn, i32)
 	local tmp_ca: _TempCa
 	local bundle, ca_rc = _ensure_ca_bundle(conn, opts, &tmp_ca)
@@ -788,6 +866,12 @@ function _open_tls(
 	job.fd = fd
 	job.conn = tconn
 	job.config = &tcfg
+	job.data = 0 as *const u8
+	job.len = 0
+	job.notify = 0
+	job.result = 0
+	job.idle_ms = safe_idle_ms
+	job.total_deadline_ms = safe_deadline_ms
 	local hrc = _run_io(&job, opts.progress)
 	if hrc ~= tls.OK then
 		local _ft = host.vm_free(tconn as *u8, _TLS_CONN_ALLOC_SZ)
@@ -810,7 +894,8 @@ function _deflate_stream_body(
 	slen: usize,
 	win: *u8,
 	zlib_mode: bool,
-	out_buf: *buf.Buf
+	out_buf: *buf.Buf,
+	max_limit: usize
 ): i32
 	local st: deflate.DeflateStream
 	local init_ok = false
@@ -832,6 +917,9 @@ function _deflate_stream_body(
 			max_out = ratio_lim
 		end
 	end
+	if max_limit ~= 0 and max_out > max_limit then
+		max_out = max_limit
+	end
 	local in_off: usize = 0
 	while true do
 		if out_buf.len >= out_buf.cap then
@@ -852,12 +940,14 @@ function _deflate_stream_body(
 		in_off = in_off + consumed
 		out_buf.len = out_buf.len + produced
 		if out_buf.len > max_out then
+			if max_limit ~= 0 and max_out == max_limit then return HTTP_ERR_LIMIT end
 			return _ERR_PARSE
 		end
 		if status == deflate.DEFLATE_STREAM_DONE then
 			return 0
 		elseif status == deflate.DEFLATE_STREAM_NEED_OUT then
 			if out_buf.len >= max_out then
+				if max_limit ~= 0 and max_out == max_limit then return HTTP_ERR_LIMIT end
 				return _ERR_PARSE
 			end
 			if out_buf.len >= out_buf.cap then
@@ -879,7 +969,7 @@ end
 // Decompress `out.body` in-place when Content-Encoding is gzip (1) or deflate (2).
 // Starts at max(body.len * 4, 4096) and doubles on buffer-too-small (zero artificial byte cap),
 // guarded against zip-bombs by max_ratio = 200.
-function _decompress_body(out: *HttpResp): i32
+function _decompress_body(out: *HttpResp, max_body: usize): i32
 	if out.body.len == 0 or (out.body.ptr as u64) == 0 then
 		return 0
 	end
@@ -889,6 +979,9 @@ function _decompress_body(out: *HttpResp): i32
 	end
 	if init_cap < 4096 then
 		init_cap = 4096
+	end
+	if max_body ~= 0 and init_cap > max_body then
+		init_cap = max_body
 	end
 
 	local decomp: buf.Buf
@@ -901,8 +994,11 @@ function _decompress_body(out: *HttpResp): i32
 		// RFC 1952 GZIP with ratio-based zip-bomb guard (max_ratio = 200)
 		local cap = decomp.cap
 		while true do
-			local n = gzip.decompress_bounded(out.body.ptr as *const u8, out.body.len, decomp.ptr, decomp.cap, _DECOMP_MAX_RATIO)
+			local call_cap = decomp.cap
+			if max_body ~= 0 and call_cap > max_body then call_cap = max_body end
+			local n = gzip.decompress_bounded(out.body.ptr as *const u8, out.body.len, decomp.ptr, call_cap, _DECOMP_MAX_RATIO)
 			if n >= 0 then
+				if max_body ~= 0 and (n as usize) > max_body then return HTTP_ERR_LIMIT end
 				decomp.len = n as usize
 				buf.buf_free(&out.body)
 				out.body.ptr = decomp.ptr
@@ -913,10 +1009,12 @@ function _decompress_body(out: *HttpResp): i32
 				decomp.cap = 0
 				return 0
 			elseif n == gzip.ERR_OVERFLOW then
+				if max_body ~= 0 and call_cap >= max_body then return HTTP_ERR_LIMIT end
 				if cap > (0x4000000000000000 as usize) then
 					return _ERR_OOM
 				end
 				cap = cap * 2
+				if max_body ~= 0 and cap > max_body then cap = max_body end
 				if not buf.buf_reserve(&decomp, cap) then
 					return _ERR_OOM
 				end
@@ -933,10 +1031,10 @@ function _decompress_body(out: *HttpResp): i32
 		defer do
 			local _fw = host.vm_free(win, _DEFLATE_WIN_SZ)
 		end
-		local rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, true, &decomp)
+		local rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, true, &decomp, max_body)
 		if rc == _ERR_PARSE then
 			buf.buf_clear(&decomp)
-			rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, false, &decomp)
+			rc = _deflate_stream_body(out.body.ptr as *const u8, out.body.len, win, false, &decomp, max_body)
 		end
 		if rc ~= 0 then
 			return rc
@@ -1095,7 +1193,14 @@ end
 // Perform an HTTP/1.1 (optionally HTTPS/TLS 1.3) request into `out` (caller must have initialized `out`).
 // Returns 0 when an HTTP response was received (inspect out.status_code); negative on failure.
 export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, false)
+end
+
+// Single public-only bounded request for safe fetch. Enforces resource limits,
+// checks the connected address on each attempt and never follows redirects.
+// HTTPS requires verification against the supplied CA bundle.
+export function http_request_safe(opts: *const HttpReqOpts, out: *HttpResp): i32
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, true)
 end
 
 // Perform an HTTP request while streaming decoded 2xx response body bytes to `chunk_cb_fn`.
@@ -1106,7 +1211,7 @@ export function http_request_stream(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx)
+	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false)
 end
 
 // Perform an HTTP request with persistent connection + IPv4 DNS reuse via `conn`.
@@ -1117,14 +1222,22 @@ export function http_request_pooled(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx)
+	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false)
 end
 
 // Only interactive requests need a wakeup while waiting for the next bytes.
-function _read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress): i64
+function _read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress, deadline_ns: u64): i64
 	local ready: u32 = 0
 	while not progress.tick(ui) do
-		local rc = host.poll_fds(&fd, 1, progress.WAIT_MS, &ready)
+		local wait_ms: i64 = progress.WAIT_MS as i64
+		if deadline_ns ~= 0 then
+			local now = host.time_mono_ns()
+			if now >= deadline_ns then return -1 end
+			local rem = (deadline_ns - now + 999999) / 1000000
+			if rem < 1 then rem = 1 end
+			if rem < (wait_ms as u64) then wait_ms = rem as i64 end
+		end
+		local rc = host.poll_fds(&fd, 1, wait_ms, &ready)
 		if rc == -4 or rc == 0 then continue end
 		if rc < 0 then return -1 end
 		local n = host.net_recv_some(fd, dst, cap)
@@ -1136,7 +1249,7 @@ end
 // tls.recv can block across several records (notably a post-handshake ticket
 // followed by a long wait for inference). Pump input between partial reads and
 // let the same Sapphire engines process each complete record.
-function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progress.Progress): i64
+function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progress.Progress, deadline_ns: u64): i64
 	local modern = c.active_version == tls.VERSION_TLS13
 	local v13 = &c.eng as *tls13.Tls13Conn
 	local v12 = &c.eng as *tls12.Tls12Conn
@@ -1151,7 +1264,7 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 		local need: usize = 5
 		local got: usize = 0
 		while got < need do
-			local n = _read_interactive(c.fd as i64, &c.rec_buf[got], need - got, ui)
+			local n = _read_interactive(c.fd as i64, &c.rec_buf[got], need - got, ui, deadline_ns)
 			if n == 0 and got == 0 then return 0 end
 			if n <= 0 then return -1 end
 			got += n as usize
@@ -1189,6 +1302,10 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 			control.config = 0 as *tls.TlsConfig
 			control.data = &c.tx_buf[0]
 			control.len = tx
+			control.notify = 0
+			control.result = 0
+			control.idle_ms = 0
+			control.total_deadline_ms = 0
 			if _run_io(&control, ui) ~= (tx as i64) then return -1 end
 		end
 		if status < 0 then return -1 end
@@ -1203,7 +1320,8 @@ function _http_request_impl(
 	opts: *const HttpReqOpts,
 	out: *HttpResp,
 	chunk_cb_fn: u64,
-	chunk_cb_ctx: u64
+	chunk_cb_ctx: u64,
+	safe_mode: bool
 ): i32
 	if (opts as u64) == 0 or (out as u64) == 0 then
 		return _ERR_ARG
@@ -1219,6 +1337,12 @@ function _http_request_impl(
 	end
 	if opts.extra_headers_len > 0 and (opts.extra_headers as u64) == 0 then
 		return _ERR_ARG
+	end
+	if safe_mode then
+		if opts.url_len > _SAFE_MAX_URL then return _ERR_ARG end
+		if opts.insecure_tls ~= 0 then return _ERR_ARG end
+		if opts.extra_headers_len > _SAFE_MAX_REQ_HEADERS then return HTTP_ERR_LIMIT end
+		if opts.body_len > _SAFE_MAX_REQ_BODY then return HTTP_ERR_LIMIT end
 	end
 	// Reject CRLF / NUL / control chars in method and URL, and \r\n\r\n in extra_headers.
 	local vm_i: usize = 0
@@ -1349,6 +1473,12 @@ function _http_request_impl(
 	local port_u16: u16 = port_u32 as u16
 
 	local host_ptr = (url_base + (host_off as u64)) as *const u8
+	if safe_mode then
+		local is_ipv6 = (url_words[10] >> 24) & 0xFF
+		if is_ipv6 ~= 0 or host_off ~= scheme_len + 3 then return _ERR_ARG end
+		if not _safe_host_ok(host_ptr, host_len) or (is_https and port_u16 ~= 443) or (not is_https and port_u16 ~= 80) then return _ERR_ARG end
+		if is_https and ((opts.ca_pem_ptr as u64) == 0 or opts.ca_pem_len == 0) then return _ERR_CA end
+	end
 	if not buf.buf_push_bytes(&host_buf, host_ptr, host_len) or not buf.buf_ensure_nul(&host_buf) then
 		return _ERR_OOM
 	end
@@ -1427,10 +1557,18 @@ function _http_request_impl(
 		return _ERR_OOM
 	end
 
+	local safe_deadline_ns: u64 = 0
+	local safe_deadline_ms: u64 = 0
+	if safe_mode then
+		local now_s = host.time_mono_ns()
+		safe_deadline_ns = now_s + _SAFE_TOTAL_MS * 1000000
+		safe_deadline_ms = safe_deadline_ns / 1000000
+	end
 	local tmp: [8192]u8
 	local dec: [3]u64
 	local attempt: i32 = 0
 	while true do
+		if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 		local reused = false
 		local server_close = false
 		local chunk_done = false
@@ -1456,7 +1594,7 @@ function _http_request_impl(
 		// ---- Acquire connection (reuse pooled socket or open fresh) ----
 		local want_ca_len: usize = 0
 		local want_ca_hash: u64 = 0
-		if want_https ~= 0 and want_insecure == 0 and (opts.ca_pem_ptr as u64) ~= 0 and opts.ca_pem_len > 0 then
+		if (conn as u64) ~= 0 and want_https ~= 0 and want_insecure == 0 and (opts.ca_pem_ptr as u64) ~= 0 and opts.ca_pem_len > 0 then
 			want_ca_len = opts.ca_pem_len
 			want_ca_hash = _fnv1a64(opts.ca_pem_ptr, opts.ca_pem_len)
 		end
@@ -1517,33 +1655,35 @@ function _http_request_impl(
 				end
 			end
 			if not used_cache then
-				local ipv4_i64 = _resolve(host_buf.ptr, opts.progress)
+				local ipv4_i64 = _resolve(host_buf.ptr, opts.progress, safe_deadline_ns)
 				if ipv4_i64 < 0 then
 					if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+					if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 					return _ERR_DNS
 				end
 				ipv4 = ipv4_i64 as u32
 				cache_update = true
 			end
-			local fd_result = _connect(ipv4, port_u16, opts.progress)
-			if fd_result < 0 and (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+			local fd_result = _connect(ipv4, port_u16, opts.progress, safe_deadline_ns)
 			if fd_result < 0 and used_cache then
 				if (conn as u64) ~= 0 then
 					conn.cached_ipv4 = 0
 					conn.dns_ts_ns = 0 as u64
 				end
-				local re_ipv4_i64 = _resolve(host_buf.ptr, opts.progress)
+				local re_ipv4_i64 = _resolve(host_buf.ptr, opts.progress, safe_deadline_ns)
 				if re_ipv4_i64 < 0 then
 					if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+					if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 					return _ERR_DNS
 				end
 				ipv4 = re_ipv4_i64 as u32
 				used_cache = false
 				cache_update = true
-				fd_result = _connect(ipv4, port_u16, opts.progress)
+				fd_result = _connect(ipv4, port_u16, opts.progress, safe_deadline_ns)
 			end
 			if fd_result < 0 then
 				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+				if safe_mode and fd_result == (HTTP_ERR_BLOCKED as i64) then return HTTP_ERR_BLOCKED end
 				return _ERR_TCP
 			end
 			fd = fd_result
@@ -1553,22 +1693,25 @@ function _http_request_impl(
 
 			// Native Sapphire TLS 1.3 (+ automatic TLS 1.2 fallback) handshake for https:// URLs
 			if is_https then
-				local tc, trc = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, false)
+				local tc, trc = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, false, safe_deadline_ms, _SAFE_IDLE_MS)
 				if trc == _ERR_TLS_RETRY12 then
 					local _nc12 = host.net_close(fd as i32)
 					fd = -1
-					local fd12 = _connect(ipv4, port_u16, opts.progress)
+					if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
+					local fd12 = _connect(ipv4, port_u16, opts.progress, safe_deadline_ns)
 					if fd12 < 0 then
 						if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
 						return _ERR_TCP
 					end
 					fd = fd12
-					local tc12, trc12 = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, true)
+					local tc12, trc12 = _open_tls(conn, fd, host_buf.ptr as *const u8, host_len, opts, true, safe_deadline_ms, _SAFE_IDLE_MS)
 					if trc12 ~= 0 then
+						if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 						return trc12
 					end
 					tc = tc12
 				elseif trc ~= 0 then
+					if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 					return trc
 				end
 				tls_conn = tc
@@ -1576,14 +1719,20 @@ function _http_request_impl(
 		end
 
 		// Send entire request
+		if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 		local send: _BlockingIO
 		send.fd = fd
 		send.conn = tls_conn
 		send.config = 0 as *tls.TlsConfig
 		send.data = req.ptr
 		send.len = req.len
+		send.notify = 0
+		send.result = 0
+		send.idle_ms = 0
+		send.total_deadline_ms = 0
 		if _run_io(&send, opts.progress) ~= (req.len as i64) then
 			if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+			if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 			if reused and attempt == 0 then
 				if (tls_conn as u64) ~= 0 then
 					_close_tls(tls_conn)
@@ -1606,14 +1755,15 @@ function _http_request_impl(
 		local saw_eof = false
 		local no_body_status = false
 		while true do
+			if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 			local n: i64 = 0
-			if (opts.progress as u64) ~= 0 then
+			if (opts.progress as u64) ~= 0 or (safe_mode and not is_https) then
 				if is_https then
-					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress)
+					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress, safe_deadline_ns)
 				else
-					n = _read_interactive(fd, &tmp[0], 8192, opts.progress)
+					n = _read_interactive(fd, &tmp[0], 8192, opts.progress, safe_deadline_ns)
 				end
-				if opts.progress.cancelled then return HTTP_ERR_ABORTED end
+				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
 			elseif is_https then
 				local tr = tls.recv(tls_conn, &tmp[0], 8192)
 				n = tr as i64
@@ -1622,6 +1772,10 @@ function _http_request_impl(
 				n = nr as i64
 			end
 			if n < 0 then
+				if safe_mode then
+					if n == tls.ERR_IDLE_TIMEOUT or n == tls.ERR_TOTAL_TIMEOUT then return HTTP_ERR_TIMEOUT end
+					if host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
+				end
 				io_err = true
 				break
 			end
@@ -1630,13 +1784,17 @@ function _http_request_impl(
 				break
 			end
 			if out.first_byte_ns == 0 then out.first_byte_ns = host.time_mono_ns() end
+			if safe_mode and recv_buf.len > _SAFE_MAX_BODY + _SAFE_MAX_HEADER_BLOCK then return HTTP_ERR_LIMIT end
 			if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
 				return _ERR_OOM
 			end
 
 			if not header_done then
-				local hoff, found = buf.bytes_find(recv_buf.ptr as *const u8, recv_buf.len, "\r\n\r\n" as *const u8, 4, 0)
+				local scan: usize = 0
+				if recv_buf.len > (n as usize) + 3 then scan = recv_buf.len - (n as usize) - 3 end
+				local hoff, found = buf.bytes_find(recv_buf.ptr as *const u8, recv_buf.len, "\r\n\r\n" as *const u8, 4, scan)
 				if found then
+					if safe_mode and hoff > _SAFE_MAX_HEADER_BLOCK then return HTTP_ERR_LIMIT end
 					header_done = true
 					if not _parse_headers(recv_buf.ptr as *const u8, hoff, out) then
 						proto_err = true
@@ -1648,6 +1806,10 @@ function _http_request_impl(
 						server_close = true
 					end
 					no_body_status = (out.status_code >= 100 and out.status_code < 200) or out.status_code == 204 or out.status_code == 304
+					if safe_mode and out.status_code >= 300 then return 0 end
+					if safe_mode and not is_head and not no_body_status and out.has_clen ~= 0 and out.content_length > (_SAFE_MAX_BODY as u64) then
+						return HTTP_ERR_LIMIT
+					end
 					if out.is_chunked ~= 0 and not is_head and not no_body_status then
 						host.chunk_init(&dec[0])
 					end
@@ -1668,6 +1830,8 @@ function _http_request_impl(
 					if out.is_chunked == 0 and out.has_clen ~= 0 and out.content_length == 0 then
 						break
 					end
+				elseif safe_mode and recv_buf.len > _SAFE_MAX_HEADER_BLOCK then
+					return HTTP_ERR_LIMIT
 				end
 			end
 
@@ -1687,6 +1851,7 @@ function _http_request_impl(
 						dec_buf.len = dec_buf.len + written
 						body_fed = body_fed + consumed
 						if written > 0 then
+							if safe_mode and (body_recv + (written as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 							local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
 							if drc ~= 0 then
 								return drc
@@ -1732,6 +1897,7 @@ function _http_request_impl(
 								take_u = need_u
 							end
 							if take_u > 0 then
+								if safe_mode and (body_recv + take_u) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 								local bp = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
 								local drc2 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp, take_u as usize)
 								if drc2 ~= 0 then
@@ -1750,6 +1916,7 @@ function _http_request_impl(
 						if body_fed < recv_buf.len then
 							local bp2 = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
 							local take_raw = recv_buf.len - body_fed
+							if safe_mode and (body_recv + (take_raw as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 							local drc3 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp2, take_raw)
 							if drc3 ~= 0 then
 								return drc3
@@ -1781,6 +1948,10 @@ function _http_request_impl(
 		end
 
 		if io_err then
+			if safe_mode then
+				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
+				if host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
+			end
 			return _ERR_RECV
 		end
 		if not header_done or proto_err then
@@ -1797,11 +1968,17 @@ function _http_request_impl(
 
 		// Automatically decompress gzip / deflate non-streaming response bodies
 		if not live and (out.content_enc == 1 or out.content_enc == 2) and out.body.len > 0 then
-			local dec_rc = _decompress_body(out)
+			local dec_rc: i32 = 0
+			if safe_mode then
+				dec_rc = _decompress_body(out, _SAFE_MAX_BODY)
+			else
+				dec_rc = _decompress_body(out, 0)
+			end
 			if dec_rc ~= 0 then
 				return dec_rc
 			end
 		end
+		if safe_mode and out.body.len > _SAFE_MAX_BODY then return HTTP_ERR_LIMIT end
 
 		// Return healthy, cleanly-framed connection to the pool.
 		local framing_ok = false

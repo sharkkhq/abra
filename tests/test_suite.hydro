@@ -15,6 +15,8 @@ import "abra/codemode.asm" as codemode
 import "abra/plugins.asm" as plugins
 import "abra/copilot_sdk.asm" as copilot
 import "abra/http.asm" as http
+import "abra/fetch.asm" as fetch
+import "abra/search.asm" as search
 import "abra/provider.asm" as prov
 import "abra/providers_store.asm" as pstore
 import "abra/tui.asm" as tui
@@ -1981,8 +1983,32 @@ function test_copilot_sdk(test_dir: *const u8, test_dir_len: usize, envp: *const
 end
 
 // ============================================================================
-// Test 8: http SSE (multi-line data:, comment skipping, [DONE] stop)
+// Web tools and HTTP SSE
 // ============================================================================
+
+function test_web(): i64
+	local name = "web"
+	if http.http_ipv4_public(0x0100007F) or http.http_ipv4_public(0xFEA9FEA9) or http.http_ipv4_public(0x0100A8C0) or
+		not http.http_ipv4_public(0x08080808) then return fail(name, "public IP policy") end
+	local page = "<p title='>'>Alpha &amp; beta</p><!--ignore--><SCRIPT>if (a < b) bad()</sCrIpT><style>bad</style><p>Gamma</p>"
+	local text: buf.Buf
+	local body: buf.Buf
+	local _a = buf.buf_init(&text, 0)
+	local _b = buf.buf_init(&body, 0)
+	defer buf.buf_free(&text)
+	defer buf.buf_free(&body)
+	if not fetch.clean(page, buf.cstr_len(page), &text, true, 32768) or not buf.bytes_eq(text.ptr, text.len, "Alpha & beta\nGamma", 18) then return fail(name, "HTML extraction") end
+	buf.buf_clear(&text)
+	if not buf.buf_push_cstr(&body, "event: message\ndata: {\"result\":{\"content\":[{\"text\":\"Hello\\u001b\\u202eworld\"}]}}\n\n") or
+		not search.results(&body, false, &text) or not has_sub(&text, "Helloworld") then return fail(name, "SSE controls") end
+	buf.buf_clear(&body); buf.buf_clear(&text)
+	if not buf.buf_push_cstr(&body, "{\"result\":{\"isError\":true,\"content\":[{\"text\":\"error\"}]}}") or search.results(&body, false, &text) then return fail(name, "MCP error") end
+	buf.buf_clear(&body)
+	if not buf.buf_push_cstr(&body, "{\"results\":[{\"title\":\"Docs\",\"url\":\"https://example.org\",\"content\":\"info\"}]}") or
+		not search.results(&body, true, &text) or not has_sub(&text, "Docs\nhttps://example.org\ninfo") then return fail(name, "Tavily results") end
+	pass(name)
+	return 0
+end
 
 function test_http_sse(): i64
 	local name = "http_sse"
@@ -3914,6 +3940,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_prompts_config(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_codemode(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_copilot_sdk(dir.ptr as *const u8, dir.len, envp) end
+	if rc == 0 then rc = test_web() end
 	if rc == 0 then rc = test_http_sse() end
 	if rc == 0 then rc = test_host_unicode() end
 	if rc == 0 then rc = test_providers_store(envp) end
@@ -3926,7 +3953,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 18 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 19 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

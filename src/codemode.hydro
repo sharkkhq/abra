@@ -11,6 +11,8 @@ import "buf.hydro" as buf
 import "tools.hydro" as tools
 import "progress.hydro" as progress
 import "mcp.hydro" as mcp
+import "fetch.hydro" as fetch
+import "search.hydro" as search
 
 const NAT_READ:  u32 = 10001
 const NAT_WRITE: u32 = 10002
@@ -21,6 +23,8 @@ const NAT_LOAD:  u32 = 10006
 const NAT_API:   u32 = 10007
 const NAT_GREP:  u32 = 10008
 const NAT_MCP:   u32 = 10009
+const NAT_FETCH: u32 = 10010
+const NAT_SEARCH: u32 = 10011
 
 const DEFAULT_FUEL:    u64   = 50000000
 const DEFAULT_MAX_MEM: u64   = 134217728
@@ -508,6 +512,26 @@ function _append_api_line(out: *buf.Buf, line: *const u8, qptr: *const u8, qlen:
 	end
 end
 
+function _nat_web(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64, fetching: bool): u64
+	if argc ~= 1 then return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "Expected one URL or query") end
+	local p, n = cb.cb_val_as_str(args[0])
+	if (p as u64) == 0 or _has_nul(p, n) then return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "Expected a valid string") end
+	local out: tools.ToolOut
+	tools.tool_out_init(&out)
+	defer tools.tool_out_free(&out)
+	out.progress = ctx.progress
+	local ok = false
+	if fetching then
+		_record_span(ctx, "fetch", p, n)
+		ok = fetch.run(p, n, &out)
+	else
+		_record_span(ctx, "search", p, n)
+		ok = search.run(p, n, ctx.envp, &out)
+	end
+	if not ok or out.is_error ~= 0 then return cb.cb_raise(vm, cb.CHAI_EXC_RUNTIME, out.text.ptr, out.text.len as u32) end
+	return cb.cb_str_new(vm, out.text.ptr, out.text.len as u64)
+end
+
 function _nat_mcp(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	if (ctx.mcp_servers as u64) == 0 or ctx.mcp_servers.names.len == 0 then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "No MCP servers enabled") end
 	if argc ~= 1 and argc ~= 3 then return _raise_cstr(vm, cb.CHAI_EXC_TYPE, "Expected server, tool and JSON arguments") end
@@ -544,6 +568,8 @@ function _nat_api(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 		if mcp.available(ctx.mcp_servers, qptr, qlen) then return _nat_mcp(vm, ctx, args, 1) end
 		_append_api_line(&ab, "tools.mcp(server: str, tool: str, arguments: str = '{}') -> str  # JSON arguments; api(server) lists tools", qptr, qlen)
 	end
+	_append_api_line(&ab, "tools.fetch(url: str) -> str", qptr, qlen)
+	_append_api_line(&ab, "tools.search(query: str) -> str", qptr, qlen)
 	_append_api_line(&ab, "tools.read(path: str, offset: int = 1, limit: int = 2000) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.write(path: str, content: str) -> str" as *const u8, qptr, qlen)
 	_append_api_line(&ab, "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str" as *const u8, qptr, qlen)
@@ -583,6 +609,8 @@ function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64)
 		return _nat_api(vm, ctx, args, argc)
 	elseif native_id == (NAT_MCP as u64) then
 		return _nat_mcp(vm, ctx, args, argc)
+	elseif native_id == (NAT_FETCH as u64) or native_id == (NAT_SEARCH as u64) then
+		return _nat_web(vm, ctx, args, argc, native_id == (NAT_FETCH as u64))
 	elseif native_id == (NAT_GREP as u64) then
 		return _nat_grep(vm, ctx, args, argc)
 	end
@@ -608,11 +636,13 @@ function _register_all_natives(vm: *u8): bool
 	if not _reg_nat(vm, "_abra_api" as *const u8, NAT_API) then return false end
 	if not _reg_nat(vm, "_abra_grep" as *const u8, NAT_GREP) then return false end
 	if not _reg_nat(vm, "_abra_mcp", NAT_MCP) then return false end
+	if not _reg_nat(vm, "_abra_fetch", NAT_FETCH) then return false end
+	if not _reg_nat(vm, "_abra_search", NAT_SEARCH) then return false end
 	return true
 end
 
 function _eval_prelude(vm: *u8): i32
-	local p = "class _AbraTools:\n    def mcp(self, server, tool, arguments='{}'):\n        return _abra_mcp(server, tool, arguments)\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
+	local p = "class _AbraTools:\n    def fetch(self, url):\n        return _abra_fetch(url)\n    def search(self, query):\n        return _abra_search(query)\n    def mcp(self, server, tool, arguments='{}'):\n        return _abra_mcp(server, tool, arguments)\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
 	local plen = buf.cstr_len(p)
 	local _val, st = cb.cb_eval(vm, p, plen as u64)
 	return st

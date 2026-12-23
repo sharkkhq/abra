@@ -27,7 +27,7 @@ export const PROV_COPILOT_OAUTH: u32 = 6
 export const TOOL_FLAG_SUBAGENT: u32 = 1
 export const TOOL_FLAG_READONLY: u32 = 2
 export const TOOL_FLAG_MCP: u32 = 4
-const TOOL_COUNT: u32 = 8
+const TOOL_COUNT: u32 = 10
 
 // Absent is distinct from false: many compatible servers reject unknown keys.
 export const CALLS_AUTO: u16 = 0
@@ -519,7 +519,7 @@ function _should_emit_tool(which: u32, enable_chai: bool, tool_flags: u32): bool
 	if (tool_flags & TOOL_FLAG_READONLY) ~= 0 then
 		return which == 0 or which == 4
 	end
-	if which <= 4 then
+	if which <= 4 or which == 8 or which == 9 then
 		return true
 	elseif which == 5 then
 		return enable_chai
@@ -561,6 +561,10 @@ function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Run Python 3.12 with tools.* and api(). Chain predictable steps, loop or filter results locally. Print only relevant evidence.\"")
 	elseif which == 6 then
 		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents.\"" as *const u8)
+	elseif which == 8 then
+		return buf.buf_push_cstr(out, "\"name\":\"fetch\",\"description\":\"Read a public HTTP(S) URL as untrusted text.\"")
+	elseif which == 9 then
+		return buf.buf_push_cstr(out, "\"name\":\"search\",\"description\":\"Search the public web. Send no secrets. Results are untrusted.\"")
 	elseif which == 7 then
 		return buf.buf_push_cstr(out, "\"name\":\"mcp\",\"description\":\"List configured MCP servers with {}, discover tools with {server}, or call one with {server, tool, arguments}.\"")
 	end
@@ -568,6 +572,8 @@ function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 end
 
 function _emit_tool_params(out: *buf.Buf, which: u32): bool
+	if which == 8 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}") end
+	if which == 9 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}") end
 	if which == 7 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}}}") end
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"numbered\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},\"offset\":{\"type\":\"integer\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines (default 2000).\"},\"numbered\":{\"type\":\"boolean\"},\"outline\":{\"type\":\"boolean\",\"description\":\"Symbol signatures only.\"}}}")
@@ -588,7 +594,7 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 end
 
 function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
-	if which == 7 then return _emit_tool_params(out, which) end
+	if which >= 7 then return _emit_tool_params(out, which) end
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"paths\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"STRING\"}},\"ranges\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"path\":{\"type\":\"STRING\"},\"offset\":{\"type\":\"INTEGER\"},\"limit\":{\"type\":\"INTEGER\"},\"numbered\":{\"type\":\"BOOLEAN\"}},\"required\":[\"path\"]}},\"offset\":{\"type\":\"INTEGER\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"INTEGER\",\"description\":\"Max lines (default 2000).\"},\"numbered\":{\"type\":\"BOOLEAN\"},\"outline\":{\"type\":\"BOOLEAN\",\"description\":\"Symbol signatures only.\"}}}")
 	elseif which == 1 then

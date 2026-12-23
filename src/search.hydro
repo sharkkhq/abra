@@ -1,0 +1,140 @@
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "http.hydro" as http
+import "tools.hydro" as tools
+import "fetch.hydro" as fetch
+
+region text
+
+function fail(out: *tools.ToolOut, msg: *const u8): bool
+	out.is_error = 1
+	buf.buf_clear(&out.text)
+	local _msg = buf.buf_push_cstr(&out.text, msg)
+	return false
+end
+
+function field(doc: *json.JsonDoc, item: i32, key: *const u8, tmp: *buf.Buf, dst: *buf.Buf): bool
+	buf.buf_clear(tmp)
+	if not json.json_unescape(doc, json.json_obj_get(doc, item, key, buf.cstr_len(key)), tmp) then return false end
+	return fetch.clean(tmp.ptr, tmp.len, dst, true, 16384) and buf.buf_push_byte(dst, 10)
+end
+
+// Exa MCP can return either JSON or a JSON-RPC message framed as SSE.
+export function results(body: *buf.Buf, tavily: bool, dst: *buf.Buf): bool
+	local event: buf.Buf
+	local tmp: buf.Buf
+	local _a = buf.buf_init(&event, 0)
+	local _b = buf.buf_init(&tmp, 0)
+	defer buf.buf_free(&event)
+	defer buf.buf_free(&tmp)
+	local pos: usize = 0
+	local data = body
+	if not tavily and http.sse_next_data(body.ptr, body.len, &pos, &event) then data = &event end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, data.ptr, data.len) then return false end
+	if not tavily then
+		local result = json.json_obj_get(&doc, 0, "result", 6)
+		local err = json.json_obj_get(&doc, result, "isError", 7)
+		if err >= 0 then
+			local bad, valid = json.json_as_bool_loose(&doc, err)
+			if bad or not valid then return false end
+		end
+		local content = json.json_obj_get(&doc, result, "content", 7)
+		return field(&doc, json.json_arr_get(&doc, content, 0), "text", &tmp, dst)
+	end
+	local hits = json.json_obj_get(&doc, 0, "results", 7)
+	if hits < 0 or doc.toks[hits as usize].kind ~= json.JSON_ARR then return false end
+	local i: u32 = 0
+	while i < doc.toks[hits as usize].size do
+		if dst.len > 16384 then break end
+		local hit = json.json_arr_get(&doc, hits, i)
+		if not field(&doc, hit, "title", &tmp, dst) or not field(&doc, hit, "url", &tmp, dst) or
+			not field(&doc, hit, "content", &tmp, dst) then return false end
+		i += 1
+	end
+	return i > 0 or buf.buf_push_cstr(dst, "No search results.")
+end
+
+export function run(query: *const u8, n: usize, envp: *const u64, out: *tools.ToolOut): bool
+	local start: usize = 0
+	while start < n and query[start] <= 32 do start += 1 end
+	if start == n then return fail(out, "search requires a nonempty query") end
+	if n > 1048576 then return fail(out, "Query exceeds request budget") end
+	local provider, plen = buf.env_get(envp, "ABRA_SEARCH_PROVIDER", 20)
+	local tk, tn = buf.env_get(envp, "TAVILY_API_KEY", 14)
+	local ek, en = buf.env_get(envp, "EXA_API_KEY", 11)
+	local tavily = buf.bytes_ieq(provider, plen, "tavily", 6) or (plen == 0 and tn > 0 and en == 0)
+	if not tavily and plen > 0 and not buf.bytes_ieq(provider, plen, "exa", 3) then return fail(out, "ABRA_SEARCH_PROVIDER must be exa or tavily") end
+	local url: buf.Buf
+	local headers: buf.Buf
+	local body: buf.Buf
+	local ca: buf.Buf
+	local _u = buf.buf_init(&url, 0)
+	local _h = buf.buf_init(&headers, 0)
+	local _b = buf.buf_init(&body, 0)
+	local _c = buf.buf_init(&ca, 0)
+	defer buf.buf_free(&url)
+	defer buf.buf_free(&headers)
+	defer buf.buf_free(&body)
+	defer buf.buf_free(&ca)
+	local ok = buf.buf_push_cstr(&headers, "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n")
+	if tavily then
+		local i: usize = 0
+		while i < tn do
+			if tk[i] <= 32 or tk[i] >= 127 then return fail(out, "Invalid Tavily API key") end
+			i += 1
+		end
+		if tn > 0 then
+			ok = ok and buf.buf_push_cstr(&headers, "Authorization: Bearer ") and buf.buf_push_bytes(&headers, tk, tn) and buf.buf_push_cstr(&headers, "\r\n")
+		else
+			ok = ok and buf.buf_push_cstr(&headers, "X-Tavily-Access-Mode: keyless\r\n")
+		end
+		ok = ok and buf.buf_push_cstr(&url, "https://api.tavily.com/search") and buf.buf_push_cstr(&body, "{\"max_results\":8,\"query\":") and
+			buf.buf_push_json_str(&body, query, n) and buf.buf_push_byte(&body, 125)
+	else
+		ok = ok and buf.buf_push_cstr(&url, "https://mcp.exa.ai/mcp")
+		if en > 0 then
+			local i: usize = 0
+			while i < en do
+				local c = ek[i]
+				if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) then return fail(out, "Invalid Exa API key") end
+				i += 1
+			end
+			ok = ok and buf.buf_push_cstr(&url, "?exaApiKey=") and buf.buf_push_bytes(&url, ek, en)
+		end
+		ok = ok and buf.buf_push_cstr(&body, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"numResults\":8,\"query\":") and
+			buf.buf_push_json_str(&body, query, n) and buf.buf_push_cstr(&body, "}}}")
+	end
+	if not ok or not http.http_load_system_ca(&ca) then return fail(out, "Cannot prepare HTTPS search request") end
+	local opts: http.HttpReqOpts
+	host.mem_zero(&opts as *u8, sizeof(http.HttpReqOpts))
+	opts.method = "POST"; opts.method_len = 4
+	opts.url = url.ptr; opts.url_len = url.len
+	opts.body = body.ptr; opts.body_len = body.len
+	opts.extra_headers = headers.ptr; opts.extra_headers_len = headers.len
+	opts.ca_pem_ptr = ca.ptr; opts.ca_pem_len = ca.len
+	opts.progress = out.progress
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = http.http_request_safe(&opts, &resp)
+	if rc ~= 0 or resp.status_code ~= 200 then
+		local _fail = fail(out, "Search failed: ")
+		if rc ~= 0 then
+			local _err = buf.buf_push_cstr(&out.text, "transport ") and buf.buf_push_i64(&out.text, rc as i64)
+		else
+			local _status = buf.buf_push_cstr(&out.text, "HTTP ") and buf.buf_push_u64(&out.text, resp.status_code as u64)
+		end
+		return false
+	end
+	if not results(&resp.body, tavily, &out.text) then return fail(out, "Search provider error or invalid response; check quota and API key") end
+	tools.trim_read(out, 16384)
+	return true
+end
+
+end

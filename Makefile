@@ -25,6 +25,8 @@ HYDRO_MODS := \
 	abra/storage.asm \
 	abra/context.asm \
 	abra/http.asm \
+	abra/fetch.asm \
+	abra/search.asm \
 	abra/config.asm \
 	abra/prompts.asm \
 	abra/mcp.asm \
@@ -95,6 +97,12 @@ abra/recall.asm: src/recall.hydro src/buf.hydro src/json.hydro src/tools.hydro |
 
 abra/context.asm: src/context.hydro src/buf.hydro src/json.hydro | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/fetch.asm abra/search.asm: abra/%.asm: src/%.hydro src/http.hydro src/tools.hydro src/buf.hydro src/json.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/search.asm abra/codemode.asm abra/agent.asm: src/fetch.hydro
+abra/codemode.asm abra/agent.asm: src/search.hydro
 
 abra/http.asm: src/http.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@

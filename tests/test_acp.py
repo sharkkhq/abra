@@ -111,7 +111,7 @@ def peer():
             readonly = '--readonly' in server['args']
             guidance = params['_meta']['antigravity']['systemPrompt']['append']
             if guidance.startswith('You are Abra,') and 'one tool call per response' not in guidance:
-                assert ('MCP runs read, grep and bash concurrently' in guidance) != readonly
+                assert ('MCP runs read, grep, fetch, search and bash concurrently' in guidance) != readonly
                 assert 'Adjacent bash' not in guidance
             if os.environ.get('ABRA_TEST_MCP_LOG'):
                 recall = server['args'][server['args'].index('--recall') + 1] if '--recall' in server['args'] else None
@@ -204,11 +204,17 @@ def native_tools(cmd, work, env):
         calls.append(('tools/call', dict(name='read', arguments=dict(path='skill:abra/plugins'))))
         calls.append(('tools/call', dict(name='read', arguments=dict(limit=1, ranges=[
             dict(path='sample.txt', offset=3, limit=1), dict(path='sample.txt'), dict(path='binary')]))))
+        calls += [('tools/call', dict(name='fetch', arguments=dict(url='http://127.0.0.1/'))),
+                  ('tools/call', dict(name='search', arguments=dict(query='')))]
         wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
                        for i, (m, p) in enumerate(calls))
         result = subprocess.run([*cmd, 'mcp', *flags], cwd=work, env=env, input=wire,
                                 text=True, capture_output=True, timeout=10, check=True)
-        init, listing, read, write, binary, *repeated, skill, batch = mcp_replies(result.stdout, calls)
+        init, listing, read, write, binary, *repeated, skill, batch, fetch, search = mcp_replies(result.stdout, calls)
+        if '--readonly' in flags:
+            assert 'error' in fetch and 'error' in search
+        else:
+            assert fetch['result']['isError'] and search['result']['isError']
         schema = next(t['inputSchema'] for t in listing['result']['tools'] if t['name'] == 'read')
         assert 'ranges' in schema['properties']
         text = batch['result']['content'][0]['text']
@@ -223,7 +229,7 @@ def native_tools(cmd, work, env):
             assert names == {'read', 'grep'} and 'error' in write and not (work / 'output').exists()
         else:
             optional = {'chai', 'subagent'} if flags else set()
-            assert names == {'read', 'write', 'edit', 'grep', 'bash'} | optional
+            assert names == {'read', 'write', 'edit', 'grep', 'bash', 'fetch', 'search'} | optional
             assert not write['result']['isError'] and (work / 'output').read_text() == 'done'
             (work / 'output').unlink()
 

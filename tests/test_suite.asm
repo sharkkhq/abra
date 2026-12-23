@@ -22,6 +22,8 @@ import "abra/mcp.asm" as amcp
 import "abra/plugins.asm" as aplugins
 import "abra/copilot_sdk.asm" as acopilot
 import "abra/http.asm" as ahttp
+import "abra/fetch.asm" as fetch
+import "abra/search.asm" as search
 import "abra/provider.asm" as aprov
 import "abra/providers_store.asm" as apstore
 import "abra/tui.asm" as atui
@@ -63,6 +65,8 @@ emit_once amcp.text
 emit_once aplugins.text
 emit_once acopilot.text
 emit_once ahttp.text
+emit_once fetch.text
+emit_once search.text
 emit_once aprov.text
 emit_once apstore.text
 emit_once atui.text
@@ -88,6 +92,8 @@ emit_once amcp.rodata
 emit_once aplugins.rodata
 emit_once acopilot.rodata
 emit_once ahttp.rodata
+emit_once fetch.rodata
+emit_once search.rodata
 emit_once aprov.rodata
 emit_once apstore.rodata
 emit_once atui.rodata

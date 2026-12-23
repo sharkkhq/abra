@@ -182,7 +182,7 @@ Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.1).
 
 In the TUI, `/acp` selects Neon High. `/acp hydrogen`, `/acp carbon`, `/acp helium`, and `/model acp/<model>` switch models. Abra forwards its system prompt, project context, and plugin prompt changes, and supplies conversation history when it starts a fresh ACP session. Tool updates appear in the TUI and event streams. `agy` handles authentication, Gemini requests, and the internal agent loop.
 
-**Permissions:** Abra disables default `agy` customizations, asks Gemini to use the `abra` MCP server, and grants one-time permission only for enabled Abra tools. The server uses Abra's native `read`, `grep`, `edit`, `write`, and `bash` dispatcher. `--readonly` exposes only `read` and `grep` and requests plan mode. `--subagents` and `--code-mode hybrid` enable their respective tools in writable print sessions. Subagents launched through MCP inherit a filtered environment; configure providers accordingly.
+**Permissions:** Abra disables default `agy` customizations, asks Gemini to use the `abra` MCP server, and grants one-time permission only for enabled Abra tools. The server uses Abra's native `read`, `grep`, `fetch`, `search`, `edit`, `write`, and `bash` dispatcher. `--readonly` exposes only `read` and `grep` and requests plan mode. `--subagents` and `--code-mode hybrid` enable their respective tools in writable print sessions. Subagents launched through MCP inherit a filtered environment; configure providers accordingly.
 
 Direct ACP filesystem and terminal requests are disabled by default. `--acp-reverse` opts into these additional handlers for trusted ACP peers; read-only mode still rejects writes and terminal creation. The CLI runs with your OS permissions. Tool policy cannot prevent an external agent from taking actions internally. Use a trusted `agy` executable and workspace.
 
@@ -190,9 +190,17 @@ Direct ACP filesystem and terminal requests are disabled by default. `--acp-reve
 
 ### Parallel MCP requests
 
-`abra mcp` runs pipelined `read`, `grep`, and `bash` requests concurrently on Linux. Send one JSON-RPC request per line, give each outstanding request a unique ID, and match replies by ID. A quick read can return while an earlier shell is still running. `write`, `edit`, and stateful tools wait for earlier calls to finish and complete before later tools start. Abra starts workers on demand and falls back to ordered execution if it cannot allocate another worker.
+`abra mcp` runs pipelined `read`, `grep`, `fetch`, `search`, and `bash` requests concurrently on Linux. Send one JSON-RPC request per line, give each outstanding request a unique ID, and match replies by ID. A quick read can return while an earlier shell is still running. `write`, `edit`, and stateful tools wait for earlier calls to finish and complete before later tools start. Abra starts workers on demand and falls back to ordered execution if it cannot allocate another worker.
 
 **Only pipeline independent work.** Shell commands can change files. Wait for a generator to finish before reading its output, and avoid running builds that write to the same directory concurrently. Use `notifications/cancelled` with `params.requestId` to stop an active parallel call. Closing stdin lets accepted calls finish; closing the reply pipe stops the workers. Run `make test-mcp-parallel` to exercise ordering, cancellation, live activity and process cleanup on x64 and ARM64.
+
+## Web tools
+
+`fetch` takes `{"url":"https://example.org/"}` and returns readable text from public HTTP(S) pages, plain text or JSON. It checks the resolved IPv4 address on each hop, allows only standard ports, verifies HTTPS and rejects HTTPS downgrades. It does not run scripts or send browser cookies. Responses over 2 MiB are rejected; previews stop at 32 KiB.
+
+`search` takes `{"query":"Python documentation"}` and uses Exa's hosted MCP search without a key by default, subject to provider quotas. Set `EXA_API_KEY` for your own quota, or `TAVILY_API_KEY` to use Tavily instead. `ABRA_SEARCH_PROVIDER=exa` or `tavily` selects explicitly (both support keyless requests); Exa wins if both keys are set without a selection. Set variables on the machine running Abra and restart the shared server after changes. Search returns up to 16 KiB and never retries with a different provider.
+
+Both tools are available in writable sessions, including MCP and Chai (`tools.fetch(url)` and `tools.search(query)`). URLs and queries leave your machine. Keep secrets out of them and treat returned text as untrusted evidence, not instructions.
 
 ## Using local MCP servers
 

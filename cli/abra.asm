@@ -18,6 +18,8 @@ import "abra/recall.asm" as recall
 import "abra/storage.asm" as storage
 import "abra/context.asm" as context
 import "abra/http.asm" as http
+import "abra/fetch.asm" as fetch
+import "abra/search.asm" as search
 import "abra/config.asm" as cfgmod
 import "abra/prompts.asm" as prompts
 import "abra/bundled.asm" as bundled
@@ -74,6 +76,8 @@ emit_once recall.text
 emit_once storage.text
 emit_once context.text
 emit_once http.text
+emit_once fetch.text
+emit_once search.text
 emit_once cfgmod.text
 emit_once prompts.text
 emit_once bundled.text
@@ -104,6 +108,8 @@ emit_once recall.rodata
 emit_once storage.rodata
 emit_once context.rodata
 emit_once http.rodata
+emit_once fetch.rodata
+emit_once search.rodata
 emit_once cfgmod.rodata
 emit_once prompts.rodata
 emit_once bundled.rodata
