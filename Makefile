@@ -108,7 +108,7 @@ abra/prompts.asm: src/prompts.hydro src/buf.hydro asm/host.asm | abra
 abra/mcp.asm: src/mcp.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/tool_server.asm: src/tool_server.hydro src/buf.hydro src/json.hydro src/tools.hydro src/rpc.hydro asm/host.asm | abra
+abra/tool_server.asm: src/tool_server.hydro src/buf.hydro src/json.hydro src/tools.hydro src/rpc.hydro src/progress.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/acp.asm: src/acp.hydro src/buf.hydro src/json.hydro src/tools.hydro asm/host.asm | abra
@@ -187,6 +187,13 @@ test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 test-acp: cli
 	python3 tests/test_acp.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_acp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
+.PHONY: test-mcp-parallel
+test-mcp-parallel: cli
+	python3 tests/test_mcp_parallel.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_mcp_parallel.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+	python3 tests/test_mcp_activity.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_mcp_activity.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-steering: cli
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64

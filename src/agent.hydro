@@ -1832,7 +1832,9 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 		a.activity_seq += 1
 		extract_tool_target(name, n, args, size, &target)
 		tool_activity(a, name, n, target.ptr, target.len)
-		out.progress = &a.ui_progress
+		if (out.progress as u64) == 0 then out.progress = &a.ui_progress end
+		out.progress.on_activity = job_event
+		out.progress.ctx = ctx
 		local started = host.time_mono_ns()
 		dispatch_tool(a, name, n, args, size, out)
 		out.wall_ms = (host.time_mono_ns() - started) / 1000000
@@ -1880,7 +1882,7 @@ function run_tool_server(a: *AgentState): i64
 	end
 	defer buf.buf_free(&schema)
 	if not prov.provider_build_tools_mcp(&schema, a.p_cfg.enable_chai ~= 0, a.p_cfg.tool_flags) or
-		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, mcp_dispatch) then
+		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, &a.activity_fd, mcp_dispatch) then
 		return 1
 	end
 	return 0
@@ -5080,21 +5082,22 @@ function run_subcmd_sessions(argc: i64, argv: *const u64): i64
 end
 
 function run_rpc_loop(a: *AgentState): i64
-	local rx: buf.Buf
+	local reader: rpc.LineReader
 	local line: buf.Buf
 	local final: buf.Buf
-	local _b1 = buf.buf_init(&rx, 4096)
+	host.mem_zero(&reader as *u8, sizeof(rpc.LineReader))
 	local _b2 = buf.buf_init(&line, 1024)
 	local _b3 = buf.buf_init(&final, 4096)
-	defer buf.buf_free(&rx)
 	defer buf.buf_free(&line)
 	defer buf.buf_free(&final)
 
 	while true do
-		local r = rpc.rpc_read_line(host.STDIN_FD, &rx, &line)
+		local r = rpc.read_ready(&reader, host.STDIN_FD, &line)
 		if r <= 0 then
 			break
 		end
+		if r == 2 then continue end
+		defer buf.buf_clear(&line)
 		if line.len == 0 then
 			continue
 		end

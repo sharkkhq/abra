@@ -12,7 +12,19 @@ import "buf.hydro" as buf
 import "json.hydro" as json
 import "rpc.hydro" as rpc
 import "tools.hydro" as tools
+import "progress.hydro" as progress
+import "std/os/poll.asm" as poll
 import "std/enc/codec.asm" as codec
+
+struct Job
+	prev: *Job
+	next: *Job
+	fd: i64
+	pid: i64
+	id: buf.Buf
+	frame: buf.Buf
+	replied: bool
+end
 
 struct Server
 	ctx: u64
@@ -20,6 +32,14 @@ struct Server
 	schema: json.JsonDoc
 	resp: buf.Buf
 	initialized: bool
+	activity: *i64
+	loop: poll.Poller
+	jobs: *Job
+	worker: bool
+	watch_input: bool
+	watch_output: bool
+	output: buf.Buf
+	sent: usize
 end
 
 region text
@@ -188,9 +208,42 @@ function tok_str_eq(doc: *const json.JsonDoc, idx: i32, lit_ptr: *const u8, lit_
 	return buf.bytes_eq(tmp.ptr as *const u8, tmp.len, lit_ptr, lit_len)
 end
 
+// Only the coordinator writes to the client. Never block it on a full stdout
+// pipe while the client is still sending a batch larger than the stdin pipe.
+function flush(s: *Server): bool
+	while s.sent < s.output.len do
+		local n = host.fd_write(1, &s.output.ptr[s.sent], s.output.len - s.sent)
+		if n == -4 then continue end
+		if n == -11 then
+			if s.sent > 0 and s.sent >= s.output.len - s.sent then
+				s.output.len -= s.sent
+				host.mem_copy(s.output.ptr, &s.output.ptr[s.sent], s.output.len)
+				s.sent = 0
+			end
+			return poll.modify(&s.loop, 1, 2, 1) == 0
+		end
+		if n <= 0 then return false end
+		s.sent += n as usize
+	end
+	s.sent = 0
+	buf.buf_clear(&s.output)
+	return poll.modify(&s.loop, 1, 0, 1) == 0
+end
+
+function reply(s: *Server, p: *const u8, n: usize): bool
+	if not s.watch_output then return host.fd_write_all(1, p, n) == n as i64 end
+	if s.output.len > 0 then return buf.buf_push_bytes(&s.output, p, n) end
+	local wrote = host.fd_write(1, p, n)
+	if wrote == n as isize then return true end
+	if wrote == -4 or wrote == -11 then wrote = 0 end
+	if wrote < 0 then return false end
+	return buf.buf_push_bytes(&s.output, &p[wrote as usize], n - (wrote as usize)) and poll.modify(&s.loop, 1, 2, 1) == 0
+end
+
 function write_resp(s: *Server): bool
-	local n = host.fd_write_all(host.STDOUT_FD, s.resp.ptr as *const u8, s.resp.len)
-	return n == (s.resp.len as i64)
+	// On a private worker stream, '!' distinguishes a reply from live JSON.
+	if s.worker then return host.fd_write_all(1, "!", 1) == 1 and host.fd_write_all(1, s.resp.ptr, s.resp.len) == s.resp.len as i64 end
+	return reply(s, s.resp.ptr, s.resp.len)
 end
 
 function result_begin(s: *Server, doc: *const json.JsonDoc, id_idx: i32): bool
@@ -247,6 +300,140 @@ function params_obj_or_absent(doc: *const json.JsonDoc, p_i: i32): bool
 		return false
 	end
 	return tok.kind == json.JSON_OBJ or tok.kind == json.JSON_NULL
+end
+
+// The worker's stdin and stdout are the two directions of one private socket.
+// The parent never sends data: read readiness means it has cancelled or exited.
+function disconnected(ctx: u64): bool
+	local fd: i64 = 0
+	local ready: u32 = 0
+	return host.poll_fds(&fd, 1, 0, &ready) > 0
+end
+
+function release(s: *Server, j: *Job)
+	if (j.prev as u64) ~= 0 then j.prev.next = j.next else s.jobs = j.next end
+	if (j.next as u64) ~= 0 then j.next.prev = j.prev end
+	local _remove = poll.remove(&s.loop, j.fd)
+	local _close = host.fs_close(j.fd)
+	local _wait = host.proc_wait(j.pid, 0)
+	buf.buf_free(&j.frame)
+	buf.buf_free(&j.id)
+	local _free = host.vm_free(j as *u8, sizeof(Job))
+end
+
+function shutdown(s: *Server)
+	// Signal every worker before waiting. Shell/rg workers use the normal tool
+	// cancellation path to terminate and reap their own process groups.
+	local j = s.jobs
+	while (j as u64) ~= 0 do
+		local _stop = host.net_shutdown(j.fd as i32, 2)
+		j = j.next
+	end
+	while (s.jobs as u64) ~= 0 do release(s, s.jobs) end
+	local _poll = poll.close(&s.loop)
+	buf.buf_free(&s.output)
+end
+
+// Parent keeps a stable poll token and an owned wire ID until EOF. A fork
+// failure occurs before dispatch, so the caller may safely fall back to serial.
+function launch(s: *Server, doc: *const json.JsonDoc, id: i32): bool
+	local j = host.vm_alloc(sizeof(Job)) as *Job
+	if (j as u64) == 0 then return false end
+	host.mem_zero(j as *u8, sizeof(Job))
+	local pair: [2]i32
+	if not push_id(&j.id, doc, id) or host.local_pair(&pair[0]) < 0 then
+		buf.buf_free(&j.id)
+		local _free = host.vm_free(j as *u8, sizeof(Job))
+		return false
+	end
+	j.fd = pair[0] as i64
+	if poll.add(&s.loop, j.fd, 1, j as u64) == 0 then
+		j.pid = host.proc_fork()
+		if j.pid == 0 then
+			// A group signal to the ACP peer must leave the worker able to
+			// observe the coordinator's disconnect and clean up its tool.
+			local _session = host.proc_setsid()
+			local _poll = poll.close(&s.loop)
+			local sibling = s.jobs
+			while (sibling as u64) ~= 0 do
+				local _fd = host.fs_close(sibling.fd)
+				sibling = sibling.next
+			end
+			local _parent = host.fs_close(j.fd)
+			if host.proc_dup2(pair[1], 0) < 0 or host.proc_dup2(pair[1], 1) < 0 or
+				host.proc_fcntl(0, 2, 1) < 0 or host.proc_fcntl(1, 2, 1) < 0 then host.proc_exit(1) end
+			local _child = host.fs_close(pair[1] as i64)
+			if s.activity[0] >= 0 then
+				local _external = host.fs_close(s.activity[0])
+				s.activity[0] = 1
+			end
+			s.worker = true
+			return true
+		end
+	end
+	local _child = host.fs_close(pair[1] as i64)
+	if j.pid <= 0 then
+		local _parent = host.fs_close(j.fd)
+		buf.buf_free(&j.id)
+		local _free = host.vm_free(j as *u8, sizeof(Job))
+		return false
+	end
+	j.next = s.jobs
+	if (j.next as u64) ~= 0 then j.next.prev = j end
+	s.jobs = j
+	return true
+end
+
+function receive(s: *Server, j: *Job): bool
+	local chunk: [16384]u8
+	local n = host.fd_read(j.fd, &chunk[0], 16384)
+	if n == -4 or n == -11 then return true end
+	if n <= 0 then
+		local ok = true
+		if not j.replied then
+			buf.buf_clear(&s.resp)
+			ok = buf.buf_push_cstr(&s.resp, "{\"jsonrpc\":\"2.0\",\"id\":") and buf.buf_push_bytes(&s.resp, j.id.ptr, j.id.len) and
+				buf.buf_push_cstr(&s.resp, ",\"error\":{\"code\":-32603,\"message\":\"Tool worker exited without a reply\"}}\n") and write_resp(s)
+		end
+		release(s, j)
+		return ok
+	end
+	local start: usize = 0
+	for i in 0 ..< n as usize do
+		if chunk[i] ~= 10 then continue end
+		if not buf.buf_push_bytes(&j.frame, &chunk[start], i + 1 - start) then return false end
+		if j.frame.ptr[0] == 33 then
+			if j.replied or not reply(s, &j.frame.ptr[1], j.frame.len - 1) then return false end
+			j.replied = true
+		elseif s.activity[0] >= 0 then
+			local _event = host.fd_write_all(s.activity[0], j.frame.ptr, j.frame.len)
+		end
+		buf.buf_clear(&j.frame)
+		start = i + 1
+	end
+	return start == n as usize or buf.buf_push_bytes(&j.frame, &chunk[start], (n as usize) - start)
+end
+
+// Returns 1 for input, 0 after servicing another channel, -1 on disconnect.
+function pump(s: *Server, timeout: i32): i32
+	local ev: poll.PollEvent
+	local n = poll.wait(&s.loop, &ev, 1, timeout)
+	if n == -4 or n == 0 then return 0 end
+	if n < 0 then return -1 end
+	if ev.user_data == 0 then return 1 end
+	if ev.user_data == 1 then
+		if (ev.events & 12) ~= 0 or not flush(s) then return -1 end
+	elseif not receive(s, ev.user_data as *Job) then return -1 end
+	return 0
+end
+
+function barrier(s: *Server): bool
+	if (s.jobs as u64) == 0 then return true end
+	if s.watch_input and poll.remove(&s.loop, 0) < 0 then return false end
+	while (s.jobs as u64) ~= 0 do
+		if pump(s, -1) < 0 then return false end
+	end
+	return not s.watch_input or poll.add(&s.loop, 0, 1, 0) == 0
 end
 
 function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
@@ -420,9 +607,22 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize): bool
 			end
 		end
 
+		// Pipelining declares independence. All stateful and unknown tools
+		// execute in the owner, between fully drained groups of workers.
+		local parallel = buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or
+			buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
+		if parallel and launch(s, &doc, id_i) then
+			if not s.worker then return true end
+		elseif not barrier(s) then return false end
 		local tout: tools.ToolOut
 		tools.tool_out_init(&tout)
 		defer tools.tool_out_free(&tout)
+		local ui: progress.Progress
+		if s.worker then
+			host.mem_zero(&ui as *u8, sizeof(progress.Progress))
+			ui.on_tick = disconnected
+			tout.progress = &ui
+		end
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
 		if not ok then
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
@@ -468,6 +668,7 @@ export function tool_server_run(
 	ctx: u64,
 	schema_ptr: *const u8,
 	schema_len: usize,
+	activity: *i64,
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 ): bool
 	if cb == nil then
@@ -475,7 +676,8 @@ export function tool_server_run(
 	end
 
 	local s: Server
-	s.initialized = false
+	host.mem_zero(&s as *u8, sizeof(Server))
+	s.activity = activity
 	s.ctx = ctx
 	s.cb = cb
 	json.json_doc_init(&s.schema)
@@ -488,11 +690,18 @@ export function tool_server_run(
 	end
 	defer buf.buf_free(&s.resp)
 
-	local rx: buf.Buf
-	if not buf.buf_init(&rx, 0) then
-		return false
-	end
-	defer buf.buf_free(&rx)
+	if poll.open(&s.loop) < 0 then return false end
+	defer shutdown(&s)
+	// Regular files cannot be registered with epoll; they are always ready.
+	local input = poll.add(&s.loop, 0, 1, 0)
+	if input < 0 and input ~= -1 then return false end
+	s.watch_input = input == 0
+	local output = poll.add(&s.loop, 1, 0, 1)
+	if output < 0 and output ~= -1 then return false end
+	s.watch_output = output == 0
+	if s.watch_output and host.net_set_nonblock(1, 1) < 0 then return false end
+	local rx: rpc.LineReader
+	host.mem_zero(&rx as *u8, sizeof(rpc.LineReader))
 	local line: buf.Buf
 	if not buf.buf_init(&line, 0) then
 		return false
@@ -500,19 +709,27 @@ export function tool_server_run(
 	defer buf.buf_free(&line)
 
 	while true do
-		local r = rpc.rpc_read_line(host.STDIN_FD, &rx, &line)
-		if r == 0 then
-			return true
+		local buffered = rpc.has_input(&rx) or not s.watch_input
+		local wait: i32 = -1
+		if buffered then wait = 0 end
+		local ready = pump(&s, wait)
+		if ready < 0 then return false end
+		if ready == 0 and not buffered then continue end
+		local r = rpc.read_ready(&rx, 0, &line)
+		if r == 0 then break end
+		if r < 0 then return false end
+		if r == 2 then continue end
+		local ok = handle_line(&s, line.ptr, line.len)
+		if s.worker then
+			if ok then host.proc_exit(0) end
+			host.proc_exit(1)
 		end
-		if r < 0 then
-			return false
-		end
-		local tp, tl = trim_span(line.ptr as *const u8, line.len)
-		if tl > 0 then
-			if not handle_line(&s, tp, tl) then
-				return false
-			end
-		end
+		if not ok then return false end
+		buf.buf_clear(&line)
+	end
+	if s.watch_input and poll.remove(&s.loop, 0) < 0 then return false end
+	while (s.jobs as u64) ~= 0 or s.output.len > 0 do
+		if pump(&s, -1) < 0 then return false end
 	end
 	return true
 end

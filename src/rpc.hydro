@@ -15,6 +15,14 @@ export const RPC_CMD_SET_MOD:  u32 = 5
 export const RPC_CMD_RELOAD:   u32 = 6
 export const RPC_CMD_SHUTDOWN: u32 = 7
 
+// Incremental LF/CRLF reader. Zero-initialize with host.mem_zero.
+export struct LineReader
+	scratch: [8192]u8
+	start: usize
+	stop: usize
+	eof: bool
+end
+
 region text
 
 // Emit one complete JSONL line to stdout (`fd = 1`) atomically.
@@ -132,56 +140,38 @@ export function rpc_emit_response(
 	return rpc_emit_line(b.ptr as *const u8, b.len)
 end
 
-// Read one LF-terminated line from `fd` into `out` (strips trailing \r).
-// Returns: 1 = got line, 0 = EOF, -1 = read error.
-export function rpc_read_line(fd: i64, rx: *buf.Buf, out: *buf.Buf): i32
-	buf.buf_clear(out)
-	while true do
-		// Check buffered bytes for LF (10)
-		local i: usize = 0
-		while i < rx.len do
-			if rx.ptr[i] == 10 then
-				local line_len = i
-				if line_len > 0 and rx.ptr[line_len - 1] == 13 then
-					line_len = line_len - 1
-				end
-				if not buf.buf_push_bytes(out, rx.ptr as *const u8, line_len) then
-					return -1
-				end
-				local rem = rx.len - (i + 1)
-				if rem > 0 then
-					host.mem_copy(rx.ptr, ((rx.ptr as u64) + ((i + 1) as u64)) as *const u8, rem)
-				end
-				rx.len = rem
-				return 1
-			end
-			i = i + 1
-		end
-		local tmp: [4096]u8
-		local n = host.fd_read(fd, &tmp[0], 4096)
-		if n == -4 then
-			continue // retry -EINTR
+export function has_input(r: *const LineReader): bool
+	return r.start < r.stop or r.eof
+end
+
+// Append bytes to persistent `out` until one record completes. The caller
+// clears `out` after a 1 result; 2 leaves partial data for the next call.
+export function read_ready(r: *LineReader, fd: i64, out: *buf.Buf): i32
+	if r.start == r.stop then
+		if r.eof then return 0 end
+		local n = host.fd_read(fd, &r.scratch[0], 8192)
+		if n == -4 or n == -11 or n == -35 then
+			return 2 // EINTR / EAGAIN
 		end
 		if n < 0 then
 			return -1
 		end
-		if n == 0 then
-			if rx.len > 0 then
-				local line_len = rx.len
-				if line_len > 0 and rx.ptr[line_len - 1] == 13 then
-					line_len = line_len - 1
-				end
-				local _p = buf.buf_push_bytes(out, rx.ptr as *const u8, line_len)
-				rx.len = 0
-				return 1
-			end
-			return 0
-		end
-		if not buf.buf_push_bytes(rx, &tmp[0] as *const u8, n as usize) then
-			return -1
-		end
+		r.eof = n == 0
+		if r.eof and out.len == 0 then return 0 end
+		r.start = 0
+		r.stop = n as usize
 	end
-	return -1
+
+	local i = r.start
+	while i < r.stop and r.scratch[i] ~= 10 do
+		i += 1
+	end
+	if i > r.start and not buf.buf_push_bytes(out, &r.scratch[r.start], i - r.start) then return -1 end
+	r.start = i
+	if i < r.stop then r.start += 1
+	elseif not r.eof then return 2 end
+	if out.len > 0 and out.ptr[out.len - 1] == 13 then out.len -= 1 end
+	return 1
 end
 
 end
