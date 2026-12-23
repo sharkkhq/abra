@@ -1131,6 +1131,26 @@ function apply_edit_obj(doc: *const json.JsonDoc, obj_idx: i32, out: *tools.Tool
 	end
 end
 
+function read_batch(doc: *const json.JsonDoc): i32
+	local ranges = json.json_obj_get(doc, 0, "ranges", 6)
+	if ranges >= 0 and doc.toks[ranges as usize].kind ~= json.JSON_NULL then return ranges end
+	return json.json_obj_get(doc, 0, "paths", 5)
+end
+
+function positive_field(doc: *const json.JsonDoc, item: i32, key: *const u8, fallback: u64): u64
+	local idx = json.json_obj_get(doc, item, key, buf.cstr_len(key))
+	if idx >= 0 then
+		local value, ok = json.json_as_i64_loose(doc, idx)
+		if ok and value > 0 then return value as u64 end
+	end
+	return fallback
+end
+
+function read_path(doc: *const json.JsonDoc, item: i32, out: *buf.Buf): bool
+	if doc.toks[item as usize].kind == json.JSON_OBJ then return extract_path_arg(doc, item, "path", 4, out) end
+	return extract_path_at(doc, item, out)
+end
+
 // Extract a concise display target (path/command/query/first code line) from tool args.
 function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *const u8, args_len: usize, out: *buf.Buf)
 	buf.buf_clear(out)
@@ -1141,14 +1161,14 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 		return
 	end
 	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) then
-		local paths_idx = json.json_obj_get(&doc, 0, "paths", 5)
+		local paths_idx = read_batch(&doc)
 		if paths_idx >= 0 then
 			local ptok = json.json_tok_get(&doc, paths_idx)
 			if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR then
 				if ptok.size > 0 then
 					local cur: i32 = paths_idx + 1
 					if cur >= 0 and (cur as u32) < doc.count then
-						if extract_path_at(&doc, cur, out) then
+						if read_path(&doc, cur, out) then
 							truncate_target_line(out)
 							if ptok.size > 1 then
 								local _a = buf.buf_push_cstr(out, " (+")
@@ -1432,22 +1452,8 @@ function dispatch_tool(
 	defer buf.buf_free(&s3)
 
 	if buf.bytes_ieq(name_ptr, name_len, "read", 4) then
-		local offset: u64 = 1
-		local limit: u64 = 2000
-		local oi = json.json_obj_get(&doc, 0, "offset", 6)
-		if oi >= 0 then
-			local ov, ook = json.json_as_i64_loose(&doc, oi)
-			if ook and ov > 0 then
-				offset = ov as u64
-			end
-		end
-		local li = json.json_obj_get(&doc, 0, "limit", 5)
-		if li >= 0 then
-			local lv, lok = json.json_as_i64_loose(&doc, li)
-			if lok and lv > 0 then
-				limit = lv as u64
-			end
-		end
+		local offset = positive_field(&doc, 0, "offset", 1)
+		local limit = positive_field(&doc, 0, "limit", 2000)
 		local outline_mode = false
 		local out_i = json.json_obj_get(&doc, 0, "outline", 7)
 		if out_i >= 0 then
@@ -1456,13 +1462,13 @@ function dispatch_tool(
 				outline_mode = true
 			end
 		end
-		local paths_idx = json.json_obj_get(&doc, 0, "paths", 5)
+		local paths_idx = read_batch(&doc)
 		if paths_idx >= 0 then
 			local ptok = json.json_tok_get(&doc, paths_idx)
 			if (ptok as u64) ~= 0 and ptok.kind ~= json.JSON_NULL then
 				if ptok.kind ~= json.JSON_ARR or ptok.size == 0 then
 					out.is_error = 1
-					local _pe = buf.buf_push_cstr(&out.text, "Error: read 'paths' must be a non-empty array")
+					local _pe = buf.buf_push_cstr(&out.text, "Error: read 'paths' or 'ranges' must be a non-empty array")
 					return
 				end
 				local sub_out: tools.ToolOut
@@ -1482,16 +1488,24 @@ function dispatch_tool(
 					if (cur_tok as u64) == 0 then
 						break
 					end
-					if not extract_path_at(&doc, cur, &s1) then
-						local _ie = buf.buf_push_cstr(&out.text, "=== (invalid path) ===\nError: read 'paths' entries must be non-empty path strings\n")
+					if not read_path(&doc, cur, &s1) then
+						local _ie = buf.buf_push_cstr(&out.text, "=== (invalid path) ===\nError: each read requires a non-empty path\n")
 					else
+						local start = positive_field(&doc, cur, "offset", offset)
+						local lines = positive_field(&doc, cur, "limit", limit)
 						local rem = max_total_bytes - out.text.len
 						if rem > 65536 then rem = 65536 end
-						if not recall.read(&a.messages, s1.ptr, offset, limit, rem, &sub_out) then
+						if not recall.read(&a.messages, s1.ptr, start, lines, rem, &sub_out) then
 							if outline_mode then local _rr1 = tools.tool_read_outline(s1.ptr, &sub_out)
-							else local _rr2 = tools.tool_read(s1.ptr, offset, limit, rem, &sub_out) end
+							else local _rr2 = tools.tool_read(s1.ptr, start, lines, rem, &sub_out) end
 						end
 						out.wall_ms += sub_out.wall_ms
+						// A non-text file must not invalidate the entire MCP batch.
+						if sub_out.text.len > 0 and not codec.utf8_validate(sub_out.text.ptr, sub_out.text.len) then
+							sub_out.is_error = 1
+							buf.buf_clear(&sub_out.text)
+							local _utf = buf.buf_push_cstr(&sub_out.text, "Error: file is not valid UTF-8\n")
+						end
 						if sub_out.truncated ~= 0 then
 							out.truncated = 1
 						end

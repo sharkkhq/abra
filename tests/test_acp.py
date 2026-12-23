@@ -188,7 +188,7 @@ def peer():
 
 
 def native_tools(cmd, work, env):
-    (work / 'sample.txt').write_text('example\n')
+    (work / 'sample.txt').write_text('example\nexclude\nlast line\n')
     (work / 'binary').write_bytes(b'\xff')
     for flags in [[], ['--readonly'], ['--subagents', '--code-mode', 'hybrid']]:
         calls = [('initialize', {'protocolVersion': '2025-06-18'}), ('tools/list', {}),
@@ -196,11 +196,17 @@ def native_tools(cmd, work, env):
                  ('tools/call', dict(name='write', arguments=dict(path='output', content='done')))]
         calls += [('tools/call', dict(name='read', arguments=dict(path='binary')))] + [calls[2]] * 5
         calls.append(('tools/call', dict(name='read', arguments=dict(path='skill:abra/plugins'))))
+        calls.append(('tools/call', dict(name='read', arguments=dict(limit=1, ranges=[
+            dict(path='sample.txt', offset=3, limit=1), dict(path='sample.txt'), dict(path='binary')]))))
         wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
                        for i, (m, p) in enumerate(calls))
         result = subprocess.run([*cmd, 'mcp', *flags], cwd=work, env=env, input=wire,
                                 text=True, capture_output=True, timeout=10, check=True)
-        init, listing, read, write, binary, *repeated, skill = mcp_replies(result.stdout, calls)
+        init, listing, read, write, binary, *repeated, skill, batch = mcp_replies(result.stdout, calls)
+        schema = next(t['inputSchema'] for t in listing['result']['tools'] if t['name'] == 'read')
+        assert 'ranges' in schema['properties']
+        text = batch['result']['content'][0]['text']
+        assert text.index('3: last line') < text.index('1: example') and 'exclude' not in text and 'binary' in text, text
         assert 'abra.store.set(plugin_id, data)' in skill['result']['content'][0]['text']
         assert binary['result']['isError'] and len(repeated) == 5
         assert all(not r['result']['isError'] for r in repeated)
