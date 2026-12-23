@@ -9,6 +9,7 @@ import "bundled.hydro" as bundled
 import "progress.hydro" as progress
 import "session.hydro" as sess
 import "std/parse/code_scan.asm" as code_scan
+import "std/enc/codec.asm" as codec
 
 export struct ToolOut
 	text: buf.Buf
@@ -697,24 +698,29 @@ function _append_nearest_hint(fb: *const buf.Buf, old_ptr: *const u8, old_len: u
 		si += 1
 	end
 
-	local win_start: u64 = 1
-	if hit_line > 3 then
-		win_start = hit_line - 3
-	end
-	local win_end: u64 = hit_line + 8
-
 	_p_str(out, "\nNearest match around line " as *const u8)
 	_p_u64(out, hit_line)
 	_p_str(out, ":\n" as *const u8)
+	_append_edit_context(fb, hit, hit_line, out)
+	_p_str(out, "Copy old_text exactly, including whitespace and line breaks.\n")
+end
 
-	local cur_line: u64 = 1
-	local pos: usize = 0
+// Only walk the adjacent lines; matching has already located the byte offset.
+function _append_edit_context(fb: *const buf.Buf, hit: usize, hit_line: u64, out: *buf.Buf)
+	local cur_line = hit_line
+	local pos = hit
+	while pos > 0 and fb.ptr[pos - 1] ~= 10 do pos -= 1 end
+	if pos > 0 then
+		pos -= 1; cur_line -= 1
+		while pos > 0 and fb.ptr[pos - 1] ~= 10 do pos -= 1 end
+	end
+	local win_end = hit_line + 1
 	while pos < fb.len and cur_line <= win_end do
 		local lend = pos
 		while lend < fb.len and fb.ptr[lend] ~= 10 do
 			lend += 1
 		end
-		if cur_line >= win_start then
+		if lend > pos then
 			local clen = lend - pos
 			if clen > 0 and fb.ptr[pos + clen - 1] == 13 then
 				clen -= 1
@@ -750,6 +756,7 @@ function _append_nearest_hint(fb: *const buf.Buf, old_ptr: *const u8, old_len: u
 			end
 			if clen > 0 then
 				local seg = ((fb.ptr as u64) + (slice_start as u64)) as *const u8
+				if not codec.utf8_validate(seg, clen) then _p_str(out, "[binary]\n"); return end
 				local _hp = buf.buf_push_bytes(out, seg, clen)
 			end
 			if trailing_trunc then
@@ -763,6 +770,15 @@ function _append_nearest_hint(fb: *const buf.Buf, old_ptr: *const u8, old_len: u
 			pos = fb.len
 		end
 		cur_line += 1
+	end
+end
+
+function _ambiguous_hint(fb: *const buf.Buf, positions: *const usize, lines: *const u64, count: usize, out: *buf.Buf)
+	_p_str(out, "; include distinguishing context in old_text.\n")
+	for i in 0 ..< count do
+		if i > 0 and lines[i] == lines[i - 1] then continue end
+		if i > 0 then _p_str(out, "...\n") end
+		_append_edit_context(fb, positions[i], lines[i], out)
 	end
 end
 
@@ -804,6 +820,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 	// Count all non-overlapping occurrences and record line numbers (up to 10).
 	local count: usize = 0
 	local line_nums: [10]u64
+	local positions: [10]usize
 	local lcount: usize = 0
 	local pos: usize = 0
 	local scan: usize = 0
@@ -822,6 +839,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 		count += 1
 		if lcount < 10 then
 			line_nums[lcount] = cur_line
+			positions[lcount] = idx
 			lcount += 1
 		end
 		pos = idx + old_len
@@ -855,7 +873,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 		if count > 10 then
 			_p_str(&out.text, ", ..." as *const u8)
 		end
-		_p_str(&out.text, "; provide more context or set replace_all" as *const u8)
+		_ambiguous_hint(&fb, &positions[0], &line_nums[0], lcount, &out.text)
 		buf.buf_free(&fb)
 		_finish_wall(out, start_ns)
 		return false
@@ -1041,6 +1059,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 		local mcount: usize = 0
 		local first_idx: usize = 0
 		local line_nums: [10]u64
+		local positions: [10]usize
 		local lcount: usize = 0
 		local pos: usize = 0
 		local scan: usize = 0
@@ -1062,6 +1081,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 			mcount += 1
 			if lcount < 10 then
 				line_nums[lcount] = cur_line
+				positions[lcount] = idx
 				lcount += 1
 			end
 			pos = idx + p_old_len
@@ -1099,7 +1119,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 			if mcount > 10 then
 				_p_str(&out.text, ", ..." as *const u8)
 			end
-			_p_str(&out.text, "; provide more context" as *const u8)
+			_ambiguous_hint(&fb, &positions[0], &line_nums[0], lcount, &out.text)
 			buf.buf_free(&spans_buf)
 			buf.buf_free(&fb)
 			_finish_wall(out, start_ns)
