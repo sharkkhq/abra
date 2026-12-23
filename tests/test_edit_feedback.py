@@ -24,6 +24,7 @@ def test(cmd, work):
     assert 'unique' in next(t['description'] for t in replies[1]['tools'] if t['name'] == 'edit')
     assert all(r['isError'] for r in replies[2:]) and len(replies) == 5
     for result in replies[2:4]:
+        assert result['_meta']['abra/outcome'] == 'validation_failed'
         msg = result['content'][0]['text']
         assert 'at lines 2, 5' in msg and '1: first block' in msg and '4: second block' in msg, msg
         assert 'λ' in msg and '...' in msg and 'distinguishing context' in msg

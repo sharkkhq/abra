@@ -929,6 +929,7 @@ end
 
 // Apply one edit object: full write ("content"), batch ("edits"), or single replacement.
 function apply_edit_obj(doc: *const json.JsonDoc, obj_idx: i32, out: *tools.ToolOut)
+	out.failure = tools.INVALID
 	buf.buf_clear(&out.text)
 	buf.buf_clear(&out.spill_path)
 	out.exit_code = 0
@@ -1422,6 +1423,8 @@ function dispatch_tool(
 	args_len: usize,
 	out: *tools.ToolOut
 )
+	// Argument and admission failures precede the implementation's _out_reset.
+	out.failure = tools.INVALID
 	if a.readonly_mode ~= 0 then
 		if not (buf.bytes_ieq(name_ptr, name_len, "read", 4) or buf.bytes_ieq(name_ptr, name_len, "grep", 4)) then
 			out.is_error = 1
@@ -1626,6 +1629,7 @@ function dispatch_tool(
 						out.wall_ms += sub_out.wall_ms
 						if sub_out.is_error ~= 0 then
 							any_err = true
+							out.failure = sub_out.failure
 						end
 						if out.text.len < max_total_bytes then
 							if sub_out.text.len > 0 then
@@ -1850,6 +1854,7 @@ function dispatch_tool(
 			return
 		end
 		local _cm = cm.codemode_eval(&a.cm_ctx, s1.ptr as *const u8, s1.len, 50000000, 134217728, out)
+		out.failure = 0
 		return
 	end
 
@@ -1879,6 +1884,7 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 		if out.text.len > 0 and not codec.utf8_validate(out.text.ptr, out.text.len) then
 			buf.buf_clear(&out.text)
 			out.is_error = 1
+			out.failure = tools.INTERNAL
 			local _error = buf.buf_push_cstr(&out.text, "Tool output is not valid UTF-8")
 		end
 		show_tool_result(a, name, n, &target, out)
@@ -2066,6 +2072,7 @@ function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const
 end
 
 function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *buf.Buf, out: *tools.ToolOut)
+	local outcome = tools.outcome(out)
 	if a.sse_out_fd >= 0 or a.activity.fd >= 0 then
 		// Use the same event shape as an ACP completion for connected TUIs.
 		local event: buf.Buf
@@ -2076,11 +2083,13 @@ function show_tool_result(a: *AgentState, name: *const u8, n: usize, target: *bu
 		local ok = buf.buf_push_cstr(&event, "{\"sessionUpdate\":\"tool_call_update\",\"name\":") and buf.buf_push_json_str(&event, name, n)
 		ok = ok and activity_id(a, &event) and buf.buf_push_cstr(&event, ",\"target\":") and buf.buf_push_json_str(&event, target.ptr, target.len)
 		ok = ok and buf.buf_push_cstr(&event, ",\"status\":") and buf.buf_push_json_str(&event, status, buf.cstr_len(status))
+		ok = ok and buf.buf_push_cstr(&event, ",\"outcome\":") and buf.buf_push_json_str(&event, outcome, buf.cstr_len(outcome))
+		if out.negative then ok = ok and buf.buf_push_cstr(&event, ",\"negative\":true") end
 		ok = ok and buf.buf_push_cstr(&event, ",\"wall_ms\":") and buf.buf_push_u64(&event, out.wall_ms)
 		ok = ok and buf.buf_push_cstr(&event, ",\"rawOutput\":") and buf.buf_push_json_str(&event, out.text.ptr, out.text.len) and buf.buf_push_byte(&event, 125)
 		if not ok or not activity_send(a, "tool_call_update", event.ptr, event.len) then a.p_cfg.aborted = 1 end
 	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
-		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0)
+		local _te = rpc.rpc_emit_tool_event("tool_result", name, n, out.text.ptr, out.text.len, out.is_error ~= 0, outcome)
 	elseif a.mode == MODE_TUI then
 		tui.tui_spinner_clear(&a.tui_st)
 		local card: tui.TuiToolCard
@@ -2206,7 +2215,8 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	end
 	if target.len == 0 then local _target = extract_str_arg(doc, idx, "target", 6, &target) end
 	local _status = extract_str_arg(doc, idx, "status", 6, &kind)
-	local failed = buf.bytes_eq(kind.ptr, kind.len, "failed", 6) or buf.bytes_eq(kind.ptr, kind.len, "cancelled", 9)
+	local cancelled = buf.bytes_eq(kind.ptr, kind.len, "cancelled", 9)
+	local failed = buf.bytes_eq(kind.ptr, kind.len, "failed", 6) or cancelled
 	local done = failed or buf.bytes_eq(kind.ptr, kind.len, "completed", 9)
 	local ms: u64 = 0
 	local job: u64 = 0
@@ -2235,6 +2245,13 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		tools.tool_out_init(&out)
 		defer tools.tool_out_free(&out)
 		if failed then out.is_error = 1 end
+		local label, size = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "outcome", 7))
+		if buf.bytes_eq(label, size, "no_match", 8) then out.negative = not failed
+		elseif buf.bytes_eq(label, size, "timed_out", 9) then out.timed_out = true
+		elseif buf.bytes_eq(label, size, "cancelled", 9) or cancelled then out.failure = tools.CANCELLED
+		elseif buf.bytes_eq(label, size, "validation_failed", 17) then out.failure = tools.INVALID
+		elseif buf.bytes_eq(label, size, "command_failed", 14) then out.failure = tools.COMMAND_FAILED
+		elseif buf.bytes_eq(label, size, "internal_error", 14) then out.failure = tools.INTERNAL end
 		local elapsed, valid = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "wall_ms", 7))
 		if valid and elapsed >= 0 then ms = elapsed as u64 end
 		out.wall_ms = ms
@@ -2271,7 +2288,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if a.mode == MODE_TUI or a.live_child then
 			tool_activity(a, name.ptr, name.len, target.ptr, target.len)
 		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
-			local _ev = rpc.rpc_emit_tool_event("tool_call", name.ptr, name.len, target.ptr, target.len, false)
+			local _ev = rpc.rpc_emit_tool_event("tool_call", name.ptr, name.len, target.ptr, target.len, false, 0 as *const u8)
 		end
 	end
 end
@@ -3028,6 +3045,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 									bb_next_b = bb_next_b + 1
 									bb_mm.call_idx = bb_bo
 									bb_outs[bb_bo].is_error = 1
+									bb_outs[bb_bo].failure = tools.INVALID
 									local _bb_e = buf.buf_push_cstr(&bb_outs[bb_bo].text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
 								else
 									local bb_to = bb_next_t
@@ -5914,8 +5932,10 @@ function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: 
 	tools.tool_out_init(&result)
 	defer tools.tool_out_free(&result)
 	local _call = mcp_dispatch(a as u64, name.ptr, name.len, args, size, &result)
+	local outcome = tools.outcome(&result)
 	return json_switch(out, "{\"isError\":", result.is_error ~= 0) and buf.buf_push_cstr(out, ",\"text\":") and
-		buf.buf_push_json_str(out, result.text.ptr, result.text.len) and buf.buf_push_cstr(out, ",\"exitCode\":") and
+		buf.buf_push_json_str(out, result.text.ptr, result.text.len) and buf.buf_push_cstr(out, ",\"outcome\":") and
+		buf.buf_push_json_str(out, outcome, buf.cstr_len(outcome)) and buf.buf_push_cstr(out, ",\"exitCode\":") and
 		buf.buf_push_i64(out, result.exit_code as i64) and buf.buf_push_byte(out, 125)
 end
 

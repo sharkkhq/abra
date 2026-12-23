@@ -21,7 +21,14 @@ export struct ToolOut
 	worker_owner: i32 // Nonzero inside an isolated MCP process group; owns spill files.
 	progress: *progress.Progress // optional caller hook, preserved across _out_reset
 	timed_out: bool
+	negative: bool
+	failure: u8
 end
+
+export const INVALID: u8 = 1
+export const COMMAND_FAILED: u8 = 2
+export const CANCELLED: u8 = 3
+export const INTERNAL: u8 = 4
 
 export struct EditPatch
 	old_ptr: *const u8
@@ -135,6 +142,7 @@ end
 region text
 
 export function tool_out_init(o: *ToolOut)
+	o.failure = 0
 	o.worker_owner = 0
 	o.timed_out = false
 	o.progress = 0 as *progress.Progress
@@ -144,6 +152,7 @@ export function tool_out_init(o: *ToolOut)
 	o.is_error = 0
 	o.wall_ms = 0
 	o.truncated = 0
+	o.negative = false
 end
 
 export function tool_out_free(o: *ToolOut)
@@ -154,6 +163,7 @@ export function tool_out_free(o: *ToolOut)
 	o.is_error = 0
 	o.wall_ms = 0
 	o.truncated = 0
+	o.negative = false
 end
 
 // ============================================================================
@@ -162,12 +172,29 @@ end
 
 function _out_reset(o: *ToolOut)
 	o.timed_out = false
+	o.negative = false
+	o.failure = 0
 	buf.buf_clear(&o.text)
 	buf.buf_clear(&o.spill_path)
 	o.exit_code = 0
 	o.is_error = 0
 	o.wall_ms = 0
 	o.truncated = 0
+end
+
+// Keep transport success, tool outcome and the original process exit code
+// independent. Never infer a timeout or cancellation from a numeric exit.
+export function outcome(o: *const ToolOut): *const u8
+	if o.timed_out then return "timed_out" end
+	if o.is_error == 0 then
+		if o.negative then return "no_match" end
+		return "completed"
+	end
+	if o.failure == INVALID then return "validation_failed" end
+	if o.failure == COMMAND_FAILED then return "command_failed" end
+	if o.failure == CANCELLED then return "cancelled" end
+	if o.failure == INTERNAL then return "internal_error" end
+	return "tool_failed"
 end
 
 function _finish_wall(o: *ToolOut, start_ns: u64)
@@ -900,6 +927,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 	local out = req.out
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
+	out.failure = INVALID
 
 	if old_len == 0 then
 		out.is_error = 1
@@ -919,6 +947,7 @@ function _tool_edit_impl(req: *const EditReq): bool
 	if not buf.read_file_all(path_cstr, &fb) then
 		buf.buf_free(&fb)
 		out.is_error = 1
+		out.failure = 0
 		_p_str(&out.text, "Error: cannot read " as *const u8)
 		_p_str(&out.text, path_cstr)
 		_finish_wall(out, start_ns)
@@ -1029,12 +1058,14 @@ function _tool_edit_impl(req: *const EditReq): bool
 		buf.buf_free(&nb)
 		buf.buf_free(&fb)
 		out.is_error = 1
+		out.failure = INTERNAL
 		_p_str(&out.text, "Error: out of memory building edit result" as *const u8)
 		_finish_wall(out, start_ns)
 		return false
 	end
 
 	if not _write_atomic(path_cstr, nb.ptr, nb.len) then
+		out.failure = 0
 		buf.buf_free(&nb)
 		buf.buf_free(&fb)
 		out.is_error = 1
@@ -1086,6 +1117,7 @@ end
 export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch, count: usize, out: *ToolOut): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
+	out.failure = INVALID
 
 	if count == 0 then
 		out.is_error = 1
@@ -1105,6 +1137,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 	if not buf.read_file_all(path_cstr, &fb) then
 		buf.buf_free(&fb)
 		out.is_error = 1
+		out.failure = 0
 		_p_str(&out.text, "Error: cannot read " as *const u8)
 		_p_str(&out.text, path_cstr)
 		_finish_wall(out, start_ns)
@@ -1119,6 +1152,7 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 		buf.buf_free(&spans_buf)
 		buf.buf_free(&fb)
 		out.is_error = 1
+		out.failure = INTERNAL
 		_p_str(&out.text, "Error: out of memory allocating edit spans" as *const u8)
 		_finish_wall(out, start_ns)
 		return false
@@ -1311,12 +1345,14 @@ export function tool_edit_batch(path_cstr: *const u8, patches: *const EditPatch,
 		buf.buf_free(&spans_buf)
 		buf.buf_free(&fb)
 		out.is_error = 1
+		out.failure = INTERNAL
 		_p_str(&out.text, "Error: out of memory building edit result" as *const u8)
 		_finish_wall(out, start_ns)
 		return false
 	end
 
 	if not _write_atomic(path_cstr, nb.ptr, nb.len) then
+		out.failure = 0
 		buf.buf_free(&nb)
 		buf.buf_free(&spans_buf)
 		buf.buf_free(&fb)
@@ -1419,6 +1455,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	if not spill_ok then
 		buf.buf_clear(&out.spill_path)
 		out.is_error = 1
+		out.failure = INTERNAL
 	end
 
 	local head_end = total_len
@@ -1482,6 +1519,7 @@ function timeout_process(pid: i64, fd: i64, out: *ToolOut)
 end
 
 function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64, envp: *const u64): bool
+	out.failure = CANCELLED
 	local _group = host.proc_kill(0 - pid, 9)
 	local _child = host.proc_kill(pid, 9)
 	local _close = host.fs_close(fd)
@@ -1517,6 +1555,7 @@ end
 export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u8, timeout_s: u64, envp: *const u64, out: *ToolOut): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
+	out.failure = INVALID
 
 	local tmo_s = timeout_s
 	if tmo_s == 0 then
@@ -1551,6 +1590,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 	end
 
 	// NUL-terminated command copy.
+	out.failure = INTERNAL
 	local cb: buf.Buf
 	local _d52 = buf.buf_init(&cb, 0)
 	if not buf.buf_push_bytes(&cb, cmd_ptr, cmd_len) or not buf.buf_ensure_nul(&cb) then
@@ -1703,6 +1743,7 @@ export function tool_bash(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr: *const u
 
 	local _d80 = host.fs_close(out_r)
 	out.exit_code = ec as i32
+	out.failure = COMMAND_FAILED
 	if ec ~= 0 then
 		out.is_error = 1
 	else
@@ -1959,6 +2000,7 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 				if slots[j].done == 0 or slots[j].rfd >= 0 then
 					_bash_kill_slot(&slots[j])
 					slots[j].exit_code = 130
+					outs[j].failure = CANCELLED
 					slots[j].is_error = 1
 					if slots[j].pid > 0 then progress.finished(outs[0].progress, slots[j].pid, true) end
 					_p_str(&slots[j].cap, "\n[aborted]\n")
@@ -2149,6 +2191,9 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 		else
 			out.wall_ms = 0
 		end
+		if sf.err_kind == 1 or sf.err_kind == 7 then out.failure = INVALID
+		elseif sf.err_kind ~= 0 then out.failure = INTERNAL
+		elseif out.failure ~= CANCELLED then out.failure = COMMAND_FAILED end
 		if sf.err_kind == 1 then
 			out.is_error = 1
 			out.exit_code = 1
@@ -2180,6 +2225,7 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 			local _e7 = buf.buf_push_cstr(&out.text, "Error: command pointer is null\n" as *const u8)
 			any_fail = true
 		elseif sf.timed_out ~= 0 then
+			out.timed_out = true
 			out.is_error = 1
 			out.exit_code = 124
 			if sf.cap.len > 0 and sf.cap.ptr[sf.cap.len - 1] ~= 10 then
@@ -2498,6 +2544,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	end
 	if ec == 1 then
 		out.is_error = 0
+		out.negative = true
 		_p_str(&out.text, "No matches found.\n" as *const u8)
 		buf.buf_free(&cap)
 		_finish_wall(out, start_ns)
@@ -2778,6 +2825,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 		if total_matches == 0 then
 			out.is_error = 0
 			out.exit_code = 1
+			out.negative = true
 			_p_str(&out.text, "No matches found.\n" as *const u8)
 		else
 			out.is_error = 0
@@ -2916,6 +2964,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 		buf.buf_free(&cap)
 		out.is_error = 1
 		out.exit_code = 130
+		out.failure = CANCELLED
 		_p_str(&out.text, "[aborted]\n")
 		_finish_wall(out, start_ns)
 		return false
@@ -2923,6 +2972,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	if total_matches == 0 then
 		out.is_error = 0
 		out.exit_code = 1
+		out.negative = true
 		_p_str(&out.text, "No matches found.\n" as *const u8)
 	else
 		out.is_error = 0
@@ -4413,6 +4463,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			buf.buf_free(&env_buf)
 			out.is_error = 1
 			out.exit_code = 130
+			out.failure = CANCELLED
 			_p_str(&out.text, "[aborted]\n")
 			_finish_wall(out, start_ns)
 			return false

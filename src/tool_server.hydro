@@ -486,7 +486,7 @@ function forward_activity(s: *Server, j: *Job)
 	local _sent = send(s.activity, p, n)
 end
 
-function interrupt(s: *Server, j: *Job, reason: *const u8)
+function interrupt(s: *Server, j: *Job, reason: *const u8, outcome: *const u8)
 	stop(j)
 	if s.activity.fd < 0 then return end
 	local b = &s.resp
@@ -498,7 +498,8 @@ function interrupt(s: *Server, j: *Job, reason: *const u8)
 	if j.activity_id.len > 0 then
 		buf.buf_clear(b)
 		local _failed = buf.buf_push_cstr(b, "{\"sessionUpdate\":\"tool_call_update\",\"source\":\"mcp\",\"status\":\"failed\",\"toolCallId\":") and
-			buf.buf_push_bytes(b, j.activity_id.ptr, j.activity_id.len) and buf.buf_push_cstr(b, ",\"rawOutput\":") and
+			buf.buf_push_bytes(b, j.activity_id.ptr, j.activity_id.len) and buf.buf_push_cstr(b, ",\"outcome\":") and
+			buf.buf_push_json_str(b, outcome, buf.cstr_len(outcome)) and buf.buf_push_cstr(b, ",\"rawOutput\":") and
 			buf.buf_push_json_str(b, reason, buf.cstr_len(reason)) and buf.buf_push_cstr(b, "}\n") and send(s.activity, b.ptr, b.len)
 	end
 end
@@ -511,7 +512,7 @@ function cancel(s: *Server, doc: *const json.JsonDoc, params: i32)
 	local j = s.jobs
 	while (j as u64) ~= 0 do
 		if not j.replied and buf.bytes_eq(key.ptr, key.len, j.id.ptr, j.id.len) then
-			interrupt(s, j, "Cancelled")
+			interrupt(s, j, "Cancelled", "cancelled")
 			release(s, j)
 			return
 		end
@@ -536,7 +537,7 @@ function receive(s: *Server, j: *Job): bool
 	if n <= 0 then
 		local ok = true
 		if not j.replied then
-			interrupt(s, j, "Tool worker exited without a reply")
+			interrupt(s, j, "Tool worker exited without a reply", "internal_error")
 			buf.buf_clear(&s.resp)
 			ok = buf.buf_push_cstr(&s.resp, "{\"jsonrpc\":\"2.0\",\"id\":") and buf.buf_push_bytes(&s.resp, j.id.ptr, j.id.len) and
 				buf.buf_push_cstr(&s.resp, ",\"error\":{\"code\":-32603,\"message\":\"Tool worker exited without a reply\"}}\n") and write_resp(s)
@@ -789,6 +790,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if tout.text.len > 0 and not codec.utf8_validate(tout.text.ptr, tout.text.len) then
 			buf.buf_clear(&tout.text)
 			tout.is_error = 1
+			tout.failure = tools.INTERNAL
 			if not buf.buf_push_cstr(&tout.text, "Tool output is not valid UTF-8") then return false end
 		end
 
@@ -801,7 +803,9 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if not buf.buf_push_json_str(&s.resp, tout.text.ptr as *const u8, tout.text.len) then
 			return false
 		end
-		if not buf.buf_push_cstr(&s.resp, "}],\"isError\":" as *const u8) then
+		local outcome = tools.outcome(&tout)
+		if not buf.buf_push_cstr(&s.resp, "}],\"_meta\":{\"abra/outcome\":") or not buf.buf_push_json_str(&s.resp, outcome, buf.cstr_len(outcome)) or
+			not buf.buf_push_cstr(&s.resp, "},\"isError\":") then
 			return false
 		end
 		if tout.is_error ~= 0 then

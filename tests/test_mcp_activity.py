@@ -166,7 +166,8 @@ def cancel_one(cmd, work):
             assert not (work / 'cancelled').exists() and (work / 'after').read_text() == 'ok'
             events = list(map(json.loads, frames))
             assert any(e.get('activity') == 'failed' and e['id'] == shell['id'] for e in events)
-            assert any(e.get('toolCallId') == start['toolCallId'] and e['status'] == 'failed' for e in events)
+            assert any(e.get('toolCallId') == start['toolCallId'] and e['status'] == 'failed'
+                       and e['outcome'] == 'cancelled' for e in events)
     finally:
         if wr >= 0:
             os.close(wr)

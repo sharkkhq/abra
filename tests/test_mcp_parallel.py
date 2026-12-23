@@ -132,6 +132,9 @@ def test(cmd, work):
         assert '[timed out after 1s]' in content(by_id['timeout'])
         assert not (root / 'late').exists() and (root / 'expected').exists()
         assert '[exit 124' in content(by_id['exit124']) and 'timed out' not in content(by_id['exit124'])
+        for key, outcome in [('fail', 'command_failed'), ('success', 'completed'),
+                             ('timeout', 'timed_out'), ('exit124', 'command_failed')]:
+            assert by_id[key]['result']['_meta']['abra/outcome'] == outcome
         assert content(by_id['success']).startswith('success')
         assert 'old' in content(by_id[1000]) and 'after' in content(by_id['last'])
         assert order.index('timeout') < order.index('write') < order.index('edit') < order.index('last')

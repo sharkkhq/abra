@@ -57,6 +57,8 @@ def test(cmd, root, mock):
         return subprocess.run([*cmd, *args, '--no-session', *flags], cwd=root, env=env, text=True,
                               capture_output=True, check=True, timeout=12)
     result = run('--mode', 'json', 'call')
+    tool, = [e for e in map(json.loads, result.stdout.splitlines()) if e['type'] == 'tool_result']
+    assert tool['outcome'] == 'completed' and not tool['isError']
     first, last = [e for e in map(json.loads, result.stdout.splitlines()) if e['type'] == 'request_metrics']
     assert first['scope'] == 'generation' and first['retries'] == 1 and first['http_status'] == 200, first
     assert first['first_text_ms'] is None and first['tool_calls'] == 1
@@ -74,7 +76,14 @@ def test(cmd, root, mock):
         path = 'sessions/' + api(url, 'local', 'sessions', {'ephemeral': True}, status=201)['id']
         stream = api(url, 'local', path + '/prompt', {'message': 'call'}, stream=True)
         assert stream.count('event: request_metrics\n') == 2 and 'event: done' in stream, stream[:500]
+        assert '"outcome":"completed"' in stream
         assert 'request_metrics' not in str(api(url, 'local', path)['messages'])
+        for name, args, outcome, failed in [('grep', dict(path='sample', pattern='absent'), 'no_match', False),
+                                             ('bash', dict(command='exit 124'), 'command_failed', True),
+                                             ('bash', {}, 'validation_failed', True),
+                                             ('read', dict(path='absent'), 'tool_failed', True)]:
+            reply = api(url, 'local', path + '/tool', dict(name=name, arguments=args))
+            assert reply['outcome'] == outcome and reply['isError'] == failed, reply
     finally:
         proc.terminate()
         proc.wait(timeout=5)

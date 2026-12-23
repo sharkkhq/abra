@@ -62,7 +62,8 @@ export function rpc_emit_tool_event(
 	tool_len: usize,
 	payload_ptr: *const u8,
 	payload_len: usize,
-	is_error: bool
+	is_error: bool,
+	outcome: *const u8
 ): bool
 	local b: buf.Buf
 	if not buf.buf_init(&b, tool_len + payload_len + 128) then
@@ -77,6 +78,11 @@ export function rpc_emit_tool_event(
 	end
 	if not buf.buf_push_cstr(&b, ",\"output\":") or not buf.buf_push_json_str(&b, payload_ptr, payload_len) then
 		return false
+	end
+	if (outcome as u64) ~= 0 then
+		local len = buf.cstr_len(outcome)
+		if not buf.buf_push_cstr(&b, ",\"outcome\":") or not buf.buf_push_json_str(&b, outcome, len) then return false end
+		if buf.bytes_eq(outcome, len, "no_match", 8) and not buf.buf_push_cstr(&b, ",\"negative\":true") then return false end
 	end
 	if is_error then
 		if not buf.buf_push_cstr(&b, ",\"isError\":true}") then
