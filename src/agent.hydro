@@ -4797,7 +4797,9 @@ function handle_cmd_settings(a: *AgentState)
 			local _s14 = buf.buf_push_cstr(&sb, "OFF")
 		end
 		local _s15 = buf.buf_push_cstr(&sb, " | code_mode=")
-		if a.settings.default_code_mode_chai ~= 0 then
+		if a.settings.insist_code_mode ~= 0 and a.settings.default_code_mode_chai ~= 0 then
+			local _insist = buf.buf_push_cstr(&sb, "hybrid (insist)\n")
+		elseif a.settings.default_code_mode_chai ~= 0 then
 			local _s16 = buf.buf_push_cstr(&sb, "hybrid\n")
 		else
 			local _s17 = buf.buf_push_cstr(&sb, "OFF\n")
@@ -4863,16 +4865,21 @@ function handle_cmd_settings(a: *AgentState)
 		end
 		local _r5 = tui.tui_menu_add_cstr(&menu, "Code mode (Chai)", cm_desc)
 
-		local _r6 = tui.tui_menu_add_cstr(&menu, "Done", "close settings")
+		local insist_desc: *const u8 = "OFF"
+		if a.settings.insist_code_mode ~= 0 then insist_desc = "ON" end
+		local _r6 = tui.tui_menu_add_cstr(&menu, "Insist on Code Mode", insist_desc)
+		local _r7 = tui.tui_menu_add_cstr(&menu, "Done", "close settings")
 
 		local choice = tui.tui_select(&a.tui_st, "Settings", &menu as *const tui.TuiMenu, cur_sel, false)
 		tui.tui_menu_free(&menu)
 
-		if choice < 0 or choice == 6 then
+		if choice < 0 or choice == 7 then
 			break
 		end
 		cur_sel = choice
 		local changed = false
+		local old_chai = a.settings.default_code_mode_chai
+		local old_insist = a.settings.insist_code_mode
 
 		if choice == 0 then
 			if a.settings.subagents_enabled ~= 0 then
@@ -4959,21 +4966,39 @@ function handle_cmd_settings(a: *AgentState)
 				a.settings.subagents_readonly_default = 1
 			end
 			changed = true
-		elseif choice == 5 then
-			if a.settings.default_code_mode_chai ~= 0 then
-				a.settings.default_code_mode_chai = 0
-			else
-				a.settings.default_code_mode_chai = 1
+		elseif choice == 5 or choice == 6 then
+			if a.remote_mode ~= 0 or a.readonly_mode ~= 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Configure Code Mode in a writable terminal on the server host.")
+				return
 			end
-			a.p_cfg.enable_chai = a.settings.default_code_mode_chai
+			if choice == 5 then
+				a.settings.default_code_mode_chai = 1 - a.settings.default_code_mode_chai
+				if a.settings.default_code_mode_chai == 0 then a.settings.insist_code_mode = 0 end
+			else
+				a.settings.insist_code_mode = 1 - a.settings.insist_code_mode
+				if a.settings.insist_code_mode ~= 0 then a.settings.default_code_mode_chai = 1 end
+			end
 			changed = true
 		end
 
 		if changed then
 			if not cfgmod.settings_save(&a.settings as *const cfgmod.AbraSettings, a.home.ptr as *const u8, a.home.len) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Warning: failed saving ~/.abra/settings.toml")
+				if choice == 5 or choice == 6 then
+					a.settings.default_code_mode_chai = old_chai
+					a.settings.insist_code_mode = old_insist
+					return
+				end
 			end
-			if choice == 1 then agent_reset_acp_session(a) end
+			if choice == 5 or choice == 6 then
+				a.p_cfg.enable_chai = a.settings.default_code_mode_chai
+				// Even Hybrid -> Hybrid needs fresh settings in existing workers.
+				for i in 0 ..< a.tab_count do
+					local tab = tab_at(a, i)
+					buf.buf_clear(&tab.server_options)
+				end
+			end
+			if choice == 1 or choice == 5 or choice == 6 then agent_reset_acp_session(a) end
 			sync_tool_flags(a)
 			local _rb = agent_rebuild_system_prompt(a)
 			sync_tui_status(a)
@@ -7780,7 +7805,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/help", 5) then
-			local help_txt: *const u8 = "Commands: /help /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
+			local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [neon|hydrogen|carbon|helium|acp/<model>]\n"
 			tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
@@ -8017,7 +8042,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/plugins", 8) then
 			handle_cmd_plugins(&a)
 			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/settings", 9) then
+		elseif buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) then
 			handle_cmd_settings(&a)
 			continue
 		end

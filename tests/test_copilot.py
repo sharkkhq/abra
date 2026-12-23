@@ -77,7 +77,11 @@ def copilot():
                 notify('config_option_update', configOptions=[dict(id='model', currentValue='auto'), context])
         elif method == 'session/prompt':
             prompt = params['prompt'][-1]['text']
-            if prompt.endswith('buffered tools'):
+            if prompt.endswith('check Chai policy'):
+                hybrid = 'hybrid' in server['args']
+                assert ('use the chai tool first' in params['prompt'][0]['text']) == hybrid
+                (home / 'policy').write_text(str(hybrid))
+            elif prompt.endswith('buffered tools'):
                 # Execute tools for real, withholding all ACP tool events until
                 # the client has received the shell preview via the other pipe.
                 runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
@@ -169,6 +173,12 @@ def test(cmd, work):
     assert not (work / 'effort').exists()
     assert run('--model', 'github-copilot/mai-code-2#effort=high', '-p', 'hello').strip() == 'OK'
     assert (work / 'effort').read_text() == 'high'
+    policy = config.with_name('settings.toml')
+    policy.write_text('[code_mode]\nchai = true\ninsist = true\n')
+    for flags in ([], ['--code-mode', 'off'], ['--readonly']):
+        assert run(*flags, '--model', 'github-copilot/mai-code-2', '-p', 'check Chai policy').strip() == 'OK'
+        assert (work / 'policy').read_text() == str(not flags)
+    policy.unlink()
     run('copilot', 'login')
     assert (work / 'login').read_text() == 'login'
     cache = config.with_name('copilot-models')

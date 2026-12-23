@@ -137,14 +137,14 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 23 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 24 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 15 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 16 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 23 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp')), last
+        assert any('… 24 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config')), last
         tty.send(b'\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
@@ -187,7 +187,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'63 more below')
+        tty.expect(b'64 more below')
         tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -580,7 +580,7 @@ def provider(cmd, work, version=None, scenario='abort'):
     preset = 'deepseek' if scenario == 'deepseek' else 'openai'
     flags = ['--provider', preset, '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
     remote = None
-    if scenario in ('standalone-layout', 'probes'):
+    if scenario in ('standalone-layout', 'standalone-config', 'probes'):
         flags.append('--standalone')
     if scenario.startswith('remote-'):
         remote = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test', *flags],
@@ -604,7 +604,28 @@ def provider(cmd, work, version=None, scenario='abort'):
             return
         first = requests.get(timeout=8)
         assert first[-1]['content'].endswith('original')
-        if scenario == 'scroll':
+        if scenario in ('config', 'standalone-config'):
+            assert 'use the chai tool first' not in first[0]['content']
+            for enabled in (True, False):
+                marker = f'CONFIG_READY_{enabled}'
+                replies.put(dict(content=marker))
+                tty.expect(marker.encode())
+                tty.expect('GPT-5 · OpenAI Compatible'.encode())
+                tty.send(b'/config\r')
+                tty.expect(b'Insist on Code Mode')
+                tty.send(b'\x1b[A\x1b[A\r')  # wrap past Done to Insist
+                tty.send(b'\x1b[B\r')  # Done
+                tty.expect(b'\x1b[?1003h')  # back in the composer
+                saved = tomllib.loads((work / '.abra/settings.toml').read_text())
+                assert saved['code_mode'] == {'chai': True, 'insist': enabled}
+                tty.send(b'next\r')
+                messages = requests.get(timeout=6)
+                assert messages[-1]['content'] == 'next'
+                assert messages[0]['content'].count('use the chai tool first') == int(enabled)
+                assert ('Chai for predictable dependent steps' in messages[0]['content']) != enabled
+            replies.put(dict(content='CONFIG_DONE'))
+            tty.expect(b'CONFIG_DONE')
+        elif scenario == 'scroll':
             replies.put(iter(lambda: replies.get(timeout=10), None))
             replies.put(''.join(f'row-{i:02}\n' for i in range(45)) + 'partial')
             tty.expect(b'partial')
@@ -948,6 +969,10 @@ if __name__ == '__main__':
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
+        for scenario in ('config', 'standalone-config'):
+            with tempfile.TemporaryDirectory() as isolated:
+                provider(cmd, Path(isolated), scenario=scenario)
+            print('PASS', scenario, flush=True)
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)

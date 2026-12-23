@@ -126,6 +126,10 @@ Shell and grep output can spill to private `~/.abra/artifacts/` logs, including 
 
 ### Tool batching and provider capabilities
 
+Open **`/config` → Insist on Code Mode** in a writable local terminal. `/settings` opens the same modal. Turning this on enables Hybrid and adds a system instruction to use `chai` first, combine predictable steps in Python and print only the evidence needed for the next decision. Native tools remain available for fallback. Turning insistence off leaves Hybrid enabled. Turning Code Mode off in the modal clears both settings.
+
+The pilot defaults to off. To enable it manually, set `chai = true` and `insist = true` under `[code_mode]` in `~/.abra/settings.toml`. The instruction also applies to custom system prompts. `--readonly` and `--code-mode off` suppress it. For `--connect`, configure the server host and restart the server.
+
 The built-in prompt covers proportional planning, focused changes, edge cases, performance, verification and cleanup. It contains no model assignments or instructions to commit or push. Allonsy supplies model-specific guidance for delegated work, including cross-review when multiple implementers are configured. The former general-purpose shortcuts `nonpareil!`, `veritas!`, `laconic!`, `maquette!` and `bravura!` have been retired; their guidance is part of the default prompt.
 
 Group files in `read(paths=[…])`. For different sections, use `read(ranges=[{"path":"a","offset":10,"limit":20},{"path":"b","offset":80,"limit":5}])`. Offsets start at 1. Ordinary text reads return the path, line range and source with whitespace preserved. Set `numbered:true` on the request or a range to prefix each line. `edit(files=[…])` groups changes across files. On an ambiguous match, use the nearby source to supply a unique `old_text`. Multi-file edits can partially succeed; check each result before retrying.
