@@ -124,6 +124,12 @@ Shell and grep output can spill to private `~/.abra/artifacts/` logs, including 
 
 `make test-vapor` runs the [deterministic VAPOR campaigns](tests/vapor.md), real crash recovery, context/recall, storage and ACP tests. It requires the sibling `../vapor` checkout, QEMU ARM64 and Linux `libseccomp.so.2` for the sync fault test. `make test-context` includes a measured repeated-read replay; set `ABRA_REPLAY_TURNS=256` to extend it. These tests use isolated fixtures and local mock providers.
 
+### Model identity
+
+Abra is the assistant name. The standard system prompt tells the assistant which `provider/model` is selected for this turn. A custom `--system-prompt` replaces that guidance. To verify a route independently of generated text, use `--verbose -p` or inspect [request metrics](docs/HTTP.md#request-metrics-and-tool-outcomes). The requested model and the model reported by the service can differ when using an alias such as `latest` or `auto`.
+
+With `--connect`, specify `--model provider/model` to start a new chat on that route. Without a selection, the client uses the server's sessions and defaults. Switching providers in a managed session drops the previous provider's private endpoint and key overrides.
+
 ### Tool batching and provider capabilities
 
 Open **`/config` → Insist on Code Mode** in a writable local terminal. `/settings` opens the same modal. Turning this on enables Hybrid and adds a system instruction to use `chai` first, combine predictable steps in Python and print only the evidence needed for the next decision. Native tools remain available for fallback. Turning insistence off leaves Hybrid enabled. Turning Code Mode off in the modal clears both settings.

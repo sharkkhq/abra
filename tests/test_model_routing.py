@@ -44,6 +44,7 @@ class MockProvider:
                     events = [
                         {'type': 'response.output_text.delta', 'delta': text},
                         {'type': 'response.completed', 'response': {
+                            'model': 'subq-savant-snapshot',
                             'usage': {'input_tokens': 1, 'output_tokens': 1},
                             'status': 'completed',
                         }},
@@ -127,6 +128,15 @@ def assert_subq_request(provider, index=0):
 def run_mode(cmd, root, deepseek, subq, mode):
     write_providers(root, deepseek, subq)
     env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    if mode == 'standalone':
+        result = subprocess.run([*cmd, '--no-plugins', '--no-session', '--mode', 'json',
+                                 '--model', 'subq/subq-savant-latest', 'identity'],
+                                env=env, cwd=root, text=True, capture_output=True, check=True, timeout=10)
+        metrics, = [e for e in map(json.loads, result.stdout.splitlines()) if e['type']=='request_metrics']
+        assert metrics['provider']=='subq' and metrics['model']=='subq-savant-latest', metrics
+        assert metrics['reported_model']=='subq-savant-snapshot', metrics
+        assert_subq_request(subq)
+        subq.requests.clear()
     server = None
     args = [*cmd, '--no-plugins']
     if mode == 'standalone':

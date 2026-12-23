@@ -48,6 +48,7 @@ const assert(sizeof(ToolCallItem) == 48)
 
 export struct LlmReply
 	text: buf.Buf
+	reported_model: buf.Buf
 	reasoning: buf.Buf
 	tc_pool: buf.Buf
 	tc_items: buf.Buf
@@ -60,7 +61,7 @@ export struct LlmReply
 	is_error: u32
 	timing: progress.RequestTiming
 end
-const assert(sizeof(LlmReply) == 176 + sizeof(progress.RequestTiming))
+const assert(sizeof(LlmReply) == 200 + sizeof(progress.RequestTiming))
 
 export struct ProviderCfg
 	kind: u32
@@ -227,6 +228,7 @@ export function llm_reply_init(r: *LlmReply)
 	end
 	host.mem_zero(r as *u8, sizeof(LlmReply))
 	local _b1 = buf.buf_init(&r.text, 0)
+	local _id = buf.buf_init(&r.reported_model, 0)
 	local _b2 = buf.buf_init(&r.reasoning, 0)
 	local _b3 = buf.buf_init(&r.tc_pool, 0)
 	local _b4 = buf.buf_init(&r.tc_items, 0)
@@ -244,6 +246,7 @@ export function llm_reply_free(r: *LlmReply)
 		return
 	end
 	buf.buf_free(&r.text)
+	buf.buf_free(&r.reported_model)
 	buf.buf_free(&r.reasoning)
 	buf.buf_free(&r.tc_pool)
 	buf.buf_free(&r.tc_items)
@@ -259,6 +262,7 @@ end
 function _reply_reset(r: *LlmReply)
 	host.mem_zero(&r.timing as *u8, sizeof(progress.RequestTiming))
 	buf.buf_clear(&r.text)
+	buf.buf_clear(&r.reported_model)
 	buf.buf_clear(&r.reasoning)
 	buf.buf_clear(&r.tc_pool)
 	buf.buf_clear(&r.tc_items)
@@ -3226,6 +3230,15 @@ function _sse_dispatch_responses(st: *SseStream): i32
 	return 0
 end
 
+// A provider may resolve an alias to a snapshot ID. Keep this observation
+// separate from the user's selection and never route the next call with it.
+function capture_model(doc: *const json.JsonDoc, root: i32, out: *LlmReply)
+	if root < 0 or out.reported_model.len > 0 then return end
+	local field = _json_get(doc, root, "model")
+	if field < 0 then field = _json_get(doc, root, "modelVersion") end
+	if field >= 0 and not _json_tok_string(doc, field, &out.reported_model) then buf.buf_clear(&out.reported_model) end
+end
+
 function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i32
 	if st.done ~= 0 then
 		return 0
@@ -3245,10 +3258,13 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 	st.got_chunk = 1
 
 	if st.mode == SSE_MODE_ANTHROPIC then
+		capture_model(&st.doc, _json_get(&st.doc, 0, "message"), st.out)
 		return _sse_dispatch_anthropic(st)
 	elseif st.mode == SSE_MODE_RESPONSES then
+		capture_model(&st.doc, _json_get(&st.doc, 0, "response"), st.out)
 		return _sse_dispatch_responses(st)
 	end
+	capture_model(&st.doc, 0, st.out)
 	return _sse_dispatch_openai(st)
 end
 
@@ -3897,6 +3913,7 @@ export function provider_complete(
 		return false
 	end
 
+	capture_model(&doc, 0, out)
 	local pok = false
 	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
 		pok = _parse_openai_chat(&doc, out)

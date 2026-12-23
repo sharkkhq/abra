@@ -107,6 +107,8 @@ For a live session list, subscribe to **`GET /events`** before fetching `/sessio
 
 `request_metrics` also appears in JSON and RPC output and on stderr with `--verbose -p`. `scope:generation` describes one HTTP model request including retries. `scope:acp_turn` covers a whole prompt, which may involve multiple model requests; `warm` indicates session reuse. `status` is `completed`, `cancelled` or `failed`.
 
+`provider` identifies the selected provider (wire name for an unnamed endpoint). `model` is the selected ID including any Abra effort qualifier. `reported_model` is the model ID returned in native response metadata, or `null` if unavailable. Providers can resolve aliases to dated snapshots. A reported ID never changes subsequent routing. To audit a reply, check its `request_metrics` event alongside the session's `model`.
+
 `sent_ms`, `first_byte_ms`, `first_text_ms`, `first_tool_ms`, `tool_ready_ms` and `duration_ms` are elapsed milliseconds from request start. Missing observations are `null`. Tool readiness uses the first complete call boundary when available. Token fields are `input_tokens`, `cached_tokens`, `uncached_tokens` (input less cache reads), `output_tokens` and `reasoning_tokens` (nullable). These events stay outside the transcript.
 
 Abra tool completions include `outcome`: `completed`, `no_match`, `validation_failed`, `command_failed`, `timed_out`, `cancelled`, `internal_error` or `tool_failed` (other failures, such as a missing file). A search miss is successful with `negative:true`. Shell exit 124 alone does not indicate a timeout. JSON/RPC tool results carry the same labels; MCP exposes them in `result._meta["abra/outcome"]`. External ACP peers may supply only their own status.
