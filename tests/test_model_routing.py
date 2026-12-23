@@ -95,7 +95,7 @@ def write_providers(root, deepseek, subq):
         'wire = "openai-responses"\n'
         f'base_url = "{subq.base_url}/v1"\n'
         'api_key = "alias-local"\n'
-        'default_model = "subq-savant-1.5"\n'
+        'default_model = "subq-savant-latest"\n'
         '[[provider]]\n'
         'name = "subq"\n'
         'wire = "openai-responses"\n'
@@ -109,6 +109,7 @@ def assert_deepseek_request(provider, index=0):
     path, body, auth = provider.requests[index]
     assert path == '/v1/chat/completions', (path, body)
     assert body['model'] == 'deepseek-flash', body
+    assert 'Selected model: deepseek/deepseek-flash' in body['messages'][0]['content']
     assert auth == 'Bearer deepseek-local', auth
 
 
@@ -138,6 +139,8 @@ def run_mode(cmd, root, deepseek, subq, mode):
         banner = server.stderr.readline().strip()
         url = banner.split()[-1]
         args += ['--connect', url, '--token', 'routing-local']
+    elif mode == 'override':
+        args += ['--provider', 'deepseek', '--base-url', deepseek.base_url+'/v1', '--api-key', 'deepseek-local']
     elif mode != 'managed':
         raise ValueError(mode)
 
@@ -146,37 +149,45 @@ def run_mode(cmd, root, deepseek, subq, mode):
         tty.expect(b'DeepSeek Flash')
         tty.send(b'before switch\r')
         tty.expect(b'deepseek:/v1/chat/completions:deepseek-flash#0', 10)
+        tty.expect(b'Follow up')
         assert_deepseek_request(deepseek)
         if mode == 'managed':
             assert (root / '.abra/server.json').exists()
 
-        tty.send(b'/model\rsubq-savant-latest\r')
+        tty.send(b'/model\rsubq/subq-savant-latest\r')
         tty.expect(b'Switched model -> subq/subq-savant-latest', 10)
 
         tty.send(b'after switch\r')
         tty.expect(b'subq:/v1/responses:subq-savant-latest#0', 10)
+        tty.expect(b'Follow up')
         assert_subq_request(subq)
         assert len(deepseek.requests) == 1, deepseek.requests
 
         tty.send(b'follow up one\r')
         tty.expect(b'subq:/v1/responses:subq-savant-latest#1', 10)
+        tty.expect(b'Follow up')
         assert_subq_request(subq, 1)
         tty.send(b'follow up two\r')
         tty.expect(b'subq:/v1/responses:subq-savant-latest#2', 10)
         assert_subq_request(subq, 2)
+        if mode == 'connect':
+            # A local resolution would strip 'subq/' and select the earlier alias.
+            subprocess.run([*args, '--model', 'subq/subq-savant-latest', '-p', 'remote'],
+                           cwd=root, env=env, timeout=10, check=True, capture_output=True)
+            assert_subq_request(subq, 3)
         assert len(deepseek.requests) == 1, deepseek.requests
     finally:
         tty.close()
         if server:
             server.terminate()
             server.wait(timeout=5)
-        if mode == 'managed':
+        if mode in ('managed', 'override'):
             subprocess.run([*cmd, 'server', 'stop'], cwd=root, env=env,
                            timeout=10, capture_output=True)
 
 
 def main(cmd):
-    for mode in ('standalone', 'connect', 'managed'):
+    for mode in ('standalone', 'connect', 'managed', 'override'):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with MockProvider('deepseek', 'openai-compat') as deepseek, \

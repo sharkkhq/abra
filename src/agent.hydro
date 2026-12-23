@@ -6940,7 +6940,8 @@ function remote_populate_tabs(a: *AgentState)
 	end
 	defer buf.buf_free(&sjson)
 
-	if a.no_session == 0 and client.client_list_sessions(&a.remote_cli as *const client.RemoteClient, &sjson) and sjson.len > 0 then
+	// An explicit remote model starts its own chat, never changes another tab.
+	if a.no_session == 0 and a.p_cfg.model.len == 0 and client.client_list_sessions(&a.remote_cli as *const client.RemoteClient, &sjson) and sjson.len > 0 then
 		local doc: json.JsonDoc
 		json.json_doc_init(&doc)
 		if json.json_parse(&doc, sjson.ptr as *const u8, sjson.len) and doc.count > 0 then
@@ -7502,8 +7503,16 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			applied_saved = apply_saved_provider_preserve_cli(&a, aidx as usize)
 		end
 	end
-	if not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
-	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
+	if connect_url_len > 0 then
+		// The server owns its default and provider catalog. Preserve qualification.
+		buf.buf_clear(&a.p_cfg.model)
+		if explicit_model then
+			local _slash, qualified = buf.bytes_find(cli_model.ptr, cli_model.len, "/", 1, 0)
+			if prov_len > 0 and not qualified and (not buf.buf_push_bytes(&a.p_cfg.model, prov_name, prov_len) or not buf.buf_push_byte(&a.p_cfg.model, 47)) then return 1 end
+			if not buf.buf_push_bytes(&a.p_cfg.model, cli_model.ptr, cli_model.len) or not buf.buf_ensure_nul(&a.p_cfg.model) then return 1 end
+		end
+	elseif not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
+	if connect_url_len == 0 and explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
 		resolve_cli_model(&a, &cli_model, prov_len > 0)
 	elseif not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
 		a.mode == MODE_TUI and a.is_subagent == 0 and connect_url_len == 0 then
