@@ -24,6 +24,7 @@ ROLE_LABELS = {
     "problemSolver": "Problem-Solver",
 }
 
+GIT_GUIDANCE = "In Git repositories, make small, frequent commits."
 DEFAULT_ALL_TRIGGER = "carte blanche!"
 COMMANDS = ["/allonsy"]
 
@@ -404,6 +405,9 @@ def preview_lines(cfg):
     raw_lines.append("\u2022 Reviewer: " + format_role_summary(roles["reviewer"]))
     raw_lines.append("\u2022 Problem-Solver: " + format_role_summary(roles["problemSolver"]))
     raw_lines.append("")
+    raw_lines.append("Always-on guidance:")
+    raw_lines.append(GIT_GUIDANCE)
+    raw_lines.append("")
     raw_lines.append("Model guidance:")
 
     inv_text = active_guidance(cfg) if cfg["invariants_enabled"] else "(disabled)"
@@ -580,8 +584,8 @@ def open_menu():
 # ============================================================================
 
 def on_system_prompt(ctx=None):
-    cfg = load_config()
-    return active_guidance(cfg)
+    guidance = active_guidance(load_config())
+    return GIT_GUIDANCE + "\n" + guidance if guidance else GIT_GUIDANCE
 
 
 def on_user_prompt(text, ctx=None):

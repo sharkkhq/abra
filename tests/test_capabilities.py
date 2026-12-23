@@ -199,7 +199,9 @@ def run(cmd, root, mock):
     assert 'When delegating:' in prompt and 'cross-review' in prompt and 'Gemini 4 Hydrogen' in prompt
     expanded = body['messages'][-1]['content']
     assert 'cross-review' in expanded and 'adversarial review' in expanded
-    assert all(s not in (prompt+expanded).lower() for s in ('commit','push','skill:abradelegate'))
+    git = 'In Git repositories, make small, frequent commits.'
+    assert prompt.count(git) == 1 and git not in expanded
+    assert all(s not in (prompt+expanded).lower() for s in ('push','skill:abradelegate'))
     tools = {tool['function']['name']:tool['function']['description'] for tool in body['tools']}
     assert 'api()' in tools['chai'] and 'non-overlapping' in tools['edit']
     assert '/bin/sh' in tools['bash'] and 'exit status' in tools['bash']
@@ -213,6 +215,7 @@ def run(cmd, root, mock):
     subprocess.run([*cmd,'--no-session','--subagents','-p','veritas! laconic!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     body = mock.requests[-1]
     assert 'When delegating:' not in body['messages'][0]['content']
+    assert body['messages'][0]['content'].count(git) == 1
     assert body['messages'][-1]['content'].endswith('custom instruction laconic!')
     (root/'made').unlink()
     config.write_text(settings)
