@@ -67,6 +67,11 @@ def test(cmd, root, mock):
     assert last['first_tool_ms'] is None and last['tool_ready_ms'] is None and last['reasoning_tokens'] is None
     assert last['first_byte_ms'] < last['first_text_ms'] <= last['duration_ms'] and last['retries'] == 0, last
     assert 'private source' not in str(first) and 'fixture-key' not in result.stdout
+    (root / 'sample').write_bytes(b'abc\xffdef')
+    corrupt = run('--mode', 'json', 'call')
+    tool, = [e for e in map(json.loads, corrupt.stdout.splitlines()) if e['type'] == 'tool_result']
+    assert tool['isError'] and tool['outcome'] == 'tool_failed' and 'UTF-8' in tool['output'], tool
+    (root / 'sample').write_text('private source\n')
     assert run('-p', 'simple').stdout.strip() == 'text'
     assert 'request_metrics' in run('--verbose', '-p', 'simple').stderr
     proc = subprocess.Popen([*cmd, 'serve', '--token', 'local', '--port', '0', *args], cwd=root, env=env,
@@ -81,6 +86,9 @@ def test(cmd, root, mock):
         for name, args, outcome, failed in [('grep', dict(path='sample', pattern='absent'), 'no_match', False),
                                              ('bash', dict(command='exit 124'), 'command_failed', True),
                                              ('bash', {}, 'validation_failed', True),
+                                             ('read', dict(paths=['absent']), 'tool_failed', True),
+                                             ('read', dict(ranges=[dict(path='absent')]), 'tool_failed', True),
+                                             ('read', dict(ranges=[{}]), 'validation_failed', True),
                                              ('read', dict(path='absent'), 'tool_failed', True)]:
             reply = api(url, 'local', path + '/tool', dict(name=name, arguments=args))
             assert reply['outcome'] == outcome and reply['isError'] == failed, reply

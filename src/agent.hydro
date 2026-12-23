@@ -1413,6 +1413,15 @@ function tool_sig_repeated(a: *AgentState, name_ptr: *const u8, name_len: usize,
 	return a.repeat_count >= 4
 end
 
+// Validate before appending to native history as well as before MCP serialization.
+function validate_read(out: *tools.ToolOut)
+	if out.text.len > 0 and not codec.utf8_validate(out.text.ptr, out.text.len) then
+		out.is_error = 1
+		buf.buf_clear(&out.text)
+		local _utf = buf.buf_push_cstr(&out.text, "Error: file is not valid UTF-8\n")
+	end
+end
+
 // Dispatch one tool call (`read`, `write`, `edit`, `bash`, `grep`, `subagent`, `chai`) with case-insensitive name
 // normalization, loose arg coercion, and signature-level repeat-loop detection.
 function dispatch_tool(
@@ -1527,12 +1536,7 @@ function dispatch_tool(
 							else local _rr2 = tools.tool_read_model(s1.ptr, start, lines, rem, item_numbered, &sub_out) end
 						end
 						out.wall_ms += sub_out.wall_ms
-						// A non-text file must not invalidate the entire MCP batch.
-						if sub_out.text.len > 0 and not codec.utf8_validate(sub_out.text.ptr, sub_out.text.len) then
-							sub_out.is_error = 1
-							buf.buf_clear(&sub_out.text)
-							local _utf = buf.buf_push_cstr(&sub_out.text, "Error: file is not valid UTF-8\n")
-						end
+						validate_read(&sub_out)
 						if sub_out.truncated ~= 0 then
 							out.truncated = 1
 						end
@@ -1564,6 +1568,8 @@ function dispatch_tool(
 						end
 						if sub_out.is_error == 0 then
 							any_ok = true
+						else
+							out.failure = sub_out.failure
 						end
 					end
 					elem_i += 1
@@ -1587,6 +1593,7 @@ function dispatch_tool(
 		else
 			local _r = tools.tool_read_model(s1.ptr as *const u8, offset, limit, 65536, numbered, out)
 		end
+		validate_read(out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "write", 5) then
 		if not extract_path_arg(&doc, 0, "path", 4, &s1) or not extract_str_arg(&doc, 0, "content", 7, &s2) then
