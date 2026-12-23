@@ -109,6 +109,10 @@ def peer():
             assert server['args'][1:3] == ['--cwd', params['cwd']]
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
+            guidance = params['_meta']['antigravity']['systemPrompt']['append']
+            if guidance.startswith('You are Abra,') and 'one tool call per response' not in guidance:
+                assert ('MCP runs read, grep and bash concurrently' in guidance) != readonly
+                assert 'Adjacent bash' not in guidance
             if os.environ.get('ABRA_TEST_MCP_LOG'):
                 recall = server['args'][server['args'].index('--recall') + 1] if '--recall' in server['args'] else None
                 target = os.readlink(recall) if recall and os.path.exists(recall) else None

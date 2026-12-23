@@ -92,10 +92,12 @@ def run(cmd, root, mock):
         first, follow = mock.requests
         assert first['parallel_tool_calls'] is True and first['messages'][0]==follow['messages'][0]
         prompt = first['messages'][0]['content']
-        assert prompt.startswith('You are Abra,') and 'warm, friendly and concise' in prompt
+        assert prompt.startswith('You are Abra,') and 'concise and direct' in prompt
         assert 'independent' in prompt and 'one read(paths=' in prompt and 'Wait for prerequisite results' in prompt
         assert 'tradeoffs and invariants' in prompt and 'focused tests' in prompt
-        assert 'known change' in prompt and 'already in context' in prompt
+        assert 'read(ranges=' in prompt and 'already in context' in prompt
+        assert 'Do not search for patch utilities' in prompt and 'Adjacent bash' in prompt
+        assert 'Chai' not in prompt and 'MCP runs' not in prompt
         tools = {t['function']['name']:t['function']['description'] for t in first['tools']}
         assert 'chai' not in tools and 'preconditions' in tools['bash'] and 'exit status' in tools['bash']
         assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
@@ -129,7 +131,7 @@ def run(cmd, root, mock):
         req(path+'/prompt',{'message':'brief'})
         assert {t['function']['name'] for t in mock.requests[-1]['tools']}=={'read','grep'}
         prompt = mock.requests[-1]['messages'][0]['content']
-        assert prompt.startswith('You are Abra,') and 'warm, friendly and concise' in prompt
+        assert prompt.startswith('You are Abra,') and 'concise and direct' in prompt
         assert 'Read-only:' in prompt and all(s not in prompt for s in ('edit(', 'bash', 'commit', 'Delegate'))
         assert 'parallel_tool_calls' not in mock.requests[-1]
         assert switch('deepseek-flash')['contextWindow']==512000
@@ -165,7 +167,7 @@ def run(cmd, root, mock):
     body = mock.requests[-1]
     prompt = body['messages'][0]['content']
     assert prompt.count('tradeoffs and invariants')==1 and 'Delegate only substantial' in prompt
-    assert 'Batch edits' in prompt and 'known change' not in prompt and 'already in context' in prompt
+    assert 'Chai for predictable dependent steps' in prompt and 'already in context' in prompt
     assert 'one tool call per response' in prompt and 'concurrently' not in prompt
     assert 'When delegating:' in prompt and 'cross-review' in prompt and 'Gemini 4 Hydrogen' in prompt
     expanded = body['messages'][-1]['content']

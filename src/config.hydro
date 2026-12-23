@@ -28,39 +28,28 @@ function append_default_system_prompt(out: *buf.Buf, flags: u32): bool
 	local readonly = (flags & 8) ~= 0
 	local single = (flags & 16) ~= 0
 	local hybrid = (flags & 32) ~= 0
-	local ok = buf.buf_push_cstr(out, "You are Abra, an expert coding assistant. Be warm, friendly and concise. Lead with the answer. Introduce yourself as Abra only when asked.\n")
+	local ok = buf.buf_push_cstr(out, "You are Abra, an expert coding assistant. Be concise and direct.\n")
 	if readonly then
-		ok = ok and buf.buf_push_cstr(out, "Read-only: inspect and answer without changes. Check assumptions, edge cases and performance.\n")
-		ok = ok and buf.buf_push_cstr(out, "Locate code with grep. Read known files together in one read(paths=[\"a\",\"b\"]). Use outline or line ranges for large files.\n")
+		ok = ok and buf.buf_push_cstr(out, "Read-only: inspect and answer without changes.\n")
 	else
-		ok = ok and buf.buf_push_cstr(out, "Handle questions and small edits directly. For substantial changes, outline the design, tradeoffs and invariants before editing.\n")
-		ok = ok and buf.buf_push_cstr(out, "Follow project conventions. Keep designs simple and diffs focused. Remove dead code and avoid artificial limits.\n")
-		if hybrid then
-			ok = ok and buf.buf_push_cstr(out, "Work from evidence already in context. Inspect only what's missing with grep or one read(paths=[\"a\",\"b\"]).\n")
-		else
-			ok = ok and buf.buf_push_cstr(out, "Use the code and results already in context. Fetch only missing facts, grouping files in one read(paths=[\"a\",\"b\"]).\n")
-		end
+		ok = ok and buf.buf_push_cstr(out, "Handle small tasks directly. Before substantial changes, outline the design, tradeoffs and invariants. Follow project conventions, keep diffs focused, remove dead code and avoid artificial limits.\n")
 	end
+	ok = ok and buf.buf_push_cstr(out, "Reuse evidence already in context. Find missing facts with grep. Group files in one read(paths=[…]) or sections in read(ranges=[{path,offset,limit},…]).\n")
 	if single then
 		ok = ok and buf.buf_push_cstr(out, "Use one tool call per response. ")
 	else
 		ok = ok and buf.buf_push_cstr(out, "Group independent tool calls in one response. ")
+		if (flags & 64) ~= 0 and not readonly then
+			ok = ok and buf.buf_push_cstr(out, "MCP runs read, grep and bash concurrently; writes and edits wait. ")
+		elseif not readonly then
+			ok = ok and buf.buf_push_cstr(out, "Adjacent bash calls run concurrently. ")
+		end
 	end
-	ok = ok and buf.buf_push_cstr(out, "Wait for prerequisite results. Never guess arguments.\n")
+	ok = ok and buf.buf_push_cstr(out, "Wait for prerequisite results.\n")
 	if not readonly then
-		if hybrid then
-			ok = ok and buf.buf_push_cstr(out, "Minimize round trips. Batch edits and run related checks together. ")
-		else
-			ok = ok and buf.buf_push_cstr(out, "Prefer one tool call per logical step. A short script can apply a known change and test it together. ")
-		end
-		if not single then ok = ok and buf.buf_push_cstr(out, "Adjacent bash calls run concurrently. ") end
-		if hybrid then ok = ok and buf.buf_push_cstr(out, "Return only relevant output.\n") end
-		ok = ok and buf.buf_push_cstr(out, "Check edge cases and performance. Verify with focused tests or real runs. ")
-		if hybrid then
-			ok = ok and buf.buf_push_cstr(out, "Fix failures in scope and finish cleanup. Stop when the request is satisfied.\n")
-		else
-			ok = ok and buf.buf_push_cstr(out, "Add only missing coverage. Fix failures in scope, clean up and stop once verified.\n")
-		end
+		ok = ok and buf.buf_push_cstr(out, "Use edit for existing files, write for new files and bash for commands. Do not search for patch utilities.\n")
+		if hybrid then ok = ok and buf.buf_push_cstr(out, "Use Chai for predictable dependent steps when only the final evidence needs judgment. Print that evidence.\n") end
+		ok = ok and buf.buf_push_cstr(out, "Check edge cases and performance. Verify changes with focused tests or real runs. Fix failures in scope, clean up and stop once verified.\n")
 		if (flags & 1) ~= 0 then
 			ok = ok and buf.buf_push_cstr(out, "Delegate only substantial independent work. Assign distinct files or use readonly for exploration. Never delegate recursively.\n")
 		end
@@ -208,7 +197,7 @@ export function build_system_prompt(
 	home_len: usize,
 	cwd_ptr: *const u8,
 	cwd_len: usize,
-	flags: u32, // subagents, trust_project, no_context_files, readonly, single call, chai
+	flags: u32, // subagents, trust_project, no_context_files, readonly, single call, chai, ACP
 	out: *buf.Buf
 ): bool
 	local path_buf: buf.Buf
