@@ -62,6 +62,7 @@ region text
 // A single deadline covers partial writes, reads and intervening notifications.
 function wait_ms(c: *McpClient): i64
 	if progress.tick(c.progress) then return 0 end
+	if c.timeout_ms == 0 then return progress.WAIT_MS end
 	local elapsed = (host.time_mono_ns() - c.started) / 1000000
 	if elapsed >= c.timeout_ms then
 		local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
@@ -511,7 +512,7 @@ function parse_servers(r: *Registry, raw: *buf.Buf): bool
 			while toml.next(&parser, &ev) ~= toml.TOML_ARRAY_END do
 				if not toml_string(&ev, &s.args) or not buf.buf_push_byte(&s.args, 0) then return false end
 			end
-		elseif buf.bytes_eq(key, len, "timeout_ms", 10) and kind == toml.TOML_KV_INT and ev.int_val > 0 then s.timeout = ev.int_val as u64
+		elseif buf.bytes_eq(key, len, "timeout_ms", 10) and kind == toml.TOML_KV_INT and ev.int_val >= 0 then s.timeout = ev.int_val as u64
 		elseif buf.bytes_eq(key, len, "enabled", 7) and kind == toml.TOML_KV_BOOL then s.disabled = ev.int_val == 0
 		elseif buf.bytes_eq(key, len, "exposure", 8) and kind == toml.TOML_KV_STR then
 			local p = ev.val_ptr as *const u8
@@ -573,7 +574,10 @@ function connect(s: *Server, envp: *const u64, ui: *progress.Progress): bool
 		pos += buf.cstr_len(arg as *const u8) + 1
 	end
 	arg = 0
-	return buf.buf_push_bytes(&argv, &arg as *const u8, 8) and mcp_connect_stdio(c, exe, argv.ptr as *const u64, s.cwd.ptr, envp) and mcp_initialize(c, &caps) == 0
+	if not buf.buf_push_bytes(&argv, &arg as *const u8, 8) or not mcp_connect_stdio(c, exe, argv.ptr as *const u64, s.cwd.ptr, envp) or mcp_initialize(c, &caps) ~= 0 then return false end
+	// Keep initialization bounded even when subsequent requests have no deadline.
+	c.timeout_ms = s.timeout
+	return true
 end
 
 // Empty tool means discovery. A broken transport is discarded; never replay a

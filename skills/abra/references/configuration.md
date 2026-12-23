@@ -7,7 +7,7 @@ insist = false
 enabled = true
 default_model = ""
 max_parallel = 0
-timeout_sec = 300
+timeout_sec = 0  # unlimited; positive seconds per wave
 readonly_default = true
 ```
 Insist on Code Mode enables Hybrid and asks the model to use chai first. For manual configuration set both chai and insist to true. --code-mode off or --readonly suppresses the instruction.

@@ -1078,7 +1078,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 			end
 			continue
 		end
-		if event.user_data == 2 then local _relay = _activity_drain(c) end
+		if event.user_data == 2 then _activity_drain(c) end
 		if event.user_data ~= 0 then continue end
 		local nread = host.fd_read(c.rd_fd, &chunk[0], 8192)
 		if nread == -4 or nread == -11 or nread == -35 then
@@ -2065,15 +2065,13 @@ function _observe_tool(c: *AcpClient, ready: bool)
 	c.timing.tools += 1
 end
 
-function _activity_drain(c: *AcpClient): bool
-	if c.activity_rd < 0 then return false end
+function _activity_drain(c: *AcpClient)
+	if c.activity_rd < 0 then return end
 	local chunk: [8192]u8
-	local received = false
 	while true do
 		local n = host.fd_read(c.activity_rd, &chunk[0], 8192)
 		if n == -4 then continue end
 		if n <= 0 then break end
-		received = true
 		local start: usize = 0
 		for i in 0 ..< n as usize do
 			if chunk[i] ~= 10 then continue end
@@ -2097,7 +2095,6 @@ function _activity_drain(c: *AcpClient): bool
 		end
 		if start < n as usize then local _tail = buf.buf_push_bytes(&c.activity_rx, &chunk[start], (n as usize) - start) end
 	end
-	return received
 end
 
 function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64): i32
@@ -2273,9 +2270,8 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	defer buf.buf_free(&line)
-	local last_activity = host.time_mono_ns()
 	while true do
-		if _activity_drain(c) then last_activity = host.time_mono_ns() end
+		_activity_drain(c)
 		if not _terminals_pump(c) then
 			_terminate_child(c)
 			return false
@@ -2308,13 +2304,6 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
-		local now = host.time_mono_ns()
-		if now - last_activity >= 300000000000 then
-			local _tc = _send_cancel(c)
-			_set_error_cstr(c, "ACP prompt timeout" as *const u8)
-			_terminate_child(c)
-			return false
-		end
 		local pr = poll.wait(&c.poller, &event, 1, progress.WAIT_MS)
 		if pr == -4 then
 			continue
@@ -2343,7 +2332,6 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
-		last_activity = host.time_mono_ns()
 	end
 	return false
 end

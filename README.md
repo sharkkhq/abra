@@ -214,13 +214,15 @@ Define trusted stdio programs in `~/.abra/mcp.toml` on the machine running Abra:
 command = "/absolute/path/to/vision-server"
 args = ["--mcp"]
 cwd = "/absolute/path/to/project"   # optional; defaults to the session directory
-timeout_ms = 180000                  # optional; default 30000 per request
+timeout_ms = 0                       # optional; 0 = unlimited after initialization
 exposure = "codemode"
 ```
 
 `abra mcp list` or **`/mcp`** lists enabled local servers without launching them. `abra mcp tools vision` starts the server and prints its tool catalog. Use **`/reload`** after changing the file. `--no-mcp` disables configured servers for a local run. Read-only sessions omit them. Servers run with your account's permissions and Abra's filtered tool environment. Abra passes arguments directly, without a shell.
 
 Native models and ACP agents use the same **`mcp`** tool. `{}` lists server names, `{"server":"vision"}` discovers schemas and `{"server":"vision","tool":"status","arguments":{}}` calls a tool. With `--code-mode hybrid`, Chai also provides `api("vision")` and `tools.mcp("vision", "status", "{}")`. Connections open on first use and can serve multiple calls. A failed transport closes; Abra never retries a tool automatically.
+
+By default, Abra allows 30 seconds for MCP initialization and waits indefinitely for subsequent requests. A positive `timeout_ms` sets a deadline for each request, including initialization. Subagent batches also wait indefinitely by default; set `[subagents] timeout_sec` in `~/.abra/settings.toml` to a positive number of seconds per wave or `0` for unlimited. Quiet ACP turns no longer expire after five minutes. Esc still interrupts a turn. External clients and providers may enforce their own deadlines.
 
 `enabled = false` and `exposure = "hidden"` block access. All visible exposure modes currently use on-demand discovery through the shared tool. This configuration supports user-level TOML and local stdio servers. Run `make test-mcp` for offline client tests.
 

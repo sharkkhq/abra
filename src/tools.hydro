@@ -4246,17 +4246,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		return false
 	end
 
-	local tmo_s = cfg.timeout_sec
-	if tmo_s == 0 then
-		tmo_s = 300
-	end
-	local tmo_u = tmo_s as u64
-	local timeout_ns: u64 = 0
-	if tmo_u > 18446744073 then
-		timeout_ns = 18446744073709551615
-	else
-		timeout_ns = tmo_u * 1000000000
-	end
+	local timeout_ns = (cfg.timeout_sec as u64) * 1000000000
 
 	local wave_limit = count
 	if cfg.max_parallel ~= 0 and (cfg.max_parallel as usize) < count then
@@ -4353,7 +4343,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 				wave_elapsed = now_ns - wave_start_ns
 			end
 			local cancelled = progress.tick(out.progress)
-			if cancelled or wave_elapsed >= timeout_ns then
+			if cancelled or (timeout_ns > 0 and wave_elapsed >= timeout_ns) then
 				local kill_j: usize = 0
 				while kill_j < wave_sz do
 					local kslot = &slots[kill_j]
@@ -4387,15 +4377,11 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			end
 
 			if active_fds > 0 then
-				local remaining_ns = timeout_ns - wave_elapsed
-				local poll_ms: u64 = (remaining_ns + 999999) / 1000000
-				if (out.progress as u64) ~= 0 and poll_ms > progress.WAIT_MS then
-					poll_ms = progress.WAIT_MS
-				elseif poll_ms > 200 then
-					poll_ms = 200
-				end
-				if poll_ms == 0 then
-					poll_ms = 1
+				local poll_ms: u64 = 200
+				if (out.progress as u64) ~= 0 then poll_ms = progress.WAIT_MS end
+				if timeout_ns > 0 then
+					local remaining_ms = (timeout_ns - wave_elapsed + 999999) / 1000000
+					if remaining_ms < poll_ms then poll_ms = remaining_ms end
 				end
 				local ring_start = poll_cursor
 				if ring_start >= wave_sz then

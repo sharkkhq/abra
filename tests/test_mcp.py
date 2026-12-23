@@ -148,6 +148,9 @@ enabled = false
     assert len(starts.read_text().splitlines()) == 5
     for pid in starts.read_text().splitlines():
         assert not Path(f'/proc/{pid}').exists(), pid
+    config.write_text(config.read_text().replace('timeout_ms = 500', 'timeout_ms = 0'))
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='echo')))
+    assert replies[0]['result']['content'][0]['text'] == 'reply\n{}', replies
     config.write_text('[servers.bad]\ncommand = "broken"\nargs = [true]\n')
     run('mcp', 'list', ok=False)
 
