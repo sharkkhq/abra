@@ -1816,6 +1816,19 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 		if c.copilot then key = "reasoning_effort" end
 		local lp = ((model_ptr as u64) + ((model_len - level_len) as u64)) as *const u8
 		if not _set_option(c, key, lp, level_len, &result) then return false end
+		// Some peers acknowledge with {}. Explicit selections are authoritative.
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		if json.json_parse(&doc, result.ptr, result.len) then
+			local effort = _get(&doc, _config_option(&doc, key), "currentValue")
+			local model = _get(&doc, _config_option(&doc, "model"), "currentValue")
+			if (effort >= 0 and not _str_eq_tok(&doc, effort, lp, level_len)) or
+				(model >= 0 and not _str_eq_tok(&doc, model, model_ptr, base_len)) then
+				_set_error_cstr(c, "ACP peer did not apply the requested model or reasoning effort")
+				return false
+			end
+		end
 	end
 	return buf.buf_push_bytes(&c.current_model, model_ptr, model_len)
 end

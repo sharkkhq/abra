@@ -34,7 +34,13 @@ def peer():
                     flag.unlink(missing_ok=True)
                     print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='rejected'))), flush=True)
                     continue
-                effort = params['value']
+                stale = Path.home() / 'stale'
+                if stale.exists():
+                    stale.unlink()
+                else:
+                    effort = params['value']
+                result = dict(configOptions=[dict(id='model', currentValue=model),
+                                             dict(id=params['configId'], currentValue=effort)])
         elif method == 'session/prompt':
             text = params['prompt'][-1]['text']
             with (Path.home() / 'calls').open('a') as f:
@@ -106,6 +112,12 @@ def exercise(cmd, root, copilot):
         recovered = turn('high')['pid']
         assert recovered != fresh['pid']
         assert 'Previous Abra conversation' in calls()[-1]['text']
+        (root / 'stale').touch()
+        patch(model=spec('medium'))
+        before = calls()
+        request(path + '/prompt', dict(message='ignored effort'), status=500)
+        assert calls() == before
+        assert turn('medium')['pid'] != recovered
         patch(reload=True, model=spec('low'))
         reset = turn('low')['pid']
         assert reset != recovered
