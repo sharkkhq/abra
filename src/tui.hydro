@@ -1714,6 +1714,19 @@ export function tui_queue_count(t: *TuiState): usize
 	return count - t.queue_head
 end
 
+function queue_clear(t: *TuiState)
+	buf.buf_clear(&t.queue_pool)
+	buf.buf_clear(&t.queue_offs)
+	t.queue_head = 0
+end
+
+function queue_cancel_latest(t: *TuiState)
+	if tui_queue_count(t) == 1 then queue_clear(t); return end
+	local pairs = t.queue_offs.ptr as *const u64
+	t.queue_offs.len -= 16
+	t.queue_pool.len = pairs[t.queue_offs.len / 8] as usize
+end
+
 export function tui_queue_pop(t: *TuiState, out: *buf.Buf): bool
 	buf.buf_clear(out)
 	local count = t.queue_offs.len / 16
@@ -1735,11 +1748,7 @@ export function tui_queue_pop(t: *TuiState, out: *buf.Buf): bool
 	commit_prompt_to_transcript(t, out as *const buf.Buf)
 	hist_push(t, out.ptr as *const u8, out.len)
 	t.queue_head = t.queue_head + 1
-	if t.queue_head == count then
-		buf.buf_clear(&t.queue_pool)
-		buf.buf_clear(&t.queue_offs)
-		t.queue_head = 0
-	end
+	if t.queue_head == count then queue_clear(t) end
 	t.force_full_redraw = 1
 	return true
 end
@@ -1780,9 +1789,7 @@ export function tui_queue_restore(t: *TuiState)
 	t.busy_cursor = t.busy_draft.len
 	t.busy_wrap_width = 0
 	t.literal_draft = true
-	buf.buf_clear(&t.queue_pool)
-	buf.buf_clear(&t.queue_offs)
-	t.queue_head = 0
+	queue_clear(t)
 	t.force_full_redraw = 1
 end
 
@@ -2839,16 +2846,16 @@ function surface_row(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
 end
 
 // Keep the accent inside the existing horizontal padding on every visual row.
-function message_edge(t: *const TuiState, line: *buf.Buf)
+function message_edge(t: *const TuiState, line: *buf.Buf, color: u32)
 	buf.buf_clear(line)
 	shade.paint(&t.palette, line, shade.SURFACE)
-	shade.paint(&t.palette, line, shade.ACCENT)
+	shade.paint(&t.palette, line, color)
 	local _edge = buf.buf_push_cstr(line, "▍")
 	shade.paint(&t.palette, line, shade.SURFACE)
 end
 
-function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
-	message_edge(t, line)
+function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, color: u32)
+	message_edge(t, line, color)
 	surface_row(frame, line, width, 1)
 end
 
@@ -3011,7 +3018,7 @@ function measure_ansi(src: *const u8, len: usize, first_word: bool): (u32, u32)
 end
 
 // Consecutive marked transcript lines form one prompt, including pasted lines.
-function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLines): u32
+function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLines, pending: *const buf.Buf): u32
 	local wrapped: buf.Buf
 	local row: buf.Buf
 	local _wi = buf.buf_init(&wrapped, 0)
@@ -3019,34 +3026,43 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&row)
 	local padded = t.rows >= tab_height(t, t.rows) + 14 and width >= 28
-	if padded then editor_pad(t, vis, &row, width) end
+	local color = shade.ACCENT
+	if (pending as u64) ~= 0 then color = shade.SECONDARY end
+	if padded then editor_pad(t, vis, &row, width, color) end
 	local i = start
-	while i < t.tx_count do
-		local src, len = tx_get_line(t, i)
-		if len == 0 or src[0] ~= 1 then break end
+	while true do
 		local draft: buf.Buf
-		draft.ptr = ((src as u64) + 1) as *u8
-		draft.len = len - 1
+		if (pending as u64) ~= 0 then
+			draft.ptr = pending.ptr
+			draft.len = pending.len
+		else
+			if i >= t.tx_count then break end
+			local src, len = tx_get_line(t, i)
+			if len == 0 or src[0] ~= 1 then break end
+			draft.ptr = ((src as u64) + 1) as *u8
+			draft.len = len - 1
+		end
 		draft.cap = draft.len
 		local text_w = editor_width(width)
 		local n = compute_wrap_lines(&draft, text_w, &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			local indent = message_start(t, &row, width)
+			local indent = message_start(t, &row, width, color)
 			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
 			surface_row(vis, &row, width, indent + w)
 			j += 1
 		end
+		if (pending as u64) ~= 0 then break end
 		i += 1
 	end
-	if padded then editor_pad(t, vis, &row, width) end
+	if padded then editor_pad(t, vis, &row, width, color) end
 	return i
 end
 
-function message_start(t: *const TuiState, line: *buf.Buf, width: u32): u32
+function message_start(t: *const TuiState, line: *buf.Buf, width: u32, color: u32): u32
 	if width < 8 then buf.buf_clear(line); return 0 end
-	message_edge(t, line)
+	message_edge(t, line, color)
 	push_spaces(line, 2)
 	return 3
 end
@@ -4058,7 +4074,7 @@ function compose_and_flush_screen(
 			local lp, ll = transcript_line(t, li)
 			vis.indent = margin
 			if li < t.tx_count and ll > 0 and lp[0] == 1 then
-				li = render_prompt(t, li, width, &vis)
+				li = render_prompt(t, li, width, &vis, 0 as *const buf.Buf)
 				continue
 			end
 			if li < t.tx_count and tool_record(lp, ll) then
@@ -4083,6 +4099,24 @@ function compose_and_flush_screen(
 			end
 			wrap_ansi_line_into_frame(lp, ll, body_w, &vis)
 			li = li + 1
+		end
+
+		if tui_queue_count(t) > 0 then
+			vis.indent = margin
+			if t.tx_cur_line.len > 0 or not tx_last_is_blank(t) then frame_push_line(&vis, "", 0) end
+			local san: buf.Buf
+			if not buf.buf_init(&san, 0) then return end
+			defer buf.buf_free(&san)
+			local pairs = t.queue_offs.ptr as *const u64
+			local qi = t.queue_head
+			while qi < t.queue_offs.len / 16 do
+				local p = ((t.queue_pool.ptr as u64) + pairs[qi * 2]) as *const u8
+				buf.buf_clear(&san)
+				if not tui_sanitize_into(&san, p, pairs[qi * 2 + 1] as usize, true) then return end
+				local _next = render_prompt(t, 0, width, &vis, &san)
+				frame_push_line(&vis, "", 0)
+				qi += 1
+			end
 		end
 
 		local max_scroll: u32 = 0
@@ -4698,7 +4732,7 @@ function render_composer_frame(
 		busy_status(t, &line, width, rc.streaming)
 		frame_push_line(&frame, line.ptr, line.len)
 	end
-	if padded then editor_pad(t, &frame, &line, width) end
+	if padded then editor_pad(t, &frame, &line, width, shade.ACCENT) end
 	local cur_row = frame.count + cur_vline - soff
 	local cur_col = margin + cur_vcol
 	if width >= 8 then cur_col += 3 end
@@ -4706,7 +4740,7 @@ function render_composer_frame(
 	while vi < soff + max_vis and (vi as usize) < nlines do
 		local ls, le = wrap_line_get(wlines, vi as usize)
 		local seg = ((out.ptr as u64) + (ls as u64)) as *const u8
-		local indent = message_start(t, &line, width)
+		local indent = message_start(t, &line, width, shade.ACCENT)
 		local used: u32 = 0
 		if out.len == 0 then
 			shade.paint(&t.palette, &line, shade.SECONDARY)
@@ -4723,7 +4757,7 @@ function render_composer_frame(
 	end
 
 	if padded then
-		editor_pad(t, &frame, &line, width)
+		editor_pad(t, &frame, &line, width, shade.ACCENT)
 		frame_push_line(&frame, "", 0)
 	end
 	if metadata then model_row(t, &frame, &line, width) end
@@ -5114,7 +5148,8 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	if ev.kind == KEY_ESC then
 		return true
 	elseif ev.kind == KEY_CTRL and ev.cp == 99 then
-		return true
+		if tui_queue_count(t) == 0 then return true end
+		queue_cancel_latest(t)
 	elseif ev.kind == KEY_PASTE then
 		paste_flush(t, &t.busy_draft, &t.busy_cursor, t.paste_active == 0)
 	elseif ev.kind == KEY_ENTER then
@@ -5272,15 +5307,7 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 	elseif qn > 0 then
 		local _q0 = buf.buf_push_cstr(&text, " · queued ")
 		local _q1 = buf.buf_push_u64(&text, qn as u64)
-		local base = (t.queue_offs.ptr as u64) + ((t.queue_head * 16) as u64)
-		local pair = base as *const u64
-		local qoff = pair[0] as usize
-		local qlen = pair[1] as usize
-		if qoff <= t.queue_pool.len and qlen <= t.queue_pool.len - qoff and qlen > 0 then
-			local qp = ((t.queue_pool.ptr as u64) + (qoff as u64)) as *const u8
-			local _q2 = buf.buf_push_cstr(&text, ": ")
-			local _q3 = push_trunc_str(&text, qp, qlen, max_w / 3)
-		end
+		local _cancel = buf.buf_push_cstr(&text, " · ctrl+c to cancel latest")
 	else
 		local _hint = buf.buf_push_cstr(&text, " · enter to queue")
 	end

@@ -6152,15 +6152,16 @@ end
 // Client-Server (`abra serve` & `--connect`)
 // ============================================================================
 
-// The control loop sends a zero length for steering and EOF for cancellation.
+// Drain steering changes before deciding whether to start another tool.
 function _client_disconnected(ctx: u64): bool
 	local a = ctx as *AgentState
 	local fd = a.sse_out_fd
 	local ready: u32 = 0
-	if host.poll_fds(&fd, 1, 0, &ready) <= 0 or ready == 0 then return false end
-	local signal: u64 = 0
-	if host.fd_read(fd, &signal as *u8, 8) ~= 8 or signal ~= 0 then return true end
-	a.steering = true
+	while host.poll_fds(&fd, 1, 0, &ready) > 0 and ready ~= 0 do
+		local signal: u64 = 0
+		if host.fd_read(fd, &signal as *u8, 8) ~= 8 or (signal ~= 0 and signal ~= server.UNSTEER) then return true end
+		a.steering = signal == 0
+	end
 	return false
 end
 
@@ -7297,10 +7298,15 @@ function _shared_tick(ctx: u64): bool
 		local active = tab_at(a, a.active_tab)
 		return not client.control(&a.remote_cli, &active.remote_id, "/abort")
 	end
-	if not a.steering and tui.tui_queue_count(&a.tui_st) > 0 then
+	local pending = tui.tui_queue_count(&a.tui_st) > 0
+	if a.steering ~= pending then
 		local t = tab_at(a, a.active_tab)
-		a.steering = true
-		local _stop = client.control(&a.remote_cli, &t.remote_id, "/steer")
+		a.steering = pending
+		local action = "/steer"
+		if not pending then action = "/unsteer" end
+		if not client.control(&a.remote_cli, &t.remote_id, action) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Could not update server steering.")
+		end
 	end
 	return false
 end

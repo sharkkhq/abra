@@ -656,9 +656,17 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b[1;92mi\x1b[0;92mn\x1b[0;32mking\x1b[0;2m')
             tty.send(b'wrong\x7ff\r\x1b[200~second\r')
             tty.expect(b'queued 1')
-            tty.send(b'\nline\x1b[201~\r' + 'draft π'.encode())
-            tty.expect(b'queued 2')
+            tty.send(b'\nline\x1b[201~\r')
+            queued = tty.expect(b'queued 2')
+            gray = rb'\x1b\[22;38;5;2(?:3[2-9]|4\d|5[0-5])m' + '▍'.encode() + rb'\x1b\[0;48;5;\d+m  '
+            assert re.search(gray + b'second', queued) and re.search(gray + b'line', queued), queued
+            tty.send(b'discard one\rdiscard two\r' + 'draft π'.encode())
+            tty.expect(b'queued 4')
             tty.expect('draft π'.encode())
+            tty.send(b'\x03')
+            tty.expect(b'queued 3')
+            tty.send(b'\x03')
+            tty.expect(b'queued 2')
             for text, user in [('first-answer', 'wronf'), ('second-answer', 'second\nline')]:
                 replies.put(dict(content=text))
                 tty.expect(text.encode())
@@ -670,10 +678,12 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\r')
             assert requests.get(timeout=4)[-1]['content'] == 'draft π'
         elif scenario == 'restore':
-            tty.send(b'!touch unexpected\rsecond draft')
-            tty.expect(b'queued 1')
+            tty.send(b'!touch unexpected\rcancel this\rsecond draft')
+            tty.expect(b'queued 2')
             tty.expect(b'second draft')
             tty.send(b'\x1b[200~\x03')
+            tty.expect(b'queued 1')
+            tty.send(b'\x1b')
             tty.expect(b'[aborted]')
             tty.expect(b'!touch unexpected')
             tty.expect(b'second draft')
@@ -781,6 +791,17 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert any('keep draft' in row for row in tty.redraw(40))
             tty.send(b'\x0f')
             tty.expect(b'+ 1 read')
+        elif scenario == 'unsteer':
+            tty.send(b'withdraw me\r')
+            tty.expect(b'queued 1')
+            tty.send(b'\x03')
+            tty.expect(b'enter to queue')
+            replies.put(dict(tool_calls=[dict(index=0, id='check', type='function', function=dict(
+                name='bash', arguments=json.dumps({'command': 'echo still-running'})))]))
+            turn = requests.get(timeout=5)
+            assert turn[-1]['role'] == 'tool' and 'still-running' in turn[-1]['content'], turn
+            tty.send(b'\x03')
+            tty.expect(b'[aborted]')
         elif scenario == 'tools':
             calls = [dict(index=i, id=f'call-{i}', type='function',
                           function=dict(name=name, arguments=json.dumps(args)))
@@ -981,7 +1002,7 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'unsteer', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 if scenario.startswith('remote-') or scenario == 'probes':
                     # Independent foreground launches now restore the same
                     # project catalog. Each protocol fixture needs a fresh one.

@@ -23,6 +23,9 @@ export const SAVE: u8 = 6
 export const CONTEXT: u8 = 7
 export const COMPACT: u8 = 8
 
+// Reserved worker frame lengths: zero requests steering, all ones withdraws it.
+export const UNSTEER: u64 = 0xFFFFFFFFFFFFFFFF
+
 export const WARM_AGY: u8 = 1
 export const WARM_COPILOT: u8 = 2
 
@@ -1882,14 +1885,16 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			_notify(srv, s, "attached", false)
 			return
 		end
-		if post and buf.bytes_eq(suffix_ptr, suffix_len, "steer", 5) then
+		local unsteer = buf.bytes_eq(suffix_ptr, suffix_len, "unsteer", 7)
+		if post and (unsteer or buf.bytes_eq(suffix_ptr, suffix_len, "steer", 5)) then
 			local idx = _find_session(srv, id_ptr, slash)
 			if idx < 0 then local _not_found = _send_error(fd, 404, "not found"); return end
 			local s = server_session_at(srv, idx as usize)
 			if s.busy ~= 0 and s.worker ~= 0 and not s.cancelling then
 				local w = s.worker as *Peer
 				local signal: u64 = 0
-				local _signal = buf.buf_push_bytes(&w.output, &signal as *const u8, 8)
+				if unsteer then signal = UNSTEER end
+				if not buf.buf_push_bytes(&w.output, &signal as *const u8, 8) then local _err = _send_error(fd, 500, "steering failed"); return end
 				_arm(srv, w)
 			end
 			local _steer = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
@@ -2159,7 +2164,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 	while true do
 		local len: usize = 0
 		if not _recv_exact(fd, &len as *u8, 8) then return end
-		if len == 0 then continue end
+		if len == 0 or len as u64 == UNSTEER then continue end
 		buf.buf_clear(&msg)
 		buf.buf_clear(&answer)
 		if not _recv_exact(fd, &s.operation, 1) or not _recv_exact(fd, &s.auto_title as *u8, 1) or not _recv_exact(fd, &s.effort, 1) or
