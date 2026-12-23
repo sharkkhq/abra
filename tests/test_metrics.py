@@ -43,6 +43,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
             emit(dict(tool_calls=[dict(index=0, function=dict(arguments='"path":"sample"}'))]), 'tool_calls',
                  prompt_tokens=100, completion_tokens=20, prompt_tokens_details=dict(cached_tokens=65),
                  completion_tokens_details=dict(reasoning_tokens=3))
+            time.sleep(.06)  # Simulate a late trailer after the tool call is complete.
         else:
             emit(dict(content='text'), 'stop', prompt_tokens=140, completion_tokens=1)
         self.wfile.write(b'data: [DONE]\n\n')
@@ -63,6 +64,7 @@ def test(cmd, root, mock):
     assert first['scope'] == 'generation' and first['retries'] == 1 and first['http_status'] == 200, first
     assert first['first_text_ms'] is None and first['tool_calls'] == 1
     assert first['sent_ms'] <= first['first_byte_ms'] < first['first_tool_ms'] < first['tool_ready_ms'] <= first['duration_ms'], first
+    assert first['duration_ms'] - first['tool_ready_ms'] >= 40, first
     assert first['uncached_tokens'] == 35 and first['cached_tokens'] == 65 and first['reasoning_tokens'] == 3
     assert last['first_tool_ms'] is None and last['tool_ready_ms'] is None and last['reasoning_tokens'] is None
     assert last['first_byte_ms'] < last['first_text_ms'] <= last['duration_ms'] and last['retries'] == 0, last

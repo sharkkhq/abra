@@ -141,6 +141,7 @@ struct SseStream
 	cb_fn: u64
 	cb_ctx: u64
 	raw_bytes: u64
+	first_tool_end: u64
 	aborted: u32
 	has_error: u32
 	got_chunk: u32
@@ -2229,6 +2230,13 @@ function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 	return true
 end
 
+function _anthropic_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
+	if usage < 0 then return end
+	out.cached_tokens = _json_field_u64(doc, usage, "cache_read_input_tokens")
+	out.prompt_tokens = _json_field_u64(doc, usage, "input_tokens") + out.cached_tokens + _json_field_u64(doc, usage, "cache_creation_input_tokens")
+	out.completion_tokens = _json_field_u64(doc, usage, "output_tokens")
+end
+
 function _parse_anthropic(doc: *const json.JsonDoc, out: *LlmReply): bool
 	local _sr = _json_field_str(doc, 0, "stop_reason" as *const u8, &out.stop_reason)
 
@@ -2289,12 +2297,7 @@ function _parse_anthropic(doc: *const json.JsonDoc, out: *LlmReply): bool
 		end
 	end
 
-	local usage = _json_get(doc, 0, "usage" as *const u8)
-	if usage >= 0 then
-		out.prompt_tokens = _json_field_u64(doc, usage, "input_tokens" as *const u8)
-		out.completion_tokens = _json_field_u64(doc, usage, "output_tokens" as *const u8)
-		out.cached_tokens = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
-	end
+	_anthropic_usage(doc, _json_get(doc, 0, "usage"), out)
 	return true
 end
 
@@ -2588,6 +2591,7 @@ function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply, mode
 	st.cb_fn = cfg.stream_cb_fn
 	st.cb_ctx = cfg.stream_cb_ctx
 	st.raw_bytes = 0
+	st.first_tool_end = 0
 	st.aborted = 0
 	st.has_error = 0
 	st.got_chunk = 0
@@ -2864,6 +2868,9 @@ function _sse_dispatch_openai(st: *SseStream): i32
 		end
 	end
 
+	if st.first_tool_end == 0 and st.tc_accs.len > 0 and buf.bytes_eq(st.out.stop_reason.ptr, st.out.stop_reason.len, "tool_calls", 10) then
+		st.first_tool_end = host.time_mono_ns()
+	end
 	local usage = _json_get(&st.doc, 0, "usage" as *const u8)
 	_capture_openai_usage(&st.doc, usage, st.out)
 	return 0
@@ -2880,19 +2887,11 @@ function _sse_dispatch_anthropic(st: *SseStream): i32
 	if buf.bytes_eq(tp, tl, "message_start" as *const u8, 13) then
 		local msg = _json_get(&st.doc, 0, "message" as *const u8)
 		if msg >= 0 then
-			local usage = _json_get(&st.doc, msg, "usage" as *const u8)
-			if usage >= 0 then
-				local in_tok = _json_field_u64(&st.doc, usage, "input_tokens" as *const u8)
-				local cache_read = _json_field_u64(&st.doc, usage, "cache_read_input_tokens" as *const u8)
-				local cache_create = _json_field_u64(&st.doc, usage, "cache_creation_input_tokens" as *const u8)
-				st.out.prompt_tokens = in_tok + cache_read + cache_create
-				st.out.cached_tokens = cache_read
-				local init_out = _json_field_u64(&st.doc, usage, "output_tokens" as *const u8)
-				if init_out > 0 then
-					st.out.completion_tokens = init_out
-				end
-			end
+			_anthropic_usage(&st.doc, _json_get(&st.doc, msg, "usage"), st.out)
 		end
+	elseif buf.bytes_eq(tp, tl, "content_block_stop", 18) then
+		local index = _json_field_u32_or(&st.doc, 0, "index", 0)
+		if st.first_tool_end == 0 and _tc_find_slot(&st.tc_accs, index) >= 0 then st.first_tool_end = host.time_mono_ns() end
 	elseif buf.bytes_eq(tp, tl, "content_block_start" as *const u8, 19) then
 		local idx_u = _json_field_u32_or(&st.doc, 0, "index" as *const u8, 0)
 		local cb = _json_get(&st.doc, 0, "content_block" as *const u8)
@@ -3090,6 +3089,7 @@ function _sse_dispatch_responses(st: *SseStream): i32
 		local idx_u3 = _json_field_u32_or(&st.doc, 0, "output_index" as *const u8, 0)
 		local slot3 = _tc_find_slot(&st.tc_accs, idx_u3)
 		if slot3 >= 0 then
+			if st.first_tool_end == 0 then st.first_tool_end = host.time_mono_ns() end
 			local acc3 = _tc_acc_at(&st.tc_accs, slot3 as usize)
 			if acc3.args.len == 0 then
 				local rarg_i = _json_get(&st.doc, 0, "arguments" as *const u8)
@@ -3450,6 +3450,8 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		out.is_error = 1
 		return false
 	end
+	// Publish the protocol boundary only after the collected arguments validate.
+	if state.first_tool_end ~= 0 then out.timing.tool_ready = state.first_tool_end end
 	out.is_error = 0
 	return _check_batch(out)
 end
