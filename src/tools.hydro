@@ -471,7 +471,73 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 	return true
 end
 
-export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines: u64, max_bytes: usize, out: *ToolOut): bool
+function _append_read_sibling_hint(path: *const u8, out: *buf.Buf)
+	local n = buf.cstr_len(path)
+	local base: usize = 0
+	local dot: usize = n
+	for i in 0 ..< n do
+		if path[i] == 47 then base = i + 1; dot = n
+		elseif path[i] == 46 then dot = i end
+	end
+	if base == n then return end
+	local stem = dot - base
+	local dir: buf.Buf
+	if not buf.buf_init(&dir, 0) then return end
+	defer buf.buf_free(&dir)
+	if base == 0 then local _dotdir = buf.buf_push_cstr(&dir, ".")
+	elseif not buf.buf_push_bytes(&dir, path, base) then return end
+	if not buf.buf_ensure_nul(&dir) then return end
+	local fd = host.fs_open_ro(dir.ptr)
+	if fd < 0 then return end
+	defer do local _close = host.fs_close(fd) end
+	local block: [8192]u8
+	local exact = false
+	local ambiguous = false
+	local found: buf.Buf
+	if not buf.buf_init(&found, 0) then return end
+	defer buf.buf_free(&found)
+	local target = ((path as u64) + (base as u64)) as *const u8
+	while true do
+		local nr = host.fs_getdents64(fd as i32, &block[0], 8192)
+		if nr == -4 then continue end
+		if nr < 0 then return end
+		if nr == 0 then break end
+		local pos: usize = 0
+		local size = nr as usize
+		while pos + 20 <= size do
+			local ent = ((&block[0] as u64) + (pos as u64)) as *const u8
+			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen < 20 or pos + reclen > size then return end
+			local dtype = ent[18]
+			pos += reclen
+			if dtype ~= 8 then continue end // suggest regular files only
+			local name = ((ent as u64) + 19) as *const u8
+			local name_len = buf.cstr_len(name)
+			local name_dot: usize = name_len
+			local nd: usize = 0
+			while nd < name_len do
+				if name[nd] == 46 then name_dot = nd end
+				nd += 1
+			end
+			local exact_same = name_len == n - base and buf.bytes_ieq(name, name_len, target, name_len)
+			if not exact_same and (exact or stem == 0 or name_dot ~= stem or not buf.bytes_ieq(name, stem, target, stem)) then continue end
+			if not codec.utf8_validate(name, name_len) then continue end
+			if found.len > 0 and exact_same == exact then ambiguous = true; continue end
+			exact = exact_same; ambiguous = false
+			buf.buf_clear(&found)
+			if not buf.buf_push_bytes(&found, name, name_len) then return end
+		end
+	end
+	if not ambiguous and found.len > 0 then
+		_p_str(out, "\nDid you mean ")
+		local _dir = buf.buf_push_bytes(out, path, base)
+		local _found = buf.buf_push_bytes(out, found.ptr, found.len)
+		_p_str(out, "?\n")
+	end
+end
+
+export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_lines: u64,
+	max_bytes: usize, numbered: bool, out: *ToolOut): bool
 	local start_ns = host.time_mono_ns()
 	_out_reset(out)
 	local offset = offset_1based
@@ -488,6 +554,7 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 	end
 
 	local embedded = skill_path(path_cstr)
+	if embedded then numbered = true end
 	if not embedded and host.fs_is_dir(path_cstr) == 1 then
 		local ok = _read_dir(path_cstr, offset, limit, maxb, out)
 		_finish_wall(out, start_ns)
@@ -519,6 +586,7 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 		out.is_error = 1
 		_p_str(&out.text, "Error: cannot read " as *const u8)
 		_p_str(&out.text, path_cstr)
+		if host.fs_exists(path_cstr) == 0 then _append_read_sibling_hint(path_cstr, &out.text) end
 		_finish_wall(out, start_ns)
 		return false
 	end
@@ -551,7 +619,10 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 	local pos: usize = 0
 	local emitted: u64 = 0
 	local last_no: u64 = 0
-
+	local first_byte: usize = fb.len
+	local last_byte: usize = fb.len
+	local header: usize = 0
+	if not numbered then header = buf.cstr_len(path_cstr) + 15 + _digits10(offset) + _digits10(total) end
 	while pos < fb.len and emitted < limit do
 		local line_end = pos
 		while line_end < fb.len and fb.ptr[line_end] ~= 10 do
@@ -559,20 +630,25 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 		end
 		local content_len = line_end - pos
 		if line_no >= offset then
-			local proj: usize = _digits10(line_no) + 2 + content_len + 1
-			if (out.text.len + proj > maxb) and emitted > 0 then
-				break
+			local projected: usize = content_len
+			if numbered then projected += _digits10(line_no) + 2 end
+			if line_end < fb.len or numbered then projected += 1 end
+			local used: usize = out.text.len
+			if not numbered then used = header + _digits10(line_no) + (last_byte - first_byte) end
+			if (used + projected > maxb) and emitted > 0 then break end
+			if first_byte == fb.len then first_byte = pos end
+			last_byte = line_end
+			if numbered then
+				_p_u64(&out.text, line_no)
+				_p_str(&out.text, ": " as *const u8)
+				local seg = ((fb.ptr as u64) + (pos as u64)) as *const u8
+				local _d34 = buf.buf_push_bytes(&out.text, seg, content_len)
+				_p_ch(&out.text, 10)
 			end
-			_p_u64(&out.text, line_no)
-			_p_str(&out.text, ": " as *const u8)
-			local seg = ((fb.ptr as u64) + (pos as u64)) as *const u8
-			local _d34 = buf.buf_push_bytes(&out.text, seg, content_len)
-			_p_ch(&out.text, 10)
 			emitted += 1
 			last_no = line_no
-			if out.text.len >= maxb then
-				break
-			end
+			if line_end < fb.len then last_byte = line_end + 1 end
+			if numbered and out.text.len >= maxb then break end
 		end
 		if line_end < fb.len then
 			pos = line_end + 1
@@ -582,7 +658,35 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 		line_no += 1
 	end
 
-	if offset > 1 or last_no < total then
+	if not numbered then
+		local a = offset
+		local b = last_no
+		if emitted == 0 then a = 0; b = 0 end
+		_p_str(&out.text, path_cstr)
+		_p_str(&out.text, "\n[lines ")
+		_p_u64(&out.text, a)
+		_p_str(&out.text, "-")
+		_p_u64(&out.text, b)
+		_p_str(&out.text, " of ")
+		_p_u64(&out.text, total)
+		_p_str(&out.text, "]\n")
+		if emitted > 0 then
+			local take = last_byte - first_byte
+			local room: usize = 0
+			if out.text.len < maxb then room = maxb - out.text.len end
+			local partial = take > room
+			if partial then
+				out.truncated = 1
+				if room >= 13 then room -= 13 end
+				take = room
+				local cut = ((fb.ptr as u64) + (first_byte as u64)) as *const u8
+				take -= buf.utf8_incomplete_tail(cut, take)
+			end
+			local seg = ((fb.ptr as u64) + (first_byte as u64)) as *const u8
+			if not buf.buf_push_bytes(&out.text, seg, take) then out.is_error = 1 end
+			if partial and out.text.len + 13 <= maxb then _p_str(&out.text, "\n[truncated]\n") end
+		end
+	elseif offset > 1 or last_no < total then
 		local a = offset
 		local b = last_no
 		if emitted == 0 then
@@ -604,6 +708,10 @@ export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines:
 	buf.buf_free(&fb)
 	_finish_wall(out, start_ns)
 	return true
+end
+
+export function tool_read(path_cstr: *const u8, offset_1based: u64, limit_lines: u64, max_bytes: usize, out: *ToolOut): bool
+	return tool_read_model(path_cstr, offset_1based, limit_lines, max_bytes, true, out)
 end
 
 // ============================================================================

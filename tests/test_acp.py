@@ -210,13 +210,13 @@ def native_tools(cmd, work, env):
         schema = next(t['inputSchema'] for t in listing['result']['tools'] if t['name'] == 'read')
         assert 'ranges' in schema['properties']
         text = batch['result']['content'][0]['text']
-        assert text.index('3: last line') < text.index('1: example') and 'exclude' not in text and 'binary' in text, text
+        assert text.index('[lines 3-3 of 3]\nlast line') < text.index('[lines 1-1 of 3]\nexample') and 'exclude' not in text and 'binary' in text, text
         assert 'abra.store.set(plugin_id, data)' in skill['result']['content'][0]['text']
         assert binary['result']['isError'] and len(repeated) == 5
         assert all(not r['result']['isError'] for r in repeated)
         assert init['id'] == '0' and init['result']['protocolVersion'] == '2025-06-18'
         names = {t['name'] for t in listing['result']['tools'] if 'inputSchema' in t}
-        assert '1: example' in read['result']['content'][0]['text']
+        assert '[lines 1-3 of 3]\nexample' in read['result']['content'][0]['text']
         if '--readonly' in flags:
             assert names == {'read', 'grep'} and 'error' in write and not (work / 'output').exists()
         else:
