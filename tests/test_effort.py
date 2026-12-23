@@ -26,6 +26,10 @@ def peer():
         elif method == 'session/set_model':
             model = params['modelId']
             changes += 1
+            stale_model = Path.home() / 'stale-model'
+            if stale_model.exists():
+                stale_model.unlink()
+                result = dict(models=dict(currentModelId='wrong')) if sys.argv[1] == '--acp' else dict(configOptions=[dict(id='model', currentValue='wrong')])
         elif method == 'session/set_config_option':
             if params['configId'] in ('reasoning_effort', 'thought_level'):
                 assert params['configId'] == ('reasoning_effort' if sys.argv[1] == '--acp' else 'thought_level')
@@ -97,6 +101,10 @@ def exercise(cmd, root, copilot):
         warm = turn('medium')
         assert warm['pid'] == hot and warm['changes'] == 1 and warm['text'] == 'next', warm
         patch(model=spec(''))
+        (root / 'stale-model').touch()
+        before = calls()
+        request(path + '/prompt', dict(message='ignored model'), status=500)
+        assert calls() == before
         fresh = turn('default')
         assert fresh['pid'] != hot and 'Previous Abra conversation' in fresh['text']
         patch(model=spec('low'))
