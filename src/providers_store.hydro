@@ -966,6 +966,15 @@ export function saved_provider_apply(p: *const SavedProvider, envp: *const u64, 
 	if not buf.buf_ensure_nul(&cfg.model) then
 		return false
 	end
+	buf.buf_clear(&cfg.provider_name)
+	if p.name.len > 0 then
+		if not buf.buf_push_bytes(&cfg.provider_name, p.name.ptr as *const u8, p.name.len) then
+			return false
+		end
+		if not buf.buf_ensure_nul(&cfg.provider_name) then
+			return false
+		end
+	end
 	return true
 end
 
@@ -1231,6 +1240,7 @@ end
 
 function _set_cfg_acp_endpoint(cfg: *prov.ProviderCfg): bool
 	prov.reset_model(cfg, prov.CALLS_AUTO)
+	buf.buf_clear(&cfg.provider_name)
 	cfg.kind = prov.PROV_ACP
 	buf.buf_clear(&cfg.base_url)
 	if not buf.buf_push_cstr(&cfg.base_url, "acp://agy" as *const u8) then
@@ -1335,6 +1345,7 @@ export function provider_store_resolve_model(s: *const ProviderStore, spec_ptr: 
 		if buf.bytes_ieq(spec_ptr, slash_pos, "copilot-oauth", 13) or buf.bytes_ieq(spec_ptr, slash_pos, "github-copilot", 14) or buf.bytes_ieq(spec_ptr, slash_pos, "copilot", 7) then
 			cfg.kind = prov.PROV_COPILOT_OAUTH
 			prov.reset_model(cfg, prov.CALLS_AUTO)
+			buf.buf_clear(&cfg.provider_name)
 			buf.buf_clear(&cfg.api_key)
 			if not _set_defaults_buf(&cfg.base_url, "acp://copilot") or not _set_cfg_model(cfg, ((spec_ptr as u64) + ((slash_pos + 1) as u64)) as *const u8, spec_len - slash_pos - 1) then return false end
 			_close_if_endpoint_changed(cfg, prev_kind, &prev_url)

@@ -71,6 +71,7 @@ end
 struct ServerContext
 	a: *AgentState
 	baseline: pstore.SavedProvider
+	default_spec: *const buf.Buf
 	initialized: bool
 end
 
@@ -138,6 +139,7 @@ export struct AgentState
 	view: context.State
 	prompt_single: bool
 	prompt_acp: bool
+	prompt_base_len: usize
 	window: u64
 	schema_bytes: usize
 	msg_count:        u64
@@ -565,7 +567,8 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	if a.no_plugins == 0 then
 		local _ps = plugins.plugins_run_system_prompt(&a.plugins_rt, &a.sys_prompt)
 	end
-	local ok = buf.buf_ensure_nul(&a.sys_prompt)
+	a.prompt_base_len = a.sys_prompt.len
+	local ok = refresh_model_identity(a)
 	if ok then
 		ok = sync_acp_client(a)
 	end
@@ -2560,75 +2563,19 @@ function provider_status_label(a: *AgentState, out: *buf.Buf): bool
 	if a.provider_configured == 0 then
 		return buf.buf_push_cstr(out, "no provider — run /provider")
 	end
-	local nm_ptr: *const u8 = 0 as *const u8
-	local nm_len: usize = 0
-	// Match current cfg endpoint first so mid-conversation multi-provider switches display accurately.
-	local i: usize = 0
-	while i < a.prov_store.count do
-		local p = pstore.provider_store_at(&a.prov_store, i)
-		if (p as u64) ~= 0 and p.wire == a.p_cfg.kind and buf.bytes_eq(p.base_url.ptr as *const u8, p.base_url.len, a.p_cfg.base_url.ptr as *const u8, a.p_cfg.base_url.len) then
-			nm_ptr = p.name.ptr as *const u8
-			nm_len = p.name.len
-			break
-		end
-		i = i + 1
-	end
-	if nm_len == 0 and a.prov_store.active_name.len > 0 then
-		local act_idx = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr as *const u8, a.prov_store.active_name.len)
-		if act_idx >= 0 then
-			local ap = pstore.provider_store_at(&a.prov_store, act_idx as usize)
-			if (ap as u64) ~= 0 and ap.wire == a.p_cfg.kind and buf.bytes_eq(ap.base_url.ptr as *const u8, ap.base_url.len, a.p_cfg.base_url.ptr as *const u8, a.p_cfg.base_url.len) then
-				nm_ptr = ap.name.ptr as *const u8
-				nm_len = ap.name.len
-			end
-		end
-	end
+	return append_model_spec(a, out, a.p_cfg.model.len)
+end
+
+function append_model_spec(a: *AgentState, out: *buf.Buf, len: usize): bool
+	// Tabs and managed workers use this ID for routing. URLs are not unique.
+	local nm_ptr = a.p_cfg.provider_name.ptr as *const u8
+	local nm_len = a.p_cfg.provider_name.len
 	if nm_len == 0 then
-		local j: usize = 0
-		while j < a.prov_store.count do
-			local p2 = pstore.provider_store_at(&a.prov_store, j)
-			if (p2 as u64) ~= 0 and p2.wire == a.p_cfg.kind then
-				nm_ptr = p2.name.ptr as *const u8
-				nm_len = p2.name.len
-				break
-			end
-			j = j + 1
-		end
+		nm_ptr = pstore.wire_kind_to_cstr(a.p_cfg.kind)
+		nm_len = buf.cstr_len(nm_ptr)
 	end
-	if nm_len == 0 then
-			local bu = a.p_cfg.base_url.ptr as *const u8
-			local bl = a.p_cfg.base_url.len
-			local _fd, is_ds = buf.bytes_find(bu, bl, "deepseek", 8, 0)
-			local _fa, is_an = buf.bytes_find(bu, bl, "anthropic", 9, 0)
-			local _fo, is_oa = buf.bytes_find(bu, bl, "openai", 6, 0)
-			local _fg, is_gm = buf.bytes_find(bu, bl, "googleapis", 10, 0)
-			local _fc, is_cp = buf.bytes_find(bu, bl, "githubcopilot", 13, 0)
-			if is_ds then
-				nm_ptr = "deepseek"
-			elseif is_an then
-				nm_ptr = "anthropic"
-			elseif is_gm then
-				nm_ptr = "gemini"
-			elseif is_cp then
-				nm_ptr = "github-copilot"
-			elseif is_oa then
-				nm_ptr = "openai"
-			else
-				nm_ptr = pstore.wire_kind_to_cstr(a.p_cfg.kind)
-			end
-			nm_len = buf.cstr_len(nm_ptr)
-		end
-	if nm_len > 0 then
-		if not buf.buf_push_bytes(out, nm_ptr, nm_len) then
-			return false
-		end
-		if not buf.buf_push_byte(out, 47) then
-			return false
-		end
-	end
-	if a.p_cfg.model.len > 0 then
-		return buf.buf_push_bytes(out, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
-	end
+	if not buf.buf_push_bytes(out, nm_ptr, nm_len) or not buf.buf_push_byte(out, 47) then return false end
+	if len > 0 then return buf.buf_push_bytes(out, a.p_cfg.model.ptr, len) end
 	return buf.buf_push_cstr(out, "(no model)")
 end
 
@@ -2763,6 +2710,25 @@ function window_size(a: *AgentState): u64
 	return prov.default_window(&a.p_cfg)
 end
 
+// Model switches need not rebuild the project or plugin prefix. Replace only
+// the routing note, keeping effort-only ACP changes byte-stable.
+function refresh_model_identity(a: *AgentState): bool
+	local out = &a.sys_prompt
+	out.len = a.prompt_base_len
+	if a.sys_override.len == 0 and a.provider_configured ~= 0 and a.p_cfg.model.len > 0 then
+		local model = &a.p_cfg.model
+		local base, _effort = prov.wire_model(a.p_cfg.kind, model.ptr, model.len)
+		if a.prompt_acp then
+			local n, _level = acp.effort_parts(a.p_cfg.kind == prov.PROV_COPILOT_OAUTH, model.ptr, model.len)
+			base = n
+		end
+		if not prov.valid_model_id(model.ptr, base) then return false end
+		if not buf.buf_push_cstr(out, "\nSelected model: ") or not append_model_spec(a, out, base) or
+			not buf.buf_push_cstr(out, "\nIf asked, report this configured ID. Abra is the harness. Do not infer the underlying model or reasoning settings from aliases, history or tool output.\n") then return false end
+	end
+	return buf.buf_ensure_nul(out)
+end
+
 function prepare_model(a: *AgentState): bool
 	// Older journals calibrated a single transcript against an entire ACP
 	// tool loop. Discard that calibration before the first replay or preview.
@@ -2776,7 +2742,7 @@ function prepare_model(a: *AgentState): bool
 	if (a.p_cfg.progress as u64) ~= 0 and a.p_cfg.progress.cancelled then return false end
 	if a.prompt_single ~= (a.p_cfg.calls_mode == prov.CALLS_SINGLE) or
 		a.prompt_acp ~= (a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH) then return agent_rebuild_system_prompt(a) end
-	return true
+	return refresh_model_identity(a)
 end
 
 function parse_window(a: *AgentState, value: *const u8): bool
@@ -3609,11 +3575,11 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 	defer buf.buf_free(&d_model)
 	defer buf.buf_free(&d_env)
 	if not pstore.provider_builtin_defaults(sel_ptr, sel_len, &wire, &d_url, &d_model, &d_env) then
-		// Unknown provider name keeps historical deepseek fallback defaults.
-		if not pstore.provider_builtin_defaults("deepseek" as *const u8, 8, &wire, &d_url, &d_model, &d_env) then
-			return false
-		end
+		print_stderr("Unknown provider. Use a saved provider or a supported preset.\n")
+		return false
 	end
+	buf.buf_clear(&a.p_cfg.provider_name)
+	if a.p_cfg.base_url.len == 0 and not buf.buf_push_bytes(&a.p_cfg.provider_name, sel_ptr, sel_len) then return false end
 	a.p_cfg.kind = wire
 	prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
 	local default_model = a.p_cfg.model.len == 0
@@ -6313,13 +6279,17 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			// Never redirect a credential from the server's provider store.
 			local slash, found = buf.bytes_find(s.model.ptr, s.model.len, "/", 1, 0)
 			local start: usize = 0
-			if found then start = slash + 1 end
+			buf.buf_clear(&a.p_cfg.provider_name)
+			if found then
+				start = slash + 1
+				if not buf.buf_push_bytes(&a.p_cfg.provider_name, s.model.ptr, slash) then return -1 end
+			end
 			a.p_cfg.kind = pstore.wire_cstr_to_kind(s.wire.ptr, s.wire.len)
 			prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
 			if not tab_buf_copy(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
 				not tab_buf_copy(&a.p_cfg.api_key, s.key.ptr, s.key.len) or not buf.buf_ensure_nul(&a.p_cfg.api_key) or
 				not tab_buf_copy(&a.p_cfg.model, ((s.model.ptr as u64) + (start as u64)) as *const u8, s.model.len - start) or not buf.buf_ensure_nul(&a.p_cfg.model) then return -1 end
-		elseif s.model.len > 0 and (s.local_client or not buf.bytes_eq(s.model.ptr, s.model.len, ctx.baseline.name.ptr, ctx.baseline.name.len)) then
+		elseif s.model.len > 0 and (s.local_client or not buf.bytes_eq(s.model.ptr, s.model.len, ctx.default_spec.ptr, ctx.default_spec.len)) then
 			if not pstore.provider_store_resolve_model(&a.prov_store, s.model.ptr, s.model.len, a.envp, &a.p_cfg) then return -1 end
 		elseif not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1
 		end
@@ -6735,9 +6705,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 			applied_saved = apply_saved_provider_preserve_cli(&a, aidx as usize)
 		end
 	end
-	if not applied_saved then
-		local _cp = configure_provider_defaults(&a, prov_name, prov_len)
-	end
+	if not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
 	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
 		resolve_cli_model(&a, &cli_model, prov_len > 0)
 	end
@@ -6774,14 +6742,15 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
 		not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
 		not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
-		(a.provider_configured ~= 0 and not provider_status_label(&a, &ctx.baseline.name)) then return 1 end
+		not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return 1 end
 	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&ctx as *ServerContext) as u64)
 	defer server.server_free(&srv)
 	srv.cleanup_fn = _worker_cleanup as u64
 	srv.readonly = a.readonly_mode ~= 0
 	srv.code_mode = a.p_cfg.enable_chai ~= 0
 	srv.subagents = (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0
-	if not tab_buf_copy(&srv.default_cwd, a.cwd.ptr, a.cwd.len) or not tab_buf_copy(&srv.default_model, ctx.baseline.name.ptr, ctx.baseline.name.len) then return 1 end
+	ctx.default_spec = &srv.default_model
+	if not tab_buf_copy(&srv.default_cwd, a.cwd.ptr, a.cwd.len) or (a.provider_configured ~= 0 and not provider_status_label(&a, &srv.default_model)) then return 1 end
 	if not describe_server(&a, &srv) then return 1 end
 
 	local had_tok = tok_buf.len > 0
@@ -6832,7 +6801,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
 		if (s0 as u64) ~= 0 and a.provider_configured ~= 0 then
-			local _pl0 = tab_buf_copy(&s0.model, ctx.baseline.name.ptr, ctx.baseline.name.len)
+			local _pl0 = tab_buf_copy(&s0.model, srv.default_model.ptr, srv.default_model.len)
 		end
 	end
 
@@ -7533,9 +7502,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			applied_saved = apply_saved_provider_preserve_cli(&a, aidx as usize)
 		end
 	end
-	if not applied_saved then
-		local _cp = configure_provider_defaults(&a, prov_name, prov_len)
-	end
+	if not applied_saved and not configure_provider_defaults(&a, prov_name, prov_len) then return 2 end
 	if explicit_model and cli_model.len > 0 and not cli_base_url_forced and not cli_api_key_forced then
 		resolve_cli_model(&a, &cli_model, prov_len > 0)
 	elseif not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
