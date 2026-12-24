@@ -96,6 +96,9 @@ struct _RemoteSseCtx
 	saw_done:  u32
 	saw_error: u32
 	reported:  bool
+	model: buf.Buf
+	agent: buf.Buf
+	wall_ms: u64
 	out_final: *buf.Buf
 end
 
@@ -895,7 +898,13 @@ function replay_history(a: *AgentState)
 		local _body = extract_str_arg(&doc, i, "content", 7, &text)
 		local start: usize = 0
 		local native: i32 = -1
+		local response: i32 = -1
 		while saved >= 0 and (i < 0 or positive_field(&doc, saved, "message", 0) <= pos) do
+			if json.json_obj_get(&doc, saved, "responseModel", 13) >= 0 then
+				response = saved
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
 			if json.json_obj_get(&doc, saved, "native", 6) >= 0 then
 				native = saved
 				saved = doc.toks[saved as usize].next_sib
@@ -919,6 +928,11 @@ function replay_history(a: *AgentState)
 		elseif buf.bytes_eq(role, n, "assistant", 9) then
 			replay_text(t, &text, start, text.len)
 			call = json.json_arr_get(&doc, json.json_obj_get(&doc, i, "tool_calls", 10), 0)
+			if call < 0 and text.len > 0 then
+				local _model = extract_str_arg(&doc, response, "responseModel", 13, &name)
+				local _agent = extract_str_arg(&doc, response, "agent", 5, &args)
+				tui.tui_response_meta(t, &text, &args, &name, positive_field(&doc, response, "wall_ms", 0))
+			end
 		elseif call >= 0 and buf.bytes_eq(role, n, "tool", 4) then
 			local fn = json.json_obj_get(&doc, call, "function", 8)
 			local _nm = extract_str_arg(&doc, fn, "name", 4, &name)
@@ -2920,6 +2934,25 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 	return 0
 end
 
+function save_response_meta(a: *AgentState, started_ns: u64): bool
+	local ms = (host.time_mono_ns() - started_ns) / 1000000
+	local card: buf.Buf
+	local spec: buf.Buf
+	local label: buf.Buf
+	if not buf.buf_init(&card, 0) then return false end
+	defer buf.buf_free(&card)
+	if not buf.buf_init(&spec, 0) then return false end
+	defer buf.buf_free(&spec)
+	if not buf.buf_init(&label, 0) then return false end
+	defer buf.buf_free(&label)
+	return append_model_spec(a, &spec, a.p_cfg.model.len) and display_spec(&label, spec.ptr, spec.len, false) and
+		buf.buf_push_cstr(&card, "{\"responseModel\":") and buf.buf_push_json_str(&card, label.ptr, label.len) and
+		buf.buf_push_cstr(&card, ",\"agent\":") and buf.buf_push_json_str(&card, a.active_agent_name.ptr, a.active_agent_name.len) and
+		buf.buf_push_cstr(&card, ",\"message\":") and buf.buf_push_u64(&card, a.msg_count - 1) and
+		buf.buf_push_cstr(&card, ",\"wall_ms\":") and buf.buf_push_u64(&card, ms) and buf.buf_push_byte(&card, 125) and
+		save_record(a, sess.REC_CUSTOM, journal.RESPONSE_META, card.ptr, card.len) and journal.append(&a.cards, card.ptr, card.len)
+end
+
 // A peer can interleave tools with chunks of a single assistant message.
 function save_peer_card(a: *AgentState, name: *const buf.Buf, target: *const buf.Buf, out: *const tools.ToolOut): bool
 	local card: buf.Buf
@@ -3714,8 +3747,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	a.ui_progress.cancelled = false
 	a.ui_progress.steered = false
 	local settled = false
-	local started_ns: u64 = 0
-	if a.mode == MODE_TUI then started_ns = host.time_mono_ns() end
+	local started_ns = host.time_mono_ns()
 	defer do
 		if a.mode == MODE_TUI and not settled and tui.tui_queue_count(&a.tui_st) > 0 then
 			tui.tui_queue_restore(&a.tui_st)
@@ -3930,7 +3962,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 
 		if tc_cnt == 0 then
 			settled = a.p_cfg.aborted == 0 or a.ui_progress.steered
-			if a.p_cfg.aborted == 0 and a.mode == MODE_TUI and reply.text.len > 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
+			if a.p_cfg.aborted == 0 and reply.text.len > 0 and not save_response_meta(a, started_ns) then
+				prov.llm_reply_free(&reply)
+				return -1
+			end
 			buf.buf_clear(out_final)
 			if reply.text.len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
@@ -8668,11 +8703,22 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 end
 
 function mirror_cards(a: *AgentState, doc: *const json.JsonDoc): bool
-	local arr = json.json_obj_get(doc, 0, "toolCards", 9)
-	if arr < 0 then return true end
-	local p, n = json.json_raw_slice(doc, arr)
-	if doc.toks[arr as usize].kind ~= json.JSON_ARR or n < 2 then return false end
-	return doc.toks[arr as usize].size == 0 or journal.append(&a.cards, &p[1], n - 2)
+	local cards = json.json_obj_get(doc, 0, "toolCards", 9)
+	local responses = json.json_obj_get(doc, 0, "responses", 9)
+	if cards >= 0 and doc.toks[cards as usize].kind ~= json.JSON_ARR then return false end
+	if responses >= 0 and doc.toks[responses as usize].kind ~= json.JSON_ARR then return false end
+	local tools = json.json_arr_get(doc, cards, 0)
+	local replies = json.json_arr_get(doc, responses, 0)
+	while tools >= 0 or replies >= 0 do
+		local i = tools
+		if tools < 0 or (replies >= 0 and positive_field(doc, replies, "message", 0) < positive_field(doc, tools, "message", 0)) then
+			i = replies
+			replies = doc.toks[i as usize].next_sib
+		else tools = doc.toks[i as usize].next_sib end
+		local raw, n = json.json_raw_slice(doc, i)
+		if not journal.append(&a.cards, raw, n) then return false end
+	end
+	return true
 end
 
 // The server owns the journal. The terminal mirrors committed display state.
@@ -8774,17 +8820,20 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 				ctx.a.total_out_tok = ov as u64
 			end
 		end
-		if ctx.saw_delta == 0 then
-			if extract_str_arg(&doc as *const json.JsonDoc, 0, "text", 4, &tmp) and tmp.len > 0 then
-				if ctx.to_tui ~= 0 then
-					tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr as *const u8, tmp.len)
-				else
-					local _w1 = host.fd_write_all(host.STDOUT_FD, tmp.ptr as *const u8, tmp.len)
-				end
-				if (ctx.out_final as u64) ~= 0 then
-					local _f1 = buf.buf_push_bytes(ctx.out_final, tmp.ptr as *const u8, tmp.len)
-				end
+		if ctx.to_tui ~= 0 then
+			local meta = json.json_obj_get(&doc, 0, "response", 8)
+			if meta >= 0 and extract_str_arg(&doc, meta, "responseModel", 13, &ctx.model) then
+				local _agent = extract_str_arg(&doc, meta, "agent", 5, &ctx.agent)
+				ctx.wall_ms = positive_field(&doc, meta, "wall_ms", 0)
 			end
+		end
+		// Deltas may include progress before tool calls. Copy only the final answer.
+		if (ctx.to_tui ~= 0 or ctx.saw_delta == 0) and extract_str_arg(&doc, 0, "text", 4, &tmp) and tmp.len > 0 then
+			if ctx.saw_delta == 0 then
+				if ctx.to_tui ~= 0 then tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr, tmp.len)
+				else local _w1 = host.fd_write_all(host.STDOUT_FD, tmp.ptr, tmp.len) end
+			end
+			if (ctx.out_final as u64) ~= 0 and not tab_buf_copy(ctx.out_final, tmp.ptr, tmp.len) then return 1 end
 		end
 		return 0
 	end
@@ -9711,12 +9760,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	tui.tui_thinking(&a.tui_st)
 	local prior_folded = a.view.folded
 	local rctx: _RemoteSseCtx
+	host.mem_zero(&rctx as *u8, sizeof(_RemoteSseCtx))
+	defer buf.buf_free(&rctx.model)
+	defer buf.buf_free(&rctx.agent)
 	rctx.a = a
 	rctx.to_tui = 1
-	rctx.saw_delta = 0
-	rctx.saw_done = 0
-	rctx.saw_error = 0
-	rctx.reported = false
 	rctx.out_final = out_final
 	local disconnected = false
 	local ok = false
@@ -9757,7 +9805,14 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return -1
 	end
 	if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
-	if rctx.saw_delta ~= 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
+	if not a.following and out_final.len > 0 then
+		if rctx.model.len == 0 then
+			local _model = display_spec(&rctx.model, a.tui_st.model_label.ptr, a.tui_st.model_label.len, false)
+			local _agent = tab_buf_copy(&rctx.agent, a.active_agent_name.ptr, a.active_agent_name.len)
+			rctx.wall_ms = (host.time_mono_ns() - started_ns) / 1000000
+		end
+		tui.tui_response_meta(&a.tui_st, out_final, &rctx.agent, &rctx.model, rctx.wall_ms)
+	end
 	if a.view.folded > prior_folded then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Earlier context folded. Use /context folds to inspect.") end
 	return 0
 end

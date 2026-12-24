@@ -245,6 +245,7 @@ const TAB_WIDTH: u32 = 32
 // Control bytes cannot occur at the start of sanitized transcript text.
 const TOOL_CLOSED: u8 = 2
 const TOOL_OPEN: u8 = 3
+const RESPONSE: u8 = 4
 const TOOL_FLAG_ERROR: u8 = 1
 const TOOL_FLAG_FULL: u8 = 2
 const TOOL_FLAG_NEGATIVE: u8 = 4
@@ -263,6 +264,7 @@ struct ToolCount
 end
 
 struct ToolGroup
+	copy_col: u32
 	index: u32
 	row: u32
 	last: u32
@@ -4269,7 +4271,7 @@ end
 // Return the first row after the table, or start if this is ordinary prose.
 function render_table(t: *const TuiState, start: u32, limit: u32, max_w: u32, vis: *FrameLines): u32
 	local rule, rl = transcript_line(t, start + 1)
-	if not md.has_cells(rule, rl) then return start end
+	if (rl > 0 and rule[0] == RESPONSE) or not md.has_cells(rule, rl) then return start end
 	local data: buf.Buf
 	local _init = buf.buf_init(&data, 0)
 	defer buf.buf_free(&data)
@@ -4293,6 +4295,7 @@ function render_table(t: *const TuiState, start: u32, limit: u32, max_w: u32, vi
 	while i < limit do
 		if i == start + 1 then i += 1; continue end
 		local p, n = transcript_line(t, i)
+		if n > 0 and p[0] == RESPONSE then break end
 		local off = data.len
 		local fields = md.table_cells(p, n, &data)
 		if fields == 0 or fields > count or (i == start and fields ~= count) then
@@ -4917,11 +4920,15 @@ function copy_selection(t: *TuiState)
 	if not buf.buf_init(&text, 256) then return end
 	defer buf.buf_free(&text)
 	selection_text(t, &text)
-	if text.len == 0 then return end
+	copy_text(t, text.ptr, text.len)
+end
+
+function copy_text(t: *TuiState, p: *const u8, n: usize)
+	if n == 0 then return end
 	local b: buf.Buf
-	if not buf.buf_init(&b, text.len / 3 * 4 + 16) then return end
+	if not buf.buf_init(&b, n / 3 * 4 + 16) then return end
 	defer buf.buf_free(&b)
-	if push_esc(&b, "]52;c;") and push_base64(&b, text.ptr, text.len) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
+	if push_esc(&b, "]52;c;") and push_base64(&b, p, n) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
 		t.copied_ns = host.time_mono_ns()
 	end
 end
@@ -5031,6 +5038,7 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 	if not buf.buf_init(&line, 128) then return end_idx end
 	defer buf.buf_free(&line)
 	local group: ToolGroup
+	group.copy_col = 0
 	group.index = first
 	group.row = vis.count
 	group.visible = false
@@ -5076,7 +5084,7 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 		while i < end_idx do
 			local p, n = tx_get_line(t, i)
 			local item: ToolGroup
-			item.index = i; item.row = vis.count; item.detail = true; item.visible = false
+			item.copy_col = 0; item.index = i; item.row = vis.count; item.detail = true; item.visible = false
 			tool_detail(&t.palette, vis, &line, width, p, n)
 			item.last = vis.count - 1
 			local _item = buf.buf_push_bytes(&t.tool_rows, &item as *const u8, sizeof(ToolGroup))
@@ -5090,14 +5098,21 @@ end
 
 // Mouse presses address a specific heading. Ctrl+O addresses the last group
 // in view, even when a long result has scrolled its heading out of sight.
-function toggle_tools(t: *TuiState, row: u32)
+function activate_row(t: *TuiState, row: u32, col: u32)
 	local groups = t.tool_rows.ptr as *const ToolGroup
 	local i = t.tool_rows.len / sizeof(ToolGroup)
 	while i > 0 do
 		i -= 1
 		local g = &groups[i]
 		if not g.visible or (row == 0 and g.detail) or (row ~= 0 and row ~= g.row) then continue end
+		if g.index >= t.tx_count then return end
 		local p, n = tx_get_line(t, g.index)
+		if g.copy_col > 0 then
+			if col < g.copy_col or col >= g.copy_col + 3 or n == 0 or p[0] ~= RESPONSE then continue end
+			local off, found = buf.bytes_find(p, n, "\n", 1, 1)
+			if found and off + 1 < n then copy_text(t, &p[off + 1], n - off - 1) end
+			return
+		end
 		if not tool_record(p, n) then return end
 		local tag = p as *u8
 		if g.detail then tag[1] = tag[1] ^ TOOL_FLAG_FULL
@@ -5175,10 +5190,10 @@ function tx_sync_heights(t: *TuiState, width: u32, margin: u32)
 				if not tool_record(pp, pl) then break end
 				start -= 1
 			end
-		elseif md.has_cells(np, nl) then
+		elseif nl > 0 and np[0] ~= RESPONSE and md.has_cells(np, nl) then
 			while start > 0 do
 				local pp, pl = tx_get_line(t, start - 1)
-				if tool_record(pp, pl) or not md.has_cells(pp, pl) then break end
+				if (pl > 0 and pp[0] == RESPONSE) or tool_record(pp, pl) or not md.has_cells(pp, pl) then break end
 				start -= 1
 			end
 		end
@@ -5197,6 +5212,8 @@ function tx_sync_heights(t: *TuiState, width: u32, margin: u32)
 			t.scratch_vis.indent = margin
 			next = render_prompt(t, li, width, &t.scratch_vis, 0 as *const buf.Buf)
 			h = t.scratch_vis.count
+		elseif ll > 0 and lp[0] == RESPONSE then
+			h = 1
 		elseif tool_record(lp, ll) then
 			frame_clear(&t.scratch_vis)
 			local pad: u32 = 0
@@ -5293,6 +5310,23 @@ function render_tx_item(t: *TuiState, li: u32, limit: u32, width: u32, margin: u
 	if li < t.tx_count and ll > 0 and lp[0] == 1 then
 		return render_prompt(t, li, width, vis, 0 as *const buf.Buf)
 	end
+	if li < t.tx_count and ll > 0 and lp[0] == RESPONSE then
+		local line = &t.scratch_wrap
+		buf.buf_clear(line)
+		local hit: ToolGroup
+		hit.index = li; hit.row = vis.count; hit.last = vis.count; hit.detail = true; hit.visible = false
+		if width > 6 then vis.indent += 2; width -= 2 end
+		hit.copy_col = vis.indent + 1
+		shade.paint(&t.palette, line, shade.ACCENT)
+		local _copy = buf.buf_push_cstr(line, " ⧉ ") and push_esc(line, "[0m")
+		shade.paint(&t.palette, line, shade.SECONDARY)
+		local stop, found = buf.bytes_find(lp, ll, "\n", 1, 1)
+		if found and stop > 1 and width > 3 then local _label = push_tail_str(line, &lp[1], stop - 1, width - 3) end
+		local _end = push_esc(line, "[0m")
+		frame_push_line(vis, line.ptr, line.len)
+		local _hit = buf.buf_push_bytes(&t.tool_rows, &hit as *const u8, sizeof(ToolGroup))
+		return li + 1
+	end
 	if li < t.tx_count and tool_record(lp, ll) then
 		local pad: u32 = 0
 		if width >= 12 then pad = 3 end
@@ -5366,7 +5400,7 @@ function compose_and_flush_screen(
 		if t.tx_cur_line.len > 0 and md.has_cells(t.tx_cur_line.ptr, t.tx_cur_line.len) then
 			while tail_start > 0 do
 				local prev, prev_len = tx_get_line(t, tail_start - 1)
-				if tool_record(prev, prev_len) or not md.has_cells(prev, prev_len) then break end
+				if (prev_len > 0 and prev[0] == RESPONSE) or tool_record(prev, prev_len) or not md.has_cells(prev, prev_len) then break end
 				tail_start -= 1
 			end
 		end
@@ -5730,23 +5764,23 @@ export function tui_clear_transcript(t: *TuiState)
 	end
 end
 
-export function tui_response_meta(t: *TuiState, started_ns: u64)
-	if t.raw_active == 0 then return end
+// Only the single-line label is rendered. The original Markdown travels with
+// the transcript record through tab switches, resizing and tool expansion.
+export function tui_response_meta(t: *TuiState, text: *const buf.Buf, agent: *const buf.Buf, model: *const buf.Buf, ms: u64)
+	if t.raw_active == 0 or text.len == 0 then return end
 	local line: buf.Buf
-	if not buf.buf_init(&line, t.model_label.len + 80) then return end
+	if not buf.buf_init(&line, text.len + model.len + 80) then return end
 	defer buf.buf_free(&line)
-	local _agent = buf.buf_push_cstr(&line, "  ") and push_esc(&line, "[32m") and buf.buf_push_bytes(&line, t.agent_label.ptr, t.agent_label.len)
-	local _sep = push_esc(&line, "[0;2m · ")
-	local off = model_offset(t)
-	local _name = buf.buf_push_bytes(&line, ((t.model_label.ptr as u64) + (off as u64)) as *const u8, t.model_label.len - off) and buf.buf_push_cstr(&line, " · ")
-	local ms = (host.time_mono_ns() - started_ns) / 1000000
-	if ms < 1000 then
-		local _ms = buf.buf_push_u64(&line, ms) and buf.buf_push_cstr(&line, "ms")
-	else
-		push_duration_s(&line, ms)
+	if not buf.buf_push_byte(&line, RESPONSE) then return end
+	if model.len > 0 then
+		if agent.len > 0 then local _agent = tui_sanitize_into(&line, agent.ptr, agent.len, false)
+		else local _default = buf.buf_push_cstr(&line, "Abra") end
+		local _name = buf.buf_push_cstr(&line, " · ") and tui_sanitize_into(&line, model.ptr, model.len, false) and buf.buf_push_cstr(&line, " · ")
+		if ms < 1000 then
+			local _ms = buf.buf_push_u64(&line, ms) and buf.buf_push_cstr(&line, "ms")
+		else push_duration_s(&line, ms) end
 	end
-	local _end = push_esc(&line, "[0m")
-	tx_ensure_blank(t)
+	if not buf.buf_push_byte(&line, 10) or not buf.buf_push_bytes(&line, text.ptr, text.len) then return end
 	tx_push_line(t, line.ptr, line.len)
 end
 
@@ -6325,7 +6359,7 @@ function click_chat(t: *TuiState, ev: *const KeyEvent)
 		t.tx_anchor = 0
 		t.tx_top = 0
 	else
-		toggle_tools(t, ev.cp)
+		activate_row(t, ev.cp, ev.mouse_col)
 	end
 end
 
@@ -6849,7 +6883,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	if action ~= 0 and t.on_command ~= nil and t.on_command(t.update_ctx, action) then return false end
 	if busy_menu_key(t, ev) then return false end
 	if ev.kind == KEY_CTRL and ev.cp == 111 then
-		toggle_tools(t, 0)
+		activate_row(t, 0, 0)
 		return false
 	elseif ev.kind == KEY_HOVER and ev.mod_mask == 0 then
 		click_chat(t, ev)
@@ -7704,7 +7738,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			elseif ev.cp == 108 then
 				clear_screen(t)
 			elseif ev.cp == 111 then
-				toggle_tools(t, 0)
+				activate_row(t, 0, 0)
 			elseif ev.cp == 116 and t.tab_count > 0 then
 				t._pad = t._pad | 1
 				if (ev.mod_mask & MOD_SHIFT) ~= 0 then return TUI_ACT_TAB_REOPEN end

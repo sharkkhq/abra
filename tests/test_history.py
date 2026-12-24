@@ -1,5 +1,7 @@
 """Exercise project discovery, session locking and TUI replay against a local provider."""
+import base64
 import http.server
+import re
 import json
 import os
 from pathlib import Path
@@ -25,7 +27,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             reason = 'tool_calls'
         else:
             title = 'Abra-Title: Active branch\n' if last['content'].endswith('keep this') else ''
-            delta = dict(content=title + f'**ANSWER_{len(self.server.turns)}**')
+            prefix = '`東京`\n\n' if last['content'].endswith('continued in picker') else ''
+            delta = dict(content=title + prefix + f'**ANSWER_{len(self.server.turns)}**')
             reason = 'stop'
         chunk = json.dumps(dict(choices=[dict(delta=delta, finish_reason=reason)]))
         body = f'data: {chunk}\n\ndata: [DONE]\n\n'.encode()
@@ -34,6 +37,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def copy_response(tty, answer, width, prefix=''):
+    rows = tty.redraw(width)
+    body = next(i for i, row in enumerate(rows) if answer in row)
+    footer = next(i for i in range(body + 1, len(rows)) if rows[i].strip())
+    assert re.search(r'⧉ Abra · example · \d+(?:\.\d+)?(?:ms|s)', rows[footer]), rows
+    col = rows[footer].index('⧉') + 1
+    click = f'\x1b[<0;{col};{footer + 1}'.encode()
+    tty.send(click + b'M' + click + b'm')
+    tty.expect(b'\x1b]52;c;')
+    assert base64.b64decode(tty.expect(b'\x07')) == f'{prefix}**{answer}**'.encode()
 
 
 def exercise(cmd, work, srv):
@@ -94,12 +109,15 @@ def exercise(cmd, work, srv):
         tty.expect(b'from subdirectory')
         rows = '\n'.join(tty.redraw(108))
         assert 'inspect notes' in rows and 'different topic' not in rows and 'ANSWER_3' in rows and '**ANSWER' not in rows, rows
+        copy_response(tty, 'ANSWER_3', 92)
         tty.send(b'\x0f')
         tty.expect(b'original note')
+        copy_response(tty, 'ANSWER_4', 100)
         next_turn = len(srv.turns) + 1
         tty.send(b'continued in picker\r')
         tty.expect(f'ANSWER_{next_turn}'.encode())
         tty.expect(' · example · '.encode())
+        copy_response(tty, f'ANSWER_{next_turn}', 108, '`東京`\n\n')
         assert srv.turns[-1][0]['content'] == 'inspect notes', srv.turns[-1]
         assert srv.turns[-1][-1]['content'] == 'continued in picker'
         tty.send(b'\x14')

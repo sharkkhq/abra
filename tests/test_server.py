@@ -766,7 +766,11 @@ def exercise(cmd, root, provider):
             assert not read['isError'] and 'session relative read' in read['text'], read
             assert request(project + '/tool', {'name': 'bash', 'arguments': {'command': 'true'}})['isError']
             request(project + '/command', {'line': '/example'}, status=403)
-            assert request(project + '/prompt', {'skill': 'example', 'message': 'ok'})['text'] == 'reply expanded ok'
+            result = request(project + '/prompt', {'skill': 'example', 'message': 'ok'})
+            assert result['text'] == 'reply expanded ok'
+            meta = result['response']
+            assert meta['message'] == 1 and meta['responseModel'] and meta['wall_ms'] >= 0
+            assert request(project + '?tail=1')['responses'] == [meta]
             saved = request(project + '/save', {})['id']
             assert request(project + '/history')[0]['id'] == saved
             messages = request(project + '/history/' + saved)['messages']

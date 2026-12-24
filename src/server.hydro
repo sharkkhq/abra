@@ -856,6 +856,38 @@ function previous_record(data: *const buf.Buf, stop: usize): usize
 	return 0
 end
 
+// Display records share journal ordering, but toolCards remains tools-only
+// for older clients. Split only the requested page, never provider messages.
+function display_fields(out: *buf.Buf, p: *const u8, n: usize): bool
+	local data: buf.Buf
+	if not buf.buf_init(&data, n + 2) then return false end
+	defer buf.buf_free(&data)
+	if not buf.buf_push_byte(&data, 91) or not buf.buf_push_bytes(&data, p, n) or not buf.buf_push_byte(&data, 93) then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, data.ptr, data.len) then return false end
+	local responses: buf.Buf
+	if not buf.buf_init(&responses, 0) then return false end
+	defer buf.buf_free(&responses)
+	local tools = false
+	local i = json.json_arr_get(&doc, 0, 0)
+	while i >= 0 do
+		local raw, len = json.json_raw_slice(&doc, i)
+		if json.json_obj_get(&doc, i, "responseModel", 13) >= 0 then
+			if not journal.append(&responses, raw, len) then return false end
+		else
+			if not tools then
+				if not buf.buf_push_cstr(out, "],\"toolCards\":[") then return false end
+				tools = true
+			elseif not buf.buf_push_byte(out, 44) then return false end
+			if not buf.buf_push_bytes(out, raw, len) then return false end
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+	return responses.len == 0 or (buf.buf_push_cstr(out, "],\"responses\":[") and buf.buf_push_bytes(out, responses.ptr, responses.len))
+end
+
 function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messages: bool): bool
 	return session_page(s, out, with_messages, 0)
 end
@@ -927,7 +959,7 @@ function session_page(s: *const ServerSession, out: *buf.Buf, with_messages: boo
 			ok = ok and buf.buf_push_bytes(out, &s.messages.ptr[start], s.messages.len - start)
 		end
 		if s.cards.len > cards then
-			ok = ok and buf.buf_push_cstr(out, "],\"toolCards\":[") and buf.buf_push_bytes(out, &s.cards.ptr[cards], s.cards.len - cards)
+			ok = ok and display_fields(out, &s.cards.ptr[cards], s.cards.len - cards)
 		end
 		ok = ok and buf.buf_push_byte(out, 93)
 	end
@@ -1430,6 +1462,17 @@ function _build_prompt_result(sess: *const ServerSession, out_text: *const buf.B
 	end
 	ok = ok and buf.buf_push_cstr(out, ",\"text\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(out, out_text.ptr as *const u8, out_text.len)
+	if ok_flag ~= 0 and out_text.len > 0 and sess.cards.len > 0 then
+		local start = previous_record(&sess.cards, sess.cards.len)
+		local n = sess.cards.len - start
+		local p = &sess.cards.ptr[start]
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		if json.json_parse(&doc, p, n) and json.json_obj_get(&doc, 0, "responseModel", 13) >= 0 and number(&doc, 0, "message") + 1 == sess.msg_count then
+			ok = ok and buf.buf_push_cstr(out, ",\"response\":") and buf.buf_push_bytes(out, p, n)
+		end
+	end
 	ok = ok and buf.buf_push_cstr(out, ",\"turns\":" as *const u8)
 	ok = ok and buf.buf_push_u64(out, sess.turns)
 	ok = ok and buf.buf_push_cstr(out, ",\"out_tokens\":" as *const u8)
@@ -2812,7 +2855,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 							if c.cards > 0 then
 								local start: usize = 0
 								if cards[0] == 44 then start = 1 end
-								if not buf.buf_push_cstr(&dst.output, "],\"toolCards\":[") or not buf.buf_push_bytes(&dst.output, &cards[start], c.cards - start) then return false end
+								if not display_fields(&dst.output, &cards[start], c.cards - start) then return false end
 							end
 							if not buf.buf_push_cstr(&dst.output, "]}\n\n") then return false end
 						end
