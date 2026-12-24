@@ -20,6 +20,22 @@ export struct AbraSettings
 end
 const assert(sizeof(AbraSettings) == 48)
 
+export struct PromptMeta
+	base_bytes:           usize
+	append_bytes:         usize
+	instructions_bytes:   usize
+	memory_bytes:         usize
+	notes_bytes:          usize
+	skills_bytes:         usize
+	instructions_loaded:  u32
+	instructions_deduped: u32
+	notes_filtered:       u32
+	skills_count:         u32
+	used_custom_system:   u32
+	prefix_hash_valid:    u32
+	prefix_hash:          [32]u8
+end
+
 const SETTINGS_MAX_LOAD_BYTES: usize = 1048576
 
 region text
@@ -73,7 +89,128 @@ function join_path(base: *const u8, base_len: usize, name: *const u8, out: *buf.
 	return buf.buf_ensure_nul(out)
 end
 
-function try_read_dir_agents(dir_ptr: *const u8, dir_len: usize, out: *buf.Buf): bool
+// Normalize CRLF -> LF for deterministic, cache-stable prompt bytes across platforms.
+function push_normalized_lf(out: *buf.Buf, src: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if src[i] == 13 and i + 1 < len and src[i + 1] == 10 then
+			if not buf.buf_push_byte(out, 10) then return false end
+			i = i + 2
+			continue
+		end
+		if not buf.buf_push_byte(out, src[i]) then return false end
+		i = i + 1
+	end
+	return true
+end
+
+// Hash canonicalized instruction content (CRLF -> LF, trimmed leading/trailing ASCII whitespace).
+function canonical_content_hash(src: *const u8, len: usize, digest: *u8): bool
+	local norm: buf.Buf
+	if not buf.buf_init(&norm, len) then return false end
+	defer buf.buf_free(&norm)
+	if not push_normalized_lf(&norm, src, len) then return false end
+	local start: usize = 0
+	while start < norm.len and norm.ptr[start] <= 32 do
+		start = start + 1
+	end
+	local stop: usize = norm.len
+	while stop > start and norm.ptr[stop - 1] <= 32 do
+		stop = stop - 1
+	end
+	if stop <= start then return false end
+	host.blake3_hash(((norm.ptr as u64) + (start as u64)) as *const u8, stop - start, digest, 32)
+	return true
+end
+
+// Returns (is_duplicate, ok). Stores 32-byte BLAKE3 digests in `seen` (uncapped).
+function seen_hash_check_or_add(seen: *buf.Buf, digest: *const u8): (bool, bool)
+	local n = seen.len / 32
+	local i: usize = 0
+	while i < n do
+		local entry = ((seen.ptr as u64) + ((i * 32) as u64)) as *const u8
+		if buf.bytes_eq(entry, 32, digest, 32) then
+			return true, true
+		end
+		i = i + 1
+	end
+	if not buf.buf_push_bytes(seen, digest, 32) then
+		return false, false
+	end
+	return false, true
+end
+
+// Lexically normalize a filesystem path (collapse //, /./, /a/../, strip trailing /).
+function canonical_path_norm(raw: *const u8, len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if len == 0 then return buf.buf_ensure_nul(out) end
+	local abs = raw[0] == 47
+	local i: usize = 0
+	while i < len do
+		while i < len and raw[i] == 47 do i = i + 1 end
+		if i >= len then break end
+		local seg_start = i
+		while i < len and raw[i] ~= 47 do i = i + 1 end
+		local seg_len = i - seg_start
+		local seg_ptr = ((raw as u64) + (seg_start as u64)) as *const u8
+		if seg_len == 1 and seg_ptr[0] == 46 then
+			continue
+		end
+		if seg_len == 2 and seg_ptr[0] == 46 and seg_ptr[1] == 46 then
+			if out.len > 0 then
+				local p = out.len
+				while p > 0 and out.ptr[p - 1] ~= 47 do p = p - 1 end
+				if p > 0 then out.len = p - 1 else out.len = 0 end
+			elseif not abs then
+				if out.len > 0 and not buf.buf_push_byte(out, 47) then return false end
+				if not buf.buf_push_cstr(out, "..") then return false end
+			end
+			continue
+		end
+		if abs or out.len > 0 then
+			if not buf.buf_push_byte(out, 47) then return false end
+		end
+		if not buf.buf_push_bytes(out, seg_ptr, seg_len) then return false end
+	end
+	if abs and out.len == 0 then
+		if not buf.buf_push_byte(out, 47) then return false end
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+// Returns (already_seen, ok) for NUL-delimited normalized directory paths.
+function seen_dir_check_or_add(seen_dirs: *buf.Buf, dir: *const u8, dir_len: usize): (bool, bool)
+	local pos: usize = 0
+	while pos < seen_dirs.len do
+		local end_p = pos
+		while end_p < seen_dirs.len and seen_dirs.ptr[end_p] ~= 0 do end_p = end_p + 1 end
+		local entry = ((seen_dirs.ptr as u64) + (pos as u64)) as *const u8
+		if buf.bytes_eq(entry, end_p - pos, dir, dir_len) then
+			return true, true
+		end
+		pos = end_p + 1
+	end
+	if not buf.buf_push_bytes(seen_dirs, dir, dir_len) or not buf.buf_push_byte(seen_dirs, 0) then
+		return false, false
+	end
+	return false, true
+end
+
+function try_read_dir_agents(
+	dir_ptr: *const u8,
+	dir_len: usize,
+	seen_dirs: *buf.Buf,
+	seen_hashes: *buf.Buf,
+	meta: *PromptMeta,
+	out: *buf.Buf
+): bool
+	local norm_dir: buf.Buf
+	if not buf.buf_init(&norm_dir, dir_len + 1) then return false end
+	defer buf.buf_free(&norm_dir)
+	if not canonical_path_norm(dir_ptr, dir_len, &norm_dir) then return false end
+	local dup_dir, dok = seen_dir_check_or_add(seen_dirs, norm_dir.ptr as *const u8, norm_dir.len)
+	if not dok or dup_dir then return false end
+
 	local p: buf.Buf
 	if not buf.buf_init(&p, 256) then
 		return false
@@ -89,15 +226,33 @@ function try_read_dir_agents(dir_ptr: *const u8, dir_len: usize, out: *buf.Buf):
 
 	local i: usize = 0
 	while i < 5 do
-		if join_path(dir_ptr, dir_len, names[i], &p) then
+		if join_path(norm_dir.ptr as *const u8, norm_dir.len, names[i], &p) then
 			if host.fs_exists(p.ptr as *const u8) ~= 0 and host.fs_is_dir(p.ptr as *const u8) == 0 then
 				local content: buf.Buf
 				if buf.buf_init(&content, 4096) then
 					if buf.read_file_all(p.ptr as *const u8, &content) and content.len > 0 then
+						local digest: [32]u8
+						if canonical_content_hash(content.ptr as *const u8, content.len, &digest[0]) then
+							local is_dup, hok = seen_hash_check_or_add(seen_hashes, &digest[0] as *const u8)
+							if not hok then
+								buf.buf_free(&content)
+								return false
+							end
+							if is_dup then
+								if (meta as u64) ~= 0 then meta.instructions_deduped += 1 end
+								buf.buf_free(&content)
+								return true
+							end
+						end
+						local before = out.len
 						local ok = buf.buf_push_cstr(out, "\n\n# Context: ")
 						ok = ok and buf.buf_push_bytes(out, p.ptr as *const u8, p.len)
 						ok = ok and buf.buf_push_byte(out, 10)
-						ok = ok and buf.buf_push_bytes(out, content.ptr as *const u8, content.len)
+						ok = ok and push_normalized_lf(out, content.ptr as *const u8, content.len)
+						if ok and (meta as u64) ~= 0 then
+							meta.instructions_loaded += 1
+							meta.instructions_bytes += out.len - before
+						end
 						buf.buf_free(&content)
 						return ok
 					end
@@ -112,7 +267,7 @@ end
 
 // Filter `.abra/NOTES.md` lines: if a line starts with `[path/to/file]` (or `- [path/to/file]`)
 // and that file no longer exists under `cwd`, omit it so stale architecture never poisons rewrites.
-export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr: *const u8, notes_len: usize, out: *buf.Buf): bool
+function append_notes_filtered_ex(cwd: *const u8, cwd_len: usize, notes_ptr: *const u8, notes_len: usize, filtered_out: *u32, out: *buf.Buf): bool
 	local rel_path: buf.Buf
 	local full_path: buf.Buf
 	if not buf.buf_init(&rel_path, 256) then
@@ -132,6 +287,9 @@ export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr:
 			pos = pos + 1
 		end
 		local line_end = pos
+		if line_end > line_start and notes_ptr[line_end - 1] == 13 then
+			line_end = line_end - 1
+		end
 		if pos < notes_len and notes_ptr[pos] == 10 then
 			pos = pos + 1
 		end
@@ -164,6 +322,7 @@ export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr:
 						if join_path(cwd, cwd_len, rel_path.ptr as *const u8, &full_path) then
 							if host.fs_exists(full_path.ptr as *const u8) == 0 then
 								keep = false
+								if (filtered_out as u64) ~= 0 then filtered_out[0] += 1 end
 							end
 						end
 					end
@@ -189,38 +348,57 @@ export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr:
 	return true
 end
 
-// Build complete immutable static system prompt:
+export function append_notes_filtered(cwd: *const u8, cwd_len: usize, notes_ptr: *const u8, notes_len: usize, out: *buf.Buf): bool
+	return append_notes_filtered_ex(cwd, cwd_len, notes_ptr, notes_len, 0 as *u32, out)
+end
+
+export function format_hash_short(hash: *const u8, out: *buf.Buf): bool
+	return buf.buf_push_hex(out, hash, 6)
+end
+
+// Build complete immutable static system prompt with canonical instruction deduplication
+// and deterministic LF normalization:
 //   [Base or SYSTEM.md] + [APPEND_SYSTEM.md] + [Global AGENTS.md] + [Ancestor..CWD AGENTS.md]
-//   + [~/.abra/MEMORY.md] + [Filtered .abra/NOTES.md]
-export function build_system_prompt(
+//   + [~/.abra/MEMORY.md] + [Filtered .abra/NOTES.md] + [Sorted Skills Index]
+export function build_system_prompt_ex(
 	home_ptr: *const u8,
 	home_len: usize,
 	cwd_ptr: *const u8,
 	cwd_len: usize,
 	flags: u32, // subagents, trust_project, no_context_files, readonly, single call, chai, ACP
-	out: *buf.Buf
+	out: *buf.Buf,
+	meta: *PromptMeta,
+	skills: *prompts.SkillCache
 ): bool
+	if (meta as u64) ~= 0 then
+		host.mem_zero(meta as *u8, sizeof(PromptMeta))
+	end
 	local path_buf: buf.Buf
 	local tmp: buf.Buf
 	local global_dir: buf.Buf
 	local proj_dir: buf.Buf
+	local norm_cwd: buf.Buf
+	local seen_dirs: buf.Buf
+	local seen_hashes: buf.Buf
 
-	if not buf.buf_init(&path_buf, 512) then
-		return false
-	end
+	if not buf.buf_init(&path_buf, 512) then return false end
 	defer buf.buf_free(&path_buf)
-	if not buf.buf_init(&tmp, 4096) then
-		return false
-	end
+	if not buf.buf_init(&tmp, 4096) then return false end
 	defer buf.buf_free(&tmp)
-	if not buf.buf_init(&global_dir, 256) then
-		return false
-	end
+	if not buf.buf_init(&global_dir, 256) then return false end
 	defer buf.buf_free(&global_dir)
-	if not buf.buf_init(&proj_dir, 512) then
-		return false
-	end
+	if not buf.buf_init(&proj_dir, 512) then return false end
 	defer buf.buf_free(&proj_dir)
+	if not buf.buf_init(&norm_cwd, cwd_len + 1) then return false end
+	defer buf.buf_free(&norm_cwd)
+	if not buf.buf_init(&seen_dirs, 256) then return false end
+	defer buf.buf_free(&seen_dirs)
+	if not buf.buf_init(&seen_hashes, 256) then return false end
+	defer buf.buf_free(&seen_hashes)
+
+	if not canonical_path_norm(cwd_ptr, cwd_len, &norm_cwd) then return false end
+	local eff_cwd = norm_cwd.ptr as *const u8
+	local eff_cwd_len = norm_cwd.len
 
 	local has_home = home_len > 0 and (home_ptr as u64) ~= 0
 	if has_home then
@@ -228,21 +406,27 @@ export function build_system_prompt(
 			return false
 		end
 	end
-	if not join_path(cwd_ptr, cwd_len, ".abra", &proj_dir) then
+	if not join_path(eff_cwd, eff_cwd_len, ".abra", &proj_dir) then
 		return false
 	end
 
 	local trust_project = (flags & 2) ~= 0
 	local no_context = (flags & 4) ~= 0
+	local prompt_start = out.len
 
 	// 1. Base system prompt: trusted .abra/SYSTEM.md > ~/.abra/SYSTEM.md > built-in default
+	local base_start = out.len
 	local loaded_system = false
 	if trust_project and join_path(proj_dir.ptr as *const u8, proj_dir.len, "SYSTEM.md", &path_buf) then
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+				if not push_normalized_lf(out, tmp.ptr as *const u8, tmp.len) then
 					return false
+				end
+				local d: [32]u8
+				if canonical_content_hash(tmp.ptr as *const u8, tmp.len, &d[0]) then
+					local _dup, _ok = seen_hash_check_or_add(&seen_hashes, &d[0] as *const u8)
 				end
 				loaded_system = true
 			end
@@ -252,8 +436,12 @@ export function build_system_prompt(
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+				if not push_normalized_lf(out, tmp.ptr as *const u8, tmp.len) then
 					return false
+				end
+				local d: [32]u8
+				if canonical_content_hash(tmp.ptr as *const u8, tmp.len, &d[0]) then
+					local _dup, _ok = seen_hash_check_or_add(&seen_hashes, &d[0] as *const u8)
 				end
 				loaded_system = true
 			end
@@ -264,15 +452,24 @@ export function build_system_prompt(
 			return false
 		end
 	end
+	if (meta as u64) ~= 0 then
+		meta.base_bytes = out.len - base_start
+		if loaded_system then meta.used_custom_system = 1 end
+	end
 
 	// 2. APPEND_SYSTEM.md: trusted .abra/APPEND_SYSTEM.md > ~/.abra/APPEND_SYSTEM.md (not combined)
+	local append_start = out.len
 	local loaded_append = false
 	if trust_project and join_path(proj_dir.ptr as *const u8, proj_dir.len, "APPEND_SYSTEM.md", &path_buf) then
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not buf.buf_push_byte(out, 10) or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+				if not buf.buf_push_byte(out, 10) or not push_normalized_lf(out, tmp.ptr as *const u8, tmp.len) then
 					return false
+				end
+				local d: [32]u8
+				if canonical_content_hash(tmp.ptr as *const u8, tmp.len, &d[0]) then
+					local _dup, _ok = seen_hash_check_or_add(&seen_hashes, &d[0] as *const u8)
 				end
 				loaded_append = true
 			end
@@ -282,69 +479,96 @@ export function build_system_prompt(
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not buf.buf_push_byte(out, 10) or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+				if not buf.buf_push_byte(out, 10) or not push_normalized_lf(out, tmp.ptr as *const u8, tmp.len) then
 					return false
+				end
+				local d: [32]u8
+				if canonical_content_hash(tmp.ptr as *const u8, tmp.len, &d[0]) then
+					local _dup, _ok = seen_hash_check_or_add(&seen_hashes, &d[0] as *const u8)
 				end
 			end
 		end
 	end
+	if (meta as u64) ~= 0 then meta.append_bytes = out.len - append_start end
 
-	// 3. Hierarchical AGENTS.md / CLAUDE.md (global -> root -> ancestors -> cwd)
+	// 3. Hierarchical AGENTS.md / CLAUDE.md (global -> root -> ancestors -> cwd), canonically deduplicated
 	if not no_context then
 		if has_home then
-			local _g = try_read_dir_agents(global_dir.ptr as *const u8, global_dir.len, out)
+			local _g = try_read_dir_agents(global_dir.ptr as *const u8, global_dir.len, &seen_dirs, &seen_hashes, meta, out)
 		end
 		local i: usize = 0
-		while i < cwd_len do
-			if cwd_ptr[i] == 47 then
+		while i < eff_cwd_len do
+			if eff_cwd[i] == 47 then
 				local dir_len = i
 				if dir_len == 0 then
 					dir_len = 1
 				end
-				local _a = try_read_dir_agents(cwd_ptr, dir_len, out)
+				local _a = try_read_dir_agents(eff_cwd, dir_len, &seen_dirs, &seen_hashes, meta, out)
 			end
 			i = i + 1
 		end
-		if cwd_len > 0 and cwd_ptr[cwd_len - 1] ~= 47 then
-			local _c = try_read_dir_agents(cwd_ptr, cwd_len, out)
+		if eff_cwd_len > 0 and eff_cwd[eff_cwd_len - 1] ~= 47 then
+			local _c = try_read_dir_agents(eff_cwd, eff_cwd_len, &seen_dirs, &seen_hashes, meta, out)
 		end
 	end
 
 	// 4. User-level ~/.abra/MEMORY.md + staleness-filtered .abra/NOTES.md
+	local mem_start = out.len
 	if has_home and join_path(global_dir.ptr as *const u8, global_dir.len, "MEMORY.md", &path_buf) then
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not buf.buf_push_cstr(out, "\n\n# User Memory (~/.abra/MEMORY.md)\n") or not buf.buf_push_bytes(out, tmp.ptr as *const u8, tmp.len) then
+				if not buf.buf_push_cstr(out, "\n\n# User Memory (~/.abra/MEMORY.md)\n") or not push_normalized_lf(out, tmp.ptr as *const u8, tmp.len) then
 					return false
 				end
 			end
 		end
 	end
+	if (meta as u64) ~= 0 then meta.memory_bytes = out.len - mem_start end
+
+	local notes_start = out.len
 	if not no_context and join_path(proj_dir.ptr as *const u8, proj_dir.len, "NOTES.md", &path_buf) then
 		if host.fs_exists(path_buf.ptr as *const u8) ~= 0 then
 			buf.buf_clear(&tmp)
 			if buf.read_file_all(path_buf.ptr as *const u8, &tmp) and tmp.len > 0 then
-				if not append_notes_filtered(cwd_ptr, cwd_len, tmp.ptr as *const u8, tmp.len, out) then
+				local filt_ptr: *u32 = 0 as *u32
+				if (meta as u64) ~= 0 then filt_ptr = &meta.notes_filtered end
+				if not append_notes_filtered_ex(eff_cwd, eff_cwd_len, tmp.ptr as *const u8, tmp.len, filt_ptr, out) then
 					return false
 				end
 			end
 		end
 	end
+	if (meta as u64) ~= 0 then meta.notes_bytes = out.len - notes_start end
 
 	// 5. Skill metadata only. Bodies and references load on demand.
+	local skills_start = out.len
 	if not no_context then
-		local scat: prompts.ExtCatalog
-		if prompts.ext_catalog_init(&scat) then
-			defer prompts.ext_catalog_free(&scat)
-			local _scnt = prompts.discover_skills(home_ptr, home_len, cwd_ptr, cwd_len, &scat)
-			if not prompts.append_skills_index(&scat, out) then
-				return false
-			end
-		end
+		local catalog = prompts.skill_cache_get(skills, home_ptr, home_len, eff_cwd, eff_cwd_len)
+		if (catalog as u64) == 0 or not prompts.append_skills_index(catalog, out) then return false end
+		if (meta as u64) ~= 0 then meta.skills_count = prompts.ext_catalog_count(catalog) as u32 end
+	end
+	if (meta as u64) ~= 0 then
+		meta.skills_bytes = out.len - skills_start
+		host.blake3_hash(((out.ptr as u64) + (prompt_start as u64)) as *const u8, out.len - prompt_start, &meta.prefix_hash[0], 32)
+		meta.prefix_hash_valid = 1
 	end
 
 	return buf.buf_ensure_nul(out)
+end
+
+export function build_system_prompt(
+	home_ptr: *const u8,
+	home_len: usize,
+	cwd_ptr: *const u8,
+	cwd_len: usize,
+	flags: u32,
+	out: *buf.Buf
+): bool
+	local skills: prompts.SkillCache
+	prompts.skill_cache_init(&skills)
+	defer prompts.skill_cache_free(&skills)
+	return build_system_prompt_ex(home_ptr, home_len, cwd_ptr, cwd_len, flags, out, 0 as *PromptMeta, &skills)
 end
 
 // ============================================================================
@@ -424,15 +648,98 @@ function _settings_set_str(dst: *buf.Buf, raw_ptr: *const u8, raw_len: usize): b
 	return true
 end
 
-export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
+function _diag_push(diag: *buf.Buf, msg: *const u8)
+	if (diag as u64) == 0 then return end
+	if diag.len > 0 then local _sep = buf.buf_push_cstr(diag, "; ") end
+	local _m = buf.buf_push_cstr(diag, msg)
+end
+
+function _diag_push_key(diag: *buf.Buf, prefix: *const u8, kptr: *const u8, klen: usize, suffix: *const u8)
+	if (diag as u64) == 0 then return end
+	if diag.len > 0 then local _sep = buf.buf_push_cstr(diag, "; ") end
+	local _a = buf.buf_push_cstr(diag, prefix)
+	local _b = buf.buf_push_bytes(diag, kptr, klen)
+	local _c = buf.buf_push_cstr(diag, suffix)
+end
+
+// Validate TOML syntax of an optional config file. Returns (exists, valid).
+export function validate_toml_file(path_cstr: *const u8, label: *const u8, diag: *buf.Buf): (bool, bool)
+	if (path_cstr as u64) == 0 then return false, false end
+	local fd = host.fs_open_ro(path_cstr)
+	if fd == -2 then return false, true end
+	if fd < 0 then
+		_diag_push_key(diag, "", label, buf.cstr_len(label), ": cannot open file")
+		return true, false
+	end
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then
+		local _c0 = host.fs_close(fd)
+		return true, false
+	end
+	defer buf.buf_free(&raw)
+	local chunk: [4096]u8
+	local too_big = false
+	while true do
+		local n = host.fd_read(fd, &chunk[0], 4096)
+		if n == -4 then continue end
+		if n < 0 then
+			local _c1 = host.fs_close(fd)
+			_diag_push_key(diag, "", label, buf.cstr_len(label), ": read error")
+			return true, false
+		end
+		if n == 0 then break end
+		if raw.len + (n as usize) > SETTINGS_MAX_LOAD_BYTES then
+			too_big = true
+			break
+		end
+		if not buf.buf_push_bytes(&raw, &chunk[0] as *const u8, n as usize) then
+			local _c2 = host.fs_close(fd)
+			return true, false
+		end
+	end
+	local _c3 = host.fs_close(fd)
+	if too_big then
+		_diag_push_key(diag, "", label, buf.cstr_len(label), ": exceeds 1 MiB limit")
+		return true, false
+	end
+	if raw.len == 0 or (raw.ptr as u64) == 0 then return true, true end
+	local parser: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&parser, raw.ptr as *const u8, raw.len)
+	while true do
+		local kind = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then return true, true end
+		if kind == toml.TOML_ERR then
+			_diag_push_key(diag, "", label, buf.cstr_len(label), ": TOML syntax error")
+			if (diag as u64) ~= 0 then local _where = buf.buf_push_cstr(diag, " at line ") and buf.buf_push_u64(diag, parser.line & 4294967295) end
+			return true, false
+		end
+	end
+	return true, true
+end
+
+// Transactional load + strict schema/type/invariant validation of settings.toml.
+// On any error, `s` is left untouched and a diagnostic is appended to `diag` (if non-null).
+export function settings_validate_and_load(s: *AbraSettings, path_cstr: *const u8, diag: *buf.Buf): bool
 	if (s as u64) == 0 or (path_cstr as u64) == 0 then
+		_diag_push(diag, "settings.toml: invalid arguments")
 		return false
 	end
+	local next: AbraSettings
+	settings_init(&next)
+	local committed = false
+	defer do if not committed then settings_free(&next) end end
+
 	local fd = host.fs_open_ro(path_cstr)
 	if fd == -2 then
+		// Missing file is valid: commit clean defaults.
+		buf.buf_free(&s.subagents_default_model)
+		s[0] = next
+		committed = true
 		return true
 	end
 	if fd < 0 then
+		_diag_push(diag, "settings.toml: cannot open file")
 		return false
 	end
 	local raw: buf.Buf
@@ -450,6 +757,7 @@ export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
 		end
 		if n < 0 then
 			local _c1 = host.fs_close(fd)
+			_diag_push(diag, "settings.toml: read error")
 			return false
 		end
 		if n == 0 then
@@ -466,111 +774,157 @@ export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
 	end
 	local _c3 = host.fs_close(fd)
 	if too_big then
+		_diag_push(diag, "settings.toml: exceeds 1 MiB limit")
 		return false
 	end
-	if raw.len == 0 or (raw.ptr as u64) == 0 then
-		return true
-	end
 
-	local parser: toml.TomlParser
-	local ev: toml.TomlEvent
-	toml.init(&parser, raw.ptr as *const u8, raw.len)
+	if raw.len > 0 and (raw.ptr as u64) ~= 0 then
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, raw.ptr as *const u8, raw.len)
 
-	local sec: u32 = SEC_ROOT
-	local depth: u32 = 0
-	while true do
-		local kind = toml.next(&parser, &ev)
-		if kind == toml.TOML_EOF then
-			return true
-		end
-		if kind == toml.TOML_ERR then
-			return false
-		end
-		if kind == toml.TOML_ARRAY_BEGIN or kind == toml.TOML_INLINE_TABLE_BEGIN then
-			depth = depth + 1
-			continue
-		end
-		if kind == toml.TOML_ARRAY_END or kind == toml.TOML_INLINE_TABLE_END then
-			if depth > 0 then
-				depth = depth - 1
+		local sec: u32 = SEC_ROOT
+		defer do
+			if (diag as u64) ~= 0 and diag.len > 0 then
+				local _where = buf.buf_push_cstr(diag, " at line ") and buf.buf_push_u64(diag, ev.line as u64)
 			end
-			continue
 		end
-		if kind == toml.TOML_TABLE then
-			local tptr = ev.key_ptr as *const u8
-			local tlen = ev.key_len as usize
-			if _settings_key_eq(tptr, tlen, "subagents" as *const u8) then
-				sec = SEC_SUBAGENTS
-			elseif _settings_key_eq(tptr, tlen, "code_mode" as *const u8) then
-				sec = SEC_CODE_MODE
+		while true do
+			local kind = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				break
+			end
+			if kind == toml.TOML_ERR then
+				_diag_push(diag, "settings.toml: TOML syntax error")
+				return false
+			end
+			if kind == toml.TOML_ARRAY_BEGIN or kind == toml.TOML_INLINE_TABLE_BEGIN then
+				_diag_push_key(diag, "settings.toml: expected scalar value for ", ev.key_ptr as *const u8, ev.key_len as usize, "")
+				return false
+			end
+			if kind == toml.TOML_TABLE then
+				local tptr = ev.key_ptr as *const u8
+				local tlen = ev.key_len as usize
+				if _settings_key_eq(tptr, tlen, "subagents" as *const u8) then
+					sec = SEC_SUBAGENTS
+				elseif _settings_key_eq(tptr, tlen, "code_mode" as *const u8) then
+					sec = SEC_CODE_MODE
+				else
+					_diag_push_key(diag, "settings.toml: unknown section [", tptr, tlen, "]")
+					return false
+				end
+			elseif kind == toml.TOML_ARRAY_TABLE then
+				_diag_push_key(diag, "settings.toml: unsupported array table [[", ev.key_ptr as *const u8, ev.key_len as usize, "]]")
+				return false
 			else
-				sec = SEC_OTHER
-			end
-		elseif kind == toml.TOML_ARRAY_TABLE then
-			sec = SEC_OTHER
-		elseif depth == 0 then
-			local kptr = ev.key_ptr as *const u8
-			local klen = ev.key_len as usize
-			if sec == SEC_SUBAGENTS then
-				if kind == toml.TOML_KV_BOOL then
+				local kptr = ev.key_ptr as *const u8
+				local klen = ev.key_len as usize
+				if sec == SEC_SUBAGENTS then
 					if _settings_key_eq(kptr, klen, "enabled" as *const u8) then
-						s.subagents_enabled = _settings_bool_u32(ev.int_val)
+						if kind ~= toml.TOML_KV_BOOL then
+							_diag_push(diag, "settings.toml: [subagents].enabled must be boolean")
+							return false
+						end
+						next.subagents_enabled = _settings_bool_u32(ev.int_val)
 					elseif _settings_key_eq(kptr, klen, "readonly_default" as *const u8) then
-						s.subagents_readonly_default = _settings_bool_u32(ev.int_val)
-					end
-				elseif kind == toml.TOML_KV_INT then
-					if _settings_key_eq(kptr, klen, "max_parallel" as *const u8) then
-						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
-							s.subagents_max_parallel = ev.int_val as u32
+						if kind ~= toml.TOML_KV_BOOL then
+							_diag_push(diag, "settings.toml: [subagents].readonly_default must be boolean")
+							return false
 						end
+						next.subagents_readonly_default = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "max_parallel" as *const u8) then
+						if kind ~= toml.TOML_KV_INT or ev.int_val < 0 or ev.int_val > 4294967295 then
+							_diag_push(diag, "settings.toml: [subagents].max_parallel must be a non-negative u32 integer")
+							return false
+						end
+						next.subagents_max_parallel = ev.int_val as u32
 					elseif _settings_key_eq(kptr, klen, "timeout_sec" as *const u8) then
-						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
-							s.subagents_timeout_sec = ev.int_val as u32
-						end
-					end
-				elseif kind == toml.TOML_KV_STR then
-					if _settings_key_eq(kptr, klen, "default_model" as *const u8) then
-						if not _settings_set_str(&s.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+						if kind ~= toml.TOML_KV_INT or ev.int_val < 0 or ev.int_val > 4294967295 then
+							_diag_push(diag, "settings.toml: [subagents].timeout_sec must be a non-negative u32 integer")
 							return false
 						end
+						next.subagents_timeout_sec = ev.int_val as u32
+					elseif _settings_key_eq(kptr, klen, "default_model" as *const u8) then
+						if kind ~= toml.TOML_KV_STR then
+							_diag_push(diag, "settings.toml: [subagents].default_model must be string")
+							return false
+						end
+						if not _settings_set_str(&next.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+							_diag_push(diag, "settings.toml: invalid string escape in [subagents].default_model")
+							return false
+						end
+					else
+						_diag_push_key(diag, "settings.toml: unknown key [subagents].", kptr, klen, "")
+						return false
 					end
-				end
-			elseif sec == SEC_CODE_MODE then
-				if kind == toml.TOML_KV_BOOL and _settings_key_eq(kptr, klen, "chai" as *const u8) then
-					s.default_code_mode_chai = _settings_bool_u32(ev.int_val)
-				elseif kind == toml.TOML_KV_BOOL and _settings_key_eq(kptr, klen, "insist") then
-					s.insist_code_mode = _settings_bool_u32(ev.int_val)
-				end
-			elseif sec == SEC_ROOT then
-				if kind == toml.TOML_KV_BOOL then
+				elseif sec == SEC_CODE_MODE then
+					if _settings_key_eq(kptr, klen, "chai" as *const u8) then
+						if kind ~= toml.TOML_KV_BOOL then
+							_diag_push(diag, "settings.toml: [code_mode].chai must be boolean")
+							return false
+						end
+						next.default_code_mode_chai = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "insist" as *const u8) then
+						if kind ~= toml.TOML_KV_BOOL then
+							_diag_push(diag, "settings.toml: [code_mode].insist must be boolean")
+							return false
+						end
+						next.insist_code_mode = _settings_bool_u32(ev.int_val)
+					else
+						_diag_push_key(diag, "settings.toml: unknown key [code_mode].", kptr, klen, "")
+						return false
+					end
+				elseif sec == SEC_ROOT then
 					if _settings_key_eq(kptr, klen, "subagents_enabled" as *const u8) then
-						s.subagents_enabled = _settings_bool_u32(ev.int_val)
+						if kind ~= toml.TOML_KV_BOOL then _diag_push(diag, "settings.toml: subagents_enabled must be boolean"); return false end
+						next.subagents_enabled = _settings_bool_u32(ev.int_val)
 					elseif _settings_key_eq(kptr, klen, "subagents_readonly_default" as *const u8) then
-						s.subagents_readonly_default = _settings_bool_u32(ev.int_val)
+						if kind ~= toml.TOML_KV_BOOL then _diag_push(diag, "settings.toml: subagents_readonly_default must be boolean"); return false end
+						next.subagents_readonly_default = _settings_bool_u32(ev.int_val)
 					elseif _settings_key_eq(kptr, klen, "default_code_mode_chai" as *const u8) then
-						s.default_code_mode_chai = _settings_bool_u32(ev.int_val)
-					end
-				elseif kind == toml.TOML_KV_INT then
-					if _settings_key_eq(kptr, klen, "subagents_max_parallel" as *const u8) then
-						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
-							s.subagents_max_parallel = ev.int_val as u32
-						end
-					elseif _settings_key_eq(kptr, klen, "subagents_timeout_sec" as *const u8) then
-						if ev.int_val >= 0 and ev.int_val <= 4294967295 then
-							s.subagents_timeout_sec = ev.int_val as u32
-						end
-					end
-				elseif kind == toml.TOML_KV_STR then
-					if _settings_key_eq(kptr, klen, "subagents_default_model" as *const u8) then
-						if not _settings_set_str(&s.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+						if kind ~= toml.TOML_KV_BOOL then _diag_push(diag, "settings.toml: default_code_mode_chai must be boolean"); return false end
+						next.default_code_mode_chai = _settings_bool_u32(ev.int_val)
+					elseif _settings_key_eq(kptr, klen, "subagents_max_parallel" as *const u8) then
+						if kind ~= toml.TOML_KV_INT or ev.int_val < 0 or ev.int_val > 4294967295 then
+							_diag_push(diag, "settings.toml: subagents_max_parallel must be a non-negative u32 integer")
 							return false
 						end
+						next.subagents_max_parallel = ev.int_val as u32
+					elseif _settings_key_eq(kptr, klen, "subagents_timeout_sec" as *const u8) then
+						if kind ~= toml.TOML_KV_INT or ev.int_val < 0 or ev.int_val > 4294967295 then
+							_diag_push(diag, "settings.toml: subagents_timeout_sec must be a non-negative u32 integer")
+							return false
+						end
+						next.subagents_timeout_sec = ev.int_val as u32
+					elseif _settings_key_eq(kptr, klen, "subagents_default_model" as *const u8) then
+						if kind ~= toml.TOML_KV_STR then _diag_push(diag, "settings.toml: subagents_default_model must be string"); return false end
+						if not _settings_set_str(&next.subagents_default_model, ev.val_ptr as *const u8, ev.val_len as usize) then
+							_diag_push(diag, "settings.toml: invalid string escape in subagents_default_model")
+							return false
+						end
+					else
+						_diag_push_key(diag, "settings.toml: unknown key '", kptr, klen, "'")
+						return false
 					end
 				end
 			end
 		end
 	end
+
+	// Semantic invariant: insist requires chai enabled.
+	if next.insist_code_mode ~= 0 and next.default_code_mode_chai == 0 then
+		_diag_push(diag, "settings.toml: [code_mode].insist = true requires [code_mode].chai = true")
+		return false
+	end
+
+	buf.buf_free(&s.subagents_default_model)
+	s[0] = next
+	committed = true
 	return true
+end
+
+export function settings_load(s: *AbraSettings, path_cstr: *const u8): bool
+	return settings_validate_and_load(s, path_cstr, 0 as *buf.Buf)
 end
 
 function _push_toml_bool(out: *buf.Buf, v: u32): bool

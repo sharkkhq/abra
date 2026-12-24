@@ -6,6 +6,19 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
 
+export const FOLD_TOOL: u32 = 1
+export const FOLD_ASSISTANT: u32 = 2
+export const FOLD_OBSERVATION: u32 = 3
+
+export struct Fold
+	start_ord:  u64
+	end_ord:    u64
+	orig_bytes: usize
+	kept_bytes: usize
+	kind:       u32
+	_pad:       u32
+end
+
 export struct State
 	used: u64
 	folded: u64
@@ -20,6 +33,7 @@ export struct State
 	consumed: usize
 	prefix: buf.Buf
 	inputs: buf.Buf
+	folds: buf.Buf
 	extra: usize
 end
 
@@ -39,6 +53,7 @@ export function free(st: *State)
 	end
 	buf.buf_free(&st.inputs)
 	buf.buf_free(&st.prefix)
+	buf.buf_free(&st.folds)
 	host.mem_zero(st as *u8, sizeof(State))
 end
 
@@ -181,7 +196,19 @@ function observation(doc: *const json.JsonDoc, obj: i32, remaining: u64): (i32, 
 	return result, count
 end
 
-function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *buf.Buf, st: *const State, reuse: bool): bool
+function push_fold(folds: *buf.Buf, start_ord: u64, end_ord: u64, orig_bytes: usize, kept_bytes: usize, kind: u32): bool
+	if (folds as u64) == 0 then return true end
+	local f: Fold
+	f.start_ord = start_ord
+	f.end_ord = end_ord
+	f.orig_bytes = orig_bytes
+	f.kept_bytes = kept_bytes
+	f.kind = kind
+	f._pad = 0
+	return buf.buf_push_bytes(folds, &f as *const u8, sizeof(Fold))
+end
+
+function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *buf.Buf, out_folds: *buf.Buf, st: *const State, reuse: bool): bool
 	local text: buf.Buf
 	local note: buf.Buf
 	local _a = buf.buf_init(&text, 0)
@@ -189,10 +216,14 @@ function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *bu
 	defer buf.buf_free(&text)
 	defer buf.buf_free(&note)
 	buf.buf_clear(out)
+	if (out_folds as u64) ~= 0 then buf.buf_clear(out_folds) end
 	local i: u64 = 0
 	local obj = json.json_arr_get(doc, 0, 0)
 	if reuse and st.consumed > 0 and through >= st.boundary then
 		if not buf.buf_push_bytes(out, st.prefix.ptr, st.prefix.len) then return false end
+		if (out_folds as u64) ~= 0 and st.folds.len > 0 then
+			if not buf.buf_push_bytes(out_folds, st.folds.ptr, st.folds.len) then return false end
+		end
 		i = st.boundary
 		obj = json.json_arr_get(doc, 0, i as u32)
 	end
@@ -213,14 +244,25 @@ function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *bu
 		if st.coarse and role(doc, obj, "assistant", 9) then
 			local after, results = observation(doc, obj, through - i + 1)
 			if results > 0 and after >= 0 then
+				local span_bytes: usize = 0
+				local cur = obj
+				local k: u64 = 0
+				while k <= results and cur >= 0 do
+					local _sp, sn = json.json_raw_slice(doc, cur)
+					span_bytes += sn
+					cur = doc.toks[cur as usize].next_sib
+					k += 1
+				end
 				if not buf.buf_push_cstr(out, "{\"role\":\"assistant\",\"content\":\"[read session:") or not buf.buf_push_u64(out, i) or
 					not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, i + results) or not buf.buf_push_cstr(out, "]\"}") then return false end
+				if not push_fold(out_folds, i, i + results, span_bytes, out.len - before, FOLD_OBSERVATION) then return false end
 				i += results; obj = after
 				continue
 			end
 		end
 		local c = json.json_obj_get(doc, obj, "content", 7)
-		if c >= 0 and doc.toks[c as usize].kind == json.JSON_STR and (role(doc, obj, "tool", 4) or role(doc, obj, "assistant", 9)) then
+		local is_tool = role(doc, obj, "tool", 4)
+		if c >= 0 and doc.toks[c as usize].kind == json.JSON_STR and (is_tool or role(doc, obj, "assistant", 9)) then
 			local raw, size = json.json_raw_slice(doc, c)
 			if size > 32 and not protected_result(raw, size) then
 				buf.buf_clear(&text); buf.buf_clear(&note)
@@ -233,7 +275,13 @@ function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *bu
 				local suffix = prefix + size + 2
 				if suffix > n or not buf.buf_push_bytes(out, p, prefix) or not buf.buf_push_json_str(out, note.ptr, note.len) or
 					not buf.buf_push_bytes(out, ((p as u64) + (suffix as u64)) as *const u8, n - suffix) then return false end
-				if out.len - before >= n then out.len = before end
+				if out.len - before >= n then
+					out.len = before
+				else
+					local fkind = FOLD_ASSISTANT
+					if is_tool then fkind = FOLD_TOOL end
+					if not push_fold(out_folds, i, i, n, out.len - before, fkind) then return false end
+				end
 			end
 		end
 		if out.len == before and not buf.buf_push_bytes(out, p, n) then return false end
@@ -278,10 +326,13 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	if window == 0 or estimate(st, system_len + 2) > limit then return false end
 	local wrapped: buf.Buf
 	local next: buf.Buf
+	local next_folds: buf.Buf
 	local _a = buf.buf_init(&wrapped, 0)
 	local _b = buf.buf_init(&next, 0)
+	local _c = buf.buf_init(&next_folds, 0)
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&next)
+	defer buf.buf_free(&next_folds)
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -300,7 +351,7 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 				// Reconstruct the previous generation first. The new tail can
 				// itself trigger a sweep, including on the very first cold turn.
 				if st.allowance == 0 then cut = i; off = previous; break end
-				if not project(&doc, i, (st.allowance - 1) as usize, &st.prefix, st, false) then return false end
+				if not project(&doc, i, (st.allowance - 1) as usize, &st.prefix, &st.folds, st, false) then return false end
 				st.consumed = previous; st.revision += 1; rebuild = false
 				if not force and not pressure(st, messages.len, system_len, window) then return deliver(st, messages, system_len, out) end
 				projected = estimate(st, system_len + tail_extra(st, previous) + st.prefix.len + messages.len - previous + 2)
@@ -335,11 +386,12 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 			allowance = 1 + share * 256 / rate
 		end
 		local budget = (allowance - 1) as usize
-		if not project(&doc, cut, budget, &next, st, reuse) then return false end
+		if not project(&doc, cut, budget, &next, &next_folds, st, reuse) then return false end
 		local used = estimate(st, system_len + tail_extra(st, off) + next.len + messages.len - off + 2)
 		if used <= limit then
 			if next.len < off + st.extra and used < projected and cut >= st.boundary then
 				local tmp = st.prefix; st.prefix = next; next = tmp
+				local ftmp = st.folds; st.folds = next_folds; next_folds = ftmp
 				st.boundary = cut; st.consumed = off; st.revision += 1; st.allowance = allowance; committed = true
 			end
 			break
@@ -352,6 +404,117 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	end
 	if not deliver(st, messages, system_len, out) or st.used > limit then buf.buf_clear(out); return false end
 	return true
+end
+
+export function fold_count(st: *const State): usize
+	if (st as u64) == 0 then return 0 end
+	return st.folds.len / sizeof(Fold)
+end
+
+export function fold_at(st: *const State, idx: usize): *const Fold
+	if (st as u64) == 0 or idx >= fold_count(st) then return 0 as *const Fold end
+	local arr = st.folds.ptr as *const Fold
+	return &arr[idx]
+end
+
+function fold_kind_name(kind: u32): *const u8
+	if kind == FOLD_TOOL then return "tool" end
+	if kind == FOLD_OBSERVATION then return "observation" end
+	return "assistant"
+end
+
+function push_fold_ref(out: *buf.Buf, f: *const Fold): bool
+	if not buf.buf_push_cstr(out, "session:") or not buf.buf_push_u64(out, f.start_ord) then return false end
+	if f.end_ord > f.start_ord then
+		if not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, f.end_ord) then return false end
+	end
+	return true
+end
+
+export function format_folds_json(st: *const State, out: *buf.Buf): bool
+	if not buf.buf_push_byte(out, 91) then return false end
+	local cnt = fold_count(st)
+	local i: usize = 0
+	while i < cnt do
+		local f = fold_at(st, i)
+		if i > 0 and not buf.buf_push_byte(out, 44) then return false end
+		local ref: buf.Buf
+		if not buf.buf_init(&ref, 32) then return false end
+		local rok = push_fold_ref(&ref, f)
+		local ok = rok and buf.buf_push_cstr(out, "{\"start\":") and buf.buf_push_u64(out, f.start_ord) and
+			buf.buf_push_cstr(out, ",\"end\":") and buf.buf_push_u64(out, f.end_ord) and
+			buf.buf_push_cstr(out, ",\"ref\":") and buf.buf_push_json_str(out, ref.ptr, ref.len) and
+			buf.buf_push_cstr(out, ",\"kind\":") and buf.buf_push_json_str(out, fold_kind_name(f.kind), buf.cstr_len(fold_kind_name(f.kind))) and
+			buf.buf_push_cstr(out, ",\"origBytes\":") and buf.buf_push_u64(out, f.orig_bytes as u64) and
+			buf.buf_push_cstr(out, ",\"keptBytes\":") and buf.buf_push_u64(out, f.kept_bytes as u64) and
+			buf.buf_push_byte(out, 125)
+		buf.buf_free(&ref)
+		if not ok then return false end
+		i += 1
+	end
+	return buf.buf_push_byte(out, 93)
+end
+
+export function format_folds_text(st: *const State, limit: usize, out: *buf.Buf): bool
+	local cnt = fold_count(st)
+	if cnt == 0 then
+		return buf.buf_push_cstr(out, "Folds: none active")
+	end
+	local mode: *const u8 = "excerpt"
+	if st.coarse then mode = "coarse" end
+	local ok = buf.buf_push_cstr(out, "Folds (") and buf.buf_push_u64(out, cnt as u64) and
+		buf.buf_push_cstr(out, " active, boundary #") and buf.buf_push_u64(out, st.boundary) and
+		buf.buf_push_cstr(out, ", mode: ") and buf.buf_push_cstr(out, mode) and buf.buf_push_cstr(out, "):")
+	if not ok then return false end
+	local show = cnt
+	if limit > 0 and show > limit then show = limit end
+	local i: usize = 0
+	while i < show do
+		local f = fold_at(st, i)
+		ok = buf.buf_push_cstr(out, "\n  - ") and push_fold_ref(out, f) and
+			buf.buf_push_cstr(out, " (") and buf.buf_push_cstr(out, fold_kind_name(f.kind)) and
+			buf.buf_push_cstr(out, ") ") and buf.buf_push_u64(out, f.orig_bytes as u64) and
+			buf.buf_push_cstr(out, "B -> ") and buf.buf_push_u64(out, f.kept_bytes as u64) and
+			buf.buf_push_byte(out, 66)
+		if not ok then return false end
+		i += 1
+	end
+	if cnt > show then
+		ok = buf.buf_push_cstr(out, "\n  ... and ") and buf.buf_push_u64(out, (cnt - show) as u64) and
+			buf.buf_push_cstr(out, " more (use /context folds)")
+		if not ok then return false end
+	end
+	return buf.buf_push_cstr(out, "\nInspect: /context fold <ordinal> or read(path=\"session:<ordinal>\")")
+end
+
+// Inspect an original canonical message by 1-based ordinal so users can read any folded span directly.
+export function inspect_message(messages: *const buf.Buf, ordinal: u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if ordinal == 0 or (messages as u64) == 0 or messages.len == 0 then return false end
+	local wrapped: buf.Buf
+	if not buf.buf_init(&wrapped, messages.len + 2) then return false end
+	defer buf.buf_free(&wrapped)
+	if not buf.buf_push_byte(&wrapped, 91) or not buf.buf_push_bytes(&wrapped, messages.ptr, messages.len) or not buf.buf_push_byte(&wrapped, 93) then
+		return false
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, wrapped.ptr, wrapped.len) then return false end
+	local obj = json.json_arr_get(&doc, 0, (ordinal - 1) as u32)
+	if obj < 0 or doc.toks[obj as usize].kind ~= json.JSON_OBJ then return false end
+	local rp, rn = json.json_raw_slice(&doc, json.json_obj_get(&doc, obj, "role", 4))
+	local raw_obj, raw_len = json.json_raw_slice(&doc, obj)
+	local ok = buf.buf_push_cstr(out, "session:") and buf.buf_push_u64(out, ordinal) and
+		buf.buf_push_cstr(out, " (") and buf.buf_push_bytes(out, rp, rn) and
+		buf.buf_push_cstr(out, ", ") and buf.buf_push_u64(out, raw_len as u64) and
+		buf.buf_push_cstr(out, "B)\n")
+	if not ok then return false end
+	local c = json.json_obj_get(&doc, obj, "content", 7)
+	if c >= 0 and doc.toks[c as usize].kind == json.JSON_STR then
+		return json.json_unescape(&doc, c, out)
+	end
+	return buf.buf_push_bytes(out, raw_obj, raw_len)
 end
 
 end

@@ -70,6 +70,28 @@ export function main(): i64
 	local user4 = "{\"role\":\"user\",\"content\":\"correction: do B instead\"}"
 	check(has(&out, user0) and has(&out, user4), "user byte exact")
 
+	// Visible inspectable folds
+	check(context.fold_count(&st) == 2, "two active folds recorded")
+	local f0 = context.fold_at(&st, 0)
+	local f1 = context.fold_at(&st, 1)
+	check((f0 as u64) ~= 0 and (f1 as u64) ~= 0, "fold_at non-null")
+	check(f0.start_ord == 2 and f0.end_ord == 2 and f0.kind == context.FOLD_ASSISTANT and f0.orig_bytes > f0.kept_bytes, "fold 0 assistant metadata")
+	check(f1.start_ord == 4 and f1.end_ord == 4 and f1.kind == context.FOLD_TOOL and f1.orig_bytes > f1.kept_bytes, "fold 1 tool metadata")
+	local fjson: buf.Buf
+	local ftxt: buf.Buf
+	local insp: buf.Buf
+	check(buf.buf_init(&fjson, 0) and buf.buf_init(&ftxt, 0) and buf.buf_init(&insp, 0), "fold inspect bufs")
+	check(context.format_folds_json(&st, &fjson) and valid_array(&fjson), "format_folds_json valid")
+	check(has(&fjson, "\"ref\":\"session:2\"") and has(&fjson, "\"ref\":\"session:4\"") and has(&fjson, "\"kind\":\"tool\""), "format_folds_json fields")
+	check(context.format_folds_text(&st, 0, &ftxt), "format_folds_text ok")
+	check(has(&ftxt, "session:2") and has(&ftxt, "session:4") and has(&ftxt, "/context fold"), "format_folds_text content")
+	check(context.inspect_message(&msgs, 4, &insp), "inspect_message tool")
+	check(has(&insp, "session:4 (tool,") and has(&insp, "repeated output") and has(&insp, "FOOTER bytes=9000"), "inspect_message full content")
+	check(not context.inspect_message(&msgs, 0, &insp) and not context.inspect_message(&msgs, 99, &insp), "inspect_message bounds")
+	buf.buf_free(&fjson)
+	buf.buf_free(&ftxt)
+	buf.buf_free(&insp)
+
 	local prefix_ptr = st.prefix.ptr
 	local prefix_len = st.prefix.len
 	local source_off = st.consumed
@@ -83,6 +105,7 @@ export function main(): i64
 	st.boundary = boundary
 	check(context.render(&st, &msgs, 80, 3000, false, &out), "restored boundary rebuild")
 	check(st.boundary == boundary and st.prefix.len == prefix_len and st.consumed == source_off, "boundary restored")
+	check(context.fold_count(&st) == 2, "restored boundary folds rebuilt")
 
 	context.observe(&st, 4000, 1000, 900)
 	check(st.rate == 256, "calibrate full prompt")
