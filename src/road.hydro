@@ -325,7 +325,7 @@ struct Probe
 	reply: buf.Buf
 end
 
-export function scan(device: *const u8, peers: *u8): bool
+export function scan(device: *const u8, peers: *u8, notify: i64): bool
 	local name: [16]u8
 	local len = buf.cstr_len(device)
 	if not device_ok(device, len) then return false end
@@ -386,7 +386,11 @@ export function scan(device: *const u8, peers: *u8): bool
 			if n > 0 and buf.buf_push_bytes(&p.reply, &chunk[0], n as usize) then
 				local endpos, found = buf.bytes_find(p.reply.ptr, p.reply.len, "\r\n\r\n", 4, 0)
 				if found and p.reply.len >= endpos + 16 then
-					if buf.bytes_starts_with(p.reply.ptr, p.reply.len, "HTTP/1.1 200 ", 13) and buf.bytes_eq(&p.reply.ptr[endpos + 4], 12, "Abra Road v1", 12) then peers[idx] = 2 end
+					if buf.bytes_starts_with(p.reply.ptr, p.reply.len, "HTTP/1.1 200 ", 13) and buf.bytes_eq(&p.reply.ptr[endpos + 4], 12, "Abra Road v1", 12) then
+						peers[idx] = 2
+						local octet = idx as u8
+						if notify >= 0 and host.fd_write_all(notify, &octet, 1) ~= 1 then return false end
+					end
 				elseif p.reply.len < 16384 then continue end
 			end
 		end

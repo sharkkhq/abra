@@ -6548,6 +6548,12 @@ export function wait_cancelable(t: *TuiState, title: *const u8, hint: *const u8)
 	return ev.kind ~= KEY_ESC and ev.kind ~= KEY_EOF and not (ev.kind == KEY_CTRL and ev.cp == 99)
 end
 
+export function wait_update(t: *TuiState): bool
+	local ev: KeyEvent
+	read_key_event(t, &ev)
+	return ev.kind ~= KEY_ESC and ev.kind ~= KEY_EOF and not (ev.kind == KEY_CTRL and ev.cp == 99)
+end
+
 // --- Zero-Cap Menu Model (TuiMenu) ---
 
 export function tui_menu_init(m: *TuiMenu)
@@ -7116,6 +7122,11 @@ export function tui_select(
 		read_key_event(t, &ev)
 
 		if ev.kind == KEY_RESIZE then
+			// A live menu can change descriptions while a filter is active.
+			if query.len > 0 then
+				mcount = select_refilter(menu, &query, &matches)
+				if sc.sel >= mcount then sc.sel = 0; sc.scroll_off = 0 end
+			end
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
 			continue

@@ -88,7 +88,9 @@ abra browse          # join or create a session on this account's running shared
 
 ### Silph Road
 
-Run Abra on both machines with Silph Road connected. The shared server detects the tunnel using `silphroad status` and `ip -o -4 addr show`, binds TCP 7742 only on that device in addition to loopback, and checks for tunnel changes every five seconds. No configuration or SSH is required. `/road` checks the listed Direct and Relay peers in parallel for an Abra service. Only the selected machine receives a pairing request or session traffic.
+Run Abra on both machines with Silph Road connected. The shared server detects the tunnel using `silphroad status` and `ip -o -4 addr show`, binds TCP 7742 only on that device in addition to loopback, and checks for tunnel changes every five seconds. No configuration or SSH is required. `/road` lists Direct and Relay peers immediately after `silphroad status` returns. You can search and select while Abra checks peers in parallel. Only the selected machine receives a pairing request or session traffic. Esc cancels a pending check or approval; `/quit` from a remote session returns to your local tabs without restarting Abra.
+
+**No response** means Abra did not get a service reply, not that pairing was denied. Check `ss -ltn | grep 7742` on the host for its Road address, then check that the tunnel firewall permits TCP 7742 from the connecting peer. Reopen `/road` to retry.
 
 On first connection, **compare the device key shown on both terminals**. Names are self-reported. In a local shared terminal on the host, choose **Allow once** (this browser), **Always allow** (remember this device key), or **Deny** (default). Requests expire after two minutes. Use `/road approve` to reopen a request. On a headless host, run `abra server start` and `abra road approve` in a local shell. With multiple requests, specify the full public key.
 

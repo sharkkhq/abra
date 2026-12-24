@@ -5828,21 +5828,9 @@ function road_endpoint(a: *AgentState, srv: *server.AbraServer, peer: *const u8)
 	return true
 end
 
-function road_peers(envp: *const u64, menu: *tui.TuiMenu, probe: bool, available_only: bool): bool
-	local status: buf.Buf
-	local address: buf.Buf
-	local device: buf.Buf
-	local _init = buf.buf_init(&status, 0) and buf.buf_init(&address, 0) and buf.buf_init(&device, 0)
-	defer buf.buf_free(&status)
-	defer buf.buf_free(&address)
-	defer buf.buf_free(&device)
-	if not road.status(envp, &status) then return false end
-	local auto = probe and road.tunnel(envp, &status, &address, &device)
-	local peers: [255]u8
-	host.mem_zero(&peers[0], 255)
-	local machines: tui.TuiMenu
-	tui.tui_menu_init(&machines)
-	defer tui.tui_menu_free(&machines)
+function road_machines(envp: *const u64, status: *buf.Buf, machines: *tui.TuiMenu, peers: *u8): bool
+	if not road.status(envp, status) then return false end
+	host.mem_zero(peers, 255)
 	// Only accept canonical peer rows from `silphroad status`, never the local address or hub label.
 	local detail: buf.Buf
 	if not buf.buf_init(&detail, 0) then return false end
@@ -5880,28 +5868,111 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu, probe: bool, available
 			local octet, valid = buf.parse_u64(&line[8], sep - 8)
 			if not valid or peers[octet as usize] ~= 0 then continue end
 			peers[octet as usize] = 1
-			if not buf.buf_push_bytes(&detail, path, n) or not tui.tui_menu_add(&machines, line, sep, detail.ptr, detail.len) then return false end
+			if not buf.buf_push_bytes(&detail, path, n) or not tui.tui_menu_add(machines, line, sep, detail.ptr, detail.len) then return false end
 		end
-	end
-	if available_only and not auto then return false end
-	if auto and not road.scan(device.ptr, &peers[0]) then return false end
-	local i: usize = 0
-	while i < machines.count do
-		local ip, len = tui.menu_get_label(&machines, i)
-		local desc, size = tui.menu_get_desc(&machines, i)
-		local octet, valid = buf.parse_u64(&ip[8], len - 8)
-		buf.buf_clear(&detail)
-		if not valid or not buf.buf_push_bytes(&detail, desc, size) then return false end
-		if available_only and peers[octet as usize] ~= 2 then i += 1; continue end
-		if auto then
-			local state: *const u8 = "  unavailable"
-			if peers[octet as usize] == 2 then state = "  Abra" end
-			if not buf.buf_push_cstr(&detail, state) then return false end
-		end
-		if not tui.tui_menu_add(menu, ip, len, detail.ptr, detail.len) then return false end
-		i += 1
 	end
 	return true
+end
+
+struct RoadScan
+	t: *tui.TuiState
+	machines: *tui.TuiMenu
+	menu: tui.TuiMenu
+	peers: [255]u8
+	failed: bool
+end
+
+function road_rows(scan: *RoadScan): bool
+	local detail: buf.Buf
+	if not buf.buf_init(&detail, 0) then return false end
+	defer buf.buf_free(&detail)
+	local rows: tui.TuiMenu
+	tui.tui_menu_init(&rows)
+	local i: usize = 0
+	while i < scan.machines.count do
+		local ip, len = tui.menu_get_label(scan.machines, i)
+		local desc, size = tui.menu_get_desc(scan.machines, i)
+		local octet, valid = buf.parse_u64(&ip[8], len - 8)
+		local state: *const u8 = "  checking..."
+		if scan.peers[octet as usize] == 2 then state = "  Abra"
+		elseif scan.failed then state = "  check failed"
+		elseif scan.t.update_fd == 0 then state = "  no response" end
+		buf.buf_clear(&detail)
+		if not valid or not buf.buf_push_bytes(&detail, desc, size) or not buf.buf_push_cstr(&detail, state) or not tui.tui_menu_add(&rows, ip, len, detail.ptr, detail.len) then
+			tui.tui_menu_free(&rows)
+			return false
+		end
+		i += 1
+	end
+	tui.tui_menu_free(&scan.menu)
+	scan.menu = rows
+	return true
+end
+
+function road_update(ctx: u64): bool
+	local scan = ctx as *RoadScan
+	local data: [255]u8
+	local n = host.fd_read(scan.t.update_fd, &data[0], 255)
+	if n == -4 or n == -11 then return false end
+	if n <= 0 then scan.failed = true; scan.t.update_fd = 0 end
+	local i: isize = 0
+	while i < n do
+		local octet = data[i as usize]
+		if octet == 0 then scan.t.update_fd = 0
+		else scan.peers[octet as usize] = 2 end
+		i += 1
+	end
+	if not road_rows(scan) then scan.failed = true; scan.t.update_fd = 0 end
+	return true
+end
+
+// The input loop watches the probe pipe alongside stdin. A zero byte ends the
+// scan; EOF before that means discovery failed, not that every host is down.
+function road_pick(scan: *RoadScan, envp: *const u64, status: *const buf.Buf): i32
+	local fds: [2]i32
+	if host.pipe_create(&fds[0]) < 0 then return -2 end
+	local parent = host.proc_getpid()
+	local pid = host.proc_fork()
+	if pid == 0 then
+		if host.proc_dup2(fds[1], 1) < 0 or host.worker_isolate(parent) < 0 then host.proc_exit(1) end
+		local addr: buf.Buf
+		local dev: buf.Buf
+		if not buf.buf_init(&addr, 0) or not buf.buf_init(&dev, 0) or not road.tunnel(envp, status, &addr, &dev) or not road.scan(dev.ptr, &scan.peers[0], 1) then host.proc_exit(1) end
+		local done: u8 = 0
+		local _sent = host.fd_write_all(1, &done, 1)
+		host.proc_exit(0)
+	end
+	local _writer = host.fs_close(fds[1] as i64)
+	defer do local _reader = host.fs_close(fds[0] as i64) end
+	if pid < 0 then return -2 end
+	local t = scan.t
+	local fd = t.update_fd
+	local ctx = t.update_ctx
+	local callback = t.on_update
+	t.update_fd = fds[0] as i64
+	t.update_ctx = scan as u64
+	t.on_update = road_update
+	defer do
+		t.update_fd = fd
+		t.update_ctx = ctx
+		t.on_update = callback
+		local _kill = host.proc_kill(pid, 9)
+		local _wait = host.proc_wait(pid, 0)
+	end
+	tui.tui_menu_init(&scan.menu)
+	defer tui.tui_menu_free(&scan.menu)
+	if not road_rows(scan) then return -2 end
+	local choice = tui.tui_select(t, "Silph Road / Machines", &scan.menu, 0, true)
+	if choice < 0 then return -1 end
+	local ip, len = tui.menu_get_label(scan.machines, choice as usize)
+	local octet, valid = buf.parse_u64(&ip[8], len - 8)
+	if not valid then return -2 end
+	while scan.peers[octet as usize] ~= 2 and t.update_fd > 0 do
+		tui.wait_dialog(t, "Checking Abra on the selected machine...", "Esc to cancel")
+		if not tui.wait_update(t) then return -1 end
+	end
+	if scan.failed then return -2 end
+	return choice
 end
 
 function road_admin(a: *AgentState, trusted: bool, interactive: bool, target: *const u8): bool
@@ -6009,7 +6080,15 @@ function road_browser(a: *AgentState): bool
 	local _init = buf.buf_init(&config, 0)
 	defer buf.buf_free(&config)
 	local auto = state_path(a, &config, "road.json") and host.fs_exists(config.ptr) == 0
-	if not road_peers(envp, &menu, auto, false) then
+	local status: buf.Buf
+	if not buf.buf_init(&status, 0) then return false end
+	defer buf.buf_free(&status)
+	local scan: RoadScan
+	scan.t = &a.tui_st
+	scan.machines = &menu
+	scan.failed = false
+	tui.wait_dialog(&a.tui_st, "Silph Road / Discovering machines...", "Reading silphroad status")
+	if not road_machines(envp, &status, &menu, &scan.peers[0]) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read Silph Road peers. Check silphroad status.")
 		return true
 	end
@@ -6017,9 +6096,17 @@ function road_browser(a: *AgentState): bool
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No active Silph Road peers. Check silphroad status.")
 		return true
 	end
-	local choice = tui.tui_select(&a.tui_st, "Silph Road / Machines", &menu, 0, true)
+	local choice: i32 = -1
+	if auto then choice = road_pick(&scan, envp, &status)
+	else choice = tui.tui_select(&a.tui_st, "Silph Road / Machines", &menu, 0, true) end
+	if choice == -2 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot check Road services. Check silphroad status and the local tunnel interface.") end
 	if choice < 0 then return true end
 	local ip, len = tui.menu_get_label(&menu, choice as usize)
+	local octet, valid = buf.parse_u64(&ip[8], len - 8)
+	if auto and (not valid or scan.peers[octet as usize] ~= 2) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "No Abra response on Road TCP 7742. Check the host listener and tunnel firewall, then retry /road.")
+		return true
+	end
 	local address: [16]u8
 	host.mem_copy(&address[0], ip, len)
 	address[len] = 0
@@ -8084,12 +8171,22 @@ function renew_road(a: *AgentState): bool
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
-	if not road_peers(a.safe_envp.ptr as *const u64, &menu, true, true) then return false end
+	local status: buf.Buf
+	local addr: buf.Buf
+	local dev: buf.Buf
+	local peers: [255]u8
+	local envp = a.safe_envp.ptr as *const u64
+	local _init = buf.buf_init(&status, 0) and buf.buf_init(&addr, 0) and buf.buf_init(&dev, 0)
+	defer buf.buf_free(&status)
+	defer buf.buf_free(&addr)
+	defer buf.buf_free(&dev)
+	if not road_machines(envp, &status, &menu, &peers[0]) or not road.tunnel(envp, &status, &addr, &dev) or not road.scan(dev.ptr, &peers[0], -1) then return false end
 	local i: usize = 0
 	while i < menu.count do
 		local ip, len = tui.menu_get_label(&menu, i)
 		i += 1
-		if buf.bytes_eq(ip, len, &a.road_peer[0], buf.cstr_len(&a.road_peer[0])) then continue end
+		local octet, valid = buf.parse_u64(&ip[8], len - 8)
+		if not valid or peers[octet as usize] ~= 2 or buf.bytes_eq(ip, len, &a.road_peer[0], buf.cstr_len(&a.road_peer[0])) then continue end
 		local address: [16]u8
 		host.mem_copy(&address[0], ip, len)
 		address[len] = 0
