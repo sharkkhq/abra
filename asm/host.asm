@@ -227,6 +227,19 @@ alias rand_fill = osrand.fill_bytes
 // ---- Networking & TLS 1.3 ----
 // hydro: function net_resolve_ipv4(host_cstr: *const u8): i64
 alias net_resolve_ipv4 = osnet.resolve_ipv4
+// hydro: function net_tcp_open(): i64
+contract net_tcp_open
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
+// hydro: function net_connect4(fd: i64, address: *const u32): i64
+contract net_connect4
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function net_tcp_connect(ipv4_net: u32, port_host: u16): i64
 alias net_tcp_connect = osnet.tcp_connect
 // hydro: function net_tcp_connect_nonblock(ipv4_net: u32, port_host: u16): i64
@@ -651,6 +664,42 @@ mem_zero:
 			i += 1
 		end
 		ret
+	end
+
+align 16
+net_tcp_open:
+	if_abi linux
+	do
+		let family @ abi.arg0, kind @ abi.arg1, proto @ abi.arg2
+		family = sys.AF_INET
+		movi @kind, sys.SOCK_STREAM | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC
+		proto = 0
+		sys_trap sys.SYS_SOCKET
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
+	end
+
+align 16
+net_connect4:
+	if_abi linux
+	do
+		let len @ abi.arg2
+		len = sys.SockAddrIn.SIZE
+		sys_trap sys.SYS_CONNECT
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
 	end
 
 align 16

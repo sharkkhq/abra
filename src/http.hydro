@@ -8,6 +8,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "progress.hydro" as progress
 import "std/os/thread.asm" as thread
+import "std/os/net.asm" as osnet
 import "std/net/tls.asm" as tls
 import "std/net/tls12.asm" as tls12
 import "std/net/tls13.asm" as tls13
@@ -804,13 +805,38 @@ function _resolve(name: *const u8, ui: *progress.Progress, deadline: u64): i64
 	return -1
 end
 
+// Pin before connect: losing the tunnel must never send a bearer token via the default route.
+export function bind_interface(fd: i64, index: i32): bool
+	// Linux SO_BINDTOIFINDEX and TCP_KEEPIDLE/KEEPINTVL/KEEPCNT. Detect dead links even during quiet turns.
+	return index > 0 and osnet.set_sockopt(fd, 1, 62, index) == 0 and osnet.set_sockopt(fd, 1, 9, 1) == 0 and
+		osnet.set_sockopt(fd, 6, 4, 30) == 0 and osnet.set_sockopt(fd, 6, 5, 5) == 0 and osnet.set_sockopt(fd, 6, 6, 3) == 0
+end
+
+export function connect_interface(ip: u32, port: u16, index: i32, ui: *progress.Progress): i64
+	local fd = host.net_tcp_open()
+	if fd < 0 then return fd end
+	local address: [4]u32
+	address[0] = 2 | ((port as u32) << 24) | (((port as u32) >> 8) << 16)
+	address[1] = ip
+	address[2] = 0; address[3] = 0
+	if bind_interface(fd, index) then
+		local rc = host.net_connect4(fd, &address[0])
+		if rc == 0 or rc == -115 or rc == -4 then return finish_connect(fd, ui, host.time_mono_ns() + _SAFE_CONNECT_MS * 1000000) end
+	end
+	local _close = host.net_close(fd as i32)
+	return -1
+end
+
 function _connect(ip: u32, port: u16, ui: *progress.Progress, deadline: u64): i64
 	if deadline ~= 0 then
 		if not http_ipv4_public(ip) then return HTTP_ERR_BLOCKED as i64 end
 		local limit = host.time_mono_ns() + _SAFE_CONNECT_MS * 1000000
 		if limit < deadline then deadline = limit end
 	elseif (ui as u64) == 0 then return host.net_tcp_connect(ip, port) end
-	local fd = host.net_tcp_connect_nonblock(ip, port)
+	return finish_connect(host.net_tcp_connect_nonblock(ip, port), ui, deadline)
+end
+
+function finish_connect(fd: i64, ui: *progress.Progress, deadline: u64): i64
 	if fd < 0 then return fd end
 	while not progress.tick(ui) do
 		if deadline ~= 0 and host.time_mono_ns() >= deadline then break end
@@ -1193,14 +1219,19 @@ end
 // Perform an HTTP/1.1 (optionally HTTPS/TLS 1.3) request into `out` (caller must have initialized `out`).
 // Returns 0 when an HTTP response was received (inspect out.status_code); negative on failure.
 export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, false, 0)
+end
+
+export function request_on_interface(opts: *const HttpReqOpts, out: *HttpResp, cb: u64, ctx: u64, index: i32): i32
+	if index <= 0 then return _ERR_ARG end
+	return _http_request_impl(0 as *HttpConn, opts, out, cb, ctx, false, index)
 end
 
 // Single public-only bounded request for safe fetch. Enforces resource limits,
 // checks the connected address on each attempt and never follows redirects.
 // HTTPS requires verification against the supplied CA bundle.
 export function http_request_safe(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, true)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, true, 0)
 end
 
 // Perform an HTTP request while streaming decoded 2xx response body bytes to `chunk_cb_fn`.
@@ -1211,7 +1242,7 @@ export function http_request_stream(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0)
 end
 
 // Perform an HTTP request with persistent connection + IPv4 DNS reuse via `conn`.
@@ -1222,7 +1253,7 @@ export function http_request_pooled(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false)
+	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0)
 end
 
 // Only interactive requests need a wakeup while waiting for the next bytes.
@@ -1321,7 +1352,8 @@ function _http_request_impl(
 	out: *HttpResp,
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64,
-	safe_mode: bool
+	safe_mode: bool,
+	ifindex: i32
 ): i32
 	if (opts as u64) == 0 or (out as u64) == 0 then
 		return _ERR_ARG
@@ -1664,7 +1696,11 @@ function _http_request_impl(
 				ipv4 = ipv4_i64 as u32
 				cache_update = true
 			end
-			local fd_result = _connect(ipv4, port_u16, opts.progress, safe_deadline_ns)
+			local fd_result: i64 = -1
+			if ifindex > 0 then
+				if is_https then return _ERR_ARG end
+				fd_result = connect_interface(ipv4, port_u16, ifindex, opts.progress)
+			else fd_result = _connect(ipv4, port_u16, opts.progress, safe_deadline_ns) end
 			if fd_result < 0 and used_cache then
 				if (conn as u64) ~= 0 then
 					conn.cached_ipv4 = 0
