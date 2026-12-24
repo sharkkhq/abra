@@ -307,8 +307,9 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(path.split('/')[-1].encode() + b'\r')
             loading = tty.expect(b'Linking the event stream')
             assert '████'.encode() in loading
-            tty.expect(b'Remote cycles. Local pixels.')
-            sweep = tty.expect(b'Events over the wire, not frames.')
+            sweep = tty.expect(b'Untangling packets...')
+            assert b'Reticulating splines...' in sweep
+            assert sweep.count(b'\x1b[1;92m') > 1
             assert sweep.count('█'.encode()) > 34
             proxy.link_ready.set()
             tty.expect(b'10.10.0.3')

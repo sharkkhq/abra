@@ -5939,6 +5939,22 @@ export function road_load(load: *RoadLoad, t: *TuiState, caption: *const u8): *p
 	return &load.pump
 end
 
+function road_phrase(cycle: u64): *const u8
+	local phase = cycle % 12
+	if phase == 1 then return "Untangling packets..." end
+	if phase == 2 then return "Warming the caches..." end
+	if phase == 3 then return "Herding datagrams..." end
+	if phase == 4 then return "Polishing pixels..." end
+	if phase == 5 then return "Tuning the tunnel..." end
+	if phase == 6 then return "Aligning bits..." end
+	if phase == 7 then return "Wrangling sockets..." end
+	if phase == 8 then return "Buffering the void..." end
+	if phase == 9 then return "Threading events..." end
+	if phase == 10 then return "Defragging time..." end
+	if phase == 11 then return "Paving Silph Road..." end
+	return "Reticulating splines..."
+end
+
 function road_frame(ctx: u64): bool
 	local load = ctx as *RoadLoad
 	local t = load.t
@@ -5971,13 +5987,11 @@ function road_frame(ctx: u64): bool
 	frame.indent = (t.cols - width) / 2
 	frame_push_line(frame, line.ptr, line.len)
 	if height == 8 then
-		local phrase = (step / 25) % 3
-		local hint: *const u8 = "Remote cycles. Local pixels."
-		if phrase == 1 then hint = "Events over the wire, not frames."
-		elseif phrase == 2 then hint = "Two nodes. One journal." end
+		local hint = road_phrase(step / 25)
+		local phase = (step % 25) as u32 * (buf.cstr_len(hint) as u32 + 3) / 24
 		buf.buf_clear(line)
-		shade.paint(&t.palette, line, shade.SECONDARY)
-		width = push_trunc_str(line, hint, buf.cstr_len(hint), t.cols)
+		width = push_shine(line, hint, phase, t.cols)
+		local _end = push_esc(line, "[0m")
 		frame.indent = (t.cols - width) / 2
 		frame_push_line(frame, line.ptr, line.len)
 	end
@@ -6959,6 +6973,11 @@ function push_thinking(line: *buf.Buf, elapsed_ms: u64, width: u32): u32
 	local phrase = thinking_phrase(elapsed_ms)
 	local n = buf.cstr_len(phrase) as u32
 	local phase = ((elapsed_ms % 4000) / 120) as u32 % (n + 5)
+	return push_shine(line, phrase, phase, width)
+end
+
+function push_shine(line: *buf.Buf, phrase: *const u8, phase: u32, width: u32): u32
+	local n = buf.cstr_len(phrase) as u32
 	// The built-in phrases are ASCII. Clip cells before adding color escapes.
 	local i: u32 = 0
 	while i < n and i < width do
