@@ -86,8 +86,12 @@ def copilot():
             if params['modelId'] == 'auto':
                 notify('config_option_update', configOptions=[dict(id='model', currentValue='auto'), context])
         elif method == 'session/prompt':
-            prompt = params['prompt'][-1]['text']
-            if prompt.endswith('check Chai policy'):
+            prompt = next(p['text'] for p in reversed(params['prompt']) if p['type'] == 'text')
+            if prompt.endswith('inspect image'):
+                assert 'Abra-Title:' in prompt
+                assert params['prompt'][-1] == dict(type='image', mimeType='image/png', data='iVBORw0KGgo=')
+                notify('session_info_update', title='Screenshot layout')
+            elif prompt.endswith('check Chai policy'):
                 hybrid = 'hybrid' in server['args']
                 assert ('use the chai tool first' in params['prompt'][0]['text']) == hybrid
                 (home / 'policy').write_text(str(hybrid))
@@ -372,6 +376,11 @@ def test(cmd, work):
                 tty.expect(b'95% cached')
                 rows = tty.redraw(112)
                 assert title in rows[0] and 'Initial placeholder' not in rows[0] and prompt not in rows[0], rows
+            (work / 'test.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            tty.send(b'/attach test.png\r')
+            tty.expect(b'[file: test.png')
+            tty.send(b' inspect image\r')
+            tty.expect(b'\x1b]0;Screenshot layout - Abra\x07')
         finally:
             tty.close()
     finally:

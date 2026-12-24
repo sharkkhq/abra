@@ -10,6 +10,7 @@ import "asm/chai_bridge.asm" as chai_bridge
 import "abra/buf.asm" as abuf
 import "abra/progress.asm" as progress
 import "abra/json.asm" as ajson
+import "abra/attachments.asm" as attachments
 import "abra/tools.asm" as atools
 import "abra/session.asm" as asess
 import "abra/journal.asm" as journal
@@ -57,6 +58,7 @@ emit_once toml_std.text
 emit_once abuf.text
 emit_once progress.text
 emit_once ajson.text
+emit_once attachments.text
 emit_once atools.text
 emit_once asess.text
 emit_once journal.text
@@ -86,6 +88,7 @@ emit_once aacp.text
 emit_once tsuite.text
 
 emit_once host.rodata
+emit_once attachments.rodata
 emit_once chai_bridge.rodata
 emit_once mcp.rodata
 emit_once atools.rodata

@@ -11,6 +11,7 @@ import "pairing.hydro" as pairing
 import "road.hydro" as discovery
 import "progress.hydro" as progress
 import "json.hydro" as json
+import "attachments.hydro" as attachments
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
 import "session.hydro" as session
@@ -1161,6 +1162,10 @@ function unlock(s: *ServerSession)
 	if s.lease >= 0 then local _fd = host.fs_close(s.lease); s.lease = -1 end
 end
 
+export function placeholder_title(p: *const u8, n: usize): bool
+	return buf.bytes_ieq(p, n, "New Tab", 7) or buf.bytes_ieq(p, n, "New chat", 8)
+end
+
 // Keep a lock-only descriptor while attached. Each new worker reconstructs
 // its own append cursor, and inherits no other session's lock.
 function hydrate(s: *ServerSession): bool
@@ -1170,7 +1175,15 @@ function hydrate(s: *ServerSession): bool
 	defer session.session_close(&file)
 	local stats: journal.Stats
 	if not journal.restore_chat(&file, &s.messages, &s.msg_count, &stats, &s.cards) then return false end
-	if s.local_client and s.title.len == 0 and stats.title_id ~= 0 and not session.session_read_payload(&file, stats.title_id, &s.title) then return false end
+	if stats.title_id ~= 0 and (s.title.len == 0 or placeholder_title(s.title.ptr, s.title.len)) then
+		local saved: buf.Buf
+		if not buf.buf_init(&saved, 0) then return false end
+		defer buf.buf_free(&saved)
+		if not session.session_read_payload(&file, stats.title_id, &saved) then return false end
+		if placeholder_title(saved.ptr, saved.len) then
+			if buf.bytes_eq(s.title.ptr, s.title.len, saved.ptr, saved.len) then buf.buf_clear(&s.title) end
+		elseif s.local_client and s.title.len == 0 and not _buf_assign(&s.title, saved.ptr, saved.len) then return false end
+	end
 	s.turns = stats.turns; s.in_tokens = stats.input; s.out_tokens = stats.output; s.cached = stats.cached
 	s.interrupted = stats.interrupted; s.uncertain = stats.uncertain; s.boundary = stats.boundary
 	s.coarse = stats.coarse
@@ -2016,6 +2029,11 @@ function _handle_prompt(r: *const _PromptReq)
 		local _sm = _send_error(fd, 400, "missing message" as *const u8)
 		return
 	end
+	local envelope = -1 as i32
+	if doc.toks[vidx as usize].kind == json.JSON_OBJ then
+		envelope = vidx
+		vidx = json.json_obj_get(&doc, envelope, "text", 4)
+	end
 	local mtok = json.json_tok_get(&doc, vidx)
 	if (mtok as u64) == 0 or mtok.kind ~= json.JSON_STR then
 		local _sm2 = _send_error(fd, 400, "invalid message" as *const u8)
@@ -2042,6 +2060,9 @@ function _handle_prompt(r: *const _PromptReq)
 	if sess.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
 	sess.operation = TURN
 	local skill = json.json_obj_get(&doc, 0, "skill", 5)
+	if envelope >= 0 and (skill >= 0 or not attachments.receive(&srv.home, &msg_b, &doc, json.json_obj_get(&doc, envelope, "files", 5))) then
+		local _bad = _send_error(fd, 400, "invalid attachment or could not save snapshot"); return
+	end
 	if skill >= 0 then
 		if doc.toks[skill as usize].kind ~= json.JSON_STR or not _buf_assign(&msg_b, r.body_ptr, r.body_len) then
 			local _bad = _send_error(fd, 400, "invalid skill"); return

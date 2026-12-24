@@ -8,6 +8,7 @@ import "std/enc/codec.asm" as codec
 import "buf.hydro" as buf
 import "progress.hydro" as progress
 import "json.hydro" as json
+import "attachments.hydro" as attachments
 import "tools.hydro" as tools
 import "session.hydro" as sess
 import "journal.hydro" as journal
@@ -2755,7 +2756,7 @@ function accept_chat_title(a: *AgentState, ptr: *const u8, len: usize): bool
 	end
 	if n == 0 then return true end
 	local p = name.ptr as *const u8
-	if buf.bytes_ieq(p, n, "New Tab", 7) or buf.bytes_ieq(p, n, "New chat", 8) or not tui.fits_tab_name(p, n) or (n >= 3 and buf.bytes_eq(&p[n - 3], 3, "…", 3)) or
+	if server.placeholder_title(p, n) or not tui.fits_tab_name(p, n) or (n >= 3 and buf.bytes_eq(&p[n - 3], 3, "…", 3)) or
 		title_echo(p, n, a.sys_prompt.ptr, a.sys_prompt.len) or
 		title_echo(p, n, a.title_request, a.title_request_len) or buf.bytes_starts_with(p, n, "Working directory:", 18) or
 		buf.bytes_starts_with(p, n, "Repo map:", 9) or buf.bytes_starts_with(p, n, "Current request:", 16) then return true end
@@ -3785,6 +3786,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	end
 	queue_dispatch_commit(a)
 	if not prepare_model(a) then return -1 end
+	a.p_cfg.attachment_home = &a.home
 	local system_len = a.sys_prompt.len
 	defer do a.sys_prompt.len = system_len end
 	if a.naming and previous_len > 0 and not a.prompt_acp and not request_title(&a.sys_prompt) then return -1 end
@@ -3906,7 +3908,17 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if a.p_cfg.aborted == 0 and not a.ui_progress.cancelled and not a.ui_progress.steered then
 				log_failure(a, "provider", wall_ms, &reply)
 			end
-			if external then a.uncertain = true end
+			if a.sse_out_fd >= 0 and reply.failure_class == prov.FAILURE_ATTACHMENT then
+				local err: buf.Buf
+				if buf.buf_init(&err, 0) then
+					local _sent = buf.buf_push_cstr(&err, "{\"error\":") and buf.buf_push_json_str(&err, reply.error_msg.ptr, reply.error_msg.len) and
+						buf.buf_push_byte(&err, 125) and server.server_sse_send(a.sse_out_fd, "error", err.ptr, err.len)
+					buf.buf_free(&err)
+				end
+			end
+			if external then
+				if reply.failure_class ~= prov.FAILURE_ATTACHMENT or not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "not sent", 8) then a.uncertain = true end
+			end
 			agent_reset_acp_session(a)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _re = rpc.rpc_emit_event_text("error", reply.error_msg.ptr as *const u8, reply.error_msg.len)
@@ -8305,7 +8317,7 @@ end
 
 function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 	local caps = &srv.capabilities
-	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
+	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"attachments\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
 	ok = ok and json_switch(caps, ",\"readOnly\":", srv.readonly) and json_switch(caps, ",\"codeMode\":", srv.code_mode) and json_switch(caps, ",\"subagents\":", srv.subagents)
 	ok = ok and buf.buf_push_cstr(caps, ",\"defaultModel\":") and buf.buf_push_json_str(caps, srv.default_model.ptr, srv.default_model.len) and describe_extensions(a, caps)
 	// Public provider metadata is an allowlist. Never serialize SavedProvider.
@@ -9613,7 +9625,7 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 		return true
 	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /rename [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /rename [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nAttachments: Ctrl+V clipboard image or copied files · /attach <local path>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/clear", 6) then
 		tui.tui_clear_transcript(&a.tui_st)
@@ -9734,6 +9746,11 @@ function _server_tick(ctx: u64): bool
 	return false
 end
 
+function stage_attachment(ctx: u64, p: *const u8, n: usize, out: *buf.Buf): bool
+	local a = ctx as *AgentState
+	return attachments.stage(&a.home, a.envp, p, n, out)
+end
+
 function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, skill: *const buf.Buf, out_final: *buf.Buf): i32
 	defer clear_pending_calls(a)
 	defer tui.tui_jobs_finish(&a.tui_st)
@@ -9756,6 +9773,14 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to allocate remote session.")
 			return -1
 		end
+	end
+	local files: buf.Buf
+	if not buf.buf_init(&files, 0) then return -1 end
+	defer buf.buf_free(&files)
+	if not a.following and (skill as u64) == 0 and not attachments.upload(&a.home, prompt_ptr, prompt_len, &files) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Attachment unavailable. Reattach the file before sending.")
+		if a.queue_dispatch_id == 0 then local _keep = tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len); a.tui_st.busy_cursor = prompt_len end
+		return -1
 	end
 	buf.buf_clear(out_final)
 	a.steering = false
@@ -9787,7 +9812,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.following then
 		ok = client.follow_turn(&a.remote_cli, &t.remote_id, _remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	else
-		ok = client.client_send_prompt_sse(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, skill, a.naming,
+		ok = client.client_send_prompt_sse(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, skill, &files, a.naming,
 			_remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	end
 	tui.tui_set_progress(&a.tui_st, false)
@@ -10506,7 +10531,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local rok = client.client_send_prompt_sse(
 				&a.remote_cli as *const client.RemoteClient,
 				rid.ptr as *const u8, rid.len,
-				prompt_arg.ptr as *const u8, prompt_arg.len, 0 as *const buf.Buf, false,
+				prompt_arg.ptr as *const u8, prompt_arg.len, 0 as *const buf.Buf, 0 as *const buf.Buf, false,
 				_remote_sse_cb as u64,
 				(&rctx as *_RemoteSseCtx) as u64, 0 as *bool
 			)
@@ -10566,6 +10591,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		a.tui_st.update_ctx = a as u64
 		if a.browse then a.tui_st.on_older = load_older end
 		a.tui_st.on_command = busy_command
+		a.tui_st.on_attach = stage_attachment
 		a.tui_st.on_queue = queue_changed
 		a.tui_st.busy_commands.plugins = &a.plugins_rt.cmd_pool
 		a.ui_progress.on_tick = _tui_tick

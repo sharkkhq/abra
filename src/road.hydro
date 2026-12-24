@@ -62,89 +62,6 @@ function find_ip_exe(envp: *const u64, dst: *u8, cap: usize): bool
 	return false
 end
 
-function run_cmd(exe: *const u8, argv: *const u64, envp: *const u64, timeout_ns: u64, out: *buf.Buf): bool
-	buf.buf_clear(out)
-	local args: [6]u64
-	local fds: [3]i64
-	host.mem_zero(&args[0] as *u8, 48)
-	args[0] = exe as u64
-	args[1] = argv as u64
-	args[4] = 2 | 8 | 16 | 128 // stdout pipe, merge stderr, stdin /dev/null, setsid
-	args[5] = (&fds[0]) as u64
-	local pid = host.proc_spawn_pg(&args[0], envp)
-	if pid <= 0 then return false end
-	local out_r = fds[1]
-	if out_r < 0 then
-		local _k1 = host.proc_kill(0 - pid, 9)
-		local _k2 = host.proc_kill(pid, 9)
-		local _w = host.proc_wait(pid, 0)
-		return false
-	end
-	local _nb = host.net_set_nonblock(out_r, 1)
-
-	local deadline = host.time_mono_ns() + timeout_ns
-	local pfds: [1]i64
-	pfds[0] = out_r
-	local ready: [1]u32
-	local chunk: [4096]u8
-	local ok = true
-	local timed_out = false
-
-	while ok do
-		local now = host.time_mono_ns()
-		if now >= deadline then
-			timed_out = true
-			break
-		end
-		local wait_ms = ((deadline - now) + 999999) / 1000000
-		local pr = host.poll_fds(&pfds[0], 1, wait_ms as i64, &ready[0])
-		if pr < 0 then
-			if pr == -4 then continue end
-			ok = false
-			break
-		end
-		if pr == 0 or ready[0] == 0 then continue end
-		local n = host.fd_read(out_r, &chunk[0], 4096)
-		if n > 0 then
-			ok = buf.buf_push_bytes(out, &chunk[0] as *const u8, n as usize)
-		elseif n == 0 then
-			break
-		elseif n == -4 or n == -11 then
-			continue
-		else
-			ok = false
-			break
-		end
-	end
-
-	local _close = host.fs_close(out_r)
-
-	local ec: i64 = -2
-	while ok and not timed_out do
-		ec = host.proc_wait(pid, 1)
-		if ec ~= -2 then break end
-		if host.time_mono_ns() >= deadline then
-			timed_out = true
-			break
-		end
-		local _s = host.sleep_ns(1000000)
-	end
-
-	if not ok or timed_out then
-		local _k1 = host.proc_kill(0 - pid, 9)
-		local _k2 = host.proc_kill(pid, 9)
-		local _w = host.proc_wait(pid, 0)
-		buf.buf_clear(out)
-		return false
-	end
-
-	if ec ~= 0 then
-		buf.buf_clear(out)
-		return false
-	end
-	return true
-end
-
 function parse_silphroad_address(raw: *const u8, raw_len: usize, out_ip: *buf.Buf): bool
 	buf.buf_clear(out_ip)
 	local found = false
@@ -265,7 +182,7 @@ export function status(envp: *const u64, out: *buf.Buf): bool
 	argv[0] = (&exe[0]) as u64
 	argv[1] = ("status" as *const u8) as u64
 	argv[2] = 0
-	return run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out)
+	return buf.run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out, true)
 end
 
 export function discover(envp: *const u64, address: *buf.Buf, device: *buf.Buf): bool
@@ -299,7 +216,7 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 	if not buf.buf_init(&ip_out, 0) then return false end
 	defer buf.buf_free(&ip_out)
 
-	if not run_cmd(&ip_exe[0], &ip_argv[0], envp, CMD_TIMEOUT_NS, &ip_out) then return false end
+	if not buf.run_cmd(&ip_exe[0], &ip_argv[0], envp, CMD_TIMEOUT_NS, &ip_out, true) then return false end
 
 	local dev_tmp: buf.Buf
 	if not buf.buf_init(&dev_tmp, 16) then return false end

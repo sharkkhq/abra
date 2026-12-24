@@ -12,6 +12,7 @@ import "json.hydro" as json
 import "http.hydro" as http
 import "progress.hydro" as progress
 import "acp.hydro" as acp
+import "attachments.hydro" as attachments
 
 // ---- Provider Kinds ----
 
@@ -48,6 +49,7 @@ export const FAILURE_OVERFLOW: u32 = 7
 export const FAILURE_EMPTY: u32 = 8
 export const FAILURE_INVALID_RESPONSE: u32 = 9
 export const FAILURE_TRUNCATED: u32 = 10
+export const FAILURE_ATTACHMENT: u32 = 11
 
 const MAX_RETRIES: u32 = 3
 const MAX_RETRY_AFTER_MS: u64 = 30000
@@ -110,8 +112,10 @@ export struct ProviderCfg
 	calls_setting: u16
 	calls_mode: u16
 	model_checked: bool
+	no_images: bool
+	attachment_home: *const buf.Buf
 end
-const assert(sizeof(ProviderCfg) == 384)
+const assert(sizeof(ProviderCfg) == 392)
 
 struct Lookup
 	parent: *progress.Progress
@@ -188,6 +192,7 @@ export function reset_model(cfg: *ProviderCfg, calls: u16)
 	cfg.calls_setting = calls
 	cfg.calls_mode = calls
 	cfg.model_checked = false
+	cfg.no_images = false
 end
 
 export function provider_cfg_init(cfg: *ProviderCfg)
@@ -1103,6 +1108,13 @@ end
 function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
 	local caps = _json_get(doc, item, "capabilities")
 	local limits = _json_get(doc, caps, "limits")
+	local vision, known = json.json_as_bool_loose(doc, _json_get(doc, _json_get(doc, caps, "supports"), "vision"))
+	cfg.no_images = known and not vision
+	local modes = _json_get(doc, _json_get(doc, item, "architecture"), "input_modalities")
+	if modes < 0 then modes = _json_get(doc, item, "input_modalities") end
+	if modes >= 0 and doc.toks[modes as usize].kind == json.JSON_ARR then
+		cfg.no_images = not _array_has(doc, modes, "image")
+	end
 	local window = _json_field_u64(doc, item, "context_length")
 	if window == 0 then window = _json_field_u64(doc, item, "context_window") end
 	if window == 0 then window = _json_field_u64(doc, item, "contextWindow") end
@@ -3900,6 +3912,134 @@ function _complete_responses_stream(cfg: *ProviderCfg, opts: *const http.HttpReq
 	return _sse_run_stream(cfg, opts, out, SSE_MODE_RESPONSES)
 end
 
+function file_part(cfg: *ProviderCfg, doc: *const json.JsonDoc, out: *buf.Buf): bool
+	local mime, n = json.json_raw_slice(doc, _json_get(doc, 0, "mime"))
+	local data, size = json.json_raw_slice(doc, _json_get(doc, 0, "data"))
+	local kind = cfg.kind
+	local peer = kind == PROV_ACP or kind == PROV_COPILOT_OAUTH
+	if mime[0] == 116 then
+		local prefix = ",{\"type\":\"text\",\"text\":\""
+		if kind == PROV_GEMINI then prefix = ",{\"text\":\""
+		elseif kind == PROV_OPENAI_RESPONSES then prefix = ",{\"type\":\"input_text\",\"text\":\"" end
+		return buf.buf_push_cstr(out, prefix) and buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, "\"}")
+	end
+	local pdf = mime[0] == 97
+	if peer then
+		if pdf or (cfg.acp_cli as *acp.AcpClient).no_images then return false end
+		return buf.buf_push_cstr(out, ",{\"type\":\"image\",\"mimeType\":\"") and buf.buf_push_bytes(out, mime, n) and
+			buf.buf_push_cstr(out, "\",\"data\":\"") and buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, "\"}")
+	end
+	if cfg.no_images and not pdf then return false end
+	if kind == PROV_ANTHROPIC or kind == PROV_GEMINI then
+		local prefix = ",{\"inlineData\":{\"mimeType\":\""
+		if kind == PROV_ANTHROPIC then
+			prefix = ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\""
+			if pdf then prefix = ",{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"" end
+		end
+		return buf.buf_push_cstr(out, prefix) and buf.buf_push_bytes(out, mime, n) and buf.buf_push_cstr(out, "\",\"data\":\"") and
+			buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, "\"}}")
+	end
+	local prefix = ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:"
+	local suffix = "\"}}"
+	if kind == PROV_OPENAI_RESPONSES then
+		prefix = ",{\"type\":\"input_image\",\"image_url\":\"data:"
+		if pdf then prefix = ",{\"type\":\"input_file\",\"filename\":\"attachment.pdf\",\"file_data\":\"data:" end
+		suffix = "\"}"
+	elseif pdf then prefix = ",{\"type\":\"file\",\"file\":{\"filename\":\"attachment.pdf\",\"file_data\":\"data:" end
+	return buf.buf_push_cstr(out, prefix) and buf.buf_push_bytes(out, mime, n) and buf.buf_push_cstr(out, ";base64,") and
+		buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, suffix)
+end
+
+function attachment_error(out: *LlmReply): bool
+	local _failed = _fail_reply(out, "Attachment unavailable or unsupported. Check the snapshot or switch to a compatible model.")
+	out.failure_class = FAILURE_ATTACHMENT
+	return false
+end
+
+function file_parts(cfg: *ProviderCfg, p: *const u8, n: usize, out: *buf.Buf, prior: bool): bool
+	local pos: usize = 0
+	while pos < n do
+		local id = attachments.next_id(p, n, &pos)
+		if (id as u64) == 0 then break end
+		local data: buf.Buf
+		if not buf.buf_init(&data, 0) then return false end
+		defer buf.buf_free(&data)
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		local before = out.len
+		if not attachments.load(cfg.attachment_home, id, &data) or not json.json_parse(&doc, data.ptr, data.len) or
+			not attachments.valid(&doc, 0) or not file_part(cfg, &doc, out) then
+			// A model switch or a deleted snapshot must not block later text turns.
+			if not prior or out.len ~= before then return false end
+			local missing = ",{\"type\":\"text\",\"text\":\"[Earlier attachment unavailable]\"}"
+			if cfg.kind == PROV_GEMINI then missing = ",{\"text\":\"[Earlier attachment unavailable]\"}"
+			elseif cfg.kind == PROV_OPENAI_RESPONSES then missing = ",{\"type\":\"input_text\",\"text\":\"[Earlier attachment unavailable]\"}" end
+			if not buf.buf_push_cstr(out, missing) then return false end
+		end
+	end
+	return true
+end
+
+// Expand only user text, after context accounting and provider translation. Never
+// interpret attachment-like strings in tool output, schemas or assistant replies.
+function attach_body(cfg: *ProviderCfg, body: *buf.Buf): bool
+	local _at, has = buf.bytes_find(body.ptr, body.len, "[file: ", 7, 0)
+	if not has then return true end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, body.ptr, body.len) then return false end
+	local key = "messages"
+	local field = "content"
+	local prefix = "[{\"type\":\"text\",\"text\":"
+	if cfg.kind == PROV_OPENAI_RESPONSES then key = "input"; prefix = "[{\"type\":\"input_text\",\"text\":"
+	elseif cfg.kind == PROV_GEMINI then key = "contents"; field = "parts" end
+	local arr = _json_get(&doc, 0, key)
+	if arr < 0 then return false end
+	local result: buf.Buf
+	local parts: buf.Buf
+	if not buf.buf_init(&result, 0) then return false end
+	defer buf.buf_free(&result)
+	if not buf.buf_init(&parts, 0) then return false end
+	defer buf.buf_free(&parts)
+	local start: usize = 0
+	local next = json.json_arr_get(&doc, arr, 0)
+	while next >= 0 do
+		local item = next
+		next = doc.toks[item as usize].next_sib
+		local role, len = json.json_raw_slice(&doc, _json_get(&doc, item, "role"))
+		if not buf.bytes_eq(role, len, "user", 4) then continue end
+		local ci = _json_get(&doc, item, field)
+		if ci < 0 then return false end
+		local c = &doc.toks[ci as usize]
+		buf.buf_clear(&parts)
+		if c.kind == json.JSON_ARR then
+			for j in 0 ..< c.size do
+				local p, n = json.json_raw_slice(&doc, _json_get(&doc, json.json_arr_get(&doc, ci, j), "text"))
+				if not file_parts(cfg, p, n, &parts, next >= 0) then return false end
+			end
+			if parts.len == 0 then continue end
+			local end_pos = (c.end_off as usize) - 1
+			if not buf.buf_push_bytes(&result, &body.ptr[start], end_pos - start) or not buf.buf_push_bytes(&result, parts.ptr, parts.len) then return false end
+			start = end_pos
+		else
+			local p, n = json.json_raw_slice(&doc, ci)
+			if not file_parts(cfg, p, n, &parts, next >= 0) then return false end
+			if parts.len == 0 then continue end
+			if not buf.buf_push_bytes(&result, &body.ptr[start], (c.start as usize) - 1 - start) or not buf.buf_push_cstr(&result, prefix) or
+				not buf.buf_push_bytes(&result, &body.ptr[(c.start as usize) - 1], n + 2) or not buf.buf_push_byte(&result, 125) or
+				not buf.buf_push_bytes(&result, parts.ptr, parts.len) or not buf.buf_push_byte(&result, 93) then return false end
+			start = (c.end_off as usize) + 1
+		end
+	end
+	if start > 0 then
+		if not buf.buf_push_bytes(&result, &body.ptr[start], body.len - start) then return false end
+		local old = body[0]; body[0] = result; result = old
+	end
+	return true
+end
+
 function _build_body_for_cfg(
 	cfg: *ProviderCfg,
 	sys_ptr: *const u8,
@@ -4192,6 +4332,19 @@ export function provider_complete(
 				return false
 			end
 		end
+		local files: buf.Buf
+		if not buf.buf_init(&files, 0) then return _fail_reply(out, "out of memory") end
+		defer buf.buf_free(&files)
+		areq.files = &files
+		local first = nmsg - 1
+		if prefix_len > 0 and not acp_last_tool then first = 0 end
+		for i in first ..< nmsg do
+			local msg = json.json_arr_get(&acp_doc, 0, i)
+			local role, len = json.json_raw_slice(&acp_doc, _json_get(&acp_doc, msg, "role"))
+			if not buf.bytes_eq(role, len, "user", 4) then continue end
+			local p, n = json.json_raw_slice(&acp_doc, _json_get(&acp_doc, msg, "content"))
+			if not file_parts(cfg, p, n, &files, i + 1 < nmsg) then return attachment_error(out) end
+		end
 		acp_client.timing = &out.timing
 		local acp_ok = acp.acp_client_prompt(acp_client, &areq)
 		acp_client.timing = 0 as *progress.RequestTiming
@@ -4305,6 +4458,7 @@ export function provider_complete(
 			out.failure_class = FAILURE_REQUEST
 			return false
 		end
+		if not attach_body(cfg, &body) then return attachment_error(out) end
 		opts.body = body.ptr as *const u8
 		opts.body_len = body.len
 

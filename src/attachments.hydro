@@ -1,0 +1,255 @@
+// Immutable attachment snapshots. Only opaque IDs, never incoming paths, are resolved on replay.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "std/enc/codec.asm" as codec
+import "buf.hydro" as buf
+import "json.hydro" as json
+
+const ID_LEN: usize = buf.ATTACH_ID
+region text
+
+function hex(c: u8): u8
+	if c >= 48 and c <= 57 then return c - 48 end
+	if c >= 65 and c <= 70 then return c - 55 end
+	if c >= 97 and c <= 102 then return c - 87 end
+	return 255
+end
+
+export function next_id(p: *const u8, n: usize, pos: *usize): *const u8
+	return buf.attachment_id(p, n, pos, "[file: ")
+end
+
+function location(home: *const buf.Buf, id: *const u8, path: *buf.Buf): bool
+	if (home as u64) == 0 or home.len == 0 or home.ptr[0] ~= 47 or not buf.buf_push_bytes(path, home.ptr, home.len) then return false end
+	for i in 0 ..< 2 do
+		local part = "/.abra"
+		if i == 1 then part = "/attachments" end
+		if not buf.buf_push_cstr(path, part) or not buf.buf_ensure_nul(path) then return false end
+		local rc = host.fs_mkdir(path.ptr, 448)
+		if rc ~= 0 and rc ~= -17 then return false end
+		local dir = host.fs_open_existing(-100, path.ptr, 1)
+		if dir < 0 then return false end
+		local mode = host.fs_owned_mode(dir)
+		local _close = host.fs_close(dir as i64)
+		if mode < 0 or (mode & 18) ~= 0 or (i == 1 and (mode & 63) ~= 0) then return false end
+	end
+	return buf.buf_push_byte(path, 47) and buf.buf_push_bytes(path, id, ID_LEN) and buf.buf_ensure_nul(path)
+end
+
+export function load(home: *const buf.Buf, id: *const u8, data: *buf.Buf): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not location(home, id, &path) then return false end
+	local fd = host.fs_open_existing(-100, path.ptr, 0)
+	if fd < 0 then return false end
+	defer host.fs_close(fd as i64)
+	return (host.fs_owned_mode(fd) & 0xF03F) == 0x8000 and buf.read_fd_status(fd as i64, data) == 0
+end
+
+function store(home: *const buf.Buf, id: *const u8, p: *const u8, n: usize): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not location(home, id, &path) then return false end
+	local fd = host.fs_open_excl_temp(path.ptr)
+	if fd == -17 then
+		local existing: buf.Buf
+		if not buf.buf_init(&existing, 0) then return false end
+		defer buf.buf_free(&existing)
+		return load(home, id, &existing) and buf.bytes_eq(existing.ptr, existing.len, p, n)
+	end
+	if fd < 0 then return false end
+	local ok = host.fd_write_all(fd, p, n) == (n as i64) and host.fs_fsync(fd) == 0
+	local closed = host.fs_close(fd)
+	if not ok or closed ~= 0 then local _rm = host.fs_unlink(path.ptr); return false end
+	return true
+end
+
+function mime(p: *const u8, n: usize): *const u8
+	if n >= 8 and p[0] == 137 and buf.bytes_eq(&p[1], 5, "PNG\r\n", 5) and p[6] == 26 and p[7] == 10 then return "image/png" end
+	if n >= 3 and p[0] == 255 and p[1] == 216 and p[2] == 255 then return "image/jpeg" end
+	if n >= 12 and buf.bytes_eq(p, 4, "RIFF", 4) and buf.bytes_eq(&p[8], 4, "WEBP", 4) then return "image/webp" end
+	if buf.bytes_starts_with(p, n, "GIF89a", 6) or buf.bytes_starts_with(p, n, "GIF87a", 6) then return "image/gif" end
+	if buf.bytes_starts_with(p, n, "%PDF-", 5) then return "application/pdf" end
+	local i: usize = 0
+	while i < n do
+		if p[i] == 0 then return "" end
+		if p[i] < 128 then i += 1; continue end
+		local _cp, size = codec.utf8_decode_next(&p[i], n - i)
+		if size == 0 then return "" end
+		i += size
+	end
+	return "text/plain"
+end
+
+function snapshot(home: *const buf.Buf, name: *const u8, len: usize, data: *const buf.Buf, out: *buf.Buf): bool
+	local kind = mime(data.ptr, data.len)
+	if kind[0] == 0 or len == 0 then return false end
+	local raw: [12]u8
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, 0) then return false end
+	defer buf.buf_free(&obj)
+	if not buf.buf_push_cstr(&obj, "{\"mime\":") or not buf.buf_push_json_str(&obj, kind, buf.cstr_len(kind)) or not buf.buf_push_cstr(&obj, ",\"data\":") then return false end
+	if kind[0] == 116 then
+		if not buf.buf_push_json_str(&obj, data.ptr, data.len) then return false end
+	else
+		if not buf.buf_push_byte(&obj, 34) or not buf.push_base64(&obj, data.ptr, data.len) or not buf.buf_push_byte(&obj, 34) then return false end
+	end
+	if not buf.buf_push_byte(&obj, 125) or host.rand_fill(&raw[0], 12) ~= 0 or not buf.buf_push_cstr(out, "[file: ") then return false end
+	for i in 0 ..< len do
+		local c = name[i]
+		if c < 32 or c == 127 or c == 91 or c == 93 then c = 95 end
+		if not buf.buf_push_byte(out, c) then return false end
+	end
+	if not buf.buf_push_cstr(out, " · ") or not buf.buf_push_u64(out, data.len as u64) or not buf.buf_push_cstr(out, " B #") or
+		not buf.buf_push_hex(out, &raw[0], 12) or not buf.buf_push_byte(out, 93) then return false end
+	return store(home, &out.ptr[out.len - ID_LEN - 1], obj.ptr, obj.len)
+end
+
+function file(home: *const buf.Buf, p: *const u8, n: usize, out: *buf.Buf): bool
+	local path: buf.Buf
+	local data: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	while n > 0 and p[n - 1] <= 32 do n -= 1 end
+	local i: usize = 0
+	if n > 1 and (p[0] == 39 or p[0] == 34) and p[n - 1] == p[0] then i = 1; n -= 1 end
+	local uri = buf.bytes_starts_with(p, n, "file:///", 8)
+	if uri then i = 7
+	elseif buf.bytes_starts_with(p, n, "~/", 2) then
+		if not buf.buf_push_bytes(&path, home.ptr, home.len) then return false end
+		i = 1
+	end
+	local start: usize = 0
+	while i < n do
+		local c = p[i]; i += 1
+		if uri and c == 37 then
+			if i + 1 >= n or hex(p[i]) > 15 or hex(p[i + 1]) > 15 then return false end
+			c = (hex(p[i]) << 4) | hex(p[i + 1]); i += 2
+		elseif not uri and c == 92 and i < n and p[i] == 32 then c = 32; i += 1 end
+		if c < 32 or not buf.buf_push_byte(&path, c) then return false end
+		if c == 47 then start = path.len end
+	end
+	if path.len == 0 or not buf.buf_ensure_nul(&path) then return false end
+	local fd = host.fs_open_existing(-100, path.ptr, 0)
+	if fd < 0 then return false end
+	defer host.fs_close(fd as i64)
+	if (host.fs_owned_mode(fd) & 0xF000) ~= 0x8000 or buf.read_fd_status(fd as i64, &data) ~= 0 then return false end
+	return snapshot(home, &path.ptr[start], path.len - start, &data, out)
+end
+
+function clipboard(env: *const u64, wayland: bool, kind: *const u8, data: *buf.Buf): bool
+	local exe: [4096]u8
+	local args: [8]u64
+	args[0] = (&exe[0]) as u64
+	if wayland then
+		if host.proc_find_on_path("wl-paste", env as **const u8, &exe[0], 4096) == 0 then return false end
+		if (kind as u64) == 0 then
+			args[1] = ("--list-types" as *const u8) as u64; args[2] = 0
+		else
+			args[1] = ("--no-newline" as *const u8) as u64
+			args[2] = ("--type" as *const u8) as u64
+			args[3] = kind as u64; args[4] = 0
+		end
+	elseif host.proc_find_on_path("xclip", env as **const u8, &exe[0], 4096) ~= 0 then
+		args[1] = ("-selection" as *const u8) as u64; args[2] = ("clipboard" as *const u8) as u64
+		args[3] = ("-o" as *const u8) as u64; args[4] = ("-t" as *const u8) as u64
+		if (kind as u64) == 0 then kind = "TARGETS" end
+		args[5] = kind as u64; args[6] = 0
+	else return false end
+	return buf.run_cmd(&exe[0], &args[0], env, 3000000000, data, false) and data.len > 0
+end
+
+export function stage(home: *const buf.Buf, env: *const u64, p: *const u8, n: usize, out: *buf.Buf): bool
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	if (p as u64) == 0 then
+		local wayland = clipboard(env, true, 0 as *const u8, &data)
+		if not wayland and not clipboard(env, false, 0 as *const u8, &data) then return false end
+		local kind = ""
+		local name = ""
+		local at: usize = 0
+		while at < data.len do
+			local start = at
+			while at < data.len and data.ptr[at] > 32 do at += 1 end
+			local type = &data.ptr[start]
+			local len = at - start
+			if buf.bytes_eq(type, len, "text/uri-list", 13) then kind = "text/uri-list"; break
+			elseif buf.bytes_eq(type, len, "image/png", 9) then kind = "image/png"; name = "clipboard.png"
+			elseif kind[0] == 0 then
+				if buf.bytes_eq(type, len, "image/jpeg", 10) then kind = "image/jpeg"; name = "clipboard.jpg"
+				elseif buf.bytes_eq(type, len, "image/webp", 10) then kind = "image/webp"; name = "clipboard.webp"
+				elseif buf.bytes_eq(type, len, "image/gif", 9) then kind = "image/gif"; name = "clipboard.gif"
+				elseif buf.bytes_eq(type, len, "application/pdf", 15) then kind = "application/pdf"; name = "clipboard.pdf" end
+			end
+			at += 1
+		end
+		if kind[0] == 0 or not clipboard(env, wayland, kind, &data) then return false end
+		p = data.ptr; n = data.len
+		if kind[0] ~= 116 then
+			local actual = mime(p, n)
+			return buf.bytes_eq(actual, buf.cstr_len(actual), kind, buf.cstr_len(kind)) and snapshot(home, name, buf.cstr_len(name), &data, out)
+		end
+		if not buf.bytes_starts_with(p, n, "file:///", 8) then return false end
+	end
+	if not buf.bytes_starts_with(p, n, "file:///", 8) then return file(home, p, n, out) end
+	local i: usize = 0
+	while i < n do
+		local start = i
+		while i < n and p[i] > 32 do i += 1 end
+		if not buf.bytes_starts_with(&p[start], i - start, "file:///", 8) or not file(home, &p[start], i - start, out) then return false end
+		while i < n and p[i] <= 32 do i += 1 end
+	end
+	return out.len > 0
+end
+
+export function upload(home: *const buf.Buf, p: *const u8, n: usize, out: *buf.Buf): bool
+	local pos: usize = 0
+	while pos < n do
+		local id = next_id(p, n, &pos)
+		if (id as u64) == 0 then break end
+		if out.len > 0 and not buf.buf_push_byte(out, 44) then return false end
+		if not load(home, id, out) then return false end
+	end
+	return true
+end
+
+export function valid(doc: *const json.JsonDoc, item: i32): bool
+	local kind = json.json_obj_get(doc, item, "mime", 4)
+	if kind < 0 or doc.toks[kind as usize].kind ~= json.JSON_STR then return false end
+	local p, n = json.json_raw_slice(doc, kind)
+	local data = json.json_obj_get(doc, item, "data", 4)
+	if data < 0 or doc.toks[data as usize].kind ~= json.JSON_STR then return false end
+	if buf.bytes_eq(p, n, "text/plain", 10) then return true end
+	if not (buf.bytes_eq(p, n, "image/png", 9) or buf.bytes_eq(p, n, "image/jpeg", 10) or buf.bytes_eq(p, n, "image/webp", 10) or
+		buf.bytes_eq(p, n, "image/gif", 9) or buf.bytes_eq(p, n, "application/pdf", 15)) then return false end
+	local value, size = json.json_raw_slice(doc, data)
+	if size == 0 or size % 4 ~= 0 then return false end
+	for i in 0 ..< size do
+		local c = value[i]
+		if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 43 or c == 47 or (c == 61 and i + 2 >= size)) then return false end
+	end
+	return true
+end
+
+export function receive(home: *const buf.Buf, msg: *const buf.Buf, doc: *const json.JsonDoc, files: i32): bool
+	if files < 0 or doc.toks[files as usize].kind ~= json.JSON_ARR then return false end
+	local pos: usize = 0
+	local i: u32 = 0
+	while pos < msg.len do
+		local id = next_id(msg.ptr, msg.len, &pos)
+		if (id as u64) == 0 then break end
+		local item = json.json_arr_get(doc, files, i)
+		local p, n = json.json_raw_slice(doc, item)
+		if not valid(doc, item) or not store(home, id, p, n) then return false end
+		i += 1
+	end
+	return i > 0 and i == doc.toks[files as usize].size
+end
+
+end

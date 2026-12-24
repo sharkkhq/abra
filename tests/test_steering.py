@@ -242,15 +242,15 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 31 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 33 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 23 more below' in row for row in middle), middle
-        tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
+        assert any('… 8 more above' in row for row in middle) and any('… 25 more below' in row for row in middle), middle
+        tty.send(b'\x1b[6~' * 4)
         last = tty.redraw(108)
-        assert any('… 31 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/fork', '/export', '/tab reopen', '/resume all', '/restart', '/road', '/allonsy')), last
-        tty.send(b'\x1b[B' * 7)  # wrap to the first command
+        assert any('… 33 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/fork', '/export', '/tab reopen', '/resume all', '/rename', '/road', '/allonsy', '/attach')), last
+        tty.send(b'\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
         assert tty.redraw(108) == menu
@@ -292,7 +292,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'71 more below')
+        tty.expect(b'73 more below')
         tty.send(b'\x1b[6~' * 5)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -672,6 +672,14 @@ def provider(cmd, work, version=None, scenario='abort'):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            if scenario != 'text-only':
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"gpt-5","input_modalities":["text"]}]}')
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.put((body, self.headers.get('Authorization')) if scenario == 'deepseek' else body['messages'])
@@ -726,13 +734,26 @@ def provider(cmd, work, version=None, scenario='abort'):
     if scenario in ('probes', 'remote-probes'):
         flags.extend(['--code-mode', 'hybrid'])
     if scenario.startswith('remote-'):
+        host_home = work
+        if scenario == 'remote-attachments':
+            host_home = work / 'peer'
+            host_home.mkdir()
         remote = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test', *flags],
-                                  env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
+                                  env=dict(HOME=str(host_home), PATH=os.environ['PATH']), cwd=host_home,
                                   stderr=subprocess.PIPE, text=True)
         flags = ['--connect', remote.stderr.readline().strip().split()[-1], '--token', 'local-test']
     if scenario != 'deepseek':
         flags.append('original')
-    tty = Terminal([*cmd, *flags], work)
+    path = os.environ['PATH']
+    if scenario.endswith('attachments'):
+        png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        (work / 'clipboard').write_bytes(png)
+        paste = work / 'wl-paste'
+        paste.write_text('#!/bin/sh\nif [ "$1" = --list-types ]; then cat "$HOME/types"; else cat "$HOME/clipboard"; fi\n')
+        (work / 'types').write_text('text/plain\nimage/png\n')
+        paste.chmod(0o700)
+        path = str(work) + ':' + path
+    tty = Terminal([*cmd, *flags], work, path=path)
     try:
         if scenario == 'deepseek':
             tty.expect(b'DeepSeek Flash')
@@ -1029,6 +1050,57 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b]52;c;')
             copied = base64.b64decode(tty.expect(b'\x07')).decode()
             assert len(copied.splitlines()) == 4 and '│' not in copied and 'a|b and x|y' in copied, copied
+        elif scenario == 'text-only':
+            replies.put(['READY'])
+            tty.expect(b'Follow up')
+            (work / 'image.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            tty.send(b'/attach image.png\r')
+            tty.expect(b'[file: image.png')
+            tty.send(b' describe\r')
+            tty.expect(b'Attachment unavailable or unsupported')
+            tty.send(b'just text\r')
+            follow = requests.get(timeout=6)
+            assert follow[-1]['content'] == 'just text' and 'image_url' not in str(follow)
+            replies.put(['TEXT_DONE'])
+            tty.expect(b'TEXT_DONE')
+        elif scenario.endswith('attachments'):
+            replies.put(['READY'])
+            tty.expect(b'Follow up')
+            note = work / 'my note.txt'
+            note.write_text('file contents π\n')
+            tty.send(b'/attach my note.txt\r')
+            tty.expect(b'[file: my note.txt')
+            note.unlink()
+            tty.send(b'\x16')
+            tty.expect(b'clipboard.png')
+            assert not re.search(r'#[a-f0-9]{24}', ''.join(tty.redraw(108)))
+            tty.send(b'\x7f\x16 describe both\r')
+            parts = requests.get(timeout=6)[-1]['content']
+            assert len(parts) == 3 and parts[0]['text'].endswith('describe both'), parts
+            assert parts[1] == {'type': 'text', 'text': 'file contents π\n'}, parts
+            assert parts[2] == {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode()}}, parts
+            tty.send(b'\x16 queued image\x1b[13;5u')
+            tty.expect(b'queued image')
+            replies.put(['FIRST_DONE'])
+            follow = requests.get(timeout=6)
+            assert follow[-3]['content'] == parts and follow[-1]['content'][1] == parts[2], follow
+            replies.put(['ATTACH_DONE'])
+            assert b'iVBOR' not in tty.expect(b'ATTACH_DONE')
+            (work / 'dropped note.md').write_text('drop me')
+            tty.send(b'\x1b[200~' + (work / 'dropped note.md').as_uri().encode() + b'\x1b[201~')
+            tty.expect(b'dropped note.md')
+            tty.send(b'\r')
+            assert requests.get(timeout=6)[-1]['content'][1]['text'] == 'drop me'
+            replies.put(['DROP_DONE'])
+            tty.expect(b'DROP_DONE')
+            (work / 'types').write_text('text/uri-list\n')
+            (work / 'clipboard').write_text((work / 'dropped note.md').as_uri() + '\r\n')
+            tty.send(b'\x16')
+            tty.expect(b'dropped note.md')
+            tty.send(b' from clipboard\r')
+            assert requests.get(timeout=6)[-1]['content'][1]['text'] == 'drop me'
+            replies.put(['PASTE_DONE'])
+            tty.expect(b'PASTE_DONE')
         elif scenario == 'titles':
             for i, candidate in enumerate(['Original...', 'You are Abra', 'Unreasonably long session name']):
                 if i:
@@ -1262,7 +1334,7 @@ if __name__ == '__main__':
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
-        for scenario in ('config', 'detach', 'remote-detach', 'titles'):
+        for scenario in ('config', 'detach', 'remote-detach', 'titles', 'attachments', 'remote-attachments', 'text-only'):
             with tempfile.TemporaryDirectory() as isolated:
                 provider(cmd, Path(isolated), scenario=scenario)
             print('PASS', scenario, flush=True)

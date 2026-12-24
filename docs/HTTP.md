@@ -77,7 +77,9 @@ The first context inspection, compaction or prompt may fetch the provider's mode
 
 ## Driving turns
 
-`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text. The TUI sets `"autoTitle":true` to request a short model-generated title on the first turn of an unnamed session. This uses the same model response, not a second request.
+`POST /sessions/:id/prompt` takes `{"message":"…"}`. Add `"skill":"name"` to expand a discovered skill with the message as its arguments. Normal prompts are literal text. The TUI sets `"autoTitle":true` to request a short model-generated title while a session has no title, including later turns after an ignored or rejected title. This uses the same model response, not a second request.
+
+When `attachments` is advertised, `message` may instead be `{"text":"Inspect [file: note.txt #0123456789abcdef01234567]","files":[{"mime":"text/plain","data":"hello"}]}`. Generate a fresh random 24-character lowercase hex ID per snapshot. The files array follows marker order; reuse an ID only for the identical snapshot. Send UTF-8 text directly and `image/png`, `image/jpeg`, `image/webp`, `image/gif` or `application/pdf` as standard base64. Do not combine with `skill`. The host stores snapshots separately; events and journals carry only text with references.
 
 For example, `{"skill":"abra","message":"plugins: Add a /hello command"}` sends the bundled plugin reference and the request in one turn. To display the reference without calling a model, `POST /sessions/:id/tool` with `{"name":"read","arguments":{"path":"skill:abra/plugins"}}`. Use `skill:abra` for the topic index.
 

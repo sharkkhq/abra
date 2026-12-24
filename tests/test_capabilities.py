@@ -31,6 +31,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers['Content-Length']))
         obj = json.loads(raw.decode('utf-8'))
         self.server.requests.append(obj)
+        if 'attachment fixture' in str(obj):
+            if 'contents' in obj:
+                data = json.dumps({'candidates': [{'content': {'parts': [{'text': 'ok'}]}, 'finishReason': 'STOP'}]}).encode()
+            elif 'input' in obj:
+                data = b'data: {"type":"response.output_text.delta","delta":"ok"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+            else:
+                data = b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\ndata: {"type":"message_stop"}\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json' if 'contents' in obj else 'text/event-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         last = obj['messages'][-1]
         if last['content'].endswith('private failure fixture'):
             data = json.dumps({'error': {'message': 'Failed to parse the request body as JSON: messages[32].content: invalid unicode code point at line 1 column 176546 private-error-body'}}).encode()
@@ -341,6 +354,20 @@ def run(cmd, root, mock):
             target = 'sessions/'+req('sessions',{'ephemeral':True},status=201)['id']
             info = req(target+'/context')
             assert mock.lookups[-1]==route and info['advertisedWindow']==info['contextWindow']==wanted, (wire,info,mock.lookups[-1])
+            text = 'attachment fixture [file: doc.pdf #0123456789abcdef01234567]'
+            data = 'JVBERi0xLjQK'
+            message = dict(text=text, files=[dict(mime='application/pdf', data=data)])
+            req(target+'/prompt', {'message': dict(text=text, files=[])}, status=400)
+            req(target+'/prompt', {'message': message})
+            obj = mock.requests[-1]
+            if wire == 'anthropic':
+                assert obj['messages'][-1]['content'][1] == dict(type='document', source=dict(type='base64', media_type='application/pdf', data=data))
+            elif wire == 'gemini':
+                assert obj['contents'][-1]['parts'][1] == dict(inlineData=dict(mimeType='application/pdf', data=data))
+            else:
+                assert obj['input'][-1]['content'][1]['file_data'] == 'data:application/pdf;base64,' + data
+            history = req(target)['messages']
+            assert history[0]['content'] == text and data not in str(history)
         finally:
             p.terminate()
             p.wait(timeout=5)

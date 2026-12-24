@@ -76,6 +76,7 @@ export struct TuiState
 	on_update: function(u64): bool
 	on_older: function(u64)
 	on_command: function(u64, u32): bool
+	on_attach: function(u64, *const u8, usize, *buf.Buf): bool
 	busy_action: u32
 	busy_commands: CompList
 	busy_first: usize
@@ -180,6 +181,7 @@ export struct TuiState
 	paste_pending: buf.Buf
 	paste_bytes: usize
 	paste_end: usize
+	has_files: bool
 	paste_prefix: buf.Buf
 	paste_wrap: buf.Buf
 	// Mouse selection in one-based screen cells: 0 idle, 1 pressed, 2 dragging.
@@ -1689,6 +1691,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 37 then return "/resume all" end
 	if idx == 38 then return "/allonsy" end
 	if idx == 39 then return "/rename" end
+	if idx == 40 then return "/attach" end
 	return ""
 end
 
@@ -1733,6 +1736,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 37 then return "search across projects" end
 	if idx == 38 then return "configure delegation roles and prompts" end
 	if idx == 39 then return "edit session name or supply a new one" end
+	if idx == 40 then return "attach a local image, PDF or text file" end
 	return "plugin command"
 end
 
@@ -3934,6 +3938,9 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 			draft.len = pos - begin
 			pos += 1
 			// Queued drafts include literal selection and delivery markers.
+			buf.buf_clear(&body)
+			local cursor = draft.len
+			if file_labels(&draft, &body, &cursor) then draft = body end
 			wrap_ansi_line_with_buf(draft.ptr, draft.len, editor_width(cap), &wrapped, &row)
 			continue
 		end
@@ -4894,26 +4901,6 @@ function selection_text(t: *const TuiState, out: *buf.Buf)
 	while out.len > 0 and out.ptr[out.len - 1] == 10 do out.len -= 1 end
 end
 
-function push_base64(out: *buf.Buf, p: *const u8, n: usize): bool
-	local table: *const u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	local i: usize = 0
-	while i < n do
-		local v = (p[i] as u32) << 16
-		if i + 1 < n then v = v | ((p[i + 1] as u32) << 8) end
-		if i + 2 < n then v = v | (p[i + 2] as u32) end
-		local q: [4]u8
-		q[0] = table[((v >> 18) & 63) as usize]
-		q[1] = table[((v >> 12) & 63) as usize]
-		q[2] = 61
-		q[3] = 61
-		if i + 1 < n then q[2] = table[((v >> 6) & 63) as usize] end
-		if i + 2 < n then q[3] = table[(v & 63) as usize] end
-		if not buf.buf_push_bytes(out, &q[0] as *const u8, 4) then return false end
-		i += 3
-	end
-	return true
-end
-
 // OSC 52 lets the terminal own the clipboard, including over SSH.
 function copy_selection(t: *TuiState)
 	local text: buf.Buf
@@ -4928,7 +4915,7 @@ function copy_text(t: *TuiState, p: *const u8, n: usize)
 	local b: buf.Buf
 	if not buf.buf_init(&b, n / 3 * 4 + 16) then return end
 	defer buf.buf_free(&b)
-	if push_esc(&b, "]52;c;") and push_base64(&b, p, n) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
+	if push_esc(&b, "]52;c;") and buf.push_base64(&b, p, n) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
 		t.copied_ns = host.time_mono_ns()
 	end
 end
@@ -6210,6 +6197,12 @@ function render_composer_frame(
 			wlines = &t.paste_wrap
 		end
 	end
+	local display: buf.Buf
+	local _display = buf.buf_init(&display, 0)
+	defer buf.buf_free(&display)
+	if t.has_files and file_labels(out, &display, &cursor) then
+		out = &display; wlines = &t.paste_wrap; folded = true
+	end
 	local nlines = wlines.len / 24
 	if folded then
 		nlines = compute_wrap_lines(out, text_w, wlines)
@@ -6827,7 +6820,7 @@ function complete_command(out: *buf.Buf, cursor: *usize, cl: *const CompList, su
 	if not buf.buf_reserve(out, item.len + 2) then return false end
 	buf.buf_clear(out)
 	local _cmd = buf.buf_push_bytes(out, &cl.items.ptr[item.off], item.len)
-	if submit and (idx == 3 or idx == 7 or idx == 12 or idx == 15) then
+	if submit and (idx == 3 or idx == 7 or idx == 12 or idx == 15 or idx == 40) then
 		local _space = buf.buf_push_byte(out, 32)
 		submit = false
 	end
@@ -6907,6 +6900,8 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	elseif ev.kind == KEY_CTRL and ev.cp == 99 then
 		if tui_queue_count(t) == 0 then return true end
 		queue_cancel_latest(t)
+	elseif ev.kind == KEY_CTRL and ev.cp == 118 then
+		local _clip = attach(t, &t.busy_draft, &t.busy_cursor, 0 as *const u8, 0, false)
 	elseif ev.kind == KEY_PASTE then
 		composer_paste(t, &t.busy_draft, &t.busy_cursor)
 	elseif ev.kind == KEY_ALT_CHAR and ev.cp == 101 then
@@ -6916,6 +6911,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 	elseif ev.kind == KEY_CTRL and ev.cp == 101 and t.busy_draft.len == 0 and t.queue_edit_id == 0 and tui_queue_count(t) > 0 then
 		local _eb2 = queue_edit_begin(t)
 	elseif ev.kind == KEY_ENTER then
+		if ev.mod_mask == 0 and attach_command(t, &t.busy_draft, &t.busy_cursor) then return false end
 		if (ev.mod_mask & MOD_SHIFT) ~= 0 and (ev.mod_mask & (MOD_ALT | MOD_CTRL)) == 0 then
 			local nl: u8 = 10
 			if buf_insert_bytes(&t.busy_draft, t.busy_cursor, &nl as *const u8, 1) then
@@ -6952,26 +6948,26 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 		// Nothing to delete in the empty composer.
 	elseif ev.kind == KEY_BACKSPACE then
 		if t.busy_cursor > 0 then
-			local pp = utf8_prev_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
+			local pp = backspace_start(&t.busy_draft, t.busy_cursor)
 			buf_delete_range(&t.busy_draft, pp, t.busy_cursor)
 			t.busy_cursor = pp
 		end
 	elseif ev.kind == KEY_DELETE then
 		if t.busy_cursor < t.busy_draft.len then
-			local np = utf8_next_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
+			local np = chip_end(&t.busy_draft, t.busy_cursor)
 			buf_delete_range(&t.busy_draft, t.busy_cursor, np)
 		end
 	elseif ev.kind == KEY_LEFT then
 		if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 			t.busy_cursor = word_prev_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
 		else
-			t.busy_cursor = utf8_prev_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
+			t.busy_cursor = backspace_start(&t.busy_draft, t.busy_cursor)
 		end
 	elseif ev.kind == KEY_RIGHT then
 		if (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 			t.busy_cursor = word_next_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
 		else
-			t.busy_cursor = utf8_next_pos(&t.busy_draft as *const buf.Buf, t.busy_cursor)
+			t.busy_cursor = chip_end(&t.busy_draft, t.busy_cursor)
 		end
 	elseif ev.kind == KEY_HOME then
 		t.busy_cursor = logical_bol(&t.busy_draft as *const buf.Buf, t.busy_cursor)
@@ -7138,6 +7134,11 @@ export function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
 		return
 	end
 	defer buf.buf_free(&san)
+	local display: buf.Buf
+	local _display = buf.buf_init(&display, 0)
+	defer buf.buf_free(&display)
+	local cursor = out.len
+	if file_labels(out, &display, &cursor) then out = &display; t.has_files = true end
 	local _sa = tui_sanitize_into(&san, out.ptr as *const u8, out.len, true)
 
 	local line: buf.Buf
@@ -7164,6 +7165,79 @@ export function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
 	// Blank line below user prompt for breathing room
 	tx_push_line(t, "" as *const u8, 0)
 	t.tx_scroll = 0
+end
+
+function file_labels(src: *const buf.Buf, display: *buf.Buf, cursor: *usize): bool
+	local pos: usize = 0
+	local start: usize = 0
+	local hidden: usize = 0
+	while pos < src.len do
+		local id = buf.attachment_id(src.ptr, src.len, &pos, "[file: ")
+		if (id as u64) == 0 then break end
+		local stop = pos - buf.ATTACH_ID - 3
+		if cursor[0] > stop and cursor[0] < pos then continue end
+		if not buf.buf_push_bytes(display, &src.ptr[start], stop - start) then return false end
+		start = pos - 1
+		if cursor[0] >= pos then hidden += start - stop end
+	end
+	if start == 0 or not buf.buf_push_bytes(display, &src.ptr[start], src.len - start) then return false end
+	cursor[0] -= hidden
+	return true
+end
+
+function chip_end(out: *const buf.Buf, cursor: usize): usize
+	if cursor < out.len and out.ptr[cursor] == 91 then
+		local end_pos = cursor
+		local id = buf.attachment_id(out.ptr, out.len, &end_pos, "[file: ")
+		if (id as u64) ~= 0 and backspace_start(out, end_pos) == cursor then return end_pos end
+	end
+	return utf8_next_pos(out, cursor)
+end
+
+function backspace_start(out: *const buf.Buf, cursor: usize): usize
+	if cursor >= buf.ATTACH_ID + 10 and out.ptr[cursor - 1] == 93 and out.ptr[cursor - buf.ATTACH_ID - 2] == 35 then
+		local i = cursor - buf.ATTACH_ID - 2
+		while i > 0 do
+			i -= 1
+			if out.ptr[i] == 93 or out.ptr[i] == 10 then break end
+			if out.ptr[i] == 91 then
+				local pos = i
+				if (buf.attachment_id(out.ptr, cursor, &pos, "[file: ") as u64) ~= 0 then return i end
+				break
+			end
+		end
+	end
+	return utf8_prev_pos(out, cursor)
+end
+
+function attach(t: *TuiState, out: *buf.Buf, cursor: *usize, p: *const u8, n: usize, replace: bool): bool
+	if not replace and out.len > 0 and (out.ptr[0] == 33 or out.ptr[0] == 47) then
+		tui_append_notice_cstr(t, TUI_NOTIFY_WARN, "Attach files to a message, not a shell or slash command.")
+		return false
+	end
+	local chips: buf.Buf
+	if not buf.buf_init(&chips, 0) then return false end
+	defer buf.buf_free(&chips)
+	if t.on_attach == nil or not t.on_attach(t.update_ctx, p, n, &chips) or not buf.buf_reserve(out, chips.len) then
+		local msg = "Could not attach file. Use a readable local image, PDF or UTF-8 text file."
+		if (p as u64) == 0 then msg = "No clipboard image or files. Install wl-paste or xclip, or use /attach <path>." end
+		tui_append_notice_cstr(t, TUI_NOTIFY_WARN, msg)
+		return false
+	end
+	if replace then buf.buf_clear(out); cursor[0] = 0 end
+	if not buf_insert_bytes(out, cursor[0], chips.ptr, chips.len) then return false end
+	cursor[0] += chips.len
+	t.has_files = true
+	t.paste_end = 0
+	return true
+end
+
+function attach_command(t: *TuiState, out: *buf.Buf, cursor: *usize): bool
+	if t.literal_draft or not buf.bytes_starts_with(out.ptr, out.len, "/attach ", 8) then return false end
+	local start: usize = 8
+	while start < out.len and out.ptr[start] == 32 do start += 1 end
+	if start < out.len then local _ok = attach(t, out, cursor, &out.ptr[start], out.len - start, true) end
+	return true
 end
 
 function paste_begin(t: *TuiState)
@@ -7223,6 +7297,10 @@ end
 // Keep the editable bytes intact. Only the prefix through the last completed
 // paste is projected; moving back into it restores ordinary editing.
 function composer_paste(t: *TuiState, out: *buf.Buf, cursor: *usize)
+	local paste = &t.paste_pending
+	if t.paste_active == 0 and t.paste_bytes == 0 and (out.len == 0 or (out.ptr[0] ~= 47 and out.ptr[0] ~= 33)) and
+		(buf.bytes_starts_with(paste.ptr, paste.len, "file:///", 8) or buf.bytes_starts_with(paste.ptr, paste.len, "'/", 2) or buf.bytes_starts_with(paste.ptr, paste.len, "\"/", 2)) and
+		attach(t, out, cursor, paste.ptr, paste.len, false) then buf.buf_clear(paste); return end
 	local before = cursor[0]
 	paste_flush(t, out, cursor, t.paste_active == 0)
 	t.paste_bytes += cursor[0] - before
@@ -7282,6 +7360,8 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		cursor = 0
 	end
 
+	local pos: usize = 0
+	if (buf.attachment_id(out.ptr, out.len, &pos, "[file: ") as u64) ~= 0 then t.has_files = true end
 	local draft: buf.Buf
 	local _di = buf.buf_init(&draft, 128)
 	defer buf.buf_free(&draft)
@@ -7415,6 +7495,10 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			end
 			scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
 			continue
+		elseif ev.kind == KEY_CTRL and ev.cp == 118 then
+			local _clip = attach(t, out, &cursor, 0 as *const u8, 0, false)
+			draft_ver += 1
+			continue
 		elseif ev.kind == KEY_PASTE then
 			composer_paste(t, out, &cursor)
 			draft_ver += 1
@@ -7446,6 +7530,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 				rc.popup_dismissed = 0
 				continue
 			end
+			if attach_command(t, out, &cursor) then draft_ver += 1; continue end
 			if cl.mode == 1 and rc.popup_rows > 0 and cl.selected < cl.count and not complete_command(out, &cursor, &cl, true) then
 				draft_ver += 1
 				continue
@@ -7487,7 +7572,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 				cursor = wp
 				draft_ver += 1
 			elseif cursor > 0 then
-				local pp = utf8_prev_pos(out as *const buf.Buf, cursor)
+				local pp = backspace_start(out, cursor)
 				buf_delete_range(out, pp, cursor)
 				cursor = pp
 				draft_ver += 1
@@ -7496,7 +7581,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			continue
 		elseif ev.kind == KEY_DELETE then
 			if cursor < out.len then
-				local np = utf8_next_pos(out as *const buf.Buf, cursor)
+				local np = chip_end(out, cursor)
 				buf_delete_range(out, cursor, np)
 				draft_ver += 1
 			end
@@ -7509,7 +7594,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			elseif (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 				cursor = word_prev_pos(out as *const buf.Buf, cursor)
 			else
-				cursor = utf8_prev_pos(out as *const buf.Buf, cursor)
+				cursor = backspace_start(out, cursor)
 			end
 			continue
 		elseif ev.kind == KEY_RIGHT then
@@ -7519,7 +7604,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			elseif (ev.mod_mask & (MOD_CTRL | MOD_ALT)) ~= 0 then
 				cursor = word_next_pos(out as *const buf.Buf, cursor)
 			else
-				cursor = utf8_next_pos(out as *const buf.Buf, cursor)
+				cursor = chip_end(out, cursor)
 			end
 			continue
 		elseif ev.kind == KEY_HOME then

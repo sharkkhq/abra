@@ -19,6 +19,7 @@ export struct AcpPromptReq
 	sys_len:           usize
 	user_ptr:          *const u8
 	user_len:          usize
+	files:             *const buf.Buf
 	out_text:          *buf.Buf
 	stream_cb_fn:      u64
 	stream_cb_ctx:     u64
@@ -27,7 +28,7 @@ export struct AcpPromptReq
 	completion_tokens: u64
 	cached_tokens:     u64
 end
-const assert(sizeof(AcpPromptReq) == 88)
+const assert(sizeof(AcpPromptReq) == 96)
 
 export struct AcpTerminal
 	id:              buf.Buf
@@ -47,6 +48,7 @@ export struct AcpClient
 	default_tier:    bool
 	interactive:     bool
 	first_prompt:    bool
+	no_images:       bool
 	seat_models:     *buf.Buf // non-null only for a discovery-only session
 	child_pid:       i64
 	wr_fd:           i64
@@ -1716,6 +1718,15 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 		_terminate_child(c)
 		return false
 	end
+	local init: json.JsonDoc
+	json.json_doc_init(&init)
+	defer json.json_doc_free(&init)
+	c.no_images = false
+	if json.json_parse(&init, result.ptr, result.len) then
+		local caps = _get(&init, _get(&init, 0, "agentCapabilities"), "promptCapabilities")
+		local image, known = json.json_as_bool_loose(&init, _get(&init, caps, "image"))
+		c.no_images = caps >= 0 and (not known or not image)
+	end
 	buf.buf_clear(&params)
 	buf.buf_clear(&result)
 	ok = buf.buf_push_cstr(&params, "{\"cwd\":" as *const u8)
@@ -2367,8 +2378,8 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		ok = ok and buf.buf_push_cstr(&request, "\"},{\"type\":\"text\",\"text\":")
 	end
 	c.first_prompt = false
-	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len)
-	ok = ok and buf.buf_push_cstr(&request, "}]}}" as *const u8)
+	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len) and buf.buf_push_byte(&request, 125)
+	ok = ok and buf.buf_push_bytes(&request, req.files.ptr, req.files.len) and buf.buf_push_cstr(&request, "]}}")
 	local deadline = host.time_mono_ns() + 300000000000
 	if not ok or not _send_deadline(c, request.ptr as *const u8, request.len, deadline) then
 		_set_error_cstr(c, "ACP prompt write failed" as *const u8)

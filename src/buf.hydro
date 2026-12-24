@@ -19,6 +19,8 @@ export struct Slice
 end
 const assert(sizeof(Slice) == 16)
 
+export const ATTACH_ID: usize = 24
+
 region text
 
 function page_align(n: usize): usize
@@ -466,6 +468,138 @@ export function parse_i64(s: *const u8, len: usize): (i64, bool)
 		return 0, false
 	end
 	return uv as i64, true
+end
+
+export function run_cmd(exe: *const u8, argv: *const u64, envp: *const u64, timeout_ns: u64, out: *Buf, merge_errors: bool): bool
+	buf_clear(out)
+	local args: [6]u64
+	local fds: [3]i64
+	host.mem_zero(&args[0] as *u8, 48)
+	args[0] = exe as u64
+	args[1] = argv as u64
+	args[4] = 2 | 16 | 128 // stdout pipe, stdin /dev/null, setsid
+	if merge_errors then args[4] = args[4] | 8 end
+	args[5] = (&fds[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	if pid <= 0 then return false end
+	local out_r = fds[1]
+	if out_r < 0 then
+		local _k1 = host.proc_kill(0 - pid, 9)
+		local _k2 = host.proc_kill(pid, 9)
+		local _w = host.proc_wait(pid, 0)
+		return false
+	end
+	local _nb = host.net_set_nonblock(out_r, 1)
+
+	local deadline = host.time_mono_ns() + timeout_ns
+	local pfds: [1]i64
+	pfds[0] = out_r
+	local ready: [1]u32
+	local chunk: [4096]u8
+	local ok = true
+	local timed_out = false
+
+	while ok do
+		local now = host.time_mono_ns()
+		if now >= deadline then
+			timed_out = true
+			break
+		end
+		local wait_ms = ((deadline - now) + 999999) / 1000000
+		local pr = host.poll_fds(&pfds[0], 1, wait_ms as i64, &ready[0])
+		if pr < 0 then
+			if pr == -4 then continue end
+			ok = false
+			break
+		end
+		if pr == 0 or ready[0] == 0 then continue end
+		local n = host.fd_read(out_r, &chunk[0], 4096)
+		if n > 0 then
+			ok = buf_push_bytes(out, &chunk[0] as *const u8, n as usize)
+		elseif n == 0 then
+			break
+		elseif n == -4 or n == -11 then
+			continue
+		else
+			ok = false
+			break
+		end
+	end
+
+	local _close = host.fs_close(out_r)
+
+	local ec: i64 = -2
+	while ok and not timed_out do
+		ec = host.proc_wait(pid, 1)
+		if ec ~= -2 then break end
+		if host.time_mono_ns() >= deadline then
+			timed_out = true
+			break
+		end
+		local _s = host.sleep_ns(1000000)
+	end
+
+	if not ok or timed_out then
+		local _k1 = host.proc_kill(0 - pid, 9)
+		local _k2 = host.proc_kill(pid, 9)
+		local _w = host.proc_wait(pid, 0)
+		buf_clear(out)
+		return false
+	end
+
+	if ec ~= 0 then
+		buf_clear(out)
+		return false
+	end
+	return true
+end
+
+export function attachment_id(p: *const u8, n: usize, pos: *usize, marker: *const u8): *const u8
+	while pos[0] < n do
+		local first, found = bytes_find(p, n, marker, 7, pos[0])
+		if not found then break end
+		local last = first + 7
+		while last < n and p[last] ~= 91 and p[last] ~= 93 and p[last] ~= 10 do last += 1 end
+		if last == n then break end
+		pos[0] = last
+		if p[last] ~= 93 then continue end
+		pos[0] += 1
+		if last < first + 9 + ATTACH_ID or p[last - ATTACH_ID - 1] ~= 35 or p[last - ATTACH_ID - 2] ~= 32 then continue end
+		local id = &p[last - ATTACH_ID]
+		local valid = true
+		for i in 0 ..< ATTACH_ID do
+			if not ((id[i] >= 48 and id[i] <= 57) or (id[i] >= 97 and id[i] <= 102)) then valid = false end
+		end
+		if valid then return id end
+	end
+	return 0 as *const u8
+end
+
+function base64_char(v: u32): u8
+	if v < 26 then return (65 + v) as u8 end
+	if v < 52 then return (97 + v - 26) as u8 end
+	if v < 62 then return (48 + v - 52) as u8 end
+	if v == 62 then return 43 end
+	return 47
+end
+
+export function push_base64(out: *Buf, p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		local v = (p[i] as u32) << 16
+		if i + 1 < n then v = v | ((p[i + 1] as u32) << 8) end
+		if i + 2 < n then v = v | (p[i + 2] as u32) end
+		local q: [4]u8
+		q[0] = base64_char((v >> 18) & 63)
+		q[1] = base64_char((v >> 12) & 63)
+		q[2] = 61
+		q[3] = 61
+		if i + 1 < n then q[2] = base64_char((v >> 6) & 63) end
+		if i + 2 < n then q[3] = base64_char(v & 63) end
+		if not buf_push_bytes(out, &q[0] as *const u8, 4) then return false end
+		i += 3
+	end
+	return true
 end
 
 // Read entire file dynamically into `out` (zero cap). Returns true on success.

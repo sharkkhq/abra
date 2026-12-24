@@ -11,6 +11,7 @@ import "asm/chai_bridge.asm" as cb
 import "abra/buf.asm" as buf
 import "abra/progress.asm" as progress
 import "abra/json.asm" as json
+import "abra/attachments.asm" as attachments
 import "abra/tools.asm" as tools
 import "abra/session.asm" as sess
 import "abra/journal.asm" as journal
@@ -73,6 +74,7 @@ emit_once toml_std.text
 emit_once buf.text
 emit_once progress.text
 emit_once json.text
+emit_once attachments.text
 emit_once tools.text
 emit_once sess.text
 emit_once journal.text
@@ -107,6 +109,7 @@ emit_once client.text
 emit_once agent.text
 
 emit_once host.rodata
+emit_once attachments.rodata
 emit_once cb.rodata
 emit_once mcp_std.rodata
 emit_once tools.rodata

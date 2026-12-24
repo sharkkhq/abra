@@ -19,6 +19,7 @@ HYDRO_MODS := \
 	abra/markdown.asm \
 	abra/shades.asm \
 	abra/json.asm \
+	abra/attachments.asm \
 	abra/tools.asm \
 	abra/session.asm \
 	abra/journal.asm \
@@ -148,6 +149,10 @@ abra/copilot_sdk.asm: src/copilot_sdk.hydro src/buf.hydro asm/host.asm | abra
 abra/compact.asm: src/compact.hydro src/buf.hydro src/session.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
+abra/attachments.asm: src/attachments.hydro src/buf.hydro src/json.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/agent.asm abra/provider.asm abra/server.asm: src/attachments.hydro
 abra/provider.asm: src/provider.hydro src/acp.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
