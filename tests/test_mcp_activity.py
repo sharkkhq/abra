@@ -376,7 +376,7 @@ def tool_cards(cmd, work):
             row = next(r for r in rows if needle in r)
             assert '\x1b[31m× ' in row, (needle, row)
 
-    args = [*cmd, '--standalone', '--no-plugins', '--provider', 'copilot-oauth', '--subagents', '--session', 'cards.abra']
+    args = [*cmd, '--no-plugins', '--provider', 'copilot-oauth', '--subagents', '--session', 'cards.abra']
     tty = Terminal(args, work, path=path)
     try:
         tty.expect(b'\x1b[?25h')

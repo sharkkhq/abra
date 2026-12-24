@@ -120,6 +120,8 @@ Abra tool completions include `outcome`: `completed`, `no_match`, `validation_fa
 
 ## Direct actions and history
 
+`POST /sessions/:id/tool` also accepts `Accept: text/event-stream`. It sends `started` with a control ID, live `activity` previews, then `done` with the normal JSON tool result. Use the `started` ID as `Last-Event-ID` for `/abort`. Disconnecting does not cancel the tool. These frames are not part of prompt replay; a missing result is unconfirmed, not a reason to retry automatically.
+
 | Method and path | Behavior |
 | --- | --- |
 | `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode, outcome}`. Uses the session's native dispatcher and permissions. For `bash`, `expected_exit_codes` can declare additional normal probe statuses (integers 0–123). Probe misses return `isError:false` with the original `exitCode`. Direct calls do not add messages. |

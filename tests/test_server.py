@@ -136,7 +136,15 @@ def road_pairing(cmd, root):
         session = api(f'http://127.0.0.1:{info["port"]}', info['token'], 'sessions',
                       {'messages': [dict(role='user', content='persisted on Road')]}, status=201)
         with tempfile.TemporaryDirectory() as home:
-            tty = Terminal([*cmd, '--standalone', '--no-plugins'], home, path)
+            # Both clients share one simulated tunnel. Only the host should bind it.
+            config = Path(home, '.abra/road.json')
+            config.parent.mkdir()
+            config.write_text('{}')
+            config.chmod(0o600)
+            subprocess.run([*cmd, 'server', 'start'], env=dict(HOME=home, PATH=path), cwd=home,
+                           capture_output=True, check=True, timeout=10)
+            config.unlink()
+            tty = Terminal([*cmd, '--no-plugins'], home, path)
             def connect():
                 tty.send(b'/road\r')
                 tty.expect(b'Silph Road / Machines')
@@ -277,7 +285,7 @@ def browse_peer(cmd, root, owner, request, path, proxy, provider):
 printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.10.0.2  Direct' 'studio  10.10.0.3   Relay '
 """)
         status.chmod(0o700)
-        tty = Terminal([*cmd, '--standalone', '--no-plugins'], root, tools + ':' + os.environ['PATH'])
+        tty = Terminal([*cmd, '--no-plugins'], root, tools + ':' + os.environ['PATH'])
         try:
             tty.expect(b'What would you like')
             config = root / '.abra/road.json'
@@ -485,6 +493,32 @@ def shared_clients(cmd, root, provider):
             peer.expect(b'Follow up')
             clients[0].expect(b'reply continued')
             assert request(path)['msg_count'] == 16
+        finally:
+            peer.close()
+
+        # Explicit journals use the same server worker and survive client exit.
+        provider.started.clear()
+        provider.release.clear()
+        explicit = [*args, '--session', 'named.abra']
+        peer = Terminal(explicit, root)
+        try:
+            peer.expect(b'What would you like')
+            peer.send(b'hold\r')
+            assert provider.started.wait(5)
+            running, = [s for s in request('sessions') if s['busy']]
+            assert running['attached'] and running['durable']
+            peer.send(b'/exit\r')
+            peer.expect(b'\x1b[?1049l')
+            assert peer.proc.wait(timeout=5) == 0
+            assert request('sessions/' + running['id'])['busy']
+        finally:
+            provider.release.set()
+            peer.close()
+        peer = Terminal(explicit, root)
+        try:
+            peer.expect(b'reply hold')
+            assert (root / 'named.abra').is_file()
+            assert 'named.abra' not in (root / '.abra/live-local.json').read_text()
         finally:
             peer.close()
 

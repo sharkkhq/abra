@@ -121,25 +121,24 @@ def exercise(cmd, root, mock):
         p.terminate()
         p.wait(timeout=5)
 
-    for flags in ([], ['--standalone']):
-        mock.follow_up.clear()
-        tty = Terminal([*cmd, *args, *flags, '--context-window', '32000', 'fixture'], root)
-        try:
-            tty.expect(b'Checked.')
-            tty.expect(b'Follow up')
-            before = len(mock.sizes)
-            tty.send(b'/compact\r')
-            tty.expect(b'Context ~')
-            tty.expect(b'/32000 tokens')
-            tty.send(b'/context\r')
-            tty.expect(b'Context ~')
-            assert len(mock.sizes) == before
-            tty.send(b'next\r')
-            assert mock.follow_up.wait(5), tty.screen[-300:]
-            assert mock.messages[1]['content'].endswith('fixture') and '[read session:3]' in mock.messages[3]['content'], (flags, [(m['role'], (m.get('content') or '')[:40]) for m in mock.messages[:5]])
-            tty.expect(b'Checked.')
-        finally:
-            tty.close()
+    mock.follow_up.clear()
+    tty = Terminal([*cmd, *args, '--context-window', '32000', 'fixture'], root)
+    try:
+        tty.expect(b'Checked.')
+        tty.expect(b'Follow up')
+        before = len(mock.sizes)
+        tty.send(b'/compact\r')
+        tty.expect(b'Context ~')
+        tty.expect(b'/32000 tokens')
+        tty.send(b'/context\r')
+        tty.expect(b'Context ~')
+        assert len(mock.sizes) == before
+        tty.send(b'next\r')
+        assert mock.follow_up.wait(5), tty.screen[-300:]
+        assert mock.messages[1]['content'].endswith('fixture') and '[read session:3]' in mock.messages[3]['content'], ([(m['role'], (m.get('content') or '')[:40]) for m in mock.messages[:5]])
+        tty.expect(b'Checked.')
+    finally:
+        tty.close()
 
 
 if __name__ == '__main__':

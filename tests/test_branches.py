@@ -1,5 +1,5 @@
 """Exercise /tree branches, /fork, Markdown /export, cross-project /resume,
-restored tabs and stashed drafts against a local mock provider."""
+stashed drafts between tabs against a local mock provider."""
 import http.server
 import json
 import os
@@ -37,15 +37,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-
-def recorded(blob):
-    """Return the branch records of an exported ABRA1 journal."""
-    return [json.loads(line) for line in blob.splitlines() if line.strip()]
-
-
-def user_texts(records, kinds=('user',)):
-    return [r['data'] for r in records if r['type'] in kinds]
 
 
 def exercise(cmd, work, srv):
@@ -86,17 +77,6 @@ def exercise(cmd, work, srv):
                     break
         assert tty.proc.wait(timeout=5) == 0
 
-    def fresh_workspace():
-        # Drop the persisted tab workspace so the next TUI starts empty.
-        for saved in (config / 'tabs').glob('*.json'):
-            saved.unlink()
-
-    def export(path):
-        p = subprocess.run([*cmd, 'sessions', 'export', str(path)], cwd=work, env=env,
-                           text=True, capture_output=True, timeout=10)
-        assert p.returncode == 0, (path, p.returncode, p.stderr, p.stdout)
-        return recorded(p.stdout)
-
     def prompt(tty, text):
         answer = len(srv.turns) + 1
         tty.send(text.encode() + b'\r')
@@ -105,39 +85,29 @@ def exercise(cmd, work, srv):
         return answer
 
     # ---- /tree interactive branches -------------------------------------
-    tty = Terminal([*base, '--standalone'], work)
+    tty = Terminal(base, work)
     try:
         tty.expect(b'What would you like')
         prompt(tty, 'first question')
         tty.send(b'/tree\r')
         tty.expect(b'Session tree')
         rows = '\n'.join(tty.redraw(120, 32))
-        assert 'first question' in rows and 'current' in rows, rows
-        # Filter to the user node and branch from there.
+        assert 'first question' in rows and 'branch here' in rows, rows
         tty.send(b'first question\r')
-        tty.expect(b'Switched to node #')
+        tty.expect(b'Branch')
         tty.expect(b'first question')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'first question' in rows and 'ANSWER_1' not in rows, rows
         tty.send(b'\x15')
         prompt(tty, 'second branch')
         assert len(srv.turns[-1]) == 1 and srv.turns[-1][0]['content'].endswith('second branch')
-        # The abandoned assistant node is still reachable from the picker.
-        tty.send(b'/tree\r')
-        tty.expect(b'Session tree')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'ANSWER_1' in rows and 'other branch' in rows, rows
-        tty.send(b'ANSWER_1\r')
-        tty.expect(b'Switched to node #')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'ANSWER_1' in rows and 'second branch' not in rows, rows
+        tty.send(b'\x1b1')
+        tty.expect(b'ANSWER_1')
         prompt(tty, 'rejoin')
         # Cancel keeps the current branch.
         tty.send(b'/tree\r')
         tty.expect(b'Session tree')
         tty.expect(b'Esc cancel')
         tty.send(b'\x03')
-        tty.expect(b'Branch unchanged')
+        tty.expect(b'Follow up')
         quit(tty)
     finally:
         tty.close()
@@ -146,57 +116,19 @@ def exercise(cmd, work, srv):
     assert [m['content'] for m in history if m['role'] == 'user'] == ['first question', 'rejoin', 'after branch'], history
     assert history[1]['content'] == '**ANSWER_1**', history
     assert 'second branch' not in str(history)
-    # /tree <node> jumps directly and refuses unknown nodes.
-    journal, = (config / 'sessions').glob('*/*.abra')
-    records = export(journal)
-    assistant = next(r['id'] for r in records if r['type'] == 'assistant')
-    tty = Terminal([*base, '--standalone', '--continue'], work)
+    # A new client can reopen the source independently of the branch.
+    tty = Terminal([*base, '--continue'], work)
     try:
-        tty.expect(b'Follow up')
-        tty.send(f'/tree {assistant}\r'.encode())
-        tty.expect(b'Switched to node #')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'ANSWER_1' in rows and 'after branch' not in rows, rows
+        tty.expect(b'after branch')
         tty.send(b'/tree 99999\r')
-        tty.expect(b'Unknown session node')
+        tty.expect(b'Cannot branch here')
         quit(tty)
     finally:
         tty.close()
 
-    # ---- /fork ----------------------------------------------------------
-    tty = Terminal([*base, '--standalone', '--continue'], work)
-    try:
-        tty.expect(b'Follow up')
-        before = len(list((config / 'sessions').glob('*/*.abra')))
-        tty.send(b'/fork forked chat\r')
-        tty.expect(b'Forked into tab')
-        tty.expect(b'Follow up')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'forked chat' in rows, rows
-        prompt(tty, 'only in fork')
-        # Back on the original tab the fork is not part of this conversation.
-        tty.send(b'\x1b1')
-        tty.expect(b'Follow up')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'only in fork' not in rows, rows
-        prompt(tty, 'only in original')
-        quit(tty)
-        after = list((config / 'sessions').glob('*/*.abra'))
-        assert len(after) == before + 1, (before, after)
-    finally:
-        tty.close()
-    fork, = [p for p in (config / 'sessions').glob('*/*.abra') if 'fork-' in p.name]
-    fork_records = export(fork)
-    fork_users = user_texts(fork_records)
-    assert 'only in fork' in fork_users and 'only in original' not in fork_users, fork_users
-    assert any(r['type'] == 'session_info' and r['data'] == 'forked chat' for r in fork_records), fork_records
-    original = [p for p in (config / 'sessions').glob('*/*.abra') if p != fork]
-    assert any('only in original' in user_texts(export(p)) for p in original)
-    assert not any('only in fork' in user_texts(export(p)) for p in original)
     # ---- Markdown /export ----------------------------------------------
-    fresh_workspace()
     before = set((config / 'sessions').glob('*/*.abra'))
-    tty = Terminal([*base, '--standalone'], work)
+    tty = Terminal(base, work)
     try:
         tty.expect(b'What would you like')
         prompt(tty, 'plain draft')
@@ -230,13 +162,13 @@ def exercise(cmd, work, srv):
         tty.close()
 
     # Export and fork behave when there is no saved project history.
-    tty = Terminal([*base, '--no-session', '--standalone'], work)
+    tty = Terminal([*base, '--no-session'], work)
     try:
         tty.expect(b'What would you like')
         prompt(tty, 'ephemeral note')
         tty.send(b'/fork\r')
-        tty.expect(b'Fork needs')
-        tty.expect(b'project history')
+        tty.expect(b'Fork')
+        tty.expect(b'Follow up')
         tty.send(b'/export ephemeral.md\r')
         text = wait_file(work / 'ephemeral.md')
         assert '**User**\n\nephemeral note' in text, text
@@ -245,9 +177,8 @@ def exercise(cmd, work, srv):
         tty.close()
 
     # ---- /resume across projects ---------------------------------------
-    fresh_workspace()
     run('-p', 'other project question', cwd=other)
-    tty = Terminal([*base, '--standalone'], work)
+    tty = Terminal(base, work)
     try:
         tty.expect(b'What would you like')
         tty.send(b'/resume all\r')
@@ -268,8 +199,7 @@ def exercise(cmd, work, srv):
         'other project question', 'crossed project', 'stays in other'], srv.turns[-1]
 
     # ---- restored tabs and stashed drafts ------------------------------
-    fresh_workspace()
-    tty = Terminal([*base, '--standalone'], work)
+    tty = Terminal(base, work)
     try:
         tty.expect(b'What would you like')
         prompt(tty, 'persist one')
@@ -282,17 +212,6 @@ def exercise(cmd, work, srv):
         tty.expect(b'Follow up')
         rows = '\n'.join(tty.redraw(120, 32))
         assert 'persist one' in rows and 'unsent draft' not in rows, rows
-        quit(tty)
-    finally:
-        tty.close()
-    workspace = list((config / 'tabs').glob('*.json'))
-    assert len(workspace) == 1, workspace
-    tty = Terminal([*base, '--standalone'], work)
-    try:
-        tty.expect(b'Follow up')
-        rows = '\n'.join(tty.redraw(120, 32))
-        assert 'persist one' in rows and 'persist two' in rows, rows
-        assert 'unsent draft' not in rows, rows
         tty.send(b'\x1b2')
         tty.expect(b'unsent draft')
         rows = '\n'.join(tty.redraw(120, 32))
@@ -300,7 +219,7 @@ def exercise(cmd, work, srv):
         answer = len(srv.turns) + 1
         tty.send(b'\r')
         tty.expect(f'ANSWER_{answer}'.encode())
-        assert srv.turns[-1][0]['content'] == 'persist two', srv.turns[-1]
+        assert srv.turns[-1][0]['content'].endswith('persist two'), srv.turns[-1]
         assert srv.turns[-1][-1]['content'] == 'unsent draft', srv.turns[-1]
         quit(tty)
     finally:
@@ -339,7 +258,7 @@ def exercise(cmd, work, srv):
     finally:
         tty.close()
     # Another project keeps its own workspace.
-    tty = Terminal([*base, '--standalone'], other)
+    tty = Terminal(base, other)
     try:
         tty.expect(b'What would you like')
         rows = '\n'.join(tty.redraw(120, 32))

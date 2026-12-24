@@ -152,7 +152,7 @@ def exercise(cmd, work, srv):
     run('--continue', '-p', 'stay in original project')
     assert 'after recovery' in str(srv.turns[-1]) and 'new project' not in str(srv.turns[-1])
     # Closing a background tab must leave the active journal writable.
-    tty = Terminal([*base, '--standalone'], work)
+    tty = Terminal(base, work)
     try:
         tty.expect(b'What would you like')
         for i, text in enumerate(('park this', 'keep this', 'still here')):
@@ -167,7 +167,7 @@ def exercise(cmd, work, srv):
             tty.expect(' · example · '.encode())
     finally:
         tty.close()
-    tty = Terminal([*base, '--standalone', '--continue'], work)
+    tty = Terminal([*base, '--continue'], work)
     try:
         tty.expect(b'Follow up')
         rows = tty.redraw(108)
@@ -191,7 +191,7 @@ def exercise(cmd, work, srv):
     run('-p', long_title, cwd=modal_ws)
     for i in range(1, 14):
         run('-p', f'Session topic {i:02d} beta-check', cwd=modal_ws)
-    tty = Terminal([*base, '--standalone'], modal_ws)
+    tty = Terminal(base, modal_ws)
     try:
         tty.expect(b'What would you like')
         tty.send(b'/resume\r')

@@ -176,7 +176,7 @@ def test_live_discovery(cmd, work):
     for corrupt in (False, True):
         if corrupt:
             cache.write_bytes(b'invalid\x1b[0m\npartial')
-        tty = Terminal([*cmd, '--standalone', '--no-plugins', '--provider', 'acp'], work, path=str(work))
+        tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work, path=str(work))
         try:
             tty.expect(b'Google Antigravity ACP')
             tty.send(b'/model\r')
@@ -209,7 +209,7 @@ def test_live_discovery(cmd, work):
     # /acp refresh replaces a stale cache in-session.
     cache.write_text('stale-model\t0\n')
     (work / 'discovery').unlink(missing_ok=True)
-    tty = Terminal([*cmd, '--standalone', '--no-plugins', '--provider', 'acp'], work, path=str(work))
+    tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work, path=str(work))
     try:
         tty.expect(b'Google Antigravity ACP')
         tty.send(b'/acp refresh\r')
@@ -325,7 +325,7 @@ def test_offline_fallback(cmd, work):
     assert len(out4) == 23 and out4[0] == 'gemini-4-neon-high', out4
 
     # 7e. TUI /model offline fallback groups static variants cleanly without crashing.
-    tty = Terminal([*cmd, '--standalone', '--no-plugins', '--provider', 'acp'], work, path='/nonexistent')
+    tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work, path='/nonexistent')
     try:
         tty.expect(b'Google Antigravity ACP')
         tty.send(b'/model\rcarbon\r')

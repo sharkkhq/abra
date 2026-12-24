@@ -486,7 +486,7 @@ def model_picker(cmd, work, remote=False):
 
 def provider_setup(cmd, work):
     config = work / '.abra/providers.toml'
-    args = [*cmd, '--standalone', '--no-plugins']
+    args = [*cmd, '--no-plugins']
     tty = Terminal(args, work)
     try:
         tty.expect(b'\x1b[?25h')
@@ -518,6 +518,7 @@ def provider_setup(cmd, work):
         tty.send(b'/model\rv4-pro\rmax\r')
         tty.expect('Switched model -> DeepSeek/DeepSeek V4 Pro · max'.encode())
         tty.send(b'/effort default\r')
+        tty.expect(b'/effort default')
         tty.expect(b'Switched model -> DeepSeek/DeepSeek V4 Pro')
         assert config.with_name('last-model').read_text() == 'deepseek/deepseek-v4-pro'
     finally:
@@ -667,13 +668,13 @@ def provider(cmd, work, version=None, scenario='abort'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.put((body, self.headers.get('Authorization')) if scenario == 'deepseek' else body['messages'])
             last = body['messages'][-1]['content']
-            if scenario in ('remote-queue', 'standalone-queue') and last.endswith('original'):
+            if scenario == 'remote-queue' and last.endswith('original'):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
                 self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n')
             if (scenario == 'remote-abort' or
-                    scenario in ('remote-queue', 'standalone-queue', 'queue') and last.endswith('original') or
+                    scenario in ('remote-queue', 'queue') and last.endswith('original') or
                     scenario == 'queue' and last == 'wronf'):
                 self.connection.settimeout(5)
                 if self.connection.recv(1) == b'':
@@ -716,8 +717,6 @@ def provider(cmd, work, version=None, scenario='abort'):
     remote = None
     if scenario in ('probes', 'remote-probes'):
         flags.extend(['--code-mode', 'hybrid'])
-    if scenario in ('standalone-layout', 'standalone-config', 'standalone-queue', 'probes'):
-        flags.append('--standalone')
     if scenario.startswith('remote-'):
         remote = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test', *flags],
                                   env=dict(HOME=str(work), PATH=os.environ['PATH']), cwd=work,
@@ -744,7 +743,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             replies.put(dict(tool_calls=[dict(index=0, id='active', type='function', function=dict(
                 name='bash', arguments=json.dumps({'command': 'sleep 1; echo still-running'})))]))
             tty.expect(b'1 shell')
-        if scenario in ('config', 'standalone-config'):
+        if scenario == 'config':
             assert 'use the chai tool first' not in first[0]['content']
             for enabled in (True, False):
                 marker = f'CONFIG_READY_{enabled}'
@@ -954,7 +953,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert [m['role'] for m in turn[-4:]] == ['assistant', 'tool', 'tool', 'user'], turn
             assert 'running-complete' in turn[-3]['content'] and 'Skipped' in turn[-2]['content']
             assert turn[-1]['content'] == 'change direction' and not (work / 'stale').exists()
-        elif scenario in ('remote-queue', 'standalone-queue'):
+        elif scenario == 'remote-queue':
             tty.expect(b'partial answer')
             tty.send(b'follow up\r')
             tty.expect(b'queued 1')
@@ -1111,7 +1110,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'ordinary follow up\r')
             turn = requests.get(timeout=5)
             assert turn[-1]['content'] == 'ordinary follow up' and 'mdoel' not in str(turn), turn
-        elif scenario in ('layout', 'remote-layout', 'standalone-layout'):
+        elif scenario in ('layout', 'remote-layout'):
             tty.expect(b'\x1b[0;32mthinking')
             assert 'Abra-Title:' in first[-1]['content'], first
             name = 'Fix 東京 terminal layout regressions'
@@ -1220,7 +1219,7 @@ if __name__ == '__main__':
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
-        for scenario in ('config', 'standalone-config', 'detach', 'remote-detach'):
+        for scenario in ('config', 'detach', 'remote-detach'):
             with tempfile.TemporaryDirectory() as isolated:
                 provider(cmd, Path(isolated), scenario=scenario)
             print('PASS', scenario, flush=True)
@@ -1228,7 +1227,7 @@ if __name__ == '__main__':
                         '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'cert.pem'],
                        cwd=work, capture_output=True, check=True)
         for version in [None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2]:
-            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'busy-tabs', 'remote-busy-tabs', 'deepseek', 'scroll', 'layout', 'remote-layout', 'standalone-layout', 'markdown', 'table', 'restore', 'unsteer', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue', 'standalone-queue']):
+            for scenario in ['abort', 'stream', 'queue'] + ([] if version else ['commands', 'remote-commands', 'busy-tabs', 'remote-busy-tabs', 'deepseek', 'scroll', 'layout', 'remote-layout', 'markdown', 'table', 'restore', 'unsteer', 'tools', 'groups', 'remote-groups', 'probes', 'remote-probes', 'redirect', 'batch', 'remote-abort', 'remote-queue']):
                 if scenario.startswith('remote-') or scenario == 'probes':
                     # Independent foreground launches now restore the same
                     # project catalog. Each protocol fixture needs a fresh one.

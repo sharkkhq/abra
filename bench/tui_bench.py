@@ -108,7 +108,7 @@ def interactive_bench(arch: str) -> dict[str, dict[str, object]]:
         road.chmod(0o700)
         threading.Thread(target=model.serve_forever, daemon=True).start()
         started = time.perf_counter_ns()
-        tty = Terminal([*cmd, '--standalone', '--provider', 'openai', '--api-key', 'fixture',
+        tty = Terminal([*cmd, '--provider', 'openai', '--api-key', 'fixture',
                         '--base-url', f'http://127.0.0.1:{model.server_port}/v1'], home, path=tmp)
 
         def elapsed(name, since):

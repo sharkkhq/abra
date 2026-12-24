@@ -128,7 +128,7 @@ def assert_subq_request(provider, index=0):
 def run_mode(cmd, root, deepseek, subq, mode):
     write_providers(root, deepseek, subq)
     env = dict(HOME=str(root), PATH=os.environ['PATH'])
-    if mode == 'standalone':
+    if mode == 'managed':
         agent = root / '.abra/agents/review.md'
         agent.parent.mkdir()
         agent.write_text('---\nname: review\nmodel: subq/subq-savant-latest\n---\nReview code.\n')
@@ -152,7 +152,7 @@ def run_mode(cmd, root, deepseek, subq, mode):
         # Reopen with a saved selection and a conflicting active provider.
         saved = root / '.abra/last-model'
         saved.write_text('subq/subq-savant-latest')
-        tty = Terminal([*cmd, '--no-plugins', '--standalone'], root)
+        tty = Terminal([*cmd, '--no-plugins'], root)
         try:
             tty.expect(b'What would you like')
             tty.send(b'Who are you?\r')
@@ -165,9 +165,7 @@ def run_mode(cmd, root, deepseek, subq, mode):
             subq.requests.clear()
     server = None
     args = [*cmd, '--no-plugins']
-    if mode == 'standalone':
-        args.append('--standalone')
-    elif mode == 'connect':
+    if mode == 'connect':
         server = subprocess.Popen(
             [*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'routing-local'],
             cwd=root, env=env, stderr=subprocess.PIPE, text=True,
@@ -233,7 +231,7 @@ def run_mode(cmd, root, deepseek, subq, mode):
 
 
 def main(cmd):
-    for mode in ('standalone', 'connect', 'managed', 'override'):
+    for mode in ('connect', 'managed', 'override'):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with MockProvider('deepseek', 'openai-compat') as deepseek, \

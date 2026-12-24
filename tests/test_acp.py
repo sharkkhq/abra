@@ -562,7 +562,7 @@ def main():
         subprocess.run([*cmd, '--provider', 'acp', '-p', 'split events'], cwd=work, env=env,
                        timeout=10, check=True, capture_output=True)
         from test_steering import Terminal
-        tty = Terminal([*cmd, '--standalone', '--no-plugins'], work)
+        tty = Terminal([*cmd, '--no-plugins'], work)
         try:
             tty.expect(b'What would you like')
             tty.send(b'/resume\rsplit events\r')

@@ -492,7 +492,9 @@ export function control(c: *const RemoteClient, id: *const buf.Buf, action: *con
 	if (id as u64) == 0 then
 		if not _req_url_root(&r, action, buf.cstr_len(action)) then return false end
 	elseif not _req_url_session(&r, id.ptr, id.len, action) then return false end
-	if c.road and ((c.cursor as u64) == 0 or c.cursor[0] == 0 or not cursor_header(&r, c.cursor[0])) then return false end
+	if (c.cursor as u64) ~= 0 then
+		if c.cursor[0] == 0 or not cursor_header(&r, c.cursor[0]) then return false end
+	elseif c.road then return false end
 	r.body = "{}"
 	r.body_len = 2
 	local resp: http.HttpResp
@@ -501,9 +503,9 @@ export function control(c: *const RemoteClient, id: *const buf.Buf, action: *con
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp)
 end
 
-export function session_shell(c: *const RemoteClient, id: *const buf.Buf, line: *const buf.Buf, out: *buf.Buf, failed: *bool): bool
+export function session_shell(c: *const RemoteClient, id: *const buf.Buf, line: *const buf.Buf, callback: u64, ctx: u64): bool
 	local r: _ReqArgs
-	if not _req_init(&r, c, "POST", 4, 0) then return false end
+	if not _req_init(&r, c, "POST", 4, 1) then return false end
 	defer _req_free(&r)
 	local body: buf.Buf
 	if not buf.buf_init(&body, 0) then return false end
@@ -514,14 +516,13 @@ export function session_shell(c: *const RemoteClient, id: *const buf.Buf, line: 
 	local resp: http.HttpResp
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
-	if _req_exec(&r, &resp) ~= 0 or not _resp_ok(&resp) then return false end
-	local doc: json.JsonDoc
-	local parsed = _parse_body_obj(resp.body.ptr, resp.body.len, &doc)
-	defer json.json_doc_free(&doc)
-	if not parsed then return false end
-	local error, valid = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "isError", 7))
-	failed[0] = error
-	return valid and json.json_unescape(&doc, json.json_obj_get(&doc, 0, "text", 4), out)
+	local st: _SseState
+	if not _sse_state_init(&st, callback, ctx, c.cursor) then return false end
+	defer _sse_state_free(&st)
+	if _req_exec_stream(&r, &resp, _client_sse_chunk as u64, (&st) as u64) ~= 0 or not _resp_ok(&resp) then return false end
+	// Older hosts return a single JSON object. Never retry a shell command.
+	if st.rx.len > 0 then return host.call_stream_cb(callback, ctx, st.rx.ptr, st.rx.len) == 0 end
+	return st.aborted == 0
 end
 
 export function session_context(c: *const RemoteClient, id: *const buf.Buf, force: bool, out: *buf.Buf): bool
@@ -832,9 +833,6 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	ok = ok and buf.buf_push_json_str(&body, msg_ptr, msg_len)
 	if (skill as u64) ~= 0 then
 		ok = ok and buf.buf_push_cstr(&body, ",\"skill\":") and buf.buf_push_json_str(&body, skill.ptr, skill.len)
-	end
-	if (c.progress as u64) ~= 0 and not c.road then
-		ok = ok and buf.buf_push_cstr(&body, ",\"cancelOnDisconnect\":true")
 	end
 	if auto_title then ok = ok and buf.buf_push_cstr(&body, ",\"autoTitle\":true") end
 	if c.include_messages ~= 0 then ok = ok and buf.buf_push_cstr(&body, ",\"includeMessages\":true,\"localTurn\":true") end

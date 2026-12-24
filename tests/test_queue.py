@@ -84,11 +84,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def provider(cmd, work, extra=()):
+def provider(cmd, work):
     server = Provider(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/v1'
-    flags = ['--provider', 'openai', '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins', *extra]
+    flags = ['--provider', 'openai', '--base-url', url, '--api-key', 'local', '--insecure', '--no-plugins']
     return server, [*cmd, *flags]
 
 
@@ -184,8 +184,8 @@ def parked_queue(cmd, work):
         server.server_close()
 
 
-def pending_restart(cmd, work, extra=()):
-    server, args = provider(cmd, work, extra)
+def pending_restart(cmd, work):
+    server, args = provider(cmd, work)
     tty = Terminal(args, work)
     try:
         tty.expect(b'What would you like')
@@ -228,8 +228,8 @@ def pending_restart(cmd, work, extra=()):
         server.server_close()
 
 
-def no_uncertain_replay(cmd, work, extra=()):
-    server, args = provider(cmd, work, extra)
+def no_uncertain_replay(cmd, work):
+    server, args = provider(cmd, work)
     server.block_second = True
     tty = Terminal(args, work)
     try:
@@ -281,12 +281,11 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp:
         parked_queue(cmd, Path(temp))
         print('PASS follow-up stays with its original tab', flush=True)
-    for extra, label in (((), ''), (['--standalone'], ' (standalone)')):
-        with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
-            pending_restart(cmd, work, extra)
-            print('PASS durable pending messages across restart' + label, flush=True)
-        with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
-            no_uncertain_replay(cmd, work, extra)
-            print('PASS no uncertain replay after dispatch' + label, flush=True)
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        pending_restart(cmd, work)
+        print('PASS durable pending messages across restart', flush=True)
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        no_uncertain_replay(cmd, work)
+        print('PASS no uncertain replay after dispatch', flush=True)

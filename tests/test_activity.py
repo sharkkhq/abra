@@ -9,6 +9,7 @@ import sys
 import tempfile
 import termios
 import threading
+import time
 
 from test_steering import Terminal
 
@@ -71,7 +72,7 @@ def direct_shell(cmd, work):
     os.mkfifo(work / 'output.gate')
     gate = os.open(work / 'output.gate', os.O_RDWR | os.O_NONBLOCK)
     (work / 'output.sh').write_text('seq 1 100 | sed "s/^/line-/"\nread gate < output.gate\nexit 1\n')
-    tty = Terminal([*cmd, '--standalone', '--no-plugins', '--no-session'], work)
+    tty = Terminal([*cmd, '--no-plugins', '--no-session'], work)
     try:
         tty.expect(b'What would you like')
         tty.send(b'!sh output.sh\r')
@@ -100,17 +101,27 @@ def direct_shell(cmd, work):
         tty.send(b'\x1b[27u')
         tty.expect('Message…'.encode())
         tty.expect(b'\x1b[?25h')
+        tty.send(b'!read gate < output.gate; echo finished > detached\r')
+        tty.expect(b'1 shell')
+        tty.send(b'/exit\r')
+        tty.expect(b'\x1b[?1049l')
+        assert tty.proc.wait(timeout=5) == 0
+        os.write(gate, b'go\n')
+        result = work / 'detached'
+        deadline = time.monotonic() + 5
+        while not result.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert result.read_text() == 'finished\n'
     finally:
         os.write(gate, b'go\n')
         os.close(gate)
         tty.close()
 
 
-def steer(cmd, work, server, standalone):
+def steer(cmd, work, server):
     setup(work, server)
     gates = [os.open(work / name, os.O_RDWR | os.O_NONBLOCK) for name in ('build.gate', 'lint.gate')]
-    flags = ['--standalone'] if standalone else []
-    tty = Terminal([*cmd, *flags, '--no-plugins', '--subagents', 'Review changes'], work)
+    tty = Terminal([*cmd, '--no-plugins', '--subagents', 'Review changes'], work)
     try:
         tty.expect(b'2 shells')
         tty.send(b'change direction\r')
@@ -192,9 +203,8 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         direct_shell(cmd, Path(tmp))
-    for standalone in (False, True):
-        with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
-            steer(cmd, Path(tmp), server, standalone)
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
+        steer(cmd, Path(tmp), server)
     for nested in (False, True):
         with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
             exercise(cmd, Path(tmp), server, nested)

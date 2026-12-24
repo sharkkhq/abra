@@ -165,7 +165,7 @@ enabled = false
     (cwd / 'waiting').unlink()
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
-        tty = Terminal([*cmd, '--standalone', '--provider', 'openai', '--api-key', 'local',
+        tty = Terminal([*cmd, '--provider', 'openai', '--api-key', 'local',
                         '--base-url', f'http://127.0.0.1:{provider.server_port}/v1', 'stall'], work)
         try:
             deadline = time.monotonic() + 5

@@ -205,7 +205,7 @@ def test_richer_context_and_folds(cmd, root, mock):
         proc.wait(timeout=5)
 
     # TUI /context, /context folds, /context fold <ord>
-    tty = Terminal([*cmd, *args, '--standalone', '--context-window', '16000', 'hello'], work)
+    tty = Terminal([*cmd, *args, '--context-window', '16000', 'hello'], work)
     try:
         tty.expect(b'Done.')
         tty.expect(b'Follow up')
