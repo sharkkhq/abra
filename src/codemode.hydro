@@ -6,6 +6,7 @@
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
+import "std/enc/codec.asm" as codec
 import "asm/chai_bridge.asm" as cb
 import "buf.hydro" as buf
 import "tools.hydro" as tools
@@ -83,6 +84,16 @@ function _raise_cstr(vm: *u8, kind: u32, msg: *const u8): u64
 	return cb.cb_raise(vm, kind, msg, n as u32)
 end
 
+// Create a valid UTF-8 Chai string, repairing malformed byte sequences.
+function _cb_str_utf8(vm: *u8, p: *const u8, n: usize): u64
+	if codec.utf8_validate(p, n) then return cb.cb_str_new(vm, p, n as u64) end
+	local b: buf.Buf
+	local _init = buf.buf_init(&b, 0)
+	defer buf.buf_free(&b)
+	if not buf.buf_push_utf8(&b, p, n) then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory") end
+	return cb.cb_str_new(vm, b.ptr, b.len as u64)
+end
+
 function _push_u32_le(b: *buf.Buf, v: u32): bool
 	local tmp: [4]u8
 	tmp[0] = (v & 255) as u8
@@ -106,7 +117,7 @@ function _record_span(ctx: *CodeModeCtx, name: *const u8, arg_ptr: *const u8, ar
 	local _2 = buf.buf_push_cstr(&ctx.spans_buf, "(" as *const u8)
 	local show_len = arg_len
 	if show_len > 80 then
-		show_len = 80
+		show_len = buf.utf8_safe_len(arg_ptr, arg_len, 80)
 	end
 	local _3 = buf.buf_push_json_str(&ctx.spans_buf, arg_ptr, show_len)
 	if arg_len > 80 then
@@ -159,11 +170,14 @@ function _append_trunc_32k(dst: *buf.Buf, src: *const u8, len: usize, out: *tool
 	end
 	local avail = MAX_OUT_BYTES - dst.len
 	if len <= avail then
-		local _1 = buf.buf_push_bytes(dst, src, len)
+		local _1 = buf.buf_push_utf8(dst, src, len)
 		return
 	end
-	local _2 = buf.buf_push_bytes(dst, src, avail)
-	local omitted = len - avail
+	local take = buf.utf8_safe_len(src, len, avail)
+	if take > 0 then
+		local _2 = buf.buf_push_utf8(dst, src, take)
+	end
+	local omitted = len - take
 	local _3 = buf.buf_push_cstr(dst, "\n... [truncated " as *const u8)
 	local _4 = buf.buf_push_u64(dst, omitted as u64)
 	local _5 = buf.buf_push_cstr(dst, " bytes]\n" as *const u8)
@@ -222,7 +236,7 @@ function _nat_read(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	local _ok = tools.tool_read(pb.ptr as *const u8, offset, limit, 65536, &tout)
 	buf.buf_free(&pb)
 
-	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	local res = _cb_str_utf8(vm, tout.text.ptr as *const u8, tout.text.len)
 	tools.tool_out_free(&tout)
 	return res
 end
@@ -254,7 +268,7 @@ function _nat_write(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u6
 	local _ok = tools.tool_write(pb.ptr as *const u8, cptr, clen, &tout)
 	buf.buf_free(&pb)
 
-	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	local res = _cb_str_utf8(vm, tout.text.ptr as *const u8, tout.text.len)
 	tools.tool_out_free(&tout)
 	return res
 end
@@ -301,7 +315,7 @@ function _nat_edit(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	end
 	buf.buf_free(&pb)
 
-	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	local res = _cb_str_utf8(vm, tout.text.ptr as *const u8, tout.text.len)
 	tools.tool_out_free(&tout)
 	return res
 end
@@ -423,7 +437,7 @@ function _nat_grep(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 		return exc
 	end
 
-	local res = cb.cb_str_new(vm, tout.text.ptr as *const u8, tout.text.len as u64)
+	local res = _cb_str_utf8(vm, tout.text.ptr as *const u8, tout.text.len)
 	tools.tool_out_free(&tout)
 	return res
 end
@@ -529,7 +543,7 @@ function _nat_web(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64, fetch
 		ok = search.run(p, n, ctx.envp, &out)
 	end
 	if not ok or out.is_error ~= 0 then return cb.cb_raise(vm, cb.CHAI_EXC_RUNTIME, out.text.ptr, out.text.len as u32) end
-	return cb.cb_str_new(vm, out.text.ptr, out.text.len as u64)
+	return _cb_str_utf8(vm, out.text.ptr as *const u8, out.text.len)
 end
 
 function _nat_mcp(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
@@ -548,7 +562,7 @@ function _nat_mcp(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	local _init = buf.buf_init(&out, 0)
 	defer buf.buf_free(&out)
 	if not mcp.invoke(ctx.mcp_servers, &fields[0], &fields[1], &fields[2], &out, ctx.progress) then return cb.cb_raise(vm, cb.CHAI_EXC_RUNTIME, out.ptr, out.len as u32) end
-	return cb.cb_str_new(vm, out.ptr, out.len as u64)
+	return _cb_str_utf8(vm, out.ptr as *const u8, out.len)
 end
 
 function _nat_api(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
@@ -775,7 +789,7 @@ export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usiz
 				local elen = cb.cb_format_exception(vm, &ebuf[0], 4096)
 				if elen > 0 then
 					out.detail_only = true
-					local _8 = buf.buf_push_bytes(&out.text, &ebuf[0] as *const u8, elen as usize)
+					local _8 = buf.buf_push_utf8(&out.text, &ebuf[0] as *const u8, elen as usize)
 				else
 					local _9 = buf.buf_push_cstr(&out.text, "[Chai error: evaluation failed]\n" as *const u8)
 				end
@@ -838,10 +852,10 @@ export function chai_eval_standalone(code: *const u8, code_len: usize, fuel: u64
 	local _val, st = cb.cb_eval(vm, code, code_len as u64)
 
 	if ctx.stdout_buf.len > 0 then
-		local _4 = buf.buf_push_bytes(out, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len)
+		local _4 = buf.buf_push_utf8(out, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len)
 	end
 	if ctx.stderr_buf.len > 0 then
-		local _5 = buf.buf_push_bytes(out, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len)
+		local _5 = buf.buf_push_utf8(out, ctx.stderr_buf.ptr as *const u8, ctx.stderr_buf.len)
 	end
 
 	if st == cb.CHAI_STATUS_FUEL then
@@ -852,7 +866,7 @@ export function chai_eval_standalone(code: *const u8, code_len: usize, fuel: u64
 		local ebuf: [4096]u8
 		local elen = cb.cb_format_exception(vm, &ebuf[0], 4096)
 		if elen > 0 then
-			local _8 = buf.buf_push_bytes(out, &ebuf[0] as *const u8, elen as usize)
+			local _8 = buf.buf_push_utf8(out, &ebuf[0] as *const u8, elen as usize)
 		else
 			local _9 = buf.buf_push_cstr(out, "[Chai error: evaluation failed]\n" as *const u8)
 		end

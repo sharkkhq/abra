@@ -468,7 +468,7 @@ function _read_dir(path_cstr: *const u8, offset: u64, limit: u64, maxb: usize, o
 							add_len += 1
 						end
 						if out.text.len + add_len <= maxb or emitted == 0 then
-							local _d28 = buf.buf_push_bytes(&out.text, name, nlen)
+							local _d28 = buf.buf_push_utf8(&out.text, name as *const u8, nlen)
 							if dtype == 4 then
 								_p_ch(&out.text, 47)
 							end
@@ -591,7 +591,7 @@ export function trim_read(out: *ToolOut, maxb: usize)
 	out.truncated = 1
 	local take = maxb
 	if take >= 13 then take -= 13 end
-	out.text.len = take - buf.utf8_incomplete_tail(out.text.ptr, take)
+	out.text.len = buf.utf8_safe_len(out.text.ptr as *const u8, out.text.len, take)
 	if maxb >= 13 then _p_str(&out.text, "\n[truncated]\n") end
 end
 
@@ -702,7 +702,7 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 				_p_str(&out.text, ": " as *const u8)
 				local seg = ((fb.ptr as u64) + (pos as u64)) as *const u8
 				local take = content_len
-				if take > maxb then take = maxb end
+				if take > maxb then take = buf.utf8_safe_len(seg, content_len, maxb) end
 				if not buf.buf_push_bytes(&out.text, seg, take) then out.is_error = 1 end
 				_p_ch(&out.text, 10)
 			end
@@ -732,9 +732,10 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 		_p_u64(&out.text, total)
 		_p_str(&out.text, "]\n")
 		if emitted > 0 then
-			local take = last_byte - first_byte
-			if take > maxb then take = maxb end
 			local seg = ((fb.ptr as u64) + (first_byte as u64)) as *const u8
+			local total_take = last_byte - first_byte
+			local take = total_take
+			if take > maxb then take = buf.utf8_safe_len(seg, total_take, maxb) end
 			if not buf.buf_push_bytes(&out.text, seg, take) then out.is_error = 1 end
 		end
 	elseif offset > 1 or last_no < total then
@@ -893,20 +894,14 @@ function _append_edit_context(fb: *const buf.Buf, hit: usize, hit_line: u64, out
 			if clen > 200 then
 				// If this long line contains `hit`, center the 200-byte window around `hit`.
 				if hit >= pos and hit < pos + clen and hit > pos + 80 then
-					slice_start = hit - 80
-					while slice_start < pos + clen and (fb.ptr[slice_start] & 0xC0) == 0x80 do
-						slice_start += 1
-					end
+					slice_start = buf.utf8_safe_start(fb.ptr as *const u8, pos + clen, hit - 80)
 					leading_trunc = slice_start > pos
 				end
 				local rem_len = (pos + clen) - slice_start
 				if rem_len > 200 then
-					clen = 200
+					local wptr = ((fb.ptr as u64) + (slice_start as u64)) as *const u8
+					clen = buf.utf8_safe_len(wptr, rem_len, 200)
 					trailing_trunc = true
-					// Back up to a valid UTF-8 boundary so multi-byte code points are never split.
-					while clen > 0 and (fb.ptr[slice_start + clen] & 0xC0) == 0x80 do
-						clen -= 1
-					end
 				else
 					clen = rem_len
 				end
@@ -1457,7 +1452,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	local lines = _line_count(cap.ptr, total_len)
 	if total_len <= 16384 and lines <= 250 then
 		if total_len > 0 then
-			local _d40 = buf.buf_push_bytes(&out.text, cap.ptr, total_len)
+			local _d40 = buf.buf_push_utf8(&out.text, cap.ptr as *const u8, total_len)
 		end
 		return
 	end
@@ -1504,13 +1499,15 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 			tail_start = ts
 		end
 	end
+	head_end = buf.utf8_safe_len(cap.ptr as *const u8, total_len, head_end)
+	tail_start = buf.utf8_safe_start(cap.ptr as *const u8, total_len, tail_start)
 	if head_end > tail_start then
 		head_end = tail_start
 	end
 	local omitted = tail_start - head_end
 
 	if head_end > 0 then
-		local _d46 = buf.buf_push_bytes(&out.text, cap.ptr, head_end)
+		local _d46 = buf.buf_push_utf8(&out.text, cap.ptr as *const u8, head_end)
 	end
 	_p_str(&out.text, "\n... [truncated " as *const u8)
 	_p_u64(&out.text, omitted as u64)
@@ -1523,7 +1520,7 @@ function _emit_captured(out: *ToolOut, cap: *const buf.Buf, envp: *const u64)
 	end
 	if total_len > tail_start then
 		local tail_ptr = ((cap.ptr as u64) + (tail_start as u64)) as *const u8
-		local _d50 = buf.buf_push_bytes(&out.text, tail_ptr, total_len - tail_start)
+		local _d50 = buf.buf_push_utf8(&out.text, tail_ptr, total_len - tail_start)
 	end
 	out.truncated = 1
 end
@@ -2585,6 +2582,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 		buf.buf_free(&cap)
 		out.is_error = 1
 		out.exit_code = 1
+		out.failure = INTERNAL
 		_p_str(&out.text, "Error: I/O error reading rg output\n" as *const u8)
 		_finish_wall(out, start_ns)
 		return false
@@ -2598,6 +2596,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 		buf.buf_free(&cap)
 		out.is_error = 1
 		out.exit_code = 1
+		out.failure = INTERNAL
 		_p_str(&out.text, "Error: out of memory capturing grep output\n" as *const u8)
 		_finish_wall(out, start_ns)
 		return false
@@ -2820,7 +2819,7 @@ function _grep_search_file(path_cstr: *const u8, req: *const GrepReq, cap: *buf.
 			_p_ch(cap, 58)
 			_p_u64(cap, line_no)
 			_p_ch(cap, 58)
-			local _g20 = buf.buf_push_bytes(cap, line_ptr, eff_len)
+			local _g20 = buf.buf_push_utf8(cap, line_ptr, eff_len)
 			_p_ch(cap, 10)
 			matches += 1
 		end
@@ -3638,7 +3637,7 @@ export function tool_list_repo_files(cwd_cstr: *const u8, max_files: usize, out:
 		local eoff = meta_u[ei * 2]
 		local elen = meta_u[ei * 2 + 1]
 		local eptr = ((files_pool.ptr as u64) + (eoff as u64)) as *const u8
-		if not buf.buf_push_bytes(out, eptr, elen) or not buf.buf_push_byte(out, 10) then
+		if not buf.buf_push_utf8(out, eptr, elen) or not buf.buf_push_byte(out, 10) then
 			break
 		end
 		ei += 1
@@ -3693,7 +3692,7 @@ export function tool_list_repo_map(cwd_cstr: *const u8, max_files: usize, max_by
 		local eoff = meta_u[ei * 2]
 		local elen = meta_u[ei * 2 + 1]
 		local eptr = ((files_pool.ptr as u64) + (eoff as u64)) as *const u8
-		if not buf.buf_push_bytes(out, eptr, elen) then
+		if not buf.buf_push_utf8(out, eptr, elen) then
 			break
 		end
 
@@ -3888,10 +3887,7 @@ export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
 		local sig_ptr = ((fb.ptr as u64) + (soff as u64)) as *const u8
 		local sig_trunc = false
 		if slen > 200 then
-			slen = 200
-			while slen > 0 and ((sig_ptr[slen] & 0xC0) == 0x80) do
-				slen -= 1
-			end
+			slen = buf.utf8_safe_len(sig_ptr, slen, 200)
 			sig_trunc = true
 		end
 
@@ -3907,7 +3903,7 @@ export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
 		_p_u64(&out.text, line_no)
 		_p_str(&out.text, ": " as *const u8)
 		if slen > 0 then
-			local _ro_pb = buf.buf_push_bytes(&out.text, sig_ptr, slen)
+			local _ro_pb = buf.buf_push_utf8(&out.text, sig_ptr, slen)
 		end
 		if sig_trunc then
 			_p_str(&out.text, "..." as *const u8)
@@ -4151,7 +4147,7 @@ function _subagent_format_slot(b: *buf.Buf, task: *const SubagentTask, slot: *Su
 	_p_u64(b, (global_idx + 1) as u64)
 	_p_str(b, "] " as *const u8)
 	if task.desc_len > 0 and (task.desc_ptr as u64) ~= 0 then
-		local _ed = buf.buf_push_bytes(b, task.desc_ptr, task.desc_len)
+		local _ed = buf.buf_push_utf8(b, task.desc_ptr, task.desc_len)
 	end
 	_p_str(b, " (" as *const u8)
 	if slot.timed_out ~= 0 then
@@ -4173,36 +4169,15 @@ function _subagent_format_slot(b: *buf.Buf, task: *const SubagentTask, slot: *Su
 		if blen > 24576 then
 			blen = 24576
 		end
-		local cut = blen
-		local k = blen
-		while k > 0 and ((slot.out_buf.ptr[k - 1] & 0xC0) == 0x80) do
-			k -= 1
-		end
-		if k == 0 then
-			cut = 0
-		else
-			local lead = slot.out_buf.ptr[k - 1]
-			local need: usize = 1
-			if (lead & 0xE0) == 0xC0 then
-				need = 2
-			elseif (lead & 0xF0) == 0xE0 then
-				need = 3
-			elseif (lead & 0xF8) == 0xF0 then
-				need = 4
-			end
-			local avail = blen - (k - 1)
-			if avail < need then
-				cut = k - 1
-			end
-		end
+		local cut = buf.utf8_safe_len(slot.out_buf.ptr as *const u8, slot.out_buf.len, blen)
 		if cut > 0 then
-			local _ebt = buf.buf_push_bytes(b, slot.out_buf.ptr as *const u8, cut)
+			local _ebt = buf.buf_push_utf8(b, slot.out_buf.ptr as *const u8, cut)
 		end
 		_p_str(b, "\n[truncated]" as *const u8)
 		_p_ch(b, 10)
 	else
 		if slot.out_buf.len > 0 then
-			local _ebn = buf.buf_push_bytes(b, slot.out_buf.ptr as *const u8, slot.out_buf.len)
+			local _ebn = buf.buf_push_utf8(b, slot.out_buf.ptr as *const u8, slot.out_buf.len)
 			if slot.out_buf.ptr[slot.out_buf.len - 1] ~= 10 then
 				_p_ch(b, 10)
 			end

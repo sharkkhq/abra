@@ -4,6 +4,7 @@
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
+import "std/enc/codec.asm" as codec
 
 export struct Buf
 	ptr: *u8
@@ -190,7 +191,41 @@ export function buf_push_hex(b: *Buf, src: *const u8, len: usize): bool
 	return true
 end
 
-// Append RFC 8259 JSON-quoted & escaped string ("...")
+// Copy valid runs intact and replace malformed bytes at text boundaries.
+export function buf_push_utf8(out: *Buf, p: *const u8, n: usize): bool
+	local start: usize = 0
+	local i: usize = 0
+	while i < n do
+		if p[i] < 128 then i += 1; continue end
+		local _cp, width = codec.utf8_decode_next(&p[i], n - i)
+		if width > 0 then i += width; continue end
+		if not buf_push_bytes(out, &p[start], i - start) or not buf_push_byte(out, 239) or
+			not buf_push_byte(out, 191) or not buf_push_byte(out, 189) then return false end
+		i += 1
+		start = i
+	end
+	return start == n or buf_push_bytes(out, &p[start], n - start)
+end
+
+export function utf8_safe_len(p: *const u8, n: usize, limit: usize): usize
+	if limit >= n then return n end
+	return limit - utf8_incomplete_tail(p, limit)
+end
+
+// Advance a slice start past continuation bytes to the next UTF-8 boundary.
+export function utf8_safe_start(p: *const u8, n: usize, pos: usize): usize
+	local i = pos
+	if i > n then
+		i = n
+	end
+	while i < n and (p[i] & 192) == 128 do
+		i += 1
+	end
+	return i
+end
+
+// Append RFC 8259 JSON-quoted & escaped string ("..."), repairing malformed
+// UTF-8 sequences as U+FFFD so the result is always valid UTF-8 JSON.
 export function buf_push_json_str(b: *Buf, src: *const u8, len: usize): bool
 	if not buf_push_byte(b, 34) then
 		return false
@@ -249,11 +284,12 @@ export function buf_push_json_str(b: *Buf, src: *const u8, len: usize): bool
 			b.ptr[b.len + 5] = ch_lo
 			b.len = b.len + 6
 		else
-			if not buf_push_byte(b, c) then
-				return false
-			end
+			local start = i
+			while i < len and src[i] >= 32 and src[i] ~= 34 and src[i] ~= 92 do i += 1 end
+			if not buf_push_utf8(b, &src[start], i - start) then return false end
+			continue
 		end
-		i = i + 1
+		i += 1
 	end
 	return buf_push_byte(b, 34)
 end
@@ -262,14 +298,29 @@ end
 
 // Bytes to retain across reads when a UTF-8 sequence straddles a chunk.
 export function utf8_incomplete_tail(ptr: *const u8, len: usize): usize
-	local back: usize = 1
-	while back <= 3 and back <= len do
-		local b = ptr[len - back]
-		if (b & 192) ~= 128 then
-			if ((b & 224) == 192 and back < 2) or ((b & 240) == 224 and back < 3) or (b & 248) == 240 then return back end
-			return 0
-		end
-		back += 1
+	local start = len
+	local steps: usize = 0
+	while start > 0 and steps < 3 and (ptr[start - 1] & 192) == 128 do
+		start -= 1
+		steps += 1
+	end
+	if start == 0 then
+		return 0
+	end
+	local lead = ptr[start - 1]
+	local need: usize = 0
+	if lead >= 194 and lead <= 223 then
+		need = 2
+	elseif lead >= 224 and lead <= 239 then
+		need = 3
+	elseif lead >= 240 and lead <= 244 then
+		need = 4
+	else
+		return 0
+	end
+	local have = len - start + 1
+	if have < need then
+		return have
 	end
 	return 0
 end
