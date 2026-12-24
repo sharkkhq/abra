@@ -191,7 +191,7 @@ def run(cmd, root, mock):
         assert mock.requests[-1]['parallel_tool_calls'] is setting
         assert ('one tool call per response' in mock.requests[-1]['messages'][0]['content']) != setting
     (root/'system').write_text('Custom only')
-    subprocess.run([*cmd,'--no-session','--no-plugins','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    subprocess.run([*cmd,'--no-session','--system-prompt','system','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     assert mock.requests[-1]['messages'][0]['content']=='Custom only'
 
     policy = root/'.abra/settings.toml'
