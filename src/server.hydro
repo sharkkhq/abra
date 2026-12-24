@@ -14,6 +14,7 @@ import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
 import "session.hydro" as session
 import "journal.hydro" as journal
+import "tools.hydro" as tools
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
 
@@ -1403,6 +1404,75 @@ function _handle_models(srv: *const AbraServer, fd: *Peer)
 	local _sr = _send_json_body(fd, 200, &b)
 end
 
+// Catalog order survives restart. Scan backwards so an edit or a new turn
+// cannot promote an older project. Probe each distinct path only once.
+function _dir_recent_json(srv: *AbraServer, out: *buf.Buf): bool
+	if srv.session_count == 0 then return true end
+	local count = srv.session_count * 2
+	local seen: buf.Buf
+	if not buf.buf_init(&seen, count * sizeof(usize)) then return false end
+	defer buf.buf_free(&seen)
+	host.mem_zero(seen.ptr, count * sizeof(usize))
+	local slots = seen.ptr as *usize
+	local start = out.len
+	local i = srv.session_count
+	while i > 0 do
+		i -= 1
+		local cwd = &server_session_at(srv, i).cwd
+		if cwd.len == 0 then continue end
+		local hash: u64 = 0
+		session.session_compute_project_id(cwd.ptr, cwd.len, &hash as *u8)
+		local pos = (hash as usize) % count
+		while slots[pos] ~= 0 do
+			local prev = &server_session_at(srv, slots[pos] - 1).cwd
+			if buf.bytes_eq(cwd.ptr, cwd.len, prev.ptr, prev.len) then break end
+			pos = (pos + 1) % count
+		end
+		if slots[pos] ~= 0 then continue end
+		slots[pos] = i + 1
+		if not _directory(cwd) then continue end
+		if out.len > start and not buf.buf_push_byte(out, 44) then return false end
+		if not buf.buf_push_json_str(out, cwd.ptr, cwd.len) then return false end
+	end
+	return true
+end
+
+function _handle_directories(srv: *AbraServer, fd: *Peer, body_ptr: *const u8, body_len: usize)
+	local path: buf.Buf
+	local out: buf.Buf
+	local _path = buf.buf_init(&path, 0)
+	local _out = buf.buf_init(&out, 0)
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&out)
+	local doc: json.JsonDoc
+	if body_len == 0 then body_ptr = "{}"; body_len = 2 end
+	local parsed = _parse_body_obj(body_ptr, body_len, &doc)
+	defer json.json_doc_free(&doc)
+	local present: u32 = 0
+	if not parsed or not _json_str_field(&doc, 0, "path", 4, &path, &present) then
+		local _badreq = _send_error(fd, 400, "invalid directory request"); return
+	end
+	if present == 0 then
+		local base = &srv.default_cwd
+		if not _directory(base) then base = &srv.home end
+		if not _buf_assign(&path, base.ptr, base.len) then local _oomdef = _send_error(fd, 500, "oom"); return end
+	end
+	while path.len > 1 and path.ptr[path.len - 1] == 47 do path.len -= 1 end
+	if not _directory(&path) then local _badpath = _send_error(fd, 400, "invalid working directory"); return end
+	local parent = path.len - 1
+	while parent > 1 and path.ptr[parent] ~= 47 do parent -= 1 end
+	local ok = buf.buf_push_cstr(&out, "{\"path\":") and buf.buf_push_json_str(&out, path.ptr, path.len) and
+		buf.buf_push_cstr(&out, ",\"parent\":") and buf.buf_push_json_str(&out, path.ptr, parent) and
+		buf.buf_push_cstr(&out, ",\"children\":[")
+	if ok and not tools.directory_children(&path, &out) then
+		local _read = _send_error(fd, 403, "cannot read directory"); return
+	end
+	ok = ok and buf.buf_push_cstr(&out, "],\"recent\":[")
+	if present == 0 then ok = ok and _dir_recent_json(srv, &out) end
+	if not ok or not buf.buf_push_cstr(&out, "]}") then local _oomout = _send_error(fd, 500, "oom"); return end
+	local _sent = _send_json_body(fd, 200, &out)
+end
+
 function _handle_list_sessions(srv: *const AbraServer, fd: *Peer)
 	local b: buf.Buf
 	if not buf.buf_init(&b, 256) then
@@ -2002,6 +2072,14 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			_handle_models(srv, fd)
 		else
 			local _s405b = _send_error(fd, 405, "method not allowed" as *const u8)
+		end
+		return
+	end
+	if buf.bytes_eq(path_ptr, path_len, "/v1/directories" as *const u8, 15) then
+		if post then
+			_handle_directories(srv, fd, body.ptr as *const u8, body.len)
+		else
+			local _s405f = _send_error(fd, 405, "method not allowed" as *const u8)
 		end
 		return
 	end

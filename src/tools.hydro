@@ -3200,6 +3200,55 @@ function _list_sort_entries(pool_ptr: *const u8, meta_ptr: *usize, count: usize)
 	end
 end
 
+// One level only. Keep names as individual JSON strings, not a line-based tool result.
+export function directory_children(path: *buf.Buf, out: *buf.Buf): bool
+	local fd = host.fs_open_ro(path.ptr)
+	if fd < 0 then return false end
+	defer do local _close = host.fs_close(fd) end
+	local pool: buf.Buf
+	local meta: buf.Buf
+	local _pool = buf.buf_init(&pool, 0)
+	local _meta = buf.buf_init(&meta, 0)
+	defer buf.buf_free(&pool)
+	defer buf.buf_free(&meta)
+	local block: [8192]u8
+	while true do
+		local n = host.fs_getdents64(fd as i32, &block[0], 8192)
+		if n == -4 then continue end
+		if n < 0 then return false end
+		if n == 0 then break end
+		local pos: usize = 0
+		while pos + 19 <= (n as usize) do
+			local ent = &block[pos]
+			local size = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if size < 20 or pos + size > (n as usize) then return false end
+			pos += size
+			if ent[18] ~= 4 and ent[18] ~= 0 and ent[18] ~= 10 then continue end
+			local name = &ent[19]
+			local len = buf.cstr_len(name)
+			if buf.bytes_eq(name, len, ".", 1) or buf.bytes_eq(name, len, "..", 2) or not codec.utf8_validate(name, len) then continue end
+			if ent[18] ~= 4 then
+				local base = path.len
+				if not buf.buf_push_byte(path, 47) or not buf.buf_push_bytes(path, name, len) or not buf.buf_ensure_nul(path) then return false end
+				local dir = host.fs_is_dir(path.ptr) > 0
+				path.len = base
+				path.ptr[base] = 0
+				if not dir then continue end
+			end
+			if not _list_push_file(&pool, &meta, name, len) then return false end
+		end
+	end
+	local entries = meta.ptr as *usize
+	_list_sort_entries(pool.ptr, entries, meta.len / 16)
+	local i: usize = 0
+	while i < meta.len / 16 do
+		if i > 0 and not buf.buf_push_byte(out, 44) then return false end
+		if not buf.buf_push_json_str(out, &pool.ptr[entries[i * 2]], entries[i * 2 + 1]) then return false end
+		i += 1
+	end
+	return true
+end
+
 function _walk_repo_files_sorted(cwd_cstr: *const u8, root_len: usize, max_files: usize, files_pool: *buf.Buf, files_meta: *buf.Buf): (usize, bool)
 	local stack_buf: buf.Buf
 	local _lr1 = buf.buf_init(&stack_buf, 0)

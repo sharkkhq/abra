@@ -54,6 +54,7 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 | `GET /models` | Array of `{id, name, provider}` plus optional `wire` and `efforts`. Use the full ID; append `#effort=high` only when offered. |
 | `GET /tools` | Default native tool schemas, including `inputSchema`. |
 | `GET /sessions` | Metadata array without transcripts. |
+| `POST /directories` | Send `{}` for the server default or `{"path":"/absolute/host/path"}` to navigate. Returns `path`, `parent` (empty at root), sorted `children` directory names and `recent` paths (unique, newest session creation first; empty when `path` is supplied). Does not create a session. |
 | `POST /sessions` | Create with `{}` or the options below. Returns `201` with session metadata. |
 | `GET /sessions/:id` | Metadata and committed `messages` in conversation order. `streaming` indicates a live prompt or skill turn that `/events` can follow; `busy` also includes non-streaming operations. Optional `toolCards` contains display-only ACP completions (`message`: number of preceding messages, `offset`: byte offset in the assistant reply, `name`, `target`, `output`, `failed`, `wall_ms`) or native outcome annotations (`native:true`, `message`: zero-based tool result index in `messages`, `failed`, `wall_ms`). Either can include `negative:true` for a probe miss. |
 | `PATCH /sessions/:id` | Change options, `{"reset":true}` to clear messages, counters and replay, or `{"reload":true}` to rebuild worker context on next use. Returns the updated session. |
