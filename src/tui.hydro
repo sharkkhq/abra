@@ -298,7 +298,7 @@ struct SelectCtx
 	scroll_off: usize
 	max_vis: usize
 	filterable: u32
-	_pad: u32
+	frame_height: u32
 end
 
 struct InputCtx
@@ -1214,8 +1214,11 @@ export function tui_enter(t: *TuiState): bool
 		local _mouse = push_esc(&b, "[?1002h") and push_esc(&b, "[?1006h")
 		local _p2 = push_esc(&b, "[>5u")
 		local _p3 = push_esc(&b, "[?u")
-		// Read the background asynchronously. Never delay the first frame.
+		// Read the terminal theme asynchronously. Never delay the first frame.
+		local _fg = push_esc(&b, "]10;?") and buf.buf_push_byte(&b, 7)
 		local _bg = push_esc(&b, "]11;?") and buf.buf_push_byte(&b, 7)
+		local _gn = push_esc(&b, "]4;2;?") and buf.buf_push_byte(&b, 7)
+		local _gb = push_esc(&b, "]4;10;?") and buf.buf_push_byte(&b, 7)
 		local _p4 = push_esc(&b, "[c")
 		if tui_flush(&b) then
 			t.alt_active = 1
@@ -1368,6 +1371,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 30 then return "/mcp" end
 	if idx == 31 then return "/config" end
 	if idx == 32 then return "/restart" end
+	if idx == 33 then return "/road" end
 	return ""
 end
 
@@ -1404,6 +1408,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 30 then return "list configured MCP servers" end
 	if idx == 31 then return "configure Code Mode and subagents" end
 	if idx == 32 then return "restart the shared server and reconnect" end
+	if idx == 33 then return "browse Silph Road machines and sessions" end
 	return "plugin command"
 end
 
@@ -1877,8 +1882,8 @@ function parse_u32_at(p: *const u8, len: usize, pos: usize): (u32, usize)
 end
 
 function read_control_string(t: *TuiState, osc: bool): bool
-	// Longest supported reply is "11;rgb:ffff/ffff/ffff" plus ST's ESC.
-	local reply: [22]u8
+	// Longest supported reply is "4;10;rgb:ffff/ffff/ffff" plus ST's ESC.
+	local reply: [32]u8
 	local prev_esc = false
 	local n: u32 = 0
 	while true do
@@ -1886,11 +1891,11 @@ function read_control_string(t: *TuiState, osc: bool): bool
 		if ok <= 0 then return false end
 		if c == 7 or (prev_esc and c == 92) then
 			if c == 92 then n -= 1 end
-			return osc and n <= 21 and shade.background(&t.palette, &reply[0], n as usize)
+			return osc and n <= 31 and shade.control(&t.palette, &reply[0], n as usize)
 		end
-		if n < 22 then reply[n] = c end
+		if n < 32 then reply[n] = c end
 		prev_esc = (c == 27)
-		if n < 23 then n += 1 end
+		if n < 33 then n += 1 end
 	end
 	return false
 end
@@ -3578,8 +3583,49 @@ function build_tab_bar(t: *TuiState, line: *buf.Buf, max_w: u32)
 end
 
 function dialog_width(cols: u32): u32
-	if cols >= 72 then return 68 end
-	return panel_width(cols, false)
+	if cols <= 76 then return panel_width(cols, false) end
+	return 72 + ((cols - 76) * 3) / 4
+end
+
+function dialog_left(cols: u32, width: u32): u32
+	if cols > width then return (cols - width) / 2 end
+	return 0
+end
+
+function dialog_top(rows: u32, height: u32): u32
+	if rows > height then return (rows - height) / 2 end
+	return 0
+end
+
+function dialog_max_height(rows: u32): u32
+	if rows < 12 then return rows end
+	if rows < 20 then return rows - 2 end
+	local margin = rows / 8
+	if margin < 4 then margin = 4 end
+	if rows > margin then return rows - margin end
+	return rows
+end
+
+function dialog_list_rows(rows: u32, chrome: u32): usize
+	local budget = dialog_max_height(rows)
+	if budget <= chrome then return 1 end
+	return (budget - chrome) as usize
+end
+
+// Hit-test a 1-based mouse event against a centered modal of `height` rows.
+// Writes 0-based modal-local coordinates to rel_row/rel_col when inside.
+function dialog_hit(cols: u32, rows: u32, height: u32, ev: *const KeyEvent, rel_row: *u32, rel_col: *u32): bool
+	local width = dialog_width(cols)
+	local left = dialog_left(cols, width)
+	local top = dialog_top(rows, height)
+	if ev.mouse_col > left and ev.mouse_col <= left + width and ev.cp > top and ev.cp <= top + height then
+		rel_row[0] = ev.cp - top - 1
+		rel_col[0] = ev.mouse_col - left - 1
+		return true
+	end
+	rel_row[0] = 0
+	rel_col[0] = 0
+	return false
 end
 
 function dialog_row(t: *const TuiState, line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32)
@@ -3596,7 +3642,7 @@ end
 // the covered rows. Strip styles and links from the inactive background.
 function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32)
 	local width = dialog_width(cols)
-	local left = (cols - width) / 2
+	local left = dialog_left(cols, width)
 	local right = left + width
 	local result: FrameLines
 	if not frame_init(&result) then return end
@@ -4273,11 +4319,11 @@ function compose_and_flush_screen(
 	local abs_col = dock_cur_col + 1
 	local show_cursor = true
 	if (rc.dialog as u64) ~= 0 then
-		local top: u32 = 0
-		if rows > rc.dialog.count then top = (rows - rc.dialog.count) / 2 end
+		local width = dialog_width(cols)
+		local top = dialog_top(rows, rc.dialog.count)
 		overlay_dialog(t, &screen, rc.dialog, cols, top)
 		abs_row = top + rc.dialog_row + 1
-		abs_col = (cols - dialog_width(cols)) / 2 + rc.dialog_col + 1
+		abs_col = dialog_left(cols, width) + rc.dialog_col + 1
 		show_cursor = rc.dialog_cursor
 	end
 	if t.sel_state == 2 then overlay_selection(t, &screen) end
@@ -4624,7 +4670,7 @@ function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width:
 	if selected then
 		shade.paint(&t.palette, line, shade.FOCUS)
 		if width >= 2 then
-			shade.paint(&t.palette, line, shade.ACCENT)
+			if t.palette.mode ~= 16 then shade.paint(&t.palette, line, shade.ACCENT) end
 			local _mark = buf.buf_push_cstr(line, "› ")
 			shade.paint(&t.palette, line, shade.FOCUS)
 		end
@@ -4635,11 +4681,19 @@ function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width:
 	return inset
 end
 
-function choice_end(t: *const TuiState, line: *buf.Buf, used: u32, width: u32)
+function choice_end(t: *const TuiState, line: *buf.Buf, used: u32, width: u32, scroll_state: u32)
 	if width >= 12 and used < width then
 		push_spaces(line, width - used - 1)
 		shade.paint(&t.palette, line, shade.SURFACE)
-		push_spaces(line, 1)
+		if scroll_state == 0 then
+			push_spaces(line, 1)
+		elseif scroll_state == 2 then
+			shade.paint(&t.palette, line, shade.ACCENT)
+			local _thumb = buf.buf_push_cstr(line, "┃")
+		else
+			shade.paint(&t.palette, line, shade.SECONDARY)
+			local _track = buf.buf_push_cstr(line, "│")
+		end
 	end
 end
 
@@ -4673,7 +4727,7 @@ function suggestions(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, wid
 			local desc = slash_desc_at(entries[k].desc)
 			used = next + push_trunc_str(line, desc, buf.cstr_len(desc), width - next - 2)
 		end
-		choice_end(t, line, used, width)
+		choice_end(t, line, used, width, 0)
 		local _reset = push_esc(line, "[0m")
 		frame_push_line(frame, line.ptr, line.len)
 		k += 1
@@ -4852,6 +4906,18 @@ function render_composer_frame(
 		end
 	end
 	compose_and_flush_screen(t, &frame, cur_row, cur_col, rc)
+end
+
+function clear_screen(t: *TuiState)
+	local cb: buf.Buf
+	if buf.buf_init(&cb, 32) then
+		local _clear = push_esc(&cb, "[2J") and push_esc(&cb, "[H") and tui_flush(&cb)
+		buf.buf_free(&cb)
+	end
+	t.prev_rows = 0
+	t.prev_cur_row = 0
+	t.rendered_rows = 0
+	t.force_full_redraw = 1
 end
 
 function render_dialog(t: *TuiState, dialog: *const FrameLines, row: u32, col: u32, cursor: bool)
@@ -5098,11 +5164,11 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 	local w = width - pad * 2
 	if w == 0 then w = 1 end
 	t.job_visible = 0; t.job_back_row = 0
-	local visible: usize = 1
-	if rows > 2 then visible = (rows - 2) as usize end
+	local visible = dialog_list_rows(rows, 2)
 	if visible > count then visible = count end
 	local height = (visible as u32) + 2
 	if height > rows then height = rows end
+	local panel_top = dialog_top(rows, height)
 	buf.buf_clear(line)
 	local _bold = push_esc(line, "[1m")
 	local used = push_trunc_str(line, "Live activity", 13, w)
@@ -5122,7 +5188,7 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 	if t.job_first + visible > count then t.job_first = count - visible end
 	if t.job_first > t.job_index then t.job_first = t.job_index end
 	t.job_visible = visible as u32
-	t.job_list_row = (rows - height) / 2 + frame.count + 1
+	t.job_list_row = panel_top + frame.count + 1
 	local i = t.job_first
 	local now = host.time_mono_ns()
 	while i < t.job_first + visible and i < count do
@@ -5172,7 +5238,7 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 	shade.paint(&t.palette, line, shade.SECONDARY)
 	local hint: *const u8 = "↑↓ switch   Enter open   Esc back"
 	local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
-	t.job_back_row = (rows - height) / 2 + frame.count + 1
+	t.job_back_row = panel_top + frame.count + 1
 	frame_push_line(frame, line.ptr, line.len)
 end
 
@@ -5278,8 +5344,11 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 	end
 	if click and not t.job_detail then
 		local width = dialog_width(t.cols)
-		local left = (t.cols - width) / 2
-		if ev.mouse_col <= left or ev.mouse_col > left + width then return true end
+		local left = dialog_left(t.cols, width)
+		if ev.mouse_col <= left or ev.mouse_col > left + width or ev.cp + 1 < t.job_list_row or (t.job_back_row > 0 and ev.cp > t.job_back_row) then
+			close_jobs(t)
+			return true
+		end
 	end
 	if toggle or (click and ev.cp == t.job_back_row) or ev.kind == KEY_ESC or (ev.kind == KEY_CHAR and ev.cp == 113) then
 		close_jobs(t)
@@ -5288,10 +5357,24 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 	elseif not t.job_detail and click and ev.cp >= t.job_list_row and ev.cp < t.job_list_row + t.job_visible then
 		local pick = t.job_first + ((ev.cp - t.job_list_row) as usize)
 		if pick < count then select_job(t, pick); t.job_detail = true end
-	elseif ev.kind == KEY_UP or ev.kind == KEY_LEFT or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) then
+	elseif ev.kind == KEY_UP or ev.kind == KEY_LEFT or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) or (not t.job_detail and ev.kind == KEY_CHAR and ev.cp == 107) then
 		select_job(t, (t.job_index + count - 1) % count)
-	elseif ev.kind == KEY_DOWN or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
+	elseif ev.kind == KEY_DOWN or ev.kind == KEY_RIGHT or (ev.kind == KEY_CTRL and ev.cp == 110) or ev.kind == KEY_TAB or (not t.job_detail and ev.kind == KEY_CHAR and ev.cp == 106) then
 		select_job(t, (t.job_index + 1) % count)
+	elseif not t.job_detail and (ev.kind == KEY_HOME or (ev.kind == KEY_CHAR and ev.cp == 103)) then
+		select_job(t, 0)
+	elseif not t.job_detail and (ev.kind == KEY_END or (ev.kind == KEY_CHAR and ev.cp == 71)) then
+		select_job(t, count - 1)
+	elseif not t.job_detail and (ev.kind == KEY_PGUP or ev.kind == KEY_WHEEL_UP) then
+		local step: usize = 1
+		if ev.kind == KEY_PGUP and t.job_visible > 0 then step = t.job_visible as usize end
+		if t.job_index > step then select_job(t, t.job_index - step) else select_job(t, 0) end
+	elseif not t.job_detail and (ev.kind == KEY_PGDN or ev.kind == KEY_WHEEL_DOWN) then
+		local step: usize = 1
+		if ev.kind == KEY_PGDN and t.job_visible > 0 then step = t.job_visible as usize end
+		local next_idx = t.job_index + step
+		if next_idx >= count then next_idx = count - 1 end
+		select_job(t, next_idx)
 	elseif not t.job_detail then return true
 	elseif ev.kind == KEY_HOME then t.job_top = 1
 	elseif ev.kind == KEY_END then t.job_top = 0
@@ -6081,18 +6164,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 					rc.popup_dismissed = 0
 				end
 			elseif ev.cp == 108 then
-				// Ctrl+L: clear screen & force full redraw
-				local cb: buf.Buf
-				if buf.buf_init(&cb, 32) then
-					local _cs1 = push_esc(&cb, "[2J")
-					local _cs2 = push_esc(&cb, "[H")
-					local _cs3 = tui_flush(&cb)
-					buf.buf_free(&cb)
-				end
-				t.prev_rows = 0
-				t.prev_cur_row = 0
-				t.rendered_rows = 0
-				t.force_full_redraw = 1
+				clear_screen(t)
 			elseif ev.cp == 111 then
 				toggle_tools(t, 0)
 			elseif ev.cp == 116 and t.tab_count > 0 then
@@ -6398,6 +6470,41 @@ function dialog_title(frame: *FrameLines, line: *buf.Buf, width: u32, title: *co
 	frame_push_line(frame, line.ptr, line.len)
 end
 
+// Modal title row with an optional right-aligned muted badge (e.g. "3/25").
+function dialog_header(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, title: *const u8, badge: *const u8, badge_len: usize)
+	if badge_len == 0 or (badge as u64) == 0 or width < 14 then
+		dialog_title(frame, line, width, title)
+		return
+	end
+	local pad: u32 = 2
+	local rpad: u32 = 2
+	local inner = width - pad - rpad
+	local bw = str_display_width(badge, badge_len)
+	if bw + 4 >= inner then
+		dialog_title(frame, line, width, title)
+		return
+	end
+	buf.buf_clear(line)
+	push_spaces(line, pad)
+	local _style = push_esc(line, "[1m")
+	local used: u32 = 0
+	if (title as u64) ~= 0 then
+		used = push_trunc_str(line, title, buf.cstr_len(title), inner - bw - 2)
+	end
+	local _norm = push_esc(line, "[22m")
+	if inner > used + bw then push_spaces(line, inner - used - bw) end
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local _b = push_trunc_str(line, badge, badge_len, bw)
+	frame_push_line(frame, line.ptr, line.len)
+end
+
+function dialog_footer(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, hint: *const u8)
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local _hw = push_trunc_str(line, hint, buf.cstr_len(hint), width)
+	frame_push_line(frame, line.ptr, line.len)
+end
+
 function prepare_modal_frame(t: *TuiState)
 	if t.spinner_active ~= 0 then
 		tui_spinner_clear(t)
@@ -6591,26 +6698,35 @@ function select_window(menu: *const TuiMenu, matches: *const buf.Buf, sc: *Selec
 	return last
 end
 
+function select_term_matches(menu: *const TuiMenu, idx: usize, term: *const u8, tlen: usize): bool
+	local lp, ll = menu_get_label(menu, idx)
+	if ll > 0 and bytes_icontains(lp, ll, term, tlen) then return true end
+	local dp, dl = menu_get_desc(menu, idx)
+	local rec = menu.entries.ptr as *const u64
+	local al = rec[idx * 4 + 3] as usize
+	local alias = ((dp as u64) + (dl as u64)) as *const u8
+	return bytes_icontains(dp, dl, term, tlen) or bytes_icontains(alias, al, term, tlen)
+end
+
+function select_matches_query(menu: *const TuiMenu, idx: usize, query: *const buf.Buf): bool
+	if query.len == 0 then return true end
+	local pos: usize = 0
+	while pos < query.len do
+		while pos < query.len and query.ptr[pos] == 32 do pos += 1 end
+		if pos >= query.len then break end
+		local start = pos
+		while pos < query.len and query.ptr[pos] ~= 32 do pos += 1 end
+		local term = ((query.ptr as u64) + (start as u64)) as *const u8
+		if not select_term_matches(menu, idx, term, pos - start) then return false end
+	end
+	return true
+end
+
 function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *buf.Buf): usize
 	buf.buf_clear(matches)
 	local i: usize = 0
 	while i < menu.count do
-		local ok = false
-		if query.len == 0 then
-			ok = true
-		else
-			local lp, ll = menu_get_label(menu, i)
-			if ll > 0 and bytes_icontains(lp, ll, query.ptr as *const u8, query.len) then
-				ok = true
-			else
-				local dp, dl = menu_get_desc(menu, i)
-				local rec = menu.entries.ptr as *const u64
-				local al = rec[i * 4 + 3] as usize
-				local alias = ((dp as u64) + (dl as u64)) as *const u8
-				ok = bytes_icontains(dp, dl, query.ptr, query.len) or bytes_icontains(alias, al, query.ptr, query.len)
-			end
-		end
-		if ok then
+		if select_matches_query(menu, i, query) then
 			if not match_push(matches, i) then
 				break
 			end
@@ -6618,6 +6734,65 @@ function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *
 		i = i + 1
 	end
 	return matches.len / 8
+end
+
+function row_map_pad(row_map: *buf.Buf, target: usize)
+	local none: u64 = 0 - 1
+	while row_map.len / 8 < target do
+		if not buf.buf_push_bytes(row_map, &none as *const u8, 8) then break end
+	end
+end
+
+// Shared list navigation handler for modal pickers.
+// Returns true if the key event was handled.
+function select_nav_step(sc: *SelectCtx, mcount: usize, ev: *const KeyEvent, filterable: bool): bool
+	local page: usize = sc.max_vis
+	if page == 0 then page = 1 end
+	local half: usize = page / 2
+	if half == 0 then half = 1 end
+
+	if (ev.kind == KEY_UP and (ev.mod_mask & MOD_CTRL) ~= 0) or (ev.kind == KEY_ALT_CHAR and ev.cp == 117) then
+		if mcount > 0 then
+			if sc.sel > half then sc.sel -= half else sc.sel = 0 end
+		end
+		return true
+	elseif (ev.kind == KEY_DOWN and (ev.mod_mask & MOD_CTRL) ~= 0) or (ev.kind == KEY_ALT_CHAR and ev.cp == 100) then
+		if mcount > 0 then
+			sc.sel += half
+			if sc.sel >= mcount then sc.sel = mcount - 1 end
+		end
+		return true
+	elseif ev.kind == KEY_UP or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) or (not filterable and ev.kind == KEY_CHAR and ev.cp == 107) then
+		if mcount > 0 then sc.sel = (sc.sel + mcount - 1) % mcount end
+		return true
+	elseif ev.kind == KEY_DOWN or (ev.kind == KEY_CTRL and ev.cp == 110) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) == 0) or (not filterable and ev.kind == KEY_CHAR and ev.cp == 106) then
+		if mcount > 0 then sc.sel = (sc.sel + 1) % mcount end
+		return true
+	elseif ev.kind == KEY_WHEEL_UP then
+		if mcount > 0 and sc.sel > 0 then sc.sel -= 1 end
+		return true
+	elseif ev.kind == KEY_WHEEL_DOWN then
+		if mcount > 0 and sc.sel + 1 < mcount then sc.sel += 1 end
+		return true
+	elseif ev.kind == KEY_PGUP or (ev.kind == KEY_CTRL and ev.cp == 98) then
+		if mcount > 0 then
+			if sc.sel > page then sc.sel -= page else sc.sel = 0 end
+		end
+		return true
+	elseif ev.kind == KEY_PGDN or (ev.kind == KEY_CTRL and ev.cp == 102) then
+		if mcount > 0 then
+			sc.sel += page
+			if sc.sel >= mcount then sc.sel = mcount - 1 end
+		end
+		return true
+	elseif ev.kind == KEY_HOME or (ev.kind == KEY_ALT_CHAR and ev.cp == 60) or (not filterable and ev.kind == KEY_CHAR and ev.cp == 103) then
+		sc.sel = 0
+		return true
+	elseif ev.kind == KEY_END or (ev.kind == KEY_ALT_CHAR and ev.cp == 62) or (not filterable and ev.kind == KEY_CHAR and ev.cp == 71) then
+		if mcount > 0 then sc.sel = mcount - 1 end
+		return true
+	end
+	return false
 end
 
 // Emits the tail slice of a UTF-8 string that fits within max_cols display columns.
@@ -6654,8 +6829,10 @@ function render_select_frame(
 	menu: *const TuiMenu,
 	query: *const buf.Buf,
 	matches: *const buf.Buf,
-	sc: *SelectCtx
+	sc: *SelectCtx,
+	row_map: *buf.Buf
 )
+	buf.buf_clear(row_map)
 	local cols = t.cols
 	if cols == 0 then
 		cols = 80
@@ -6673,8 +6850,7 @@ function render_select_frame(
 	if padded and filter then chrome += 1 end
 	if rows >= 4 then chrome += 1 end
 	if padded then chrome += 4 end
-	local max_vis = (rows - chrome) as usize
-	if padded and max_vis > ((rows / 2) as usize) then max_vis = (rows / 2) as usize end
+	local max_vis = dialog_list_rows(rows, chrome)
 	local mcount = matches.len / 8
 	local vis_end = select_window(menu, matches, sc, max_vis)
 	local grouped = menu.provider_groups > 0 and max_vis > 1
@@ -6691,8 +6867,21 @@ function render_select_frame(
 	end
 	defer buf.buf_free(&line)
 
+	local badge: buf.Buf
+	local _bi = buf.buf_init(&badge, 32)
+	defer buf.buf_free(&badge)
+	if query.len > 0 then
+		if mcount == 0 then
+			local _b0 = buf.buf_push_cstr(&badge, "0/") and buf.buf_push_u64(&badge, menu.count as u64)
+		else
+			local _b1 = buf.buf_push_u64(&badge, (sc.sel + 1) as u64) and buf.buf_push_byte(&badge, 47) and buf.buf_push_u64(&badge, mcount as u64) and buf.buf_push_cstr(&badge, " of ") and buf.buf_push_u64(&badge, menu.count as u64)
+		end
+	elseif mcount > sc.max_vis then
+		local _b2 = buf.buf_push_u64(&badge, (sc.sel + 1) as u64) and buf.buf_push_byte(&badge, 47) and buf.buf_push_u64(&badge, mcount as u64)
+	end
+
 	if padded then frame_push_line(&frame, "", 0) end
-	if rows >= 2 then dialog_title(&frame, &line, max_w, title) end
+	if rows >= 2 then dialog_header(t, &frame, &line, max_w, title, badge.ptr as *const u8, badge.len) end
 
 	local cur_row: u32 = 0
 	local cur_col: u32 = 0
@@ -6733,6 +6922,19 @@ function render_select_frame(
 		end
 		j += 1
 	end
+
+	local has_scroll = mcount > sc.max_vis and sc.max_vis > 0 and max_w >= 12
+	local thumb: usize = 1
+	local thumb_top: usize = 0
+	if has_scroll then
+		thumb = (sc.max_vis * sc.max_vis) / mcount
+		if thumb == 0 then thumb = 1 end
+		if thumb > sc.max_vis then thumb = sc.max_vis end
+		if sc.max_vis > thumb and mcount > sc.max_vis then
+			thumb_top = (sc.scroll_off * (sc.max_vis - thumb)) / (mcount - sc.max_vis)
+		end
+	end
+
 	local first_item = frame.count
 	if mcount == 0 then
 		buf.buf_clear(&line)
@@ -6766,26 +6968,58 @@ function render_select_frame(
 			local is_sel = (vi == sc.sel)
 			local used = choice_start(t, &line, is_sel, max_w)
 			if action then
-				shade.paint(&t.palette, &line, shade.ACCENT)
+				if not is_sel or t.palette.mode ~= 16 then shade.paint(&t.palette, &line, shade.ACCENT) end
 				local _strong = push_esc(&line, "[1m")
 			end
 			local end_col = max_w
 			if max_w >= 12 then end_col -= 3 end
-			used += push_trunc_str(&line, lp, ll, end_col - used)
-			if dl > 0 and used + 3 < end_col then
-				local start = used + 3
-				if start < widest + 6 and widest + 6 < end_col then start = widest + 6 end
-				push_spaces(&line, start - used)
-				if not is_sel then shade.paint(&t.palette, &line, shade.SECONDARY) end
-				local desc_w = end_col - start
-				if str_display_width(dp, dl) > desc_w then
-					used = start + push_trunc_str(&line, dp, dl, desc_w - 1) + 1
-					local _more = buf.buf_push_cstr(&line, "…")
-				else
-					used = start + push_trunc_str(&line, dp, dl, desc_w)
+			local avail: u32 = 0
+			if end_col > used then avail = end_col - used end
+			local reserve_desc: u32 = 0
+			if dl > 0 and avail >= 16 then
+				local dw = str_display_width(dp, dl)
+				reserve_desc = dw
+				if reserve_desc > avail / 3 then reserve_desc = avail / 3 end
+			end
+			local label_max = avail
+			if reserve_desc > 0 and avail > reserve_desc + 2 then
+				label_max = avail - reserve_desc - 2
+			end
+			if label_max > 1 and str_display_width(lp, ll) > label_max then
+				used += push_trunc_str(&line, lp, ll, label_max - 1) + 1
+				local _lell = buf.buf_push_cstr(&line, "…")
+			else
+				used += push_trunc_str(&line, lp, ll, label_max)
+			end
+			if dl > 0 and used + 2 < end_col then
+				local start = used + 2
+				if used + 3 < end_col then start = used + 3 end
+				if start < widest + 6 and widest + 6 + reserve_desc <= end_col then start = widest + 6 end
+				if start + reserve_desc > end_col then
+					if end_col > reserve_desc then start = end_col - reserve_desc else start = used + 2 end
+					if start < used + 2 then start = used + 2 end
+				end
+				if start < end_col then
+					push_spaces(&line, start - used)
+					if not is_sel then shade.paint(&t.palette, &line, shade.SECONDARY) end
+					local desc_w = end_col - start
+					if desc_w > 1 and str_display_width(dp, dl) > desc_w then
+						used = start + push_trunc_str(&line, dp, dl, desc_w - 1) + 1
+						local _more = buf.buf_push_cstr(&line, "…")
+					else
+						used = start + push_trunc_str(&line, dp, dl, desc_w)
+					end
 				end
 			end
-			choice_end(t, &line, used, max_w)
+			local scroll_state: u32 = 0
+			if has_scroll then
+				local rel = vi - sc.scroll_off
+				if rel >= thumb_top and rel < thumb_top + thumb then scroll_state = 2 else scroll_state = 1 end
+			end
+			choice_end(t, &line, used, max_w, scroll_state)
+			row_map_pad(row_map, frame.count as usize)
+			local v_u64 = vi as u64
+			local _rm = buf.buf_push_bytes(row_map, &v_u64 as *const u8, 8)
 			frame_push_line(&frame, line.ptr as *const u8, line.len)
 			vi = vi + 1
 		end
@@ -6801,18 +7035,22 @@ function render_select_frame(
 	end
 	if padded then frame_push_line(&frame, "", 0) end
 	if rows >= 4 then
-		buf.buf_clear(&line)
-		shade.paint(&t.palette, &line, shade.SECONDARY)
-		local hint = "  ↑/↓ move  Enter select  Esc cancel"
-		local used = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
-		if mcount > sc.max_vis then
-			local before = line.len
-			local _index = buf.buf_push_cstr(&line, "  ") and buf.buf_push_u64(&line, (sc.sel + 1) as u64) and buf.buf_push_byte(&line, 47) and buf.buf_push_u64(&line, mcount as u64)
-			if line.len - before > ((max_w - used) as usize) then line.len = before end
+		local hint: *const u8 = "  ↑/↓ move  Enter select  Esc cancel"
+		if max_w < 28 then
+			hint = "  Esc cancel"
+		elseif max_w < 38 then
+			hint = "  Enter select  Esc cancel"
+		elseif filter and query.len > 0 and max_w >= 66 then
+			hint = "  ↑/↓ move  PgUp/PgDn page  ^U clear  Enter select  Esc cancel"
+		elseif mcount > sc.max_vis and max_w >= 64 then
+			hint = "  ↑/↓ move  PgUp/PgDn page  Home/End jump  Enter select  Esc cancel"
+		elseif max_w >= 50 then
+			hint = "  ↑/↓ move  PgUp/PgDn page  Enter select  Esc cancel"
 		end
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
+		dialog_footer(t, &frame, &line, max_w, hint)
 	end
 	if padded then frame_push_line(&frame, "", 0) end
+	sc.frame_height = frame.count
 	render_dialog(t, &frame, cur_row, cur_col, filter)
 end
 
@@ -6841,6 +7079,12 @@ export function tui_select(
 	end
 	defer buf.buf_free(&matches)
 
+	local row_map: buf.Buf
+	if not buf.buf_init(&row_map, 256) then
+		return -1
+	end
+	defer buf.buf_free(&row_map)
+
 	local mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
 
 	local sc: SelectCtx
@@ -6852,7 +7096,7 @@ export function tui_select(
 	else
 		sc.filterable = 0
 	end
-	sc._pad = 0
+	sc.frame_height = 0
 
 	if initial_idx >= 0 and (initial_idx as usize) < mcount then
 		sc.sel = initial_idx as usize
@@ -6860,12 +7104,15 @@ export function tui_select(
 
 	local ev: KeyEvent
 	while true do
-		render_select_frame(t, title, menu, &query as *const buf.Buf, &matches as *const buf.Buf, &sc)
+		render_select_frame(t, title, menu, &query as *const buf.Buf, &matches as *const buf.Buf, &sc, &row_map)
 		read_key_event(t, &ev)
 
 		if ev.kind == KEY_RESIZE then
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_CTRL and ev.cp == 108 then
+			clear_screen(t)
 			continue
 		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
 			render_busy_screen(t, false)
@@ -6880,43 +7127,32 @@ export function tui_select(
 				return -1
 			end
 			return match_get(&matches as *const buf.Buf, sc.sel) as i32
-		elseif ev.kind == KEY_UP or ev.kind == KEY_WHEEL_UP or (ev.kind == KEY_CTRL and ev.cp == 112) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) then
-			if mcount > 0 then
-				sc.sel = (sc.sel + mcount - 1) % mcount
+		elseif ev.kind == KEY_HOVER and ev.mod_mask == 0 then
+			local rel_row: u32 = 0
+			local rel_col: u32 = 0
+			if not dialog_hit(t.cols, t.rows, sc.frame_height, &ev, &rel_row, &rel_col) then
+				render_busy_screen(t, false)
+				return -1
 			end
-			continue
-		elseif ev.kind == KEY_DOWN or ev.kind == KEY_WHEEL_DOWN or (ev.kind == KEY_CTRL and ev.cp == 110) or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) == 0) then
-			if mcount > 0 then
-				sc.sel = (sc.sel + 1) % mcount
-			end
-			continue
-		elseif ev.kind == KEY_PGUP then
-			if mcount > 0 then
-				if sc.sel > sc.max_vis then
-					sc.sel = sc.sel - sc.max_vis
-				else
-					sc.sel = 0
+			if (rel_row as usize) < row_map.len / 8 then
+				local pick = match_get(&row_map as *const buf.Buf, rel_row as usize)
+				if pick < mcount then
+					sc.sel = pick
+					render_busy_screen(t, false)
+					return match_get(&matches as *const buf.Buf, pick) as i32
 				end
 			end
 			continue
-		elseif ev.kind == KEY_PGDN then
-			if mcount > 0 then
-				sc.sel = sc.sel + sc.max_vis
-				if sc.sel >= mcount then
-					sc.sel = mcount - 1
-				end
-			end
-			continue
-		elseif ev.kind == KEY_HOME then
-			sc.sel = 0
-			continue
-		elseif ev.kind == KEY_END then
-			if mcount > 0 then
-				sc.sel = mcount - 1
-			end
+		elseif select_nav_step(&sc, mcount, &ev, filterable) then
 			continue
 		elseif filterable then
-			if ev.kind == KEY_CHAR then
+			if ev.kind == KEY_PASTE then
+				local qcur = query.len
+				flush_bracketed_paste_singleline(t, &query, &qcur)
+				mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+				sc.sel = 0
+				sc.scroll_off = 0
+			elseif ev.kind == KEY_CHAR then
 				local enc: [4]u8
 				local elen = utf8_encode_cp(ev.cp, &enc[0])
 				if elen > 0 then
@@ -6927,7 +7163,19 @@ export function tui_select(
 				end
 			elseif ev.kind == KEY_BACKSPACE then
 				if query.len > 0 then
-					query.len = utf8_prev_pos(&query as *const buf.Buf, query.len)
+					if (ev.mod_mask & (MOD_ALT | MOD_CTRL)) ~= 0 then
+						query.len = word_prev_pos(&query as *const buf.Buf, query.len)
+					else
+						query.len = utf8_prev_pos(&query as *const buf.Buf, query.len)
+					end
+					mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
+					sc.sel = 0
+					sc.scroll_off = 0
+				end
+			elseif ev.kind == KEY_CTRL and ev.cp == 119 then
+				// Ctrl+W: delete previous word in filter query
+				if query.len > 0 then
+					query.len = word_prev_pos(&query as *const buf.Buf, query.len)
 					mcount = select_refilter(menu, &query as *const buf.Buf, &matches)
 					sc.sel = 0
 					sc.scroll_off = 0
@@ -6994,7 +7242,7 @@ function render_input_frame(
 	placeholder: *const u8,
 	out: *const buf.Buf,
 	ic: *InputCtx
-)
+): u32
 	local cols = t.cols
 	if cols == 0 then
 		cols = 80
@@ -7013,13 +7261,13 @@ function render_input_frame(
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
-		return
+		return 0
 	end
 	defer frame_free(&frame)
 
 	local line: buf.Buf
 	if not buf.buf_init(&line, 512) then
-		return
+		return 0
 	end
 	defer buf.buf_free(&line)
 
@@ -7133,14 +7381,13 @@ function render_input_frame(
 
 	if rows >= 7 then frame_push_line(&frame, "", 0) end
 	if frame.count < rows then
-		buf.buf_clear(&line)
-		shade.paint(&t.palette, &line, shade.SECONDARY)
-		local hint = "  Enter confirm  Esc cancel"
-		local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w)
-		frame_push_line(&frame, line.ptr as *const u8, line.len)
+		local hint: *const u8 = "  Enter confirm  Esc cancel"
+		if max_w < 26 then hint = "  Esc cancel" end
+		dialog_footer(t, &frame, &line, max_w, hint)
 	end
 	if rows >= 7 then frame_push_line(&frame, "", 0) end
 	render_dialog(t, &frame, cur_row, cur_col, true)
+	return frame.count
 end
 
 export function tui_input(
@@ -7176,14 +7423,23 @@ export function tui_input(
 
 	local ev: KeyEvent
 	while true do
-		render_input_frame(t, title, placeholder, out as *const buf.Buf, &ic)
+		local frame_h = render_input_frame(t, title, placeholder, out as *const buf.Buf, &ic)
 		read_key_event(t, &ev)
 
 		if ev.kind == KEY_RESIZE then
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
 			continue
-		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
+		elseif ev.kind == KEY_CTRL and ev.cp == 108 then
+			clear_screen(t)
+			continue
+		elseif ev.kind == KEY_HOVER and ev.mod_mask == 0 then
+			local rel_row: u32 = 0
+			local rel_col: u32 = 0
+			if dialog_hit(t.cols, t.rows, frame_h, &ev, &rel_row, &rel_col) then continue end
+			ev.kind = KEY_ESC
+		end
+		if ev.kind == KEY_ESC or ev.kind == KEY_EOF then
 			buf.buf_clear(out)
 			if orig_snap.len > 0 then
 				local _rs = buf.buf_push_bytes(out, orig_snap.ptr as *const u8, orig_snap.len)
@@ -7293,7 +7549,7 @@ end
 
 // --- Inline Confirmation (tui_confirm) ---
 
-function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
+function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool): (u32, u32)
 	local cols = t.cols
 	if cols == 0 then
 		cols = 80
@@ -7306,13 +7562,13 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
-		return
+		return 0, 0
 	end
 	defer frame_free(&frame)
 
 	local line: buf.Buf
 	if not buf.buf_init(&line, 256) then
-		return
+		return 0, 0
 	end
 	defer buf.buf_free(&line)
 
@@ -7340,7 +7596,7 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 		if max_w > 13 then
 			local _hs = buf.buf_push_cstr(&line, "  ")
 			shade.paint(&t.palette, &line, shade.SECONDARY)
-			local hint = "(y/n · ←/→ · Enter)"
+			local hint = "(y/n · ←/→ · Enter · Esc)"
 			local _hw = push_trunc_str(&line, hint, buf.cstr_len(hint), max_w - 13)
 		end
 	else
@@ -7354,6 +7610,7 @@ function render_confirm_frame(t: *TuiState, title: *const u8, choice: bool)
 
 	if rows >= 6 then frame_push_line(&frame, "", 0) end
 	render_dialog(t, &frame, cur_row, 0, false)
+	return frame.count, cur_row
 end
 
 export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): bool
@@ -7366,12 +7623,15 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 	local choice = default_yes
 	local ev: KeyEvent
 	while true do
-		render_confirm_frame(t, title, choice)
+		local frame_h, choice_row = render_confirm_frame(t, title, choice)
 		read_key_event(t, &ev)
 
 		if ev.kind == KEY_RESIZE then
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_CTRL and ev.cp == 108 then
+			clear_screen(t)
 			continue
 		elseif ev.kind == KEY_ESC or ev.kind == KEY_EOF then
 			render_busy_screen(t, false)
@@ -7380,6 +7640,27 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 			// Ctrl+C / Ctrl+D
 			render_busy_screen(t, false)
 			return false
+		elseif ev.kind == KEY_HOVER and ev.mod_mask == 0 then
+			local rel_row: u32 = 0
+			local rel_col: u32 = 0
+			if not dialog_hit(t.cols, t.rows, frame_h, &ev, &rel_row, &rel_col) then
+				render_busy_screen(t, false)
+				return false
+			end
+			if rel_row == choice_row then
+				if dialog_width(t.cols) < 11 then
+					if rel_col ~= 0 and rel_col ~= 2 then continue end
+					render_busy_screen(t, false)
+					return rel_col == 0
+				elseif rel_col >= 2 and rel_col <= 6 then
+					render_busy_screen(t, false)
+					return true
+				elseif rel_col >= 7 and rel_col <= 11 then
+					render_busy_screen(t, false)
+					return false
+				end
+			end
+			continue
 		elseif ev.kind == KEY_LEFT or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
 			choice = not choice
 			continue
@@ -7393,6 +7674,9 @@ export function tui_confirm(t: *TuiState, title: *const u8, default_yes: bool): 
 			elseif ev.cp == 110 or ev.cp == 78 then
 				render_busy_screen(t, false)
 				return false
+			elseif ev.cp == 104 or ev.cp == 108 then
+				// h / l toggle
+				choice = not choice
 			end
 		end
 	end

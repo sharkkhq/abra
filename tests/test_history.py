@@ -182,6 +182,67 @@ def exercise(cmd, work, srv):
     assert b'LAUNCH_ONLY_SYSTEM_DATA' not in (work / 'explicit.abra').read_bytes()
     run('--session', 'explicit.abra', '-p', 'resume explicit')
     assert srv.turns[-1][0]['content'] == 'explicit history'
+    # Responsive roomier modal geometry and navigation tooling in /resume.
+    modal_ws = work / 'modal_ws'
+    modal_ws.mkdir()
+    (modal_ws / '.git').mkdir()
+    (modal_ws / '.abra').symlink_to(config, target_is_directory=True)
+    long_title = 'Refactor responsive modal geometry and keyboard navigation across resume picker alpha-unique-tail'
+    run('-p', long_title, cwd=modal_ws)
+    for i in range(1, 14):
+        run('-p', f'Session topic {i:02d} beta-check', cwd=modal_ws)
+    tty = Terminal([*base, '--standalone'], modal_ws)
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'/resume\r')
+        tty.expect(b'Resume conversation')
+        tty.expect(b'Esc cancel')
+        wide = tty.redraw(132, 34)
+        wide_text = '\n'.join(wide)
+        assert 'alpha-unique' in wide_text, wide_text
+        long_row = next(r for r in wide if 'Refactor responsive modal geometry' in r)
+        assert 'alpha-unique' in long_row and ('now' in long_row or 'ago' in long_row), long_row
+        assert 'Session topic 01' in wide_text and 'Session topic 13' in wide_text, wide_text
+        compact = tty.redraw(56, 14)
+        assert all(len(r) < 56 for r in compact), compact
+        assert any('1/14' in r for r in compact), compact
+        assert any('┃' in r or '│' in r for r in compact), compact
+        tty.send(b'\x1b[6~')  # PgDn
+        paged = tty.redraw(56, 14)
+        assert any('5/14' in r for r in paged), paged
+        tty.send(b'\x1b[5~')  # PgUp
+        assert any('1/14' in r for r in tty.redraw(56, 14))
+        tty.send(b'\x1b[F')  # End
+        assert any('14/14' in r for r in tty.redraw(56, 14))
+        tty.send(b'\x1b[H')  # Home
+        assert any('1/14' in r for r in tty.redraw(56, 14))
+        tty.redraw(120, 32)
+        tty.send(b'refactor alpha')
+        filtered = tty.redraw(120, 32)
+        filtered_text = '\n'.join(filtered)
+        assert '1/1 of 14' in filtered_text and 'Refactor responsive modal geometry' in filtered_text, filtered_text
+        assert 'Session topic 01' not in filtered_text, filtered_text
+        tty.send(b'\x17')  # Ctrl+W deletes 'alpha'
+        after_cw = '\n'.join(tty.redraw(120, 32))
+        assert '1/1 of 14' in after_cw and 'Refactor responsive modal geometry' in after_cw, after_cw
+        tty.send(b'\x15')  # Ctrl+U clears query
+        cleared = '\n'.join(tty.redraw(120, 32))
+        assert 'of 14' not in cleared and 'Session topic 01' in cleared, cleared
+        # Clicking outside the modal cancels cleanly.
+        tty.send(b'\x1b[<0;1;1M\x1b[<0;1;1m')
+        tty.expect(b'What would you like')
+        # Clicking a conversation row selects and replays it.
+        tty.send(b'/resume\r')
+        tty.expect(b'Resume conversation')
+        tty.expect(b'Esc cancel')
+        screen = tty.redraw(120, 32)
+        pick_row = next(idx + 1 for idx, r in enumerate(screen) if 'Session topic 05' in r)
+        tty.send(f'\x1b[<0;60;{pick_row}M\x1b[<0;60;{pick_row}m'.encode())
+        tty.expect(b'Session topic 05')
+        tty.expect(b'Follow up')
+    finally:
+        tty.close()
+
     # No Git root in this separate workspace. Long first messages exercise
     # compressed payload discovery and UTF-8 replay.
     with tempfile.TemporaryDirectory() as directory:

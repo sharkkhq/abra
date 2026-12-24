@@ -65,11 +65,13 @@ def palette(cmd, work):
     tty = Terminal(args, work, colorterm='truecolor')
     try:
         startup = tty.expect(b'\x1b[?25h')
-        assert b'\x1b]11;?\x07' in startup
+        assert b'\x1b]11;?\x07' in startup and b'\x1b]10;?\x07' in startup
         tty.send(b'draft')
         tty.expect(b'draft')
         tty.expect(b'\x1b[?25h')
         for rgb, base, sign, end in [(b'1010/1818/2020', (16, 24, 32), 1, b'\x1b\\'),
+                                     (b'6060/6060/6060', (96, 96, 96), 1, b'\x07'),
+                                     (b'8080/8080/8080', (128, 128, 128), -1, b'\x1b\\'),
                                      (b'FA/F8/F6', (250, 248, 246), -1, b'\x07')]:
             tty.send(b'\x1b]11;rgb:' + rgb + end)
             output = tty.expect(b'\x1b[?25h')
@@ -77,12 +79,24 @@ def palette(cmd, work):
             tty.send(b'\x15/')
             output += tty.expect(b'\x1b[?1003h')
             levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
-            assert len(levels) == 2, levels  # one shared surface and the green selection
-            assert any(g > r and g > b for r, g, b in levels), levels
+            assert len(levels) == 2, levels  # shared surface and stronger selection
             assert all(sign * (sum(c) - sum(base)) > 0 for c in levels), levels
             tty.send(b'\x15draft')
             tty.expect(b'draft')
             tty.expect(b'\x1b[?25h')
+        tty.send(b'\x1b]11;rgb:1010/1818/2020\x07')
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'\x1b]10;rgb:FF/00/00\x07')
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'\x15/')
+        reddish = tty.expect(b'\x1b[?1003h')
+        levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', reddish)}
+        assert len(levels) == 2 and all(r > b for r, g, b in levels), levels
+        tty.send(b'\x15draft')
+        tty.expect(b'draft')
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'\x1b]4;10;rgb:ffff/8888/ffff\x1b\\')
+        assert b'38;2;255;136;255m' in tty.expect(b'\x1b[?25h')
         tty.send(b'\x1b]11;rgb:00/g0/ff\x07!')
         assert b'rgb:' not in tty.expect(b'draft!')
     finally:
@@ -105,7 +119,7 @@ def composer(cmd, work):
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
         assert home[19].startswith(' ' * 16 + '▍  What would you like') and len(home[19]) == 92, home
-        assert initial.count('▍'.encode()) == 3 and b'38;5;115m' + '▍'.encode() in initial
+        assert initial.count('▍'.encode()) == 3 and b'22;92m' + '▍'.encode() in initial
         assert 'Gemini 4 Neon · high · Google Antigravity ACP' in home[22] and home[22].endswith('/ commands   @ files')
         tty.send(b'first\x0asecond')
         tty.expect(b'second')
@@ -117,15 +131,15 @@ def composer(cmd, work):
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         title = tty.expect(b'Select Model')
-        assert b'\x1b[8;1H' in title and b' ' * 20 + b'\x1b[0;48;5;' in title, title[-160:]
-        picker = tty.expect(b'\x1b[10;25H\x1b[?25h')
-        assert 'Search…'.encode() in picker and b'48;5;22m' in picker and b'48;5;233m' in picker
+        assert b'\x1b[8;1H' in title and b' ' * 6 + b'\x1b[0;48;5;' in title, title[-160:]
+        picker = tty.expect(b'\x1b[10;11H\x1b[?25h')
+        assert 'Search…'.encode() in picker and len(set(re.findall(rb'48;5;(\d+)m', picker))) == 3
         assert b'Google Antigravity ACP' in picker and b'Claude Sonnet 5.5' in picker and b'xhigh' not in picker
         assert b'\x1b[23;1H' in picker and b'\x1b[1m+ Add Provider' in picker
         tty.send(b'neon')
-        tty.expect(b'\x1b[10;29H\x1b[?25h')  # filtering does not move the search row
+        tty.expect(b'\x1b[10;15H\x1b[?25h')  # filtering does not move the search row
         tty.send(b'\x7f' * 4)
-        tty.expect(b'\x1b[10;25H\x1b[?25h')
+        tty.expect(b'\x1b[10;11H\x1b[?25h')
         termios.tcsetwinsize(tty.fd, (10, 40))
         os.kill(tty.proc.pid, signal.SIGWINCH)
         tty.expect(b'Select Model')
@@ -138,15 +152,15 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 25 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 26 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 17 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 18 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 25 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config', '/restart')), last
-        tty.send(b'\x1b[B')  # wrap to the first command
+        assert any('… 26 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config', '/restart', '/road')), last
+        tty.send(b'\x1b[B\x1b[B')  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
         assert tty.redraw(108) == menu
@@ -188,7 +202,7 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'65 more below')
+        tty.expect(b'66 more below')
         tty.send(b'\x1b[6~' * 4)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -271,6 +285,7 @@ def allonsy(cmd, work):
         tty.send(b'/allonsy\r\r')
         tty.expect('MAI Code 2 · low'.encode())
         tty.send(b'mai code\rremove\r')
+        tty.expect(b'Remove from role')
         tty.expect(b'Implementer models')
         assert len(json.loads(settings.read_text())['roles']['implementer']) == 2
     finally:
@@ -278,6 +293,7 @@ def allonsy(cmd, work):
 
 
 def model_picker(cmd, work, remote=False):
+    cmd = [shutil.which(cmd[0]), *cmd[1:]]
     # Put Hydrogen before Neon so its remaining variants are not contiguous.
     config = work / '.abra' / 'providers.toml'
     config.parent.mkdir(exist_ok=True)
@@ -652,7 +668,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'partial')
             tty.send(b'\x1b[<64;13;4M')
             scrolled = tty.expect(b'Return to bottom')
-            assert b'\x1b[0;48;5;22m\x1b[1m' in scrolled, scrolled
+            assert re.search(rb'\x1b\[0;48;5;\d+m\x1b\[1m', scrolled), scrolled
             y = int(re.findall(rb'\x1b\[(\d+);1H', scrolled)[-1])
             tty.expect(b'3 lines')
             replies.put('x' * 240)
@@ -1046,8 +1062,9 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as isolated:
             allonsy(cmd, Path(isolated))
         print('PASS Allonsy role models and effort selection', flush=True)
-        model_picker(cmd, work)
-        model_picker(cmd, work, remote=True)
+        with tempfile.TemporaryDirectory() as isolated:
+            model_picker(cmd, Path(isolated))
+            model_picker(cmd, Path(isolated), remote=True)
         with tempfile.TemporaryDirectory() as isolated:
             provider_setup(cmd, Path(isolated))
         with tempfile.TemporaryDirectory() as isolated:

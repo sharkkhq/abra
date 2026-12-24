@@ -75,7 +75,7 @@ def direct_shell(cmd, work):
         tty.expect(b'1 shell')
         # Clock-driven animation even while the shell has nothing to write.
         frames = [tty.expect(b'1 shell') for _ in range(3)]
-        colors = {re.findall(rb'\x1b\[22;38;5;(\d+)m$', f)[0] for f in frames}
+        colors = {re.findall(rb'\x1b\[22;((?:1;)?[39]3)m$', f)[0] for f in frames}
         assert len(colors) > 1, colors
         row = int(re.findall(rb'\x1b\[(\d+);1H', frames[-1])[-1])
         tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m'.encode())
@@ -111,8 +111,8 @@ def exercise(cmd, work, server, nested):
     try:
         before = tty.expect(b'2 shells')
         if nested:
-            assert re.search(rb'\x1b\[22;38;5;(68|75|111|117)m2 subagents', before)
-        assert re.search(rb'\x1b\[22;38;5;(178|220|221|227)m$', before)
+            assert re.search(rb'\x1b\[22;(?:1;)?[39]4m2 subagents', before)
+        assert re.search(rb'\x1b\[22;(?:1;)?[39]3m$', before)
         tty.expect(b'^G view')
         tty.send(b'pending draft\x07')
         tty.expect(b'Live activity')

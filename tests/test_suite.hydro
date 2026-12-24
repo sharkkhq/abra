@@ -20,6 +20,7 @@ import "abra/search.asm" as search
 import "abra/provider.asm" as prov
 import "abra/providers_store.asm" as pstore
 import "abra/tui.asm" as tui
+import "abra/shades.asm" as shades
 import "abra/server.asm" as srv
 import "abra/client.asm" as cli
 import "abra/acp.asm" as acp
@@ -2522,6 +2523,25 @@ function test_tui_primitives(): i64
 	return 0
 end
 
+function test_shades(): i64
+	local name = "shades"
+	local p: shades.Palette
+	shades.init(&p, 0 as *const u64)
+	local dark = "11;rgb:1010/1818/2020"
+	local light = "11;rgb:FA/F8/F6"
+	local normal = "4;2;rgb:FF/88/FF"
+	local bright = "4;10;rgb:20/22/24"
+	if not shades.control(&p, bright, buf.cstr_len(bright)) or not shades.control(&p, normal, buf.cstr_len(normal)) then return fail(name, "accent replies") end
+	if not shades.control(&p, dark, buf.cstr_len(dark)) or p.colors[shades.ACCENT] ~= 0xFF88FF then return fail(name, "dark accent contrast") end
+	if not shades.control(&p, light, buf.cstr_len(light)) or p.colors[shades.ACCENT] ~= 0x202224 then return fail(name, "light accent contrast") end
+	if p.colors[shades.SCRIM] <= p.colors[shades.BACKDROP] then return fail(name, "light backdrop contrast") end
+	local before = p.colors[shades.SURFACE]
+	local bad = "10;rgb:12345/0/0"
+	if shades.control(&p, bad, buf.cstr_len(bad)) or p.colors[shades.SURFACE] ~= before then return fail(name, "invalid foreground") end
+	pass(name)
+	return 0
+end
+
 // ============================================================================
 // Test 12: perf tools (tool_edit_batch atomicity, tool_grep, http.HttpConn)
 // ============================================================================
@@ -3952,6 +3972,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_host_unicode() end
 	if rc == 0 then rc = test_providers_store(envp) end
 	if rc == 0 then rc = test_tui_primitives() end
+	if rc == 0 then rc = test_shades() end
 	if rc == 0 then rc = test_perf_tools(envp) end
 	if rc == 0 then rc = test_extensions(envp) end
 	if rc == 0 then rc = test_tabs_server_client(envp) end
@@ -3960,7 +3981,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 19 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 20 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

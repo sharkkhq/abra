@@ -1,4 +1,4 @@
-// One surface over the terminal canvas. Focus changes hue, not elevation.
+// Derive surface and text contrast from terminal colors without changing its palette.
 module_version 1, 0, 0
 
 import "buf.hydro" as buf
@@ -14,7 +14,14 @@ export const LEAF: u32 = 6
 export struct Palette
 	mode: u32
 	colors: [7]u32
+	base: u32
+	fg: u32
+	normal: u32
+	bright: u32
 	light: bool
+	has_fg: bool
+	has_normal: bool
+	has_bright: bool
 end
 
 region text
@@ -35,21 +42,34 @@ function tone(rgb: u32): u32
 	return (((rgb >> 16) * 3) + (((rgb >> 8) & 255) * 6) + (rgb & 255)) / 10
 end
 
-function derive(p: *Palette, base: u32)
+function contrast(a: u32, b: u32): u32
+	local x = tone(a)
+	local y = tone(b)
+	if x >= y then return x - y end
+	return y - x
+end
+
+function derive(p: *Palette)
+	local base = p.base
 	p.light = tone(base) >= 128
-	local ink: u32 = 0xF5F6F8
-	p.colors[ACCENT] = 0x83D9A3
-	p.colors[LEAF] = 0x54B986
-	if p.light then
-		ink = 0x171D1B
-		p.colors[ACCENT] = 0x15734B
-		p.colors[LEAF] = 0x238761
+	local ink = p.fg
+	if not p.has_fg then
+		ink = 0xFFFFFF
+		if p.light then ink = 0 end
 	end
+	// Bright ANSI slots are not always brighter (e.g. Solarized).
+	local accent = ink
+	if p.has_normal then accent = p.normal end
+	if p.has_bright and (not p.has_normal or contrast(p.bright, base) > contrast(accent, base)) then accent = p.bright end
+	if contrast(accent, base) * 2 < contrast(ink, base) then accent = mix(accent, ink, 60) end
+	p.colors[ACCENT] = accent
+	p.colors[LEAF] = mix(accent, base, 22)
 	p.colors[SURFACE] = mix(base, ink, 7)
-	p.colors[FOCUS] = mix(p.colors[SURFACE], p.colors[ACCENT], 19)
-	p.colors[SECONDARY] = mix(base, ink, 65)
-	p.colors[SCRIM] = mix(base, 0x080B0A, 72)
-	p.colors[BACKDROP] = mix(p.colors[SCRIM], ink, 30)
+	p.colors[FOCUS] = mix(p.colors[SURFACE], accent, 19)
+	p.colors[SECONDARY] = mix(base, ink, 72)
+	p.colors[SCRIM] = mix(base, 0, 55)
+	if p.light then p.colors[SCRIM] = mix(base, ink, 16) end
+	p.colors[BACKDROP] = mix(p.colors[SCRIM], ink, 42)
 end
 
 export function init(p: *Palette, envp: *const u64)
@@ -59,88 +79,87 @@ export function init(p: *Palette, envp: *const u64)
 	p.mode = 16
 	if buf.bytes_ieq(ct, cn, "truecolor", 9) or buf.bytes_ieq(ct, cn, "24bit", 5) then p.mode = 24
 	elseif indexed then p.mode = 256 end
-	// Use Milotic's view tones until the terminal supplies its own background.
-	local base: u32 = 0x232529
+	// COLORFGBG contains indices, not RGB values. Use only the polarity hint.
+	p.base = 0x242424
+	p.fg = 0
+	p.has_fg = false
+	p.has_normal = false
+	p.has_bright = false
 	local fg_bg, n = buf.env_get(envp, "COLORFGBG", 9)
 	local start = n
 	while start > 0 and fg_bg[start - 1] ~= 59 do start -= 1 end
-	if start > 0 then
-		local bg, ok = buf.parse_u64(((fg_bg as u64) + (start as u64)) as *const u8, n - start)
-		if ok and (bg == 7 or bg == 15) then base = 0xF5F6F8 end
+	if start > 0 and start < n then
+		local bg, ok = buf.parse_u64(&fg_bg[start], n - start)
+		if ok and (bg == 7 or bg == 15) then p.base = 0xF8F8F8 end
 	end
-	derive(p, base)
+	derive(p)
 end
 
-// OSC 11 reports X11 rgb:r/g/b, with one to four hex digits per channel.
-export function background(p: *Palette, s: *const u8, n: usize): bool
-	if not buf.bytes_starts_with(s, n, "11;rgb:", 7) then return false end
-	local i: usize = 7
+// X11 rgb:r/g/b accepts one to four hex digits per channel.
+function parse_rgb(s: *const u8, n: usize, start: usize): (u32, bool)
+	local i: usize = start
 	local rgb: u32 = 0
 	local channel: u32 = 0
 	while channel < 3 do
 		local value: u32 = 0
 		local scale: u32 = 0
 		while i < n and s[i] ~= 47 do
-			if scale == 65535 then return false end
+			if scale == 65535 then return 0, false end
 			local c = s[i] as u32
 			if c >= 48 and c <= 57 then c -= 48
 			elseif c >= 65 and c <= 70 then c -= 55
 			elseif c >= 97 and c <= 102 then c -= 87
-			else return false end
+			else return 0, false end
 			value = value * 16 + c
 			scale = scale * 16 + 15
 			i += 1
 		end
-		if scale == 0 or (channel < 2 and i == n) then return false end
+		if scale == 0 or (channel < 2 and i == n) then return 0, false end
 		rgb = (rgb << 8) | ((value * 255 + scale / 2) / scale)
 		channel += 1
 		if channel < 3 then i += 1 end
 	end
-	if i ~= n then return false end
-	derive(p, rgb)
+	if i ~= n then return 0, false end
+	return rgb, true
+end
+
+export function control(p: *Palette, s: *const u8, n: usize): bool
+	local start: usize = 7
+	if buf.bytes_starts_with(s, n, "4;2;rgb:", 8) then start = 8
+	elseif buf.bytes_starts_with(s, n, "4;10;rgb:", 9) then start = 9
+	elseif not buf.bytes_starts_with(s, n, "10;rgb:", 7) and not buf.bytes_starts_with(s, n, "11;rgb:", 7) then return false end
+	local rgb, ok = parse_rgb(s, n, start)
+	if not ok then return false end
+	if start == 8 then p.normal = rgb; p.has_normal = true
+	elseif start == 9 then p.bright = rgb; p.has_bright = true
+	elseif s[1] == 48 then p.fg = rgb; p.has_fg = true
+	else p.base = rgb end
+	derive(p)
 	return true
 end
 
-// Pulse the ink, keeping the width and background of the activity row fixed.
+// Pulse the terminal's own blue and yellow rather than substituting RGB values.
 export function activity(p: *const Palette, line: *buf.Buf, shell: bool, frame: u32)
 	local phase = frame % 6
 	if phase > 3 then phase = 6 - phase end
 	local code: u32 = 34
 	if shell then code = 33 end
+	if phase >= 2 and not p.light then code += 60 end
 	local _esc = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, "[22;")
-	if p.mode == 24 then
-		local low: u32 = 0x629ADD
-		local high: u32 = 0xAEDCFF
-		if shell then low = 0xD3A52D; high = 0xFFEB87 end
-		if p.light then
-			low = 0x376BA9; high = 0x08449A
-			if shell then low = 0x967100; high = 0x725000 end
-		end
-		local rgb = mix(low, high, phase * 33)
-		local _rgb = buf.buf_push_cstr(line, "38;2;") and buf.buf_push_u64(line, (rgb >> 16) as u64) and buf.buf_push_byte(line, 59) and
-			buf.buf_push_u64(line, ((rgb >> 8) & 255) as u64) and buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, (rgb & 255) as u64)
-	elseif p.mode == 256 then
-		local index: u32 = 75
-		if p.light then
-			index = 27 - phase
-			if shell then index = 136; if phase >= 2 then index = 94 end end
-		elseif shell then
-			index = 220
-			if phase == 0 then index = 178 elseif phase == 2 then index = 221 elseif phase == 3 then index = 227 end
-		elseif phase == 0 then index = 68 elseif phase == 2 then index = 111 elseif phase == 3 then index = 117 end
-		local _color = buf.buf_push_cstr(line, "38;5;") and buf.buf_push_u64(line, index as u64)
-	else
-		if phase >= 2 and not p.light then code += 60 end
-		if phase == 1 or phase == 3 then local _bold = buf.buf_push_cstr(line, "1;") end
-		local _color = buf.buf_push_u64(line, code as u64)
-	end
-	local _end = buf.buf_push_byte(line, 109)
+	if phase == 1 or phase == 3 then local _bold = buf.buf_push_cstr(line, "1;") end
+	local _color = buf.buf_push_u64(line, code as u64) and buf.buf_push_byte(line, 109)
 end
 
 export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 	local _esc = buf.buf_push_byte(line, 27)
 	local rgb = p.colors[level]
 	local text = level >= SECONDARY
+	if (level == ACCENT or level == LEAF) and (p.mode ~= 24 or not (p.has_normal or p.has_bright)) then
+		local code = "[22;32m"
+		if level == ACCENT and not p.light then code = "[22;92m" end
+		local _accent = buf.buf_push_cstr(line, code)
+		return
+	end
 	if p.mode == 24 then
 		local code: *const u8 = "[0;48;2;"
 		if text then code = "[22;38;2;" end
@@ -152,21 +171,12 @@ export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 		local gray = tone(rgb)
 		if gray < 8 then gray = 8 elseif gray > 238 then gray = 238 end
 		local index = 232 + (gray - 3) / 10
-		if level == FOCUS then
-			if p.light then index = 151 else index = 22 end
-		elseif level == ACCENT then
-			if p.light then index = 22 else index = 115 end
-		elseif level == LEAF then
-			if p.light then index = 29 else index = 72 end
-		end
 		local code: *const u8 = "[0;48;5;"
 		if text then code = "[22;38;5;" end
 		local _bg = buf.buf_push_cstr(line, code) and buf.buf_push_u64(line, index as u64) and buf.buf_push_byte(line, 109)
 	else
 		local code: *const u8 = "[0;100;97m"
-		if level == SCRIM then code = "[0;40m"
-		elseif level == BACKDROP then code = "[90m"
-		elseif level == ACCENT or level == LEAF then code = "[32m"
+		if level == SCRIM then code = "[0m"
 		elseif text then code = "[22;2m"
 		elseif level == FOCUS then code = "[0;7m"
 		elseif p.light then code = "[0;47;30m" end
