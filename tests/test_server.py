@@ -648,6 +648,7 @@ def exercise(cmd, root, provider):
             defaults = request('capabilities')
             assert defaults['abort'] and [s['name'] for s in defaults['skills']] == ['abra']
             assert defaults['catalogETags'] and defaults['historyTail']
+            assert request('health')['protocol'] == 1
             conn = http.client.HTTPConnection('127.0.0.1', actual, timeout=3)
             headers = {'Authorization': 'Bearer test-only', 'Connection': 'keep-alive'}
             conn.request('GET', '/v1/sessions', headers=headers)
@@ -728,6 +729,13 @@ def exercise(cmd, root, provider):
                 assert change['type'] == 'created' and change['id'] == first
             second = request('sessions', {'title': 'fast'}, status=201)['id']
             a, b = 'sessions/' + first, 'sessions/' + second
+            scoped = urllib.request.Request(url + '/v1/events?session=' + first, headers=headers)
+            with urllib.request.urlopen(scoped, timeout=3) as feed:
+                assert feed.readline() == b': ready\n' and feed.readline() == b'\n'
+                request(b, {'title': 'other'}, method='PATCH')
+                request(a, {'title': 'slow'}, method='PATCH')
+                assert feed.readline() == b'event: session\n'
+                assert json.loads(feed.readline().removeprefix(b'data: '))['id'] == first
             with socket.create_connection(('127.0.0.1', actual)) as slow, concurrent.futures.ThreadPoolExecutor(24) as pool:
                 slow.sendall(b'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n')
                 active = pool.submit(request, a + '/prompt', {'message': 'hold'}, stream=True, timeout=12)

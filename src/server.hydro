@@ -318,7 +318,7 @@ function _send_response(fd: *Peer, code: u32, ctype: *const u8, body_ptr: *const
 	ok = ok and buf.buf_push_u64(&out, code as u64)
 	ok = ok and buf.buf_push_byte(&out, 32)
 	ok = ok and buf.buf_push_cstr(&out, _status_reason(code))
-	ok = ok and buf.buf_push_cstr(&out, "\r\nContent-Type: " as *const u8)
+	ok = ok and buf.buf_push_cstr(&out, "\r\nAbra-Protocol: 1\r\nAbra-Features: tail, etags, scoped-events\r\nContent-Type: " as *const u8)
 	ok = ok and buf.buf_push_cstr(&out, ctype)
 	if tag.len > 0 then ok = ok and buf.buf_push_cstr(&out, "\r\nCache-Control: private, no-cache\r\nETag: ") and buf.buf_push_bytes(&out, tag.ptr, tag.len) end
 	if code ~= 304 then ok = ok and buf.buf_push_cstr(&out, "\r\nContent-Length: ") and buf.buf_push_u64(&out, body_len as u64) end
@@ -1154,7 +1154,8 @@ function register(srv: *AbraServer, s: *ServerSession): bool
 	if not session.project_id(&s.cwd, &project[0]) or not journal.filename(&srv.home, &s.cwd, &s.id, &s.file, true) or
 		not session.session_create_new(&file, s.file.ptr, &project[0]) then buf.buf_clear(&s.file); return false end
 	defer session.session_close(&file)
-	if not journal.seed(&file, &s.messages) or not catalog_save(srv, 0 as *const ServerSession) then
+	if session.session_append(&file, session.REC_SESSION_INFO, session.INFO_CWD, 0, s.cwd.ptr, s.cwd.len) == 0 or
+		not journal.seed(&file, &s.messages) or not catalog_save(srv, 0 as *const ServerSession) then
 		if srv.stop_flag == 0 then local _remove = host.fs_unlink(s.file.ptr) end
 		buf.buf_clear(&s.file)
 		return false
@@ -1450,6 +1451,7 @@ function _handle_health(srv: *const AbraServer, fd: *Peer)
 	local ver = version.version()
 	local ok = buf.buf_push_cstr(&b, "{\"ok\":true,\"version\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&b, ver, buf.cstr_len(ver))
+	ok = ok and buf.buf_push_cstr(&b, ",\"protocol\":1,\"road\":") and _bool(&b, srv.road_fd >= 0)
 	ok = ok and buf.buf_push_cstr(&b, ",\"sessions\":" as *const u8)
 	ok = ok and buf.buf_push_u64(&b, srv.session_count as u64)
 	ok = ok and buf.buf_push_cstr(&b, ",\"pid\":") and buf.buf_push_i64(&b, host.proc_getpid())
@@ -2118,6 +2120,12 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		return
 	end
 	if get and buf.bytes_eq(path_ptr, path_len, "/v1/events", 10) then
+		if qi < meta.target_len then
+			if not buf.bytes_starts_with(&target_ptr[qi], meta.target_len - qi, "?session=", 9) or meta.target_len <= qi + 9 then
+				local _bad = _send_error(fd, 400, "expected session id"); return
+			end
+			if not _buf_assign(&fd.sid, &target_ptr[qi + 9], meta.target_len - qi - 9) then local _err = _send_error(fd, 500, "oom"); return end
+		end
 		fd.state = FEED
 		local _feed = _send_sse_headers(fd) and buf.buf_push_cstr(&fd.output, ": ready\n\n")
 		return
@@ -2398,7 +2406,8 @@ function _notify(srv: *AbraServer, s: *const ServerSession, kind: *const u8, loc
 	while i < srv.peers.len / 8 do
 		local p = peers[i] as *Peer
 		i += 1
-		if p.state ~= FEED and not (p.state == LINK and local_change and buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len)) then continue end
+		if p.state ~= FEED and not (p.state == LINK and local_change) then continue end
+		if p.sid.len > 0 and not buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then continue end
 		local out = &p.output
 		local ok = buf.buf_push_cstr(out, "event: session\ndata: {\"type\":\"") and buf.buf_push_cstr(out, kind) and buf.buf_push_cstr(out, "\",\"id\":")
 		ok = ok and buf.buf_push_json_str(out, s.id.ptr, s.id.len) and buf.buf_push_cstr(out, ",\"busy\":") and _bool(out, s.busy ~= 0)
@@ -2805,7 +2814,24 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 					not _json_str_field(&doc, 0, "chatTitle", 9, &s.title, &present) or present == 0 then return false end
 				if s.file.len > 0 and not catalog_save(srv, 0 as *const ServerSession) then return false end
 			end
-			_broadcast(srv, s, data, end_pos + 2)
+			// Combine only adjacent text frames already in this read, before
+			// assigning replay IDs. Never wait for more bytes or cross a tool event.
+			local delta = "event: delta\ndata: {\"text\":\""
+			local head = buf.cstr_len(delta)
+			local merged = end_pos
+			if end_pos >= head + 2 and buf.bytes_starts_with(data, end_pos, delta, head) then
+				while n - end_pos - 2 >= head + 4 do
+					local next = end_pos + 2
+					if not buf.bytes_starts_with(&data[next], n - next, delta, head) then break end
+					local stop, complete = buf.bytes_find(data, n, "\n\n", 2, next + head)
+					if not complete or stop < next + head + 2 then break end
+					local take = stop + 2 - next - head
+					host.mem_copy(&p.input.ptr[pos + merged - 2], &data[next + head], take)
+					merged += take - 4
+					end_pos = stop
+				end
+			end
+			_broadcast(srv, s, data, merged + 2)
 		end
 		pos += end_pos + 2
 		p.head = 0
