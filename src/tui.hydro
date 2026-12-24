@@ -172,6 +172,7 @@ export struct TuiState
 	tab_hits: buf.Buf
 	tab_hover: u32 // one-based, zero off the bar
 	tab_close: u32
+	copy_hover: u32 // one-based transcript index
 	tab_count: u32
 	tab_active: u32
 	busy_draft: buf.Buf
@@ -3660,7 +3661,7 @@ function finish_tab(t: *TuiState, line: *buf.Buf, idx: u32, first: u32, used: u3
 	hit.first = first
 	hit.last = used + pad
 	hit.close_col = 0
-	if pad >= 2 and t.tab_hover == idx + 1 and (tab_flag_at(t, idx) & 1) == 0 then
+	if pad >= 2 and t.tab_hover == idx + 1 and (t.tab_count == 1 or (tab_flag_at(t, idx) & 1) == 0) then
 		hit.close_col = used + 2
 		local style = "[1;7m"
 		if not shade.tinted_focus(&t.palette) then style = "[1;24;27m" end
@@ -4595,9 +4596,7 @@ function build_tab_bar(t: *TuiState, line: *buf.Buf, max_w: u32)
 		local pad = tab_format_plain(t, idx, &pill, avail)
 		if t.tab_hover == idx + 1 then
 			shade.paint(&t.palette, line, shade.HOVER)
-			if not shade.tinted_focus(&t.palette) and idx == active then
-				local _bright = push_esc(line, "[1;4m")
-			else local _bright = push_esc(line, "[1m") end
+			local _bright = push_esc(line, "[1m")
 		elseif idx == active then
 			shade.paint(&t.palette, line, shade.FOCUS)
 			local _a1 = push_esc(line, "[1m")
@@ -5132,6 +5131,24 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 	return end_idx
 end
 
+function over_copy(g: *const ToolGroup, row: u32, col: u32): bool
+	return g.visible and g.row == row and g.copy_col > 0 and col >= g.copy_col and col < g.copy_col + 3
+end
+
+function update_hover(t: *TuiState, ev: *const KeyEvent, tab: u32): bool
+	local copy: u32 = 0
+	local groups = t.tool_rows.ptr as *const ToolGroup
+	local i = t.tool_rows.len / sizeof(ToolGroup)
+	while i > 0 do
+		i -= 1
+		if over_copy(&groups[i], ev.cp, ev.mouse_col) then copy = groups[i].index + 1; break end
+	end
+	if tab == t.tab_hover and copy == t.copy_hover then return false end
+	t.tab_hover = tab
+	t.copy_hover = copy
+	return true
+end
+
 // Mouse presses address a specific heading. Ctrl+O addresses the last group
 // in view, even when a long result has scrolled its heading out of sight.
 function activate_row(t: *TuiState, row: u32, col: u32)
@@ -5144,7 +5161,7 @@ function activate_row(t: *TuiState, row: u32, col: u32)
 		if g.index >= t.tx_count then return end
 		local p, n = tx_get_line(t, g.index)
 		if g.copy_col > 0 then
-			if col < g.copy_col or col >= g.copy_col + 3 or n == 0 or p[0] ~= RESPONSE then continue end
+			if not over_copy(g, row, col) or n == 0 or p[0] ~= RESPONSE then continue end
 			local off, found = buf.bytes_find(p, n, "\n", 1, 1)
 			if found and off + 1 < n then copy_text(t, &p[off + 1], n - off - 1) end
 			return
@@ -5353,11 +5370,15 @@ function render_tx_item(t: *TuiState, li: u32, limit: u32, width: u32, margin: u
 		hit.index = li; hit.row = vis.count; hit.last = vis.count; hit.detail = true; hit.visible = false
 		if width > 6 then vis.indent += 2; width -= 2 end
 		hit.copy_col = vis.indent + 1
-		shade.paint(&t.palette, line, shade.ACCENT)
+		if t.copy_hover == li + 1 then shade.paint(&t.palette, line, shade.HOVER)
+		else shade.paint(&t.palette, line, shade.ACCENT) end
 		local _copy = buf.buf_push_cstr(line, " ⧉ ") and push_esc(line, "[0m")
 		shade.paint(&t.palette, line, shade.SECONDARY)
 		local stop, found = buf.bytes_find(lp, ll, "\n", 1, 1)
-		if found and stop > 1 and width > 3 then local _label = push_tail_str(line, &lp[1], stop - 1, width - 3) end
+		if found and stop > 1 and width > 4 then
+			push_spaces(line, 1)
+			local _label = push_tail_str(line, &lp[1], stop - 1, width - 4)
+		end
 		local _end = push_esc(line, "[0m")
 		frame_push_line(vis, line.ptr, line.len)
 		local _hit = buf.buf_push_bytes(&t.tool_rows, &hit as *const u8, sizeof(ToolGroup))
@@ -5824,9 +5845,10 @@ export function tui_response_meta(t: *TuiState, text: *const buf.Buf, agent: *co
 	defer buf.buf_free(&line)
 	if not buf.buf_push_byte(&line, RESPONSE) then return end
 	if model.len > 0 then
-		if agent.len > 0 then local _agent = tui_sanitize_into(&line, agent.ptr, agent.len, false)
-		else local _default = buf.buf_push_cstr(&line, "Abra") end
-		local _name = buf.buf_push_cstr(&line, " · ") and tui_sanitize_into(&line, model.ptr, model.len, false) and buf.buf_push_cstr(&line, " · ")
+		if agent.len > 0 and not buf.bytes_ieq(agent.ptr, agent.len, "Abra", 4) then
+			local _agent = tui_sanitize_into(&line, agent.ptr, agent.len, false) and buf.buf_push_cstr(&line, " · ")
+		end
+		local _name = tui_sanitize_into(&line, model.ptr, model.len, false) and buf.buf_push_cstr(&line, " · ")
 		if ms < 1000 then
 			local _ms = buf.buf_push_u64(&line, ms) and buf.buf_push_cstr(&line, "ms")
 		else push_duration_s(&line, ms) end
@@ -7693,6 +7715,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	local tracking = false
 	defer do
 		t.tab_hover = 0
+		t.copy_hover = 0
 		if tracking then send_esc_now(t, "[?1003l"); send_esc_now(t, "[?1002h") end
 	end
 
@@ -7763,7 +7786,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 					return TUI_ACT_TAB_GOTO_BASE + tab - 1
 				end
 			end
-			if tab ~= t.tab_hover then t.tab_hover = tab; break end
+			if update_hover(t, &ev, tab) then break end
 			if ev.mod_mask == 0 or hover then break end
 		end
 
@@ -8250,6 +8273,7 @@ end
 export function track_busy_tabs(t: *TuiState, enabled: bool)
 	if t.raw_active == 0 then return end
 	t.tab_hover = 0
+	t.copy_hover = 0
 	if enabled then send_esc_now(t, "[?1003h") else send_esc_now(t, "[?1003l"); send_esc_now(t, "[?1002h") end
 end
 
@@ -8276,8 +8300,7 @@ export function tui_poll_abort(t: *TuiState): bool
 		if ev.kind == KEY_EOF then return true end
 		if ev.kind == KEY_HOVER and ev.mod_mask ~= 0 then
 			local tab, close = tab_at_pointer(t, &ev)
-			if t.job_open or (tab == t.tab_hover and t.busy_commands.count == 0) then continue end
-			t.tab_hover = tab
+			if t.job_open or (not update_hover(t, &ev, tab) and t.busy_commands.count == 0) then continue end
 		end
 		if ev.kind == KEY_RESIZE then
 			local _ws = host.term_winsize(&t.cols, &t.rows)

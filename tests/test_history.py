@@ -43,8 +43,12 @@ def copy_response(tty, answer, width, prefix=''):
     rows = tty.redraw(width)
     body = next(i for i, row in enumerate(rows) if answer in row)
     footer = next(i for i in range(body + 1, len(rows)) if rows[i].strip())
-    assert re.search(r'⧉ Abra · example · \d+(?:\.\d+)?(?:ms|s)', rows[footer]), rows
+    assert re.search(r'⧉  example · \d+(?:\.\d+)?(?:ms|s)', rows[footer]), rows
     col = rows[footer].index('⧉') + 1
+    tty.send(f'\x1b[<35;{col};{footer + 1}M'.encode())
+    tty.expect('\x1b[0;7m ⧉ '.encode())
+    tty.send(b'\x1b[<35;1;2M')
+    tty.expect('\x1b[22;92m ⧉ '.encode())
     click = f'\x1b[<0;{col};{footer + 1}'.encode()
     tty.send(click + b'M' + click + b'm')
     tty.expect(b'\x1b]52;c;')
@@ -116,7 +120,7 @@ def exercise(cmd, work, srv):
         next_turn = len(srv.turns) + 1
         tty.send(b'continued in picker\r')
         tty.expect(f'ANSWER_{next_turn}'.encode())
-        tty.expect(' · example · '.encode())
+        tty.expect(' example · '.encode())
         copy_response(tty, f'ANSWER_{next_turn}', 108, '`東京`\n\n')
         assert srv.turns[-1][0]['content'] == 'inspect notes', srv.turns[-1]
         assert srv.turns[-1][-1]['content'] == 'continued in picker'
@@ -124,13 +128,13 @@ def exercise(cmd, work, srv):
         tty.expect(b'What would you like')
         tty.send(b'new tab only\r')
         tty.expect(f'ANSWER_{next_turn + 1}'.encode())
-        tty.expect(' · example · '.encode())
+        tty.expect(' example · '.encode())
         assert len(srv.turns[-1]) == 1
         tty.send(b'\x1b1')
         tty.expect(b'continued in picker')
         tty.send(b'back on main\r')
         tty.expect(f'ANSWER_{next_turn + 2}'.encode())
-        tty.expect(' · example · '.encode())
+        tty.expect(' example · '.encode())
         assert 'new tab only' not in str(srv.turns[-1])
         tty.send(b'/quit\r')
         tty.expect(b'\x1b[?1006l')
@@ -182,7 +186,7 @@ def exercise(cmd, work, srv):
             answer = len(srv.turns) + 1
             tty.send(text.encode() + b'\r')
             tty.expect(f'ANSWER_{answer}'.encode())
-            tty.expect(' · example · '.encode())
+            tty.expect(' example · '.encode())
     finally:
         tty.close()
     tty = Terminal([*base, '--continue'], work)

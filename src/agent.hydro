@@ -7414,11 +7414,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	if a.tab_count == 0 or idx >= a.tab_count then
 		return false
 	end
-	if a.browse and a.tab_count == 1 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Use /resume to choose another session or /quit to disconnect.")
-		return false
-	end
-	if (tab_at(a, idx).flags & 1) ~= 0 then
+	if a.tab_count > 1 and (tab_at(a, idx).flags & 1) ~= 0 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Return to the background tab before closing it.")
 		return false
 	end
@@ -7427,8 +7423,10 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot save the closed tab.")
 		return false
 	end
+	// Create the replacement first so a failed remote create leaves the old tab intact.
+	if a.tab_count == 1 and not tab_create(a, "", 0, draft) then return false end
 	if idx == a.active_tab then
-		if remember then tab_save_active(a, draft) end
+		if remember then tab_save_active(a, draft); swap_tab_queue(a, tab_at(a, idx)) end
 		if a.shared then swap_tab_history(a, tab_at(a, idx)) end
 	end
 	if remember then
@@ -7439,59 +7437,19 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		saved[0] = source[0]
 		a.closed_tabs.len += sizeof(SessionTab)
 		host.mem_zero(source as *u8, sizeof(SessionTab))
-		release_queue(saved)
-		if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
-		saved.link_fd = 0
-		if a.shared then buf.buf_clear(&saved.remote_id) end
+		if a.shared then unlink_tab(saved)
+		else
+			release_queue(saved)
+			if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
+			saved.link_fd = 0
+		end
 		if saved.saved_path.len > 0 or a.browse then
 			buf.buf_free(&saved.tx_pool); buf.buf_free(&saved.tx_offs); saved.tx_count = 0
 			buf.buf_free(&saved.messages); buf.buf_free(&saved.cards); saved.msg_count = 0
 		end
 	end
-	if a.tab_count <= 1 then
-		if a.shared then a.automatic = a.no_session == 0 end
-		context.free(&a.view)
-		a.tui_st.literal_draft = false
-		agent_reset_acp_session(a)
-		buf.buf_clear(&a.messages)
-		buf.buf_clear(&a.cards)
-		a.msg_count = 0
-		a.turn_count = 0
-		a.total_in_tok = 0
-		a.total_out_tok = 0
-		a.total_cached_tok = 0
-		if (draft as u64) ~= 0 then
-			buf.buf_clear(draft)
-		end
-		local t0 = tab_at(a, 0)
-		if (t0 as u64) ~= 0 then
-			buf.buf_clear(&t0.title)
-			if a.remote_mode ~= 0 and t0.remote_id.len > 0 then
-				local _d0 = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, t0.remote_id.ptr as *const u8, t0.remote_id.len)
-				buf.buf_clear(&t0.remote_id)
-				local _c0 = remote_tab_create(a, t0.title.ptr as *const u8, t0.title.len, t0.model_spec.ptr as *const u8, t0.model_spec.len, &t0.remote_id)
-			end
-			buf.buf_clear(&t0.messages)
-			buf.buf_clear(&t0.cards)
-			buf.buf_clear(&t0.tx_pool)
-			buf.buf_clear(&t0.tx_offs)
-			buf.buf_clear(&t0.draft)
-			t0.msg_count = 0
-			t0.tx_count = 0
-			t0.flags = 0
-			t0.turns = 0
-			t0.in_tokens = 0
-			t0.out_tokens = 0
-		end
-		tui.tui_clear_transcript(&a.tui_st)
-		sync_tui_status(a)
-		tabs_sync_tui(a)
-		append_tui_banner(a)
-		return true
-	end
-
 	local t = tab_at(a, idx)
-	if a.remote_mode ~= 0 and not a.browse and t.remote_id.len > 0 then
+	if a.remote_mode ~= 0 and not a.browse and t.remote_id.len > 0 and (t.flags & 1) == 0 then
 		local _dc = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, t.remote_id.ptr as *const u8, t.remote_id.len)
 	end
 	tab_free_fields(t)

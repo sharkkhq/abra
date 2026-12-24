@@ -378,7 +378,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert provider.cancelled.wait(5)
             tty.expect(b'[aborted]')
             tty.send(b'/tab close\r')
-            tty.expect(b'/quit to disconnect')
+            tty.expect(b'What would you like')
             tty.send(b'/quit\r')
             assert b'\x1b[?1049' not in tty.expect(b'New chat')
             assert request(path)['attached'] and not request(path)['busy']

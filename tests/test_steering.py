@@ -920,7 +920,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             requests.get(timeout=5)
             replies.put(dict(content='GROUPS_DONE'))
             tty.expect(b'GROUPS_DONE')
-            tty.expect(' · GPT-5 · '.encode())
+            tty.expect(' GPT-5 · '.encode())
             tty.expect(b'\x1b[?25h')
             closed = tty.redraw(108)
             h1 = next(i for i, row in enumerate(closed) if '+ 2 bash · 1 read' in row)
@@ -1218,18 +1218,19 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert 'Abra-Title:' in first[-1]['content'], first
             assert b'New chat' in pending and b'\x1b]0;original' not in pending, pending[-600:]
             tty.send(b'\x1b[<35;5;1M')
-            tty.expect(b'\x1b[1;4m   New chat')
+            hovered = tty.expect('×'.encode())
+            assert b'\x1b[1m   New chat' in hovered and b'\x1b[1;4m' not in hovered, hovered[-600:]
             tty.send(b'\x1b[<35;5;3M')
             name = 'Fix 東京 terminal layout'
             replies.put(['\n  Ab', 'ra-Title:', '  ' + name, '  \r', '\nA short response.'])
             assert b'Abra-Title:' not in tty.expect(f'\x1b]0;{name} - Abra\x07'.encode())
             tty.expect(b'A short response.')
-            tty.expect(' · GPT-5 · '.encode())
+            tty.expect(' GPT-5 · '.encode())
             chat = tty.redraw(108)
             short_name = name
             assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
-            assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
+            assert chat[6] == '     A short response.' and '⧉  GPT-5 · ' in chat[8], chat
             assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
             assert not chat[29].strip() and 'GPT-5' in chat[30], chat
             assert chat[2] == ' ' * 93 + '╭' + '─' * 11 + '╮', chat
@@ -1305,6 +1306,13 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert turn[-2]['content'] == 'A short response.' and turn[-1]['content'] == 'keep draft 東京\nmore!', turn
             replies.put(['Ab', 'ra is ready.'])
             tty.expect(b'Abra is ready.')
+            tty.expect(b'Follow up')
+            tty.send(b'\x1b[<35;5;1M')
+            tty.expect('×'.encode())
+            tty.send(b'\x1b[<0;31;1M\x1b[<0;31;1m')
+            tty.expect(b'What would you like')
+            home = tty.redraw(108)
+            assert not any(short_name in row or 'Abra is ready.' in row for row in home), home
     finally:
         replies.put(None)
         tty.close()
