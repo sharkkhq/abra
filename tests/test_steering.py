@@ -767,7 +767,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
             muted = b'\x1b[22;2m' + '│'.encode() + b'\x1b[0m  '
-            assert muted + b'> second' in queued and muted + b'line' in queued, queued
+            assert muted + b'> second' in queued and muted + b'    line' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
                 turn = requests.get(timeout=4)
@@ -1068,9 +1068,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
             assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
             assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
-            assert chat[2] == ' ' * 20 + '╭' + '─' * 84 + '╮', chat
-            assert chat[4] == ' ' * 20 + '╰' + '─' * 84 + '╯', chat
-            assert chat[3].index('│') == 20 and chat[3].rindex('│') == 105, chat
+            assert chat[2] == ' ' * 93 + '╭' + '─' * 11 + '╮', chat
+            assert chat[4] == ' ' * 93 + '╰' + '─' * 11 + '╯', chat
+            assert chat[3] == ' ' * 93 + '│  original │', chat
             assert not any('What would you like' in row for row in chat)
             assert '\x1b[22;92moriginal' in tty.redraw(108, raw=True)[3]
             tty.send(b'\x1b[<0;1;3M\x1b[<32;107;5M\x1b[<0;107;5m')
@@ -1084,11 +1084,19 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert not any('keep draft' in row for row in tabs), tabs
             tty.send(b'/tab rename Manual name\r')
             tty.expect(b'Renamed active tab.')
-            tty.send(b'named prompt\r')
-            assert 'Abra-Title:' not in requests.get(timeout=5)[-1]['content']
+            prompt = '**named prompt**\n*東京*\n' + 'x' * 84
+            tty.send(b'\x1b[200~' + prompt.encode() + b'\x1b[201~\r')
+            submitted = requests.get(timeout=5)[-1]['content']
+            assert 'Abra-Title:' not in submitted and submitted.endswith(prompt), submitted
             replies.put(['Abra', ' is ready.'])
             tty.expect(b'Abra is ready.')
-            bar = tty.redraw(108)[0]
+            rendered = tty.redraw(108)
+            top = rendered.index(' ' * 20 + '╭' + '─' * 84 + '╮')
+            for row, text, cells in zip(rendered[top + 1:top + 5], ['named prompt', '東京', 'x' * 81, 'xxx'], [12, 4, 81, 3]):
+                assert row == ' ' * 20 + '│' + ' ' * (83 - cells) + text + ' │', rendered
+            raw = tty.redraw(108, raw=True)
+            assert '\x1b[1mnamed prompt' in raw[top + 1] and '\x1b[3m東京' in raw[top + 2], raw
+            bar = rendered[0]
             assert 'Manual name' in bar and '×' not in bar, bar
             tty.send(b'\x1b[<0;5;1M\x1b[<0;5;1m')
             tty.expect(b'keep draft')

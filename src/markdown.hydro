@@ -95,7 +95,7 @@ function source_path(p: *const u8, n: usize): bool
 	return dot and (line or slash)
 end
 
-function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize): usize
+function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize, prompt: bool): usize
 	local end_label: usize = 1
 	while end_label < n and p[end_label] ~= 93 and p[end_label] ~= 91 do end_label += 1 end
 	if end_label <= 1 or end_label + 1 >= n or p[end_label] ~= 93 or p[end_label + 1] ~= 40 then return 0 end
@@ -118,15 +118,15 @@ function link(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize): usize
 	if not link_start(out, cwd, at(p, a), b - a) then out.len = before; return 0 end
 	local label: usize = 1
 	if end_label > 3 and p[1] == 96 and p[end_label - 1] == 96 then label += 1; end_label -= 1 end
-	sgr(out, "[4;32m")
+	if prompt then sgr(out, "[4m") else sgr(out, "[4;32m") end
 	local ok = buf.buf_push_bytes(out, at(p, label), end_label - label)
 	ok = ok and link_end(out)
 	if not ok then out.len = before; return 0 end
-	sgr(out, "[24;39m")
+	if prompt then sgr(out, "[24m") else sgr(out, "[24;39m") end
 	return stop + 1
 end
 
-function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
+function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize, prompt: bool)
 	local i: usize = 0
 	local strong = false
 	local italic = false
@@ -152,7 +152,7 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 		end
 		local c = p[i]
 		if c == 91 then
-			local used = link(out, cwd, at(p, i), n - i)
+			local used = link(out, cwd, at(p, i), n - i, prompt)
 			if used > 0 then i += used; continue end
 		elseif c == 96 then
 			if not no_bt then
@@ -162,10 +162,11 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 					local size = j - i - 1
 					local before = out.len
 					local linked = source_path(text, size) and link_start(out, cwd, text, size)
-					if linked then sgr(out, "[4;32m") else out.len = before; sgr(out, "[32m") end
+					if not linked then out.len = before end
+					if prompt then sgr(out, "[4m") elseif linked then sgr(out, "[4;32m") else sgr(out, "[32m") end
 					local _code = buf.buf_push_bytes(out, text, size)
 					if linked then local _close = link_end(out) end
-					sgr(out, "[24;39m")
+					if prompt then sgr(out, "[24m") else sgr(out, "[24;39m") end
 					i = j + 1
 					continue
 				else
@@ -291,12 +292,17 @@ end
 
 // The caller commits the returned fence state only when the line is complete.
 export function render_line(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32, out: *buf.Buf): u32
+	return render_body(src, cwd, fence, out, false)
+end
+
+// Prompt boxes supply their own gutter, foreground and background.
+export function render_body(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32, out: *buf.Buf, prompt: bool): u32
 	buf.buf_clear(out)
 	local p = src.ptr as *const u8
 	local n = src.len
 	if n == 0 and fence == 0 then return 0 end
 	local _res = buf.buf_reserve(out, n + 32)
-	local _indent = buf.buf_push_cstr(out, "  ")
+	if not prompt then local _indent = buf.buf_push_cstr(out, "  ") end
 	local i: usize = 0
 	while i < n and p[i] == 32 do i += 1 end
 	if n - i >= 3 and (p[i] == 96 or p[i] == 126) and p[i + 1] == p[i] and p[i + 2] == p[i] and (fence == 0 or fence == p[i] as u32) then
@@ -312,8 +318,8 @@ export function render_line(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32
 	end
 	if fence ~= 0 then
 		sgr(out, "[2m│ ")
-		sgr(out, "[0m")
-		if n > 0 and p[0] == 43 then sgr(out, "[32m") elseif n > 0 and p[0] == 45 then sgr(out, "[31m") end
+		if prompt then sgr(out, "[22m") else sgr(out, "[0m") end
+		if not prompt and n > 0 and p[0] == 43 then sgr(out, "[32m") elseif not prompt and n > 0 and p[0] == 45 then sgr(out, "[31m") end
 		local _code = buf.buf_push_bytes(out, p, n)
 	else
 		local _pad = buf.buf_push_bytes(out, p, i)
@@ -325,21 +331,20 @@ export function render_line(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32
 		elseif n - i >= 2 and (p[i] == 45 or p[i] == 42 or p[i] == 43) and p[i + 1] == 32 then
 			i += 2
 			if n - i >= 4 and p[i] == 91 and p[i + 2] == 93 and p[i + 3] == 32 and (p[i + 1] == 32 or p[i + 1] == 120 or p[i + 1] == 88) then
-				if p[i + 1] == 32 then sgr(out, "[2m○ ") else sgr(out, "[32m● ") end
+				if p[i + 1] == 32 then sgr(out, "[2m○ ") elseif prompt then sgr(out, "[1m● ") else sgr(out, "[32m● ") end
 				i += 4
 			else
 				sgr(out, "[2m• ")
 			end
-			sgr(out, "[0m")
+			if prompt then sgr(out, "[22m") else sgr(out, "[0m") end
 		elseif n - i >= 2 and p[i] == 62 and p[i + 1] == 32 then
-			sgr(out, "[32m│ ")
-			sgr(out, "[0;3m")
+			if prompt then sgr(out, "[3m│ ") else sgr(out, "[32m│ "); sgr(out, "[0;3m") end
 			i += 2
 		elseif buf.bytes_eq(at(p, i), n - i, "---", 3) or buf.bytes_eq(at(p, i), n - i, "***", 3) then
 			sgr(out, "[2m────────────────")
 			i = n
 		end
-		inline_text(out, cwd, at(p, i), n - i)
+		inline_text(out, cwd, at(p, i), n - i, prompt)
 	end
 	sgr(out, "[0m")
 	return fence

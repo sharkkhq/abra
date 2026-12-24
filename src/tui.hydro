@@ -3832,48 +3832,88 @@ function measure_ansi(src: *const u8, len: usize, first_word: bool): (u32, u32)
 	return width, longest
 end
 
+// Exclude word-wrap spaces from alignment without dropping closing styles or links.
+function prompt_width(p: *const u8, n: usize): (u32, usize)
+	local i: usize = 0
+	local end_text: usize = 0
+	while i < n do
+		if p[i] == 27 then i = ansi_end(p, n, i); continue end
+		if p[i] ~= 32 then end_text = i + 1 end
+		i += 1
+	end
+	local w, _word = measure_ansi(p, end_text, false)
+	return w, end_text
+end
+
 // Consecutive marked transcript lines form one prompt, including pasted lines.
 function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLines, pending: *const buf.Buf): u32
-	local wrapped: buf.Buf
+	local wrapped: FrameLines
+	local body: buf.Buf
 	local row: buf.Buf
-	local _wi = buf.buf_init(&wrapped, 0)
+	if not frame_init(&wrapped) then return start + 1 end
+	defer frame_free(&wrapped)
+	local _bi = buf.buf_init(&body, 0)
 	local _ri = buf.buf_init(&row, 0)
-	defer buf.buf_free(&wrapped)
+	defer buf.buf_free(&body)
 	defer buf.buf_free(&row)
-	local indent_before = vis.indent
-	local box = t.cols * 4 / 5
-	if box > width or box == 0 then box = width end
-	vis.indent += width - box
+	local cap = t.cols * 4 / 5
+	if cap > width or cap == 0 then cap = width end
 	local color = shade.ACCENT
 	if (pending as u64) ~= 0 then color = shade.SECONDARY end
-	message_border(t, vis, &row, box, color, true)
+	local fence: u32 = 0
 	local i = start
+	local pos: usize = 0
 	while true do
 		local draft: buf.Buf
 		if (pending as u64) ~= 0 then
-			draft.ptr = pending.ptr
-			draft.len = pending.len
-		else
-			if i >= t.tx_count then break end
-			local src, len = tx_get_line(t, i)
-			if len == 0 or src[0] ~= 1 then break end
-			draft.ptr = ((src as u64) + 1) as *u8
-			draft.len = len - 1
+			if pos > pending.len then break end
+			local begin = pos
+			while pos < pending.len and pending.ptr[pos] ~= 10 do pos += 1 end
+			draft.ptr = ((pending.ptr as u64) + (begin as u64)) as *u8
+			draft.len = pos - begin
+			pos += 1
+			// Queued drafts include literal selection and delivery markers.
+			wrap_ansi_line_with_buf(draft.ptr, draft.len, editor_width(cap), &wrapped, &row)
+			continue
 		end
+		if i >= t.tx_count then break end
+		local src, len = tx_get_line(t, i)
+		if len == 0 or src[0] ~= 1 then break end
+		draft.ptr = ((src as u64) + 1) as *u8
+		draft.len = len - 1
 		draft.cap = draft.len
-		local text_w = editor_width(box)
-		local n = compute_wrap_lines(&draft, text_w, &wrapped)
-		local j: usize = 0
-		while j < n do
-			local s, e = wrap_line_get(&wrapped, j)
-			local indent = message_start(t, &row, box, color)
-			if (pending as u64) == 0 then shade.paint(&t.palette, &row, color) end
-			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
-			message_end(t, vis, &row, box, indent + w, color)
-			j += 1
-		end
-		if (pending as u64) ~= 0 then break end
+		fence = md.render_body(&draft, &t.cwd_label, fence, &body, true)
+		wrap_ansi_line_with_buf(body.ptr, body.len, editor_width(cap), &wrapped, &row)
 		i += 1
+	end
+	local box = cap
+	if cap >= 8 then box = 8 end
+	local j: u32 = 0
+	while j < wrapped.count do
+		local p, n = frame_line_get(&wrapped.pool, &wrapped.offs, j)
+		local w, _end = prompt_width(p, n)
+		if w + 5 > box and w + 5 <= cap then box = w + 5 end
+		j += 1
+	end
+	local indent_before = vis.indent
+	vis.indent += width - box
+	message_border(t, vis, &row, box, color, true)
+	j = 0
+	while j < wrapped.count do
+		local p, n = frame_line_get(&wrapped.pool, &wrapped.offs, j)
+		local w, end_text = prompt_width(p, n)
+		local used = message_start(t, &row, box, color)
+		if editor_width(box) > w then push_spaces(&row, editor_width(box) - w) end
+		if (pending as u64) == 0 then shade.paint(&t.palette, &row, color) end
+		local _text = buf.buf_push_bytes(&row, p, end_text)
+		while end_text < n do
+			if p[end_text] == 32 then end_text += 1; continue end
+			local stop = ansi_end(p, n, end_text)
+			local _style = buf.buf_push_bytes(&row, &p[end_text], stop - end_text)
+			end_text = stop
+		end
+		message_end(t, vis, &row, box, used + editor_width(box), color)
+		j += 1
 	end
 	message_border(t, vis, &row, box, color, false)
 	vis.indent = indent_before
@@ -4726,7 +4766,7 @@ function selection_text(t: *const TuiState, out: *buf.Buf)
 			end
 			if separator and cp == 0x2502 then
 				if col >= from then local _space = buf.buf_push_byte(&line, 32) end
-			elseif col >= from and (code or rows.count > 0 or line.len > 0 or cp ~= 32) then
+			elseif col >= from and (code or (not boxed and rows.count > 0) or line.len > 0 or cp ~= 32) then
 				local _ch = buf.buf_push_bytes(&line, ((p as u64) + (i as u64)) as *const u8, size)
 			end
 			separator = false
