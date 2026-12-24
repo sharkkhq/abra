@@ -3729,8 +3729,38 @@ function overlay_selection(t: *const TuiState, screen: *FrameLines)
 	result = old
 end
 
-// Plain text of the selected cells on the last flushed frame. Trailing blanks
-// are dropped and continuation rows lose their shared indentation.
+// Match renderer styles even when the selection overlay inserts reverse video.
+function selection_prefix(p: *const u8, n: usize): (u32, bool)
+	local i: usize = 0
+	local pad: u32 = 0
+	local dim = false
+	local green = false
+	while i < n do
+		if p[i] == 32 then pad += 1; i += 1; continue end
+		if p[i] ~= 27 then break end
+		local stop = ansi_end(p, n, i)
+		local s = &p[i + 1]
+		local len = stop - i - 1
+		if not buf.bytes_eq(s, len, "[7m", 3) and not buf.bytes_eq(s, len, "[27m", 4) then
+			dim = buf.bytes_eq(s, len, "[2m", 3)
+			green = buf.bytes_eq(s, len, "[32m", 4)
+		end
+		i = stop
+	end
+	if i == n then return 0, false end
+	local text = &p[i]
+	local left = n - i
+	if dim and (buf.bytes_starts_with(text, left, "╭", 3) or buf.bytes_starts_with(text, left, "╰", 3) or
+		buf.bytes_starts_with(text, left, "├", 3) or buf.bytes_starts_with(text, left, "─", 3)) then return 4294967295, false end
+	if dim or green then
+		if buf.bytes_starts_with(text, left, "│", 3) then return pad + 2, dim and left > 3 and text[3] == 32 end
+		if buf.bytes_starts_with(text, left, "•", 3) or buf.bytes_starts_with(text, left, "○", 3) or
+			buf.bytes_starts_with(text, left, "●", 3) then return pad + 2, false end
+	end
+	if pad == 0 and left > 3 and text[3] == 27 and buf.bytes_eq(text, 3, "▍", 3) then return 3, false end
+	return 0, false
+end
+
 function selection_text(t: *const TuiState, out: *buf.Buf)
 	local r0, c0 = selection_start(t)
 	local r1, c1 = selection_end(t)
@@ -3745,21 +3775,34 @@ function selection_text(t: *const TuiState, out: *buf.Buf)
 	while r <= r1 and r <= t.prev_rows do
 		local p, n = frame_line_get(&t.prev_pool, &t.prev_offs, r - 1)
 		local from, to = selection_span(r, r0, c0, r1, c1)
+		local prefix, code = selection_prefix(p, n)
+		if prefix >= to then r += 1; continue end
+		if from < prefix then from = prefix end
+		if code then indent = 0 end
+		local separator = false
 		buf.buf_clear(&line)
 		local i: usize = 0
 		local col: u32 = 0
 		while i < n and col < to do
-			if p[i] == 27 then i = ansi_end(p, n, i); continue end
+			if p[i] == 27 then
+				local stop = ansi_end(p, n, i)
+				if stop - i == 6 and buf.bytes_eq(&p[i + 1], 5, "[0;2m", 5) then separator = true end
+				i = stop
+				continue
+			end
 			local cp, size = utf8_decode_at(p, n, i)
 			if size == 0 then break end
-			if col >= from and (r ~= r0 or line.len > 0 or cp ~= 32) then
+			if separator and cp == 0x2502 then
+				if col >= from then local _space = buf.buf_push_byte(&line, 32) end
+			elseif col >= from and (code or rows.count > 0 or line.len > 0 or cp ~= 32) then
 				local _ch = buf.buf_push_bytes(&line, ((p as u64) + (i as u64)) as *const u8, size)
 			end
+			separator = false
 			col += cp_display_width(cp)
 			i += size
 		end
 		while line.len > 0 and line.ptr[line.len - 1] == 32 do line.len -= 1 end
-		if r ~= r0 and line.len > 0 then
+		if rows.count > 0 and line.len > 0 then
 			local lead: usize = 0
 			while line.ptr[lead] == 32 do lead += 1 end
 			if lead < indent then indent = lead end

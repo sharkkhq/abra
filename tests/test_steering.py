@@ -849,7 +849,7 @@ def provider(cmd, work, version=None, scenario='abort'):
                          'one ' * 25 + '[documentation](https://example.org/)\n',
                          '## Title\n- **bo', 'ld** and *italic*\n> quote\n',
                          '[source](src/a b.', 'py#L8)\n[web](https://example.org/)\n',
-                         '[bad](javascript:alert)\n`src/app.py:12`\n``', '`diff\n+hello\n-old\n```\nEND_MD'])
+                         '[bad](javascript:alert)\n`src/app.py:12`\n``', '`diff\n+hello\n-old\n\n  │ literal\n```\nEND_MD'])
             output = tty.expect(b'END_MD')
             for word in (b'alphabet', b'important', b'documentation'):
                 assert word in output, word
@@ -860,6 +860,16 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert b'\x1b]8;;file://' + os.fsencode(work) + b'/src/app.py#L12\x07' in output
             assert b'\x1b]8;;https://example.org/\x07' in output and b'\x1b]8;;javascript:' not in output
             assert b'\x1b[32m+hello' in output and b'\x1b[31m-old' in output
+            tty.expect(b'\x1b[?25h')
+            rows = tty.redraw(108)
+            top = next(i for i, row in enumerate(rows, 1) if '╭── diff' in row)
+            bottom = next(i for i, row in enumerate(rows, 1) if '╰──' in row)
+            for start, end in [((1, top), (20, bottom)), ((20, bottom - 1), (5, top + 1))]:
+                x, y = start
+                a, b = end
+                tty.send(f'\x1b[<0;{x};{y}M\x1b[<32;{a};{b}M\x1b[<0;{a};{b}m'.encode())
+                tty.expect(b'\x1b]52;c;')
+                assert base64.b64decode(tty.expect(b'\x07')) == '+hello\n-old\n\n  │ literal'.encode()
         elif scenario == 'table':
             replies.put(['| Name | Rank | Notes |\n| :--', '- | :---: | ---: |\n',
                          '| **Rosa** | 1 | a\\|b and `x|y` |\n| 東京 | 22 | [Spec](docs/spec.md) |\n',
@@ -882,6 +892,12 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert any('Name: Rosa' in row for row in tiny), tiny
             assert any('description' in row for row in tiny), tiny
             assert wide == tty.redraw(108)
+            top = next(i for i, row in enumerate(wide, 1) if '╭─' in row)
+            bottom = next(i for i, row in enumerate(wide, 1) if '╰─' in row)
+            tty.send(f'\x1b[<0;1;{top}M\x1b[<32;90;{bottom}M\x1b[<0;90;{bottom}m'.encode())
+            tty.expect(b'\x1b]52;c;')
+            copied = base64.b64decode(tty.expect(b'\x07')).decode()
+            assert len(copied.splitlines()) == 4 and '│' not in copied and 'a|b and x|y' in copied, copied
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
