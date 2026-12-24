@@ -27,6 +27,15 @@ struct Job
 	active: buf.Buf
 	token: buf.Buf
 	replied: bool
+	batch: u64
+	started: u64
+	updated: u64
+	completed: u32
+	total: u32
+	reserved: u32
+	results: buf.Buf
+	failed: bool
+	cancelled: bool
 end
 
 struct Pending
@@ -54,6 +63,10 @@ struct Server
 	activity: *Output
 	loop: poll.Poller
 	jobs: *Job
+	background: *Job
+	sequence: u64
+	max_parallel: u32
+	reserved: u32
 	next_progress: u64
 	progress_count: u64
 	pending: buf.Buf
@@ -371,17 +384,28 @@ function stop(j: *Job)
 	local _group = host.proc_kill(0 - j.pid, 9)
 end
 
-function release(s: *Server, j: *Job)
-	if (j.prev as u64) ~= 0 then j.prev.next = j.next else s.jobs = j.next end
-	if (j.next as u64) ~= 0 then j.next.prev = j.prev end
+function reap(s: *Server, j: *Job)
+	if j.fd < 0 then return end
 	local _remove = poll.remove(&s.loop, j.fd)
 	local _close = host.fs_close(j.fd)
 	local _wait = host.proc_wait(j.pid, 0)
+	s.reserved -= j.reserved
+	j.fd = -1
+	j.updated = host.time_mono_ns()
 	buf.buf_free(&j.frame)
 	buf.buf_free(&j.id)
 	buf.buf_free(&j.activity_id)
 	buf.buf_free(&j.active)
 	buf.buf_free(&j.token)
+end
+
+function release(s: *Server, j: *Job)
+	if (j.prev as u64) ~= 0 then j.prev.next = j.next
+	elseif j.batch > 0 then s.background = j.next
+	else s.jobs = j.next end
+	if (j.next as u64) ~= 0 then j.next.prev = j.prev end
+	reap(s, j)
+	buf.buf_free(&j.results)
 	local _free = host.vm_free(j as *u8, sizeof(Job))
 end
 
@@ -404,6 +428,10 @@ function shutdown(s: *Server)
 	while (j as u64) ~= 0 do
 		stop(j)
 		j = j.next
+	end
+	while (s.background as u64) ~= 0 do
+		if s.background.fd >= 0 then stop(s.background) end
+		release(s, s.background)
 	end
 	while (s.jobs as u64) ~= 0 do release(s, s.jobs) end
 	while s.pending.len > 0 do consume(s) end
@@ -444,6 +472,11 @@ function launch(s: *Server, doc: *const json.JsonDoc, id: i32, token: i32, readi
 				local sibling = s.jobs
 				while (sibling as u64) ~= 0 do
 					local _fd = host.fs_close(sibling.fd)
+					sibling = sibling.next
+				end
+				sibling = s.background
+				while (sibling as u64) ~= 0 do
+					if sibling.fd >= 0 then local _fd = host.fs_close(sibling.fd) end
 					sibling = sibling.next
 				end
 				local _parent = host.fs_close(j.fd)
@@ -552,11 +585,54 @@ function cancel(s: *Server, doc: *const json.JsonDoc, params: i32)
 	end
 end
 
+// Private worker frames: one JSON string per finished child, then a terminal
+// marker. The aggregate is only needed for errors before task dispatch.
+function batch_frame(tag: u8, p: *const u8, n: usize): bool
+	local b: buf.Buf
+	if not buf.buf_init(&b, 0) then return false end
+	defer buf.buf_free(&b)
+	if n > 0 and not codec.utf8_validate(p, n) then return false end
+	return buf.buf_push_byte(&b, tag) and buf.buf_push_json_str(&b, p, n) and buf.buf_push_byte(&b, 10) and
+		host.fd_write_all(1, b.ptr, b.len) == b.len as i64
+end
+
+function child_result(p: *const u8, n: usize): bool
+	return batch_frame(43, p, n)
+end
+
+function batch_receive(j: *Job): bool
+	local tag = j.frame.ptr[0]
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, &j.frame.ptr[1], j.frame.len - 1) then return false end
+	local text: buf.Buf
+	if not buf.buf_init(&text, 0) then return false end
+	defer buf.buf_free(&text)
+	if not json.json_unescape(&doc, 0, &text) then return false end
+	if tag == 43 then j.completed += 1
+	else
+		j.replied = true
+		j.failed = tag == 45 or j.completed ~= j.total
+		if j.completed < j.total and text.len == 0 then return buf.buf_push_cstr(&j.results, "Missing child result (invalid UTF-8 or interrupted output)\n") end
+	end
+	return buf.buf_push_bytes(&j.results, text.ptr, text.len)
+end
+
 function receive(s: *Server, j: *Job): bool
 	local chunk: [16384]u8
 	local n = host.fd_read(j.fd, &chunk[0], 16384)
 	if n == -4 or n == -11 then return true end
 	if n <= 0 then
+		if j.batch > 0 then
+			if not j.replied and not j.cancelled then
+				interrupt(s, j, "Background worker exited without a reply", "internal_error")
+				j.failed = true
+				if not buf.buf_push_cstr(&j.results, "Background worker exited without a reply\n") then return false end
+			end
+			reap(s, j)
+			return true
+		end
 		local ok = true
 		if not j.replied then
 			interrupt(s, j, "Tool worker exited without a reply", "internal_error")
@@ -571,7 +647,10 @@ function receive(s: *Server, j: *Job): bool
 	for i in 0 ..< n as usize do
 		if chunk[i] ~= 10 then continue end
 		if not buf.buf_push_bytes(&j.frame, &chunk[start], i + 1 - start) then return false end
-		if j.frame.ptr[0] == 33 then
+		if j.batch > 0 then j.updated = host.time_mono_ns() end
+		if j.batch > 0 and (j.frame.ptr[0] == 43 or j.frame.ptr[0] == 45 or j.frame.ptr[0] == 61) then
+			if not batch_receive(j) then return false end
+		elseif j.frame.ptr[0] == 33 then
 			if j.replied or not send(&s.output, &j.frame.ptr[1], j.frame.len - 1) then return false end
 			j.replied = true
 		elseif s.activity.fd >= 0 then
@@ -579,6 +658,10 @@ function receive(s: *Server, j: *Job): bool
 		end
 		buf.buf_clear(&j.frame)
 		start = i + 1
+	end
+	if j.batch > 0 and j.replied then
+		reap(s, j)
+		return true
 	end
 	return start == n as usize or buf.buf_push_bytes(&j.frame, &chunk[start], (n as usize) - start)
 end
@@ -647,6 +730,60 @@ function mcp_discovery(doc: *const json.JsonDoc, args: i32): bool
 	return json.json_obj_get(doc, args, "server", 6) < 0 and
 		json.json_obj_get(doc, args, "tool", 4) < 0 and
 		json.json_obj_get(doc, args, "arguments", 9) < 0
+end
+
+function batch_reply(s: *Server, doc: *const json.JsonDoc, id: i32, j: *Job): bool
+	local b = &s.resp
+	local state: *const u8 = "running"
+	if j.cancelled then state = "cancelled"
+	elseif j.fd < 0 then
+		if j.failed then state = "failed" else state = "completed" end
+	end
+	local now = host.time_mono_ns()
+	if j.fd < 0 then now = j.updated end
+	local text: buf.Buf
+	if not buf.buf_init(&text, 0) then return false end
+	defer buf.buf_free(&text)
+	if not buf.buf_push_cstr(&text, "job=") or not buf.buf_push_u64(&text, j.batch) or not buf.buf_push_byte(&text, 32) or
+		not buf.buf_push_cstr(&text, state) or not buf.buf_push_byte(&text, 32) or not buf.buf_push_u64(&text, j.completed as u64) or
+		not buf.buf_push_byte(&text, 47) or not buf.buf_push_u64(&text, j.total as u64) or not buf.buf_push_cstr(&text, " elapsed_ms=") or
+		not buf.buf_push_u64(&text, (now - j.started) / 1000000) or not buf.buf_push_cstr(&text, " quiet_ms=") or
+		not buf.buf_push_u64(&text, (now - j.updated) / 1000000) or not buf.buf_push_byte(&text, 10) or
+		not buf.buf_push_bytes(&text, j.results.ptr, j.results.len) then return false end
+	if not result_begin(s, doc, id) or not buf.buf_push_cstr(b, "{\"content\":[{\"type\":\"text\",\"text\":") or
+		not buf.buf_push_json_str(b, text.ptr, text.len) or not buf.buf_push_cstr(b, "}]") then return false end
+	if j.failed and not buf.buf_push_cstr(b, ",\"isError\":true") then return false end
+	return buf.buf_push_byte(b, 125) and finish_result(s)
+end
+
+function batch_control(s: *Server, doc: *const json.JsonDoc, id: i32, args: i32, key: i32): bool
+	local number, valid = json.json_as_i64_loose(doc, key)
+	local action = json.json_obj_get(doc, args, "action", 6)
+	local collect = tok_str_eq(doc, action, "collect", 7)
+	local abort = tok_str_eq(doc, action, "cancel", 6)
+	if not valid or number <= 0 or json.json_obj_get(doc, args, "tasks", 5) >= 0 or json.json_obj_get(doc, args, "background", 10) >= 0 or
+		(not collect and not abort and not tok_str_eq(doc, action, "status", 6)) then
+		return send_error(s, doc, id, -32602, "Expected job and action: status, collect or cancel")
+	end
+	local j = s.background
+	while (j as u64) ~= 0 do
+		if j.batch == number as u64 then
+			if abort and j.fd >= 0 and not j.replied then
+				interrupt(s, j, "Cancelled", "cancelled")
+				j.cancelled = true
+				// Keep whole child frames already queued on the private socket.
+				while j.fd >= 0 do
+					if not receive(s, j) then return false end
+				end
+				if j.replied then j.cancelled = false end
+			end
+			local ok = batch_reply(s, doc, id, j)
+			if ok and collect and j.fd < 0 then release(s, j) end
+			return ok
+		end
+		j = j.next
+	end
+	return send_error(s, doc, id, -32602, "Unknown or already collected job")
 end
 
 function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming: bool): bool
@@ -828,14 +965,56 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			local t = json.json_tok_get(&doc, token)
 			if t.kind ~= json.JSON_STR and t.kind ~= json.JSON_NUM then token = -1 end
 		end
-		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i, token) end
-		local reading = buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
 		local delegation = buf.bytes_eq(name_buf.ptr, name_buf.len, "subagent", 8)
+		local background = false
+		local count: u32 = 0
+		if delegation then
+			local key = json.json_obj_get(&doc, a_i, "job", 3)
+			if key >= 0 or json.json_obj_get(&doc, a_i, "action", 6) >= 0 then return batch_control(s, &doc, id_i, a_i, key) end
+			local bg = json.json_obj_get(&doc, a_i, "background", 10)
+			if bg >= 0 then
+				local flag, valid = json.json_as_bool_loose(&doc, bg)
+				if not valid then return send_error(s, &doc, id_i, -32602, "Invalid background flag") end
+				background = flag
+			end
+			local tasks = json.json_tok_get(&doc, json.json_obj_get(&doc, a_i, "tasks", 5))
+			if (tasks as u64) ~= 0 and tasks.kind == json.JSON_ARR then count = tasks.size end
+			if background and count == 0 then return send_error(s, &doc, id_i, -32602, "Expected nonempty tasks") end
+		end
+		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i, token) end
+		// Reserve a wave before forking so overlapping batches respect the user's budget.
+		local slots: u32 = 0
+		if delegation and s.max_parallel > 0 then
+			slots = count
+			if slots == 0 then slots = 1 end
+			if slots > s.max_parallel then slots = s.max_parallel end
+			if slots > s.max_parallel - s.reserved then
+				return send_error(s, &doc, id_i, -32603, "Subagent parallelism budget in use; wait for the active batch")
+			end
+		end
+		local reading = buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
 		local discovery = buf.bytes_eq(name_buf.ptr, name_buf.len, "mcp", 3) and mcp_discovery(&doc, a_i)
 		local parallel = reading or delegation or discovery or buf.bytes_eq(name_buf.ptr, name_buf.len, "fetch", 5) or
 			buf.bytes_eq(name_buf.ptr, name_buf.len, "search", 6) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4)
 		if parallel and launch(s, &doc, id_i, token, reading) then
-			if not s.worker then return true end
+			if not s.worker then
+				s.jobs.reserved = slots
+				s.reserved += slots
+				if not background then return true end
+				// Detached work is not a barrier and no longer owns the request ID.
+				local j = s.jobs
+				s.jobs = j.next
+				if (s.jobs as u64) ~= 0 then s.jobs.prev = 0 as *Job end
+				j.next = s.background
+				if (j.next as u64) ~= 0 then j.next.prev = j end
+				s.background = j
+				s.sequence += 1
+				j.batch = s.sequence
+				j.total = count
+				j.started = host.time_mono_ns()
+				j.updated = j.started
+				return batch_reply(s, &doc, id_i, j)
+			end
 		elseif delegation then
 			return send_error(s, &doc, id_i, -32603, "Cannot start subagent worker")
 		elseif (s.jobs as u64) ~= 0 then
@@ -852,8 +1031,14 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			tout.progress = &ui
 			tout.worker_owner = s.owner
 		end
+		if background then tout.on_child = child_result end
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
 		s.timed_out = tout.timed_out
+		if background then
+			if not ok then return false end
+			if tout.is_error ~= 0 then return batch_frame(45, tout.text.ptr, tout.text.len) end
+			return batch_frame(61, "", 0)
+		end
 		if not ok then
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
 		end
@@ -902,6 +1087,7 @@ export function tool_server_run(
 	schema_ptr: *const u8,
 	schema_len: usize,
 	activity: *Output,
+	max_parallel: u32,
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
 ): bool
 	if cb == nil or (activity as u64) == 0 then
@@ -913,6 +1099,8 @@ export function tool_server_run(
 	s.activity = activity
 	s.ctx = ctx
 	s.owner = host.proc_getpid() as i32
+	s.sequence = host.time_mono_ns() / 1000
+	s.max_parallel = max_parallel
 	s.cb = cb
 	json.json_doc_init(&s.schema)
 	defer json.json_doc_free(&s.schema)

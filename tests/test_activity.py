@@ -39,6 +39,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             tasks = [dict(description='Review parser', prompt='Check parser'),
                      dict(description='Run tests', prompt='Check build')]
             emit(dict(tool_calls=[call(0, 'subagent', tasks=tasks)]), 'tool_calls')
+        elif task == 'Quick review':
+            emit({'content': 'Quick review complete.'}, 'stop')
         elif task == 'Check parser':
             emit({'content': 'Reviewing parser constraints. '})
             self.server.release.wait(30)

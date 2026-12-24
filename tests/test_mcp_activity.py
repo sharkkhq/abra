@@ -144,6 +144,8 @@ class DelegationProvider(Provider):
 
 def delegation(cmd, work, server):
     setup(work, server)
+    (work / '.abra/settings.toml').write_text('[subagents]\nmax_parallel = 2\n')
+    (work / '.abra/mcp.toml').write_text('[servers.fixture]\ncommand = "false"\n')
     rd, wr = os.pipe()
     proc = subprocess.Popen([*cmd, 'mcp', '--subagents', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
                             cwd=work, env={'HOME': str(work), 'PATH': os.environ['PATH']},
@@ -173,6 +175,8 @@ def delegation(cmd, work, server):
                     children.add(event['id'])
             send(rpc(1, 'read', path='build.sh'), dict(jsonrpc='2.0', id=2, method='ping'))
             assert {reply()['id'], reply()['id']} == {1, 2}
+            send(rpc('list', 'mcp'))
+            assert 'fixture' in content(reply())
             write = rpc(3, 'write', path='after', content='ok')
             write['params']['_meta'] = dict(progressToken=0)
             send(write)
@@ -190,11 +194,56 @@ def delegation(cmd, work, server):
                     while Path(f'/proc/{pid}').exists():
                         assert time.monotonic() < deadline, f'leaked subagent {pid}'
                         time.sleep(.01)
+            def start(tasks):
+                send(rpc('start', 'subagent', tasks=tasks, background=True))
+                text = content(reply())
+                assert 'running 0/' in text, text
+                return int(text.split()[0].split('=')[1])
+
+            def control(job, action):
+                send(rpc('control', 'subagent', job=job, action=action))
+                return reply()
+
+            def until(job, state):
+                while time.monotonic() < deadline:
+                    text = content(control(job, 'status'))
+                    if state in text:
+                        return text
+                    time.sleep(.02)
+                raise AssertionError(text)
+
+            job = start([task, dict(task, prompt='Quick review')])
+            send(rpc('overlap', 'subagent', tasks=[task], background=True))
+            assert 'parallelism' in reply()['error']['message']
+            send(rpc('write', 'write', path='independent', content='ok'))
+            assert reply()['id'] == 'write'
+            partial = until(job, 'running 1/2')
+            assert '=== [2]' in partial and 'Quick review complete.' in partial, partial
+            assert 'cancelled 1/2' in content(control(job, 'cancel'))
+            assert '=== [2]' in content(control(job, 'collect'))
+            assert 'error' in control(job, 'status')
+            job = start([dict(task, prompt='invalid\0prompt')])
+            assert 'embedded NUL' in until(job, 'failed 1/1')
+            assert control(job, 'collect')['result']['isError']
+            job = start([task])
             server.release.set()
+            assert 'Parser ready.' in until(job, 'completed 1/1')
+            assert 'Parser ready.' in content(control(job, 'collect'))
+            assert 'error' in control(job, 'collect')
             send(rpc(4, 'subagent', tasks=[task]))
             assert 'Parser ready.' in content(reply())
+            server.release.clear()
+            start([dict(task, description='Disconnect test')])
+            while True:
+                event = next_reply(activity, events, deadline)
+                if event.get('activity') == 'subagent' and event.get('data') == 'Disconnect test':
+                    child = Path(f"/proc/{event['id']}")
+                    break
             proc.stdin.close()
             assert proc.wait(timeout=5) == 0
+            while child.exists():
+                assert time.monotonic() < deadline, 'background child survived disconnect'
+                time.sleep(.01)
     finally:
         server.release.set()
         os.close(wr)

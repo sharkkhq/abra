@@ -18,6 +18,7 @@ export struct ToolOut
 	is_error: u32
 	wall_ms: u64
 	truncated: u32
+	on_child: function(*const u8, usize): bool
 	worker_owner: i32 // Nonzero inside an isolated MCP process group; owns spill files.
 	progress: *progress.Progress // optional caller hook, preserved across _out_reset
 	timed_out: bool
@@ -106,9 +107,10 @@ struct SubSlot
 	timed_out: u32
 	failed: u32
 	truncated: u32
+	emitted: u32
 	out_buf: buf.Buf
 end
-const assert(sizeof(SubSlot) == 112)
+const assert(sizeof(SubSlot) == 120)
 
 struct Preview
 	sent: usize
@@ -153,6 +155,7 @@ region text
 export function tool_out_init(o: *ToolOut)
 	o.failure = 0
 	o.detail_only = false
+	o.on_child = nil
 	o.worker_owner = 0
 	o.timed_out = false
 	o.progress = 0 as *progress.Progress
@@ -4101,11 +4104,13 @@ function _subagent_spawn_slot(cfg: *const SubagentCfg, task: *const SubagentTask
 	local rfd = fds_out[1]
 	if live then
 		slot.live_fd = rfd
-		local _nb = host.net_set_nonblock(rfd, 1)
+		if rfd >= 0 then local _nb = host.net_set_nonblock(rfd, 1) end
 		rfd = fds_out[2]
 	end
-	if rfd < 0 then
-		local _sk1 = host.proc_kill(0 - pid, 9)
+	if rfd < 0 or (live and slot.live_fd < 0) then
+		if rfd >= 0 then local _close = host.fs_close(rfd) end
+		if slot.live_fd >= 0 then local _close = host.fs_close(slot.live_fd); slot.live_fd = -1 end
+		if not in_worker then local _sk1 = host.proc_kill(0 - pid, 9) end
 		local _sk2 = host.proc_kill(pid, 9)
 		local _sw1 = host.proc_wait(pid, 0)
 		_subagent_fail_slot(slot, "Error: missing subagent stdout pipe\n" as *const u8, 1)
@@ -4141,27 +4146,27 @@ function drain_activity(slot: *SubSlot, p: *progress.Progress, chunk: *u8)
 	end
 end
 
-function _subagent_emit_slot(out: *ToolOut, task: *const SubagentTask, slot: *SubSlot, global_idx: usize)
-	_p_str(&out.text, "=== [" as *const u8)
-	_p_u64(&out.text, (global_idx + 1) as u64)
-	_p_str(&out.text, "] " as *const u8)
+function _subagent_format_slot(b: *buf.Buf, task: *const SubagentTask, slot: *SubSlot, global_idx: usize)
+	_p_str(b, "=== [" as *const u8)
+	_p_u64(b, (global_idx + 1) as u64)
+	_p_str(b, "] " as *const u8)
 	if task.desc_len > 0 and (task.desc_ptr as u64) ~= 0 then
-		local _ed = buf.buf_push_bytes(&out.text, task.desc_ptr, task.desc_len)
+		local _ed = buf.buf_push_bytes(b, task.desc_ptr, task.desc_len)
 	end
-	_p_str(&out.text, " (" as *const u8)
+	_p_str(b, " (" as *const u8)
 	if slot.timed_out ~= 0 then
-		_p_str(&out.text, "timeout" as *const u8)
+		_p_str(b, "timeout" as *const u8)
 	elseif slot.exit_code == 0 and slot.failed == 0 then
-		_p_str(&out.text, "ok" as *const u8)
+		_p_str(b, "ok" as *const u8)
 	elseif slot.failed ~= 0 and slot.exit_code == 0 then
-		_p_str(&out.text, "error" as *const u8)
+		_p_str(b, "error" as *const u8)
 	else
-		_p_str(&out.text, "exit " as *const u8)
-		_p_i64(&out.text, slot.exit_code)
+		_p_str(b, "exit " as *const u8)
+		_p_i64(b, slot.exit_code)
 	end
-	_p_str(&out.text, " | " as *const u8)
-	_p_u64(&out.text, slot.wall_ms)
-	_p_str(&out.text, "ms) ===\n" as *const u8)
+	_p_str(b, " | " as *const u8)
+	_p_u64(b, slot.wall_ms)
+	_p_str(b, "ms) ===\n" as *const u8)
 
 	if slot.truncated ~= 0 then
 		local blen = slot.out_buf.len
@@ -4191,18 +4196,28 @@ function _subagent_emit_slot(out: *ToolOut, task: *const SubagentTask, slot: *Su
 			end
 		end
 		if cut > 0 then
-			local _ebt = buf.buf_push_bytes(&out.text, slot.out_buf.ptr as *const u8, cut)
+			local _ebt = buf.buf_push_bytes(b, slot.out_buf.ptr as *const u8, cut)
 		end
-		_p_str(&out.text, "\n[truncated]" as *const u8)
-		_p_ch(&out.text, 10)
+		_p_str(b, "\n[truncated]" as *const u8)
+		_p_ch(b, 10)
 	else
 		if slot.out_buf.len > 0 then
-			local _ebn = buf.buf_push_bytes(&out.text, slot.out_buf.ptr as *const u8, slot.out_buf.len)
+			local _ebn = buf.buf_push_bytes(b, slot.out_buf.ptr as *const u8, slot.out_buf.len)
 			if slot.out_buf.ptr[slot.out_buf.len - 1] ~= 10 then
-				_p_ch(&out.text, 10)
+				_p_ch(b, 10)
 			end
 		end
 	end
+end
+
+function _subagent_notify_slot(out: *ToolOut, task: *const SubagentTask, slot: *SubSlot, global_idx: usize)
+	if out.on_child == nil or slot.emitted ~= 0 then return end
+	local b: buf.Buf
+	local _init = buf.buf_init(&b, 0)
+	_subagent_format_slot(&b, task, slot, global_idx)
+	slot.emitted = 1
+	if b.len == 0 or not out.on_child(b.ptr, b.len) then slot.failed = 1 end
+	buf.buf_free(&b)
 end
 
 export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const SubagentTask, count: usize, out: *ToolOut): bool
@@ -4295,6 +4310,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 			islot.timed_out = 0
 			islot.failed = 0
 			islot.truncated = 0
+			islot.emitted = 0
 			local _sib = buf.buf_init(&islot.out_buf, 0)
 			init_j += 1
 		end
@@ -4332,6 +4348,10 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 					progress.finished(out.progress, slot.pid, slot.exit_code ~= 0 or slot.failed ~= 0)
 					slot.pid = -1
 				end
+				if out.on_child ~= nil and slot.done ~= 0 and slot.rfd < 0 and slot.live_fd < 0 and slot.emitted == 0 then
+					local idx = wave_start + scan_j
+					_subagent_notify_slot(out, &tasks[idx], slot, idx)
+				end
 				if slots[scan_j].rfd >= 0 then
 					active_fds += 1
 				end
@@ -4353,7 +4373,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 					local kslot = &slots[kill_j]
 					if kslot.done == 0 then
 						if kslot.pid > 0 then
-							local _kk1 = host.proc_kill(0 - kslot.pid, 9)
+							if out.worker_owner == 0 then local _kk1 = host.proc_kill(0 - kslot.pid, 9) end
 							local _kk2 = host.proc_kill(kslot.pid, 9)
 							local ec_k = host.proc_wait(kslot.pid, 0)
 							kslot.exit_code = ec_k
@@ -4517,11 +4537,12 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		while emit_j < wave_sz do
 			local eslot = &slots[emit_j]
 			if eslot.live_fd >= 0 then local _close = host.fs_close(eslot.live_fd) end
-			if eslot.pid > 0 then progress.finished(out.progress, eslot.pid, true) end
+			if eslot.pid > 0 then progress.finished(out.progress, eslot.pid, eslot.exit_code ~= 0 or eslot.failed ~= 0 or eslot.timed_out ~= 0) end
 			buf.buf_free(&eslot.live_rx)
 			local gidx_e = wave_start + emit_j
 			local etptr = ((tasks as u64) + ((gidx_e as u64) * (sizeof(SubagentTask) as u64))) as *const SubagentTask
-			_subagent_emit_slot(out, etptr, eslot, gidx_e)
+			if (out.progress as u64) == 0 or not out.progress.cancelled then _subagent_notify_slot(out, etptr, eslot, gidx_e) end
+			if out.on_child == nil then _subagent_format_slot(&out.text, etptr, eslot, gidx_e) end
 			if eslot.exit_code == 0 and eslot.timed_out == 0 and eslot.failed == 0 then
 				any_ok = true
 			end
