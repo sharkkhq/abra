@@ -94,6 +94,10 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 self.server.cursors.append(headers.get('Last-Event-ID'))
             if b'/abort ' in request:
                 self.server.abort_cursor = headers.get('Last-Event-ID')
+            if request.startswith(b'GET /v1/sessions HTTP'):
+                assert self.server.index_ready.wait(10)
+            if b'?tail=' in request:
+                assert self.server.journal_ready.wait(10)
             if b'/link ' in request and self.server.cut:
                 self.server.cut = False
                 assert self.server.link_ready.wait(10)
@@ -266,7 +270,9 @@ def road_browser(cmd, root, provider):
         with socketserver.ThreadingTCPServer(('10.10.0.3', 0), RoadProxy) as proxy, tempfile.TemporaryDirectory() as home:
             proxy.daemon_threads = True
             proxy.cut = True
+            proxy.index_ready = threading.Event()
             proxy.link_ready = threading.Event()
+            proxy.journal_ready = threading.Event()
             proxy.disconnect = threading.Event()
             proxy.prompts, proxy.cursors = [], []
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -311,7 +317,10 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert b'10.10.0.2' in rows and b'10.10.0.300' not in rows and b'10.10.0.1' not in rows
             assert b'studio' in rows
             tty.send(b'studio\r')
-            assert b'\x1b[?1049' not in tty.expect(b'Shared sessions')
+            index = tty.expect(b'Fetching the Road session index')
+            tty.expect(b'\x1b[1;92m')
+            proxy.index_ready.set()
+            assert b'\x1b[?1049' not in index + tty.expect(b'Shared sessions')
             tty.send(path.split('/')[-1].encode() + b'\r')
             loading = tty.expect(b'Linking the event stream')
             assert '████'.encode() in loading
@@ -320,6 +329,10 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert sweep.count(b'\x1b[1;92m') > 1
             assert sweep.count('█'.encode()) > 34
             proxy.link_ready.set()
+            tty.expect(b'Replaying the remote journal')
+            replay = tty.expect(b'Warming the caches...', timeout=3)
+            assert b'Reticulating splines...' not in replay and replay.count(b'\x1b[1;92m') > 1
+            proxy.journal_ready.set()
             tty.expect(b'10.10.0.3')
             tty.expect(b'reply continued')
             tty.send(b'from-')
