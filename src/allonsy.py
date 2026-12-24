@@ -1,20 +1,6 @@
-# plugins/allonsy/plugin.py - Abra Allonsy Plugin
-# Model assignments for delegated work (Chai Python 3.12, no external deps).
+# Core delegation settings and prompt expansion in Abra's embedded Chai VM.
 
 import json
-
-DEFAULT_ROLE_MODELS = {
-    "implementer": [
-        {"id": "Gemini 4 Neon"},
-        {"id": "DeepSeek V4.1 Flash 1214"},
-    ],
-    "reviewer": [
-        {"id": "Gemini 4 Hydrogen"},
-    ],
-    "problemSolver": [
-        {"id": "Gemini 4 Carbon"},
-    ],
-}
 
 ROLE_KEYS = ["implementer", "reviewer", "problemSolver"]
 
@@ -26,60 +12,11 @@ ROLE_LABELS = {
 
 GIT_GUIDANCE = "In Git repositories, make small, frequent commits."
 DEFAULT_ALL_TRIGGER = "carte blanche!"
-COMMANDS = ["/allons-y", "/allonsy"]
 
 
 # ============================================================================
 # Role model normalization & formatting
 # ============================================================================
-
-def clone_role_models(roles):
-    result = {}
-    for key in ROLE_KEYS:
-        result[key] = normalize_role_model_list(roles[key])
-    return result
-
-
-def split_model_variant(model_id):
-    if not isinstance(model_id, str):
-        return "", ""
-    idx = -1
-    i = len(model_id) - 1
-    while i >= 0:
-        if model_id[i] == "#":
-            idx = i
-            break
-        i = i - 1
-    if idx <= 0 or idx == len(model_id) - 1:
-        return model_id, ""
-    return model_id[:idx], model_id[idx + 1:]
-
-
-def normalize_role_model(inp):
-    if isinstance(inp, str):
-        model_id = inp.strip()
-        if len(model_id) > 0:
-            return {"id": model_id}
-        return None
-    if not isinstance(inp, dict):
-        return None
-    raw_id = inp.get("id")
-    if not isinstance(raw_id, str):
-        return None
-    model_id = raw_id.strip()
-    if len(model_id) == 0:
-        return None
-    raw_name = inp.get("name")
-    name = raw_name.strip() if isinstance(raw_name, str) else ""
-    model = {"id": model_id}
-    if len(name) > 0 and name != model_id:
-        model["name"] = name
-    for key in ["provider", "base"]:
-        value = inp.get(key)
-        if isinstance(value, str) and value:
-            model[key] = value
-    return model
-
 
 def normalize_role_model_list(inp):
     if isinstance(inp, list):
@@ -91,26 +28,19 @@ def normalize_role_model_list(inp):
     seen = {}
     result = []
     for item in items:
-        model = normalize_role_model(item)
-        if model is None:
+        model_id = item.get("id") if isinstance(item, dict) else item
+        if not isinstance(model_id, str) or not model_id.strip():
             continue
-        key = model["id"].lower()
+        raw = _abra_resolve_role(model_id.strip())
+        if not raw:
+            continue
+        model = json.loads(raw)
+        key = model["base"]
         if key in seen:
             continue
         seen[key] = True
         result.append(model)
     return result
-
-
-def has_role_field(record, key):
-    if key in record:
-        return True
-    if key == "problemSolver":
-        if "problem_solver" in record:
-            return True
-        if "problem-solver" in record:
-            return True
-    return False
 
 
 def read_role_field(record, key):
@@ -124,17 +54,11 @@ def read_role_field(record, key):
     return None
 
 
-def normalize_role_models(inp, fallback=None):
-    if fallback is None:
-        fallback = DEFAULT_ROLE_MODELS
-    if not isinstance(inp, dict):
-        return clone_role_models(fallback)
+def normalize_role_models(inp):
     result = {}
     for key in ROLE_KEYS:
-        if has_role_field(inp, key):
-            result[key] = normalize_role_model_list(read_role_field(inp, key))
-        else:
-            result[key] = normalize_role_model_list(fallback[key])
+        value = read_role_field(inp, key) if isinstance(inp, dict) else None
+        result[key] = normalize_role_model_list(value)
     return result
 
 
@@ -166,22 +90,12 @@ def format_role_model_list(models):
     return result + ", and " + formatted[n - 1]
 
 
-def format_role_model_label(model):
-    variant = split_model_variant(model["id"])[1]
-    name = model.get("name")
-    if name:
-        if len(variant) > 0 and " · " not in name:
-            return name + " #" + variant
-        return name
-    return model["id"]
-
-
 def format_role_summary(models):
     if len(models) == 0:
         return "none"
     parts = []
     for model in models:
-        parts.append(format_role_model_label(model))
+        parts.append(model["name"])
     return ", ".join(parts)
 
 
@@ -225,7 +139,7 @@ def role_triggers(cfg):
 def expand_text(text, triggers):
     if not isinstance(text, str) or len(text) == 0:
         return text
-    if not isinstance(triggers, dict):
+    if not triggers:
         return text
 
     keys = []
@@ -298,7 +212,7 @@ def active_guidance(cfg):
 
 def default_config():
     return {
-        "roles": clone_role_models(DEFAULT_ROLE_MODELS),
+        "roles": normalize_role_models(None),
         "git_guidance": GIT_GUIDANCE,
         "invariants_enabled": True,
         "invariants_custom": "",
@@ -308,25 +222,22 @@ def default_config():
 
 def load_config():
     cfg = default_config()
-    raw = ""
-    try:
-        raw = abra.store.get("allonsy")
-    except Exception:
-        raw = ""
+    raw = _abra_allonsy_get()
     if not isinstance(raw, str) or len(raw.strip()) == 0:
         return cfg
     try:
         data = json.loads(raw)
-    except Exception:
-        return cfg
+    except ValueError:
+        data = None
     if not isinstance(data, dict):
+        abra.ui.notify("error", "Invalid Allonsy settings: expected a JSON object.")
         return cfg
 
     if isinstance(data.get("git_guidance"), str):
         cfg["git_guidance"] = data["git_guidance"]
 
     if "roles" in data:
-        cfg["roles"] = normalize_role_models(data["roles"], DEFAULT_ROLE_MODELS)
+        cfg["roles"] = normalize_role_models(data["roles"])
 
     if "invariants_enabled" in data:
         cfg["invariants_enabled"] = bool(data["invariants_enabled"])
@@ -356,9 +267,8 @@ def load_config():
 
 
 def save_config(cfg):
-    if not abra.store.set("allonsy", json.dumps(cfg)):
+    if not _abra_allonsy_set(json.dumps(cfg)):
         raise RuntimeError("Could not save Allonsy settings")
-    abra.rebuild_system_prompt()
 
 
 def wrap_line(line, width):
@@ -455,33 +365,16 @@ def show_preview(cfg):
 # Interactive role menu handlers
 # ============================================================================
 
-def notify(level, msg):
-    try:
-        abra.ui.notify(level, msg)
-    except Exception:
-        pass
-
-
 def choose_model(role, cfg, index):
     selected = cfg["roles"][role]
     current = selected[index]["id"] if index >= 0 else ""
-    picked = abra.ui.pick_model(ROLE_LABELS[role] + " model", current)
-    if not picked:
+    model = abra.ui.pick_model(ROLE_LABELS[role] + " model", current)
+    if not model:
         return
-    model = normalize_role_model(picked)
-    if model is None:
-        return
-
-    # Resolve name-only defaults in place, and keep one effort per model.
-    base = picked["base"].lower()
-    label = picked["name"].split(" · ")[0].lower()
     for i in range(len(selected)):
-        old = selected[i]
-        old_id = old["id"].lower()
-        old_base = old.get("base", split_model_variant(old_id)[0]).lower()
-        if old_base == base or old_id == model["id"].lower() or ("/" not in old_id and old_id == label):
+        if selected[i]["base"] == model["base"]:
             if index >= 0 and index != i:
-                notify("info", "Already assigned to this role.")
+                abra.ui.notify("info", "Already assigned to this role.")
                 return
             index = i
             break
@@ -498,7 +391,7 @@ def edit_role(role, cfg):
         selected = cfg["roles"][role]
         opts = [{"label": "+ Add model", "desc": "Choose a provider and model"}]
         for model in selected:
-            opts.append({"label": format_role_model_label(model), "desc": model.get("provider", "")})
+            opts.append({"label": model["name"], "desc": model.get("provider", "")})
         if selected:
             opts.append("Clear role")
         opts.append("Back to roles")
@@ -509,7 +402,7 @@ def edit_role(role, cfg):
             choose_model(role, cfg, -1)
         elif choice <= len(selected):
             index = choice - 1
-            action = abra.ui.select(format_role_model_label(selected[index]), ["Change model or effort", "Remove from role"])
+            action = abra.ui.select(selected[index]["name"], ["Change model or effort", "Remove from role"])
             if action == 0:
                 choose_model(role, cfg, index)
             elif action == 1:
@@ -561,7 +454,7 @@ def edit_prompts(cfg):
         save_config(cfg)
 
 
-def open_menu():
+def open_allonsy():
     cfg = load_config()
     while True:
         roles = cfg["roles"]
@@ -613,34 +506,29 @@ def open_menu():
             cfg["invariants_enabled"] = not cfg["invariants_enabled"]
             save_config(cfg)
             if cfg["invariants_enabled"]:
-                notify("info", "Model guidance enabled.")
+                abra.ui.notify("info", "Model guidance enabled.")
             else:
-                notify("info", "Model guidance disabled.")
+                abra.ui.notify("info", "Model guidance disabled.")
         elif choice == len(ROLE_KEYS) + 2:
             edit_prompts(cfg)
         elif choice == len(ROLE_KEYS) + 3:
             if abra.ui.confirm("Reset all Allonsy settings?", False):
                 cfg = default_config()
                 save_config(cfg)
-                notify("ok", "Allonsy settings reset to defaults.")
+                abra.ui.notify("ok", "Allonsy settings reset to defaults.")
         else:
             return
 
 
 # ============================================================================
-# Plugin Hooks
+# Prompt construction
 # ============================================================================
 
-def on_system_prompt(ctx=None):
+def allonsy_guidance():
     cfg = load_config()
     return (cfg["git_guidance"] + "\n" + active_guidance(cfg)).strip()
 
 
-def on_user_prompt(text, ctx=None):
+def allonsy_expand(text):
     cfg = load_config()
     return expand_text(text, role_triggers(cfg))
-
-
-def on_command(cmd, args, ctx=None):
-    if cmd in COMMANDS:
-        open_menu()

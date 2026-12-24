@@ -62,7 +62,7 @@ def build():
             pages[f'{key}/{ref.stem}'] = text
 
     yield 'module_version 1, 0, 0\nimport "buf.hydro" as buf\nregion text'
-    allonsy = Path('plugins/allonsy/plugin.py').read_text(encoding='utf-8')
+    allonsy = Path('src/allonsy.py').read_text(encoding='utf-8')
     yield f'export function allonsy(): *const u8\n\treturn {literal(allonsy)}\nend'
     updater = Path('install.sh').read_text(encoding='utf-8')
     yield f'export function updater(): *const u8\n\treturn {literal(updater)}\nend'

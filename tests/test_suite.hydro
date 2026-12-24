@@ -3183,89 +3183,28 @@ function test_extensions(envp: *const u64): i64
 	plugins.plugins_init(&rt, envp, 0 as *tui.TuiState, 0)
 	defer plugins.plugins_free(&rt)
 
-	local pcnt0 = plugins.plugins_load(&rt, empty_dir, empty_len, empty_dir, empty_len, false)
-	if pcnt0 ~= 1 or rt.cmd_count ~= 2 then
-		return fail(name, "missing built-in Allonsy commands")
+	local pcnt0 = plugins.load_runtime(&rt, empty_dir, empty_len, empty_dir, empty_len, false, true)
+	if pcnt0 ~= 0 or rt.cmd_count ~= 0 then
+		return fail(name, "core commands registered as plugins")
 	end
 
 	local untrusted_src = "def on_system_prompt(ctx=None):\n    return 'UNTRUSTED'\n"
 	if not write_str_file("/tmp/opencode/abra_ext_test/p_proj/.abra/plugins/untrusted.py" as *const u8, untrusted_src) then
 		return fail(name, "failed writing untrusted plugin")
 	end
-	local pcnt_u0 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, false)
-	if pcnt_u0 ~= 1 then
+	local pcnt_u0 = plugins.load_runtime(&rt, empty_dir, empty_len, p_proj, p_proj_len, false, true)
+	if pcnt_u0 ~= 0 then
 		return fail(name, "untrusted project plugin was loaded")
 	end
-	local pcnt_u1 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, true)
-	if pcnt_u1 ~= 2 then
+	local pcnt_u1 = plugins.load_runtime(&rt, empty_dir, empty_len, p_proj, p_proj_len, true, true)
+	if pcnt_u1 ~= 1 then
 		return fail(name, "trusted project plugin was not loaded")
 	end
 
-	local plugin_src: buf.Buf
-	if not buf.buf_init(&plugin_src, 4096) then
-		return fail(name, "plugin_src init failed")
-	end
-	defer buf.buf_free(&plugin_src)
-	if not buf.read_file_all("plugins/allonsy/plugin.py" as *const u8, &plugin_src) then
-		return fail(name, "failed reading plugins/allonsy/plugin.py")
-	end
-	local dst_plugin = "/tmp/opencode/abra_ext_test/p_home/.abra/plugins/allonsy/plugin.py" as *const u8
-	if host.fs_write_all(dst_plugin, plugin_src.ptr as *const u8, plugin_src.len) < 0 then
-		return fail(name, "failed copying allonsy plugin")
-	end
-
-	local pcnt = plugins.plugins_load(&rt, p_home, p_home_len, empty_dir, empty_len, false)
-	if pcnt ~= 1 then
-		return fail(name, "allonsy plugin count != 1")
-	end
-
-	local sys_out: buf.Buf
-	if not buf.buf_init(&sys_out, 256) then
-		return fail(name, "sys_out init failed")
-	end
-	defer buf.buf_free(&sys_out)
-	if not plugins.plugins_run_system_prompt(&rt, &sys_out) then
-		return fail(name, "plugins_run_system_prompt failed")
-	end
-	local roles = "Use Gemini 4 Neon and DeepSeek V4.1 Flash 1214 for parallel implementation and cross-review. Use Gemini 4 Hydrogen for adversarial review. Reserve Gemini 4 Carbon for exceptional problems."
-	if not has_sub(&sys_out, "When delegating: ") or not has_sub(&sys_out, roles) or not has_sub(&sys_out, "small, frequent commits") then
-		return fail(name, "allonsy should add Git guidance and the configured delegation roles")
-	end
-
-	local user_in = "Fix parser. allons-y!"
-	local user_out: buf.Buf
-	if not buf.buf_init(&user_out, 512) then
-		return fail(name, "user_out init failed")
-	end
-	defer buf.buf_free(&user_out)
-	if not plugins.plugins_run_user_prompt(&rt, user_in, buf.cstr_len(user_in), &user_out) then
-		return fail(name, "allonsy user prompt did not expand trigger")
-	end
-	if not buf.bytes_starts_with(user_out.ptr, user_out.len, "Fix parser. ", 12) or not has_sub(&user_out, roles) or user_out.len ~= 12 + buf.cstr_len(roles) then
-		return fail(name, "allonsy user prompt expansion mismatch")
-	end
-
-	local plain_out: buf.Buf
-	if not buf.buf_init(&plain_out, 64) then
-		return fail(name, "plain_out init failed")
-	end
-	defer buf.buf_free(&plain_out)
-	local plain = "Plain question"
-	if plugins.plugins_run_user_prompt(&rt, plain, buf.cstr_len(plain), &plain_out) then
-		return fail(name, "allonsy expanded plain question instead of returning false")
-	end
-
-	local list_out: buf.Buf
-	if not buf.buf_init(&list_out, 256) then
-		return fail(name, "list_out init failed")
-	end
-	defer buf.buf_free(&list_out)
-	if not plugins.plugins_format_list(&rt, &list_out) then
-		return fail(name, "plugins_format_list failed")
-	end
-	if not has_sub(&list_out, "/allonsy") or not has_sub(&list_out, "/allons-y") or rt.cmd_count ~= 2 then
-		return fail(name, "Allonsy command or alias missing")
-	end
+	local legacy = "/tmp/opencode/abra_ext_test/p_home/.abra/plugins/allonsy/plugin.py"
+	if not write_str_file(legacy, "COMMANDS = ['/allonsy', '/allons-y']\n") then return fail(name, "legacy plugin fixture") end
+	local pcnt = plugins.load_runtime(&rt, p_home, p_home_len, empty_dir, empty_len, false, true)
+	if pcnt ~= 0 or rt.cmd_count ~= 0 then return fail(name, "legacy Allonsy loaded") end
 
 	pass(name)
 	return 0

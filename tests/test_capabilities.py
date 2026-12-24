@@ -123,7 +123,8 @@ def run(cmd, root, mock):
         assert 'Chai for predictable dependent steps' in prompt and 'use the chai tool first' not in prompt and 'MCP runs' not in prompt
         tools = {t['function']['name']:t['function']['description'] for t in first['tools']}
         assert 'chai' in tools and '/bin/sh' in tools['bash'] and 'exit status' in tools['bash']
-        assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
+        assert 'small, frequent commits' in prompt
+        assert all(s not in prompt.lower() for s in ('review', 'push', 'gemini 4', 'deepseek'))
         assert (root/'made').read_text()=='ok'
         results = follow['messages'][-3:]
         assert [r['tool_call_id'] for r in results]==['job-0','job-1','job-2']
@@ -220,9 +221,9 @@ def run(cmd, root, mock):
     assert prompt.count('tradeoffs and invariants')==1 and 'Delegate only substantial' in prompt
     assert 'Chai for predictable dependent steps' in prompt and 'already in context' in prompt
     assert 'one tool call per response' in prompt and 'concurrently' not in prompt
-    assert 'When delegating:' in prompt and 'cross-review' in prompt and 'Gemini 4 Hydrogen' in prompt
+    assert 'When delegating:' not in prompt and 'Gemini 4' not in prompt
     expanded = body['messages'][-1]['content']
-    assert 'cross-review' in expanded and 'adversarial review' in expanded
+    assert expanded.endswith('Fix it. carte blanche!')
     git = 'In Git repositories, make small, frequent commits.'
     assert prompt.count(git) == 1 and git not in expanded
     assert all(s not in (prompt+expanded).lower() for s in ('push','skill:abradelegate'))
@@ -231,10 +232,18 @@ def run(cmd, root, mock):
     assert '/bin/sh' in tools['bash'] and 'exit status' in tools['bash']
     prefs = root/'.abra/plugin-data/allonsy.json'
     prefs.parent.mkdir(exist_ok=True)
-    prefs.write_text(json.dumps({'roles': {'implementer':['custom-model'],'reviewer':[],'problemSolver':[]}}))
-    subprocess.run([*cmd,'--no-session','--subagents','-p','small edit'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    prefs.write_text(json.dumps({'roles': {'implementer':['custom-model', {'id':'demo/family/large','name':'fake'}],
+                                            'reviewer':['demo/family/large#effort=max'],'problemSolver':[]}}))
+    subprocess.run([*cmd,'--no-session','--no-plugins','--subagents','-p','small edit. allons-y!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     prompt = mock.requests[-1]['messages'][0]['content']
-    assert 'custom-model' in prompt and 'review' not in prompt and 'Gemini 4' not in prompt
+    for text in (prompt, mock.requests[-1]['messages'][-1]['content']):
+        assert 'demo/family/large' in text and 'for implementation' in text, text
+        assert all(name not in text for name in ('custom-model', 'fake', '#effort=max', 'adversarial review'))
+    # The configured default isn't evidence of availability after a catalog change.
+    mock.catalog = {'data': [dict(id='different')]}
+    subprocess.run([*cmd,'--no-session','--subagents','-p','allons-y!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    assert 'When delegating:' not in mock.requests[-1]['messages'][0]['content']
+    assert mock.requests[-1]['messages'][-1]['content'].endswith('allons-y!')
     prefs.write_text(json.dumps({'invariants_enabled':False,'triggers':{'veritas!':'custom instruction'}}))
     subprocess.run([*cmd,'--no-session','--subagents','-p','veritas! laconic!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
     body = mock.requests[-1]

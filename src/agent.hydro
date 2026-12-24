@@ -165,6 +165,7 @@ export struct AgentState
 	prov_store_path:  buf.Buf
 	model_pool: buf.Buf
 	model_options: buf.Buf
+	role_sources: buf.Buf
 	pending_calls: buf.Buf
 	cm_ctx:           cm.CodeModeCtx
 	session:          sess.Session
@@ -357,7 +358,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.messages, 8192)
 	ok = ok and buf.buf_init(&a.sess_path, 256)
 	ok = ok and buf.buf_init(&a.prov_store_path, 0)
-	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0)
+	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0) and buf.buf_init(&a.role_sources, 0)
 	ok = ok and buf.buf_init(&a.pending_calls, 0)
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
@@ -398,7 +399,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	tui.tui_init(&a.tui_st)
 	plugins.plugins_init(&a.plugins_rt, envp, &a.tui_st, 0)
 	a.plugins_rt.model_ctx = a as u64
-	a.plugins_rt.pick_model = plugin_pick_model
+	a.plugins_rt.pick_model = role_model
 	acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
 	return true
 end
@@ -450,6 +451,7 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.prov_store_path)
 	buf.buf_free(&a.model_pool)
 	buf.buf_free(&a.model_options)
+	buf.buf_free(&a.role_sources)
 	clear_pending_calls(a)
 	buf.buf_free(&a.pending_calls)
 	buf.buf_free(&a.peer_title)
@@ -632,9 +634,7 @@ function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSetting
 end
 
 function commit_staged_prompt(a: *AgentState, next_prompt: *buf.Buf, next_meta: *const cfgmod.PromptMeta): bool
-	if a.no_plugins == 0 then
-		if not plugins.append_system_hooks(&a.plugins_rt, next_prompt, a.sys_override.len == 0 and a.readonly_mode == 0) then return false end
-	end
+	if not plugins.append_system_hooks(&a.plugins_rt, next_prompt, a.sys_override.len == 0 and a.readonly_mode == 0) then return false end
 	local new_hash: [32]u8
 	host.blake3_hash(next_prompt.ptr as *const u8, next_prompt.len, &new_hash[0], 32)
 	a.prompt_rebuilds += 1
@@ -764,9 +764,10 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 	end
 	if a.mcp_servers.names.len > 0 then a.p_cfg.tool_flags = a.p_cfg.tool_flags | prov.TOOL_FLAG_MCP end
 
-	if a.no_plugins == 0 then
-		local _rp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
-	end
+	clear_model_catalog(a)
+	buf.buf_clear(&a.prov_store.seat_models)
+	buf.buf_clear(&a.prov_store.acp_models)
+	local _rp = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 	return commit_staged_prompt(a, &next_prompt, &next_meta)
 end
 
@@ -1271,11 +1272,9 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 
 	local eff_ptr = text_ptr
 	local eff_len = text_len
-	if a.no_plugins == 0 and a.plugins_rt.plugin_count > 0 then
-		if plugins.plugins_run_user_prompt(&a.plugins_rt, text_ptr, text_len, &p_exp) then
-			eff_ptr = p_exp.ptr as *const u8
-			eff_len = p_exp.len
-		end
+	if plugins.plugins_run_user_prompt(&a.plugins_rt, text_ptr, text_len, &p_exp) then
+		eff_ptr = p_exp.ptr as *const u8
+		eff_len = p_exp.len
 	end
 
 	local obj: buf.Buf
@@ -4501,8 +4500,14 @@ function apply_saved_provider_preserve_cli(a: *AgentState, idx: usize): bool
 	return true
 end
 
-function save_provider_store(a: *AgentState): bool
+function clear_model_catalog(a: *AgentState)
+	buf.buf_clear(&a.model_pool)
 	buf.buf_clear(&a.model_options)
+	buf.buf_clear(&a.role_sources)
+end
+
+function save_provider_store(a: *AgentState): bool
+	clear_model_catalog(a)
 	if a.store_load_failed then return false end
 	if a.prov_store_path.len == 0 then
 		if not pstore.provider_store_default_path(a.envp, &a.prov_store_path) then
@@ -4617,7 +4622,7 @@ function refresh_catalog(a: *AgentState, copilot: bool, interactive: bool): bool
 		local old = rows[0]
 		rows[0] = fresh
 		fresh = old
-		buf.buf_clear(&a.model_options)
+		clear_model_catalog(a)
 		local saved = false
 		if copilot then saved = pstore.save_seat_models(&a.prov_store, a.envp)
 		else saved = pstore.save_acp_models(&a.prov_store, a.envp) end
@@ -5184,12 +5189,17 @@ function active_deepseek(a: *AgentState, spec: *buf.Buf): (usize, u32)
 	return prefix, levels
 end
 
-function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
+function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict: bool, spec: *const buf.Buf): bool
 	local mjson: buf.Buf
 	if not buf.buf_init(&mjson, 1024) then return false end
 	defer buf.buf_free(&mjson)
 	local got = false
-	if a.remote_mode ~= 0 then
+	if strict then
+		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
+		if not pstore.role_models_json(&a.prov_store, a.envp, &a.role_sources, spec, &mjson) then return false end
+		if mjson.len == 0 then return true end
+		got = true
+	elseif a.remote_mode ~= 0 then
 		got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
@@ -5230,6 +5240,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
+	if strict then return true end
 	// An endpoint supplied on the command line need not have a saved entry.
 	local _prefix, active_levels = active_deepseek(a, &tmp)
 	if active_levels ~= 0 then return _model_add(false, pool, recs, &tmp, active_levels, a.view.window) end
@@ -5239,12 +5250,15 @@ end
 const PICK_SESSION: u32 = 0
 const PICK_SUBAGENT: u32 = 1
 const PICK_ROLE: u32 = 2
+const RESOLVE_ROLE: u32 = 3
 
-// A plugin can request a model for a role without changing the active model
-// or editing provider settings. Capture its display name and exact routed ID.
-function plugin_pick_model(ctx: u64, title: *const u8, spec: *buf.Buf, result: *buf.Buf): bool
+// Resolve saved assignments and interactive picks to the same routed ID and label.
+function role_model(ctx: u64, title: *const u8, spec: *buf.Buf, result: *buf.Buf): bool
 	local a = ctx as *AgentState
-	if a.tui_st.raw_active == 0 or _pick_model_spec(a, title, PICK_ROLE, spec, 0 as *const u8) == 0 then return false end
+	local mode = PICK_ROLE
+	if (title as u64) == 0 then mode = RESOLVE_ROLE
+	elseif a.tui_st.raw_active == 0 then return false end
+	if _pick_model_spec(a, title, mode, spec, 0 as *const u8) == 0 then return false end
 	local pretty: buf.Buf
 	if not buf.buf_init(&pretty, 0) then return false end
 	defer buf.buf_free(&pretty)
@@ -5267,11 +5281,19 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	// Share the grouped catalog, but select the current model for each caller.
 	local pool = &a.model_pool
 	local recs = &a.model_options
-	if recs.len == 0 then
-		buf.buf_clear(pool)
-		if not _model_list_load(a, pool, recs) then buf.buf_clear(recs); return 0 end
+	local roles = mode == PICK_ROLE or mode == RESOLVE_ROLE
+	local strict = roles and (a.remote_mode == 0 or a.shared or a.browse)
+	if (a.role_sources.len > 0) ~= strict then clear_model_catalog(a) end
+	if strict or recs.len == 0 then
+		local spec = 0 as *const buf.Buf
+		if mode == RESOLVE_ROLE then spec = out_spec end
+		if not _model_list_load(a, pool, recs, strict, spec) then clear_model_catalog(a); return 0 end
 	end
 	local count = recs.len / sizeof(_ModelOption)
+	if roles and count == 0 then
+		if mode == PICK_ROLE then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "No available models. Configure a provider or refresh its catalog.") end
+		return 0
+	end
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
@@ -5325,7 +5347,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			n -= opt.provider_len + 1
 		end
 		local same = buf.bytes_eq(cur_ptr, cur_len, base, n)
-		if not same and mode == PICK_ROLE and not qualified and cur_len > 0 then
+		if not same and roles and not qualified and cur_len > 0 then
 			// Name-only assignments predate provider-qualified role IDs.
 			buf.buf_clear(&pretty)
 			same = display_model(&pretty, base, n) and buf.bytes_ieq(cur_ptr, cur_len, pretty.ptr, pretty.len)
@@ -5346,7 +5368,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 				matches += 1
 			end
 		end
-		if (requested as u64) == 0 then
+		if mode ~= RESOLVE_ROLE and (requested as u64) == 0 then
 			buf.buf_clear(&pretty)
 			buf.buf_clear(&detail)
 			local window = opt.window
@@ -5375,6 +5397,15 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		end
 		i += 1
 	end
+	if mode == RESOLVE_ROLE then
+		if matches ~= 1 then return 0 end
+		local opt = &options[init_sel as usize]
+		if current_level == 0 and not opt.plain then return 0 end
+		buf.buf_clear(out_spec)
+		if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, opt), opt.base_len) then return 0 end
+		if current_level == 0 then return 1 end
+		return set_model_effort(out_spec, opt.qualified_effort, ctz32(current_level))
+	end
 	if matches ~= 1 then
 		init_sel = 0
 		current_level = 0
@@ -5387,8 +5418,10 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			return 0
 		end
 	else
-		local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
-		menu.action = menu.count
+		if not roles then
+			local _mc = tui.tui_menu_add_cstr(&menu, "+ Custom model", "enter provider/model")
+			menu.action = menu.count
+		end
 		if mode == PICK_SESSION and a.remote_mode == 0 then
 			local _provider = tui.tui_menu_add_cstr(&menu, "+ Add Provider", "")
 			tui.tui_menu_alias(&menu, "Add Custom Provider", 19)
@@ -7724,9 +7757,7 @@ function switch_project_root(a: *AgentState, dir_ptr: *const u8, dir_len: usize)
 		local _c2 = buf.buf_ensure_nul(&a.cwd)
 		a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
 	end
-	if a.no_plugins == 0 then
-		local _pl = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
-	end
+	local _pl = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 	local _rb = agent_rebuild_system_prompt(a)
 	return true
 end
@@ -8484,6 +8515,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			if not tab_buf_copy(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
 			a.cm_ctx.cwd_cstr = a.cwd.ptr
 		end
+		clear_model_catalog(a)
 		a.shared_worker = s.local_client
 		// Forked workers must not share the parent's provider cache key.
 		if not tab_buf_copy(&a.p_cfg.cache_key, s.id.ptr, s.id.len) then return -1 end
@@ -8520,9 +8552,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if s.readonly then a.readonly_mode = 1 end
 		if not s.subagents then a.no_subagents = 1 else a.explicit_subagents = 1 end
 		if not s.code_mode then a.p_cfg.enable_chai = 0 else a.p_cfg.enable_chai = 1 end
-		if a.no_plugins == 0 then
-			local _load = plugins.plugins_load(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0)
-		end
+		local _load = plugins.load_runtime(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 		prompts.skill_cache_invalidate(&a.skills)
 		if s.agent.len > 0 and not apply_agent_by_name(a, s.agent.ptr, s.agent.len, false) then return -1 end
 		sync_tool_flags(a)
@@ -8951,9 +8981,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		a.p_cfg.enable_chai = 1
 	end
 	a.plugins_rt.is_tty = 0
-	if a.no_plugins == 0 then
-		local _np = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
-	end
+	local _np = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 	sync_tool_flags(&a)
 	if not agent_rebuild_system_prompt(&a) then
 		print_stderr("Error: failed building system prompt\n")
@@ -9676,7 +9704,7 @@ function reconnect_shared(a: *AgentState, restart: bool)
 		i += 1
 	end
 	a.tui_st.update_fd = 0
-	buf.buf_clear(&a.model_options)
+	clear_model_catalog(a)
 	if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
 	local t = tab_at(a, a.active_tab)
 	while true do
@@ -9823,17 +9851,32 @@ end
 function info_command(a: *AgentState, line: *const buf.Buf): bool
 	if a.remote_cli.road and (buf.bytes_starts_with(line.ptr, line.len, "/provider", 9) or buf.bytes_starts_with(line.ptr, line.len, "/acp", 4) or
 		buf.bytes_eq(line.ptr, line.len, "/copilot", 8) or buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) or
-		buf.bytes_eq(line.ptr, line.len, "/plugins", 8) or buf.bytes_eq(line.ptr, line.len, "/mcp", 4)) then
+		buf.bytes_eq(line.ptr, line.len, "/plugins", 8) or buf.bytes_eq(line.ptr, line.len, "/allonsy", 8) or buf.bytes_eq(line.ptr, line.len, "/mcp", 4)) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Manage configuration on the Road host. Use /model for this session.")
 		return true
 	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allons-y /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
 		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
 		elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
 		else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
+	elseif buf.bytes_eq(line.ptr, line.len, "/allonsy", 8) then
+		if a.role_sources.len > 0 then clear_model_catalog(a) end
+		buf.buf_clear(&a.prov_store.seat_models)
+		buf.buf_clear(&a.prov_store.acp_models)
+		if not plugins.open_allonsy(&a.plugins_rt) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open or save Allonsy settings.")
+		end
+		if a.plugins_rt.needs_prompt_rebuild ~= 0 then
+			a.plugins_rt.needs_prompt_rebuild = 0
+			if a.shared then
+				local i: usize = 0
+				while i < a.tab_count do buf.buf_clear(&tab_at(a, i).server_options); i += 1 end
+			end
+			if not agent_rebuild_system_prompt(a) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to rebuild system prompt.") end
+		end
 	elseif buf.bytes_eq(line.ptr, line.len, "/plugins", 8) then
 		handle_cmd_plugins(a)
 	else return false end
@@ -10585,9 +10628,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	else
 		a.plugins_rt.is_tty = 0
 	end
-	if a.no_plugins == 0 then
-		local _np = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
-	end
+	local _np = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 	sync_tool_flags(&a)
 	if not agent_rebuild_system_prompt(&a) then
 		print_stderr("Error: failed building system prompt\n")
@@ -10965,9 +11006,6 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			if agent_reload_transactional(a, &diag) then
 				prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
 				if a.shared then buf.buf_clear(&tab_at(a, a.active_tab).server_options) end
-				buf.buf_clear(&a.model_options)
-				buf.buf_clear(&a.prov_store.seat_models)
-				buf.buf_clear(&a.prov_store.acp_models)
 				sync_tui_status(a)
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt, configuration & project context.")
 			else
@@ -11088,9 +11126,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 						a.total_in_tok = 0; a.total_out_tok = 0; a.total_cached_tok = 0
 						tui.tui_clear_transcript(&a.tui_st)
 					end
-					if a.no_plugins == 0 then
-						local _cp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
-					end
+					local _cp = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 					local _rb = agent_rebuild_system_prompt(a)
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Switched project directory.")
 				end

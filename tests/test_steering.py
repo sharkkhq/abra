@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive the real TUI through a PTY and a local streaming provider."""
 import base64
+import errno
 import http.server
 import json
 import os
@@ -43,8 +44,21 @@ class Terminal:
 
     def close(self):
         self.proc.terminate()
-        self.proc.wait(timeout=5)
-        os.close(self.fd)
+        # A full modal redraw can fill the PTY before the TUI restores terminal modes.
+        deadline = time.monotonic() + 5
+        try:
+            while self.proc.poll() is None and time.monotonic() < deadline:
+                if select.select([self.fd], [], [], .05)[0]:
+                    try:
+                        if not os.read(self.fd, 65536):
+                            break
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break
+            self.proc.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            os.close(self.fd)
 
     def redraw(self, width, height=32, *, raw=False):
         termios.tcsetwinsize(self.fd, (height, width))
@@ -211,7 +225,7 @@ def composer(cmd, work):
         termios.tcsetwinsize(tty.fd, (10, 40))
         os.kill(tty.proc.pid, signal.SIGWINCH)
         tty.expect(b'Select Model')
-        tty.expect(b'\x1b[2;7H\x1b[?25h')
+        tty.expect(b'\x1b[3;7H\x1b[?25h')
         tty.send(b'\x1b')
         tty.expect(b'Message')
         assert tty.redraw(108) == home
@@ -220,15 +234,15 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 30 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 31 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 22 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 23 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 30 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/fork', '/export', '/tab reopen', '/resume all', '/restart', '/road')), last
-        tty.send(b'\x1b[B' * 6)  # wrap to the first command
+        assert any('… 31 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/fork', '/export', '/tab reopen', '/resume all', '/restart', '/road', '/allonsy')), last
+        tty.send(b'\x1b[B' * 7)  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
         assert tty.redraw(108) == menu
@@ -264,13 +278,13 @@ def composer(cmd, work):
 def plugin_commands(cmd, work):
     plugin = work / '.abra' / 'plugins' / 'commandtest.py'
     plugin.parent.mkdir(parents=True, exist_ok=True)
-    plugin.write_text('COMMANDS = ["/probe%d" % i for i in range(40)]\n'
+    plugin.write_text('COMMANDS = ["/probe%d" % i for i in range(40)] + ["/allonsy", "/allons-y"]\n'
                       'def on_command(cmd, args, ctx=None):\n    abra.ui.notify("info", "ran " + cmd)\n')
     tty = Terminal([shutil.which(cmd[0]), *cmd[1:], '--provider', 'acp'], work, path='/nonexistent')
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'72 more below')
+        tty.expect(b'71 more below')
         tty.send(b'\x1b[6~' * 5)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
@@ -291,38 +305,40 @@ def plugin_commands(cmd, work):
         plugin.unlink(missing_ok=True)
 
 
-def install_allonsy(work):
-    plugin = work / '.abra' / 'plugins' / 'allonsy' / 'plugin.py'
-    plugin.parent.mkdir(parents=True, exist_ok=True)
-    plugin.symlink_to(Path(__file__).resolve().parents[1] / 'plugins/allonsy/plugin.py')
-
-
 def allonsy(cmd, work):
-    # Run the bundled Chai plugin with a local-only catalog. No provider is executed.
+    # Only the installed CLI has a usable catalog. No provider is executed.
     config = work / '.abra'
     config.mkdir(exist_ok=True)
-    settings = config / 'plugin-data' / 'allonsy.json'
+    settings = config / 'allonsy.json'
+    legacy = config / 'plugin-data' / 'allonsy.json'
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({'roles': {'implementer': ['ghost', 'github-copilot/mai-code-2#effort=medium',
+                                                            'acp/gemini-4-neon-medium']}}))
+    (config / 'agy-models').write_text('gemini-4-neon-medium\t0\n')
+    (work / 'copilot').symlink_to('/bin/false')
     providers = config / 'providers.toml'
     providers.write_text('version = 1\nactive = "github-copilot"\n[[provider]]\nname = "github-copilot"\n'
                          'wire = "copilot-oauth"\nbase_url = "acp://copilot"\ndefault_model = "auto"\n'
                          '[[provider]]\nname = "local"\nwire = "openai-compat"\n'
                          'base_url = "http://127.0.0.1:1/v1"\ndefault_model = "local-only"\n')
-    (config / 'copilot-models').write_text('auto\t0\nmai-code-2\t84\t262144\n')
-    args = [shutil.which(cmd[0]), *cmd[1:], '--no-session', '--readonly']
-    tty = Terminal(args, work, path='/nonexistent')
+    (config / 'copilot-models').write_text('auto\t0\nmai-code-2\t84\t262144\nother-model\t0\n')
+    args = [shutil.which(cmd[0]), *cmd[1:], '--no-session', '--readonly', '--no-plugins']
+    tty = Terminal(args, work, path=str(work))
     try:
         tty.expect(b'What would you like')
-        tty.send(b'/roles\r')
+        tty.send(b'/allons-y\r')
         tty.expect(b'Unknown or malformed command')
         tty.send(b'/allonsy\r')
         tty.expect(b'Allonsy')
         main = tty.expect(b'Esc cancel')
+        assert b'Implementer (0)' in main and b'ghost' not in main, main
         assert all(b'\x1b[1m  ' + title in main for title in (b'Roles', b'Prompts', b'Settings')), main
         tty.send(b'\r\r')
         tty.expect(b'Implementer models')
         tty.expect(b'Implementer model')
         menu = tty.expect(b'Esc cancel')
-        for name in [b'Google Antigravity ACP', b'Gemini 4 Neon', b'GitHub Copilot', b'MAI Code 2', b'local-only']:
+        assert b'Gemini' not in menu and b'Custom model' not in menu and b'local-only' not in menu, menu
+        for name in [b'GitHub Copilot', b'MAI Code 2', b'other-model']:
             assert name in menu, (name, menu)
         assert b'262144 context' in menu and b'3 efforts' in menu
         assert b'xhigh' not in menu and b'inherit active' not in menu
@@ -333,25 +349,25 @@ def allonsy(cmd, work):
         tty.send(b'max\r')
         tty.expect('MAI Code 2 · max'.encode())
         assigned = json.loads(settings.read_text())['roles']['implementer']
-        assert len(assigned) == 3 and assigned[2]['id'] == 'github-copilot/mai-code-2#effort=max', assigned
+        assert len(assigned) == 1 and assigned[0]['id'] == 'github-copilot/mai-code-2#effort=max', assigned
         tty.send(b'mai code\r\r\r')
         tty.expect('Select effort · MAI Code 2'.encode())
         tty.send(b'low\r')
         tty.expect('MAI Code 2 · low'.encode())
-        tty.send(b'\rneon\rmedium\r')
-        tty.expect('Gemini 4 Neon · medium'.encode())
+        tty.send(b'\rother-model\r')
+        tty.expect(b'Implementer models')
+        tty.expect(b'other-model')
         assigned = json.loads(settings.read_text())['roles']['implementer']
-        assert [m['id'] for m in assigned] == ['acp/gemini-4-neon-medium', 'DeepSeek V4.1 Flash 1214',
-                                               'github-copilot/mai-code-2#effort=low'], assigned
+        assert [m['id'] for m in assigned] == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
         tty.send(b'\x03\x03')
         tty.expect(b'\x1b[28;6H\x1b[?25h')
         assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
     finally:
         tty.close()
-    tty = Terminal(args, work, path='/nonexistent')
+    tty = Terminal(args, work, path=str(work))
     try:
         tty.expect(b'What would you like')
-        tty.send(b'/allons-y\redit prompts\rallons-y!\r')
+        tty.send(b'/allonsy\redit prompts\rallons-y!\r')
         tty.expect(b'Prompt: allons-y!')
         tty.send(b'\x15Use my team\r')
         tty.expect(b'Edit prompts')
@@ -361,7 +377,7 @@ def allonsy(cmd, work):
         tty.send(b'mai code\rremove\r')
         tty.expect(b'Remove from role')
         tty.expect(b'Implementer models')
-        assert len(json.loads(settings.read_text())['roles']['implementer']) == 2
+        assert len(json.loads(settings.read_text())['roles']['implementer']) == 1
     finally:
         tty.close()
 
@@ -471,7 +487,9 @@ def provider_setup(cmd, work):
         tty.send(b'\r')
         tty.expect(b'Enter an API key')
         assert not config.exists()
-        tty.send(b'/model\radd provider\r\r')
+        tty.send(b'/model\r')
+        tty.expect(b'Select Model')
+        tty.send(b'add provider\r\r')
         tty.expect(b'DeepSeek API key (masked)')
         tty.send(b'\x1b[200~test-deepseek-key\x1b[201~\r')
         assert b'test-deepseek-key' not in tty.expect(b'Provider switched to DeepSeek')
@@ -560,7 +578,6 @@ def provider_setup(cmd, work):
 
 def remote_catalog(cmd, work):
     calls = []
-    install_allonsy(work)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -771,7 +788,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
             muted = b'\x1b[22;2m' + '│'.encode() + b'\x1b[0m  '
-            assert muted + b'> second' in queued and muted + b'    line' in queued, queued
+            assert muted + b'> second' in queued and muted + b'line    ' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
                 turn = requests.get(timeout=4)

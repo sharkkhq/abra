@@ -1636,6 +1636,63 @@ function _emit_acp_models(acc: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, 
 	return true
 end
 
+function _emit_provider_roles(acc: *_ModelsAcc, out: *buf.Buf, p: *const SavedProvider, envp: *const u64): bool
+	local cfg: prov.ProviderCfg
+	prov.provider_cfg_init(&cfg)
+	defer prov.provider_cfg_free(&cfg)
+	if not saved_provider_apply(p, envp, &cfg) then return false end
+	if cfg.base_url.len == 0 or (p.api_key_env.len > 0 and cfg.api_key.len == 0) then return true end
+	if cfg.kind == prov.PROV_GITHUB_COPILOT and not prov.copilot_exchange_token(&cfg) then return true end
+	local ids: buf.Buf
+	if not buf.buf_init(&ids, 0) then return false end
+	defer buf.buf_free(&ids)
+	if prov.fetch_catalog(&cfg, &ids) ~= 200 then return true end
+	local start: usize = 0
+	while start < ids.len do
+		local stop, found = buf.bytes_find(ids.ptr, ids.len, "\n", 1, start)
+		if not found or not _models_acc_emit(acc, out, p.name.ptr, p.name.len, &ids.ptr[start], stop - start) then return false end
+		start = stop + 1
+	end
+	return true
+end
+
+// Only query an HTTP provider when resolving its saved assignments or opening
+// the picker. Cache negative results too, so stale IDs cannot trigger retries.
+export function role_models_json(s: *ProviderStore, envp: *const u64, seen: *buf.Buf, spec: *const buf.Buf, out: *buf.Buf): bool
+	local slash: usize = 0
+	if (spec as u64) ~= 0 then
+		local pos, qualified = buf.bytes_find(spec.ptr, spec.len, "/", 1, 0)
+		if qualified then slash = pos end
+	end
+	local exe: [4096]u8
+	local cmd, len = buf.env_get(envp, "ABRA_ACP_CMD", 12)
+	if len == 0 then cmd = "agy" end
+	if seen.len == 0 and host.proc_find_on_path(cmd, envp as **const u8, &exe[0], 4096) > 0 and load_acp_models(s, envp) then
+		local _acp = provider_store_ensure_acp(s)
+	end
+	local acc: _ModelsAcc
+	_models_acc_init(&acc)
+	defer _models_acc_free(&acc)
+	local i: usize = 0
+	while i < s.count do
+		local p = provider_store_at(s, i)
+		if i >= seen.len and not buf.buf_push_byte(seen, 0) then return false end
+		i += 1
+		if seen.ptr[i - 1] ~= 0 or (slash > 0 and not buf.bytes_eq(p.name.ptr, p.name.len, spec.ptr, slash)) then continue end
+		seen.ptr[i - 1] = 1
+		if out.len == 0 and not buf.buf_push_byte(out, 91) then return false end
+		acc.wire = p.wire; acc.copilot_levels = 0; acc.window = 0
+		if p.wire == prov.PROV_COPILOT_OAUTH then
+			if host.proc_find_on_path("copilot", envp as **const u8, &exe[0], 4096) > 0 and load_seat_models(s, envp) and
+				not _emit_cached_models(&acc, out, &s.seat_models, p.name.ptr, p.name.len) then return false end
+		elseif p.wire == prov.PROV_ACP then
+			if host.proc_find_on_path(cmd, envp as **const u8, &exe[0], 4096) > 0 and load_acp_models(s, envp) and
+				not _emit_cached_models(&acc, out, &s.acp_models, p.name.ptr, p.name.len) then return false end
+		elseif not _emit_provider_roles(&acc, out, p, envp) then return false end
+	end
+	return out.len == 0 or buf.buf_push_byte(out, 93)
+end
+
 export function provider_store_models_json(s: *const ProviderStore, out: *buf.Buf): bool
 	if (out as u64) == 0 then
 		return false
