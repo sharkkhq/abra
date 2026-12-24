@@ -2180,7 +2180,7 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 		defer buf.buf_free(&target)
 		a.activity_seq += 1
 		extract_tool_target(name, n, args, size, &target)
-		tool_activity(a, name, n, target.ptr, target.len)
+		tool_activity(a, name, n, target.ptr, target.len, out.on_child ~= nil)
 		if (out.progress as u64) == 0 then out.progress = &a.ui_progress end
 		out.progress.on_activity = job_event
 		out.progress.ctx = ctx
@@ -2243,6 +2243,14 @@ end
 
 function yield_for_queue(a: *AgentState): bool
 	if not a.yield_on_steer or (not a.steering and tui.tui_queue_count(&a.tui_st) == 0) then return false end
+	// ACP cancellation covers the whole prompt, including its foreground tools.
+	if a.prompt_acp then
+		local calls = a.pending_calls.ptr as *PendingCall
+		for i in 0 ..< a.pending_calls.len / sizeof(PendingCall) do
+			if not calls[i].background then return false end
+		end
+		if acp.terminal_running(&a.acp_cli) then return false end
+	end
 	a.ui_progress.steered = true
 	return true
 end
@@ -2419,12 +2427,13 @@ function activity_id(a: *AgentState, frame: *buf.Buf): bool
 		buf.buf_push_byte(frame, 45) and buf.buf_push_u64(frame, a.activity_seq) and buf.buf_push_byte(frame, 34)
 end
 
-function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const u8, len: usize)
+function tool_activity(a: *AgentState, name: *const u8, n: usize, target: *const u8, len: usize, background: bool)
 	local label: buf.Buf
 	if not buf.buf_init(&label, 0) then return end
 	defer buf.buf_free(&label)
 	if a.sse_out_fd >= 0 or a.activity.fd >= 0 then
 		local ok = buf.buf_push_cstr(&label, "{\"sessionUpdate\":\"tool_call\",\"status\":\"in_progress\",\"name\":") and buf.buf_push_json_str(&label, name, n)
+		if background then ok = ok and buf.buf_push_cstr(&label, ",\"background\":true") end
 		ok = ok and activity_id(a, &label) and buf.buf_push_cstr(&label, ",\"target\":") and buf.buf_push_json_str(&label, target, len) and buf.buf_push_byte(&label, 125)
 		if ok then local _sent = activity_send(a, "tool_call", label.ptr, label.len) end
 		return
@@ -2471,6 +2480,7 @@ end
 // A completion can contain only the ID and status. Retain the display fields
 // from the matching start, including when parallel tools finish out of order.
 struct PendingCall
+	background: bool
 	id: buf.Buf
 	name: buf.Buf
 	target: buf.Buf
@@ -2491,7 +2501,7 @@ function clear_pending_calls(a: *AgentState)
 	end
 end
 
-function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool): u64
+function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool, background: bool): u64
 	local count = a.pending_calls.len / sizeof(PendingCall)
 	local calls = a.pending_calls.ptr as *PendingCall
 	local i: usize = 0
@@ -2513,6 +2523,7 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 		local c: PendingCall
 		host.mem_zero(&c as *u8, sizeof(PendingCall))
 		c.started = host.time_mono_ns()
+		c.background = background
 		if not buf.buf_push_bytes(&c.id, id.ptr, id.len) or not buf.buf_push_bytes(&c.name, name.ptr, name.len) or
 			not buf.buf_push_bytes(&c.target, target.ptr, target.len) or not buf.buf_push_bytes(&a.pending_calls, &c as *const u8, sizeof(PendingCall)) then free_pending(&c); return 0 end
 		return c.started
@@ -2627,7 +2638,8 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local ms: u64 = 0
 	local job: u64 = 0
 	if extract_str_arg(doc, idx, "toolCallId", 10, &kind) and kind.len > 0 then
-		job = track_call(a, &kind, &name, &target, done)
+		local background, known = json.json_as_bool_loose(doc, json.json_obj_get(doc, idx, "background", 10))
+		job = track_call(a, &kind, &name, &target, done, known and background)
 		if job > 0 then ms = (host.time_mono_ns() - job) / 1000000 end
 	end
 	// Native tool notifications lack toolCallId; their per-process events
@@ -2707,7 +2719,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 			end
 		end
 		if not done then
-			if start then tool_activity(a, name.ptr, name.len, target.ptr, target.len) end
+			if start then tool_activity(a, name.ptr, name.len, target.ptr, target.len, false) end
 			return
 		end
 		if (a.peer_text as u64) ~= 0 and not save_peer_card(a, &name, &target, &out) then
@@ -2724,7 +2736,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if a.mode == MODE_TUI then tui.tui_thinking(&a.tui_st) end
 	elseif start and a.sse_out_fd < 0 then
 		if a.mode == MODE_TUI or a.live_child then
-			tool_activity(a, name.ptr, name.len, target.ptr, target.len)
+			tool_activity(a, name.ptr, name.len, target.ptr, target.len, false)
 		elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 			local _ev = rpc.rpc_emit_tool_event("tool_call", name.ptr, name.len, target.ptr, target.len, false, 0 as *const u8)
 		end
@@ -3542,7 +3554,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 							end
 
 							if (a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0) and bb_task_cnt > 0 then
-								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len)
+								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len, false)
 							end
 							if bb_task_cnt > 0 and not admit_tools(a, run_end) then
 								bb_append_err = true
@@ -3623,7 +3635,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 
 			if a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0 then
 				extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ)
-				tool_activity(a, nm_p, tc.name_len, targ.ptr, targ.len)
+				tool_activity(a, nm_p, tc.name_len, targ.ptr, targ.len, false)
 				if a.mode == MODE_TUI then tui.tui_set_progress(&a.tui_st, true) end
 			end
 
@@ -3632,11 +3644,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			tout.progress = a.p_cfg.progress
 			local admitted = admit_tools(a, i + 1)
 			if admitted then
-				// Let an already running shell finish; external waits can yield immediately.
-				a.yield_on_steer = not buf.bytes_ieq(nm_p, tc.name_len, "bash", 4) and not buf.bytes_ieq(nm_p, tc.name_len, "shell", 5)
 				dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
-				a.yield_on_steer = false
-				if a.ui_progress.steered and tout.is_error ~= 0 then tout.failure = tools.CANCELLED end
 			end
 			if not admitted or not append_native_result(a, id_p, tc.id_len, nm_p, tc.name_len, &tout) then
 				buf.buf_free(&targ)
@@ -9191,7 +9199,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			if was_raw then
 				a.ui_progress.cancelled = false
 				shout.progress = &a.ui_progress
-				tool_activity(a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1)
+				tool_activity(a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1, false)
 			end
 			if a.remote_cli.road then
 				local failed = false

@@ -199,6 +199,17 @@ def peer():
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call_update', toolCallId='agent', status='in_progress',
                     rawInput=dict(Role='Reviewer', Model='Gemini Neon', Prompt='Private assignment'))))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', toolCallId='bg', source='mcp', name='subagent',
+                    status='in_progress', background=True)))
+                deadline = time.monotonic() + 6
+                while not Path('correction-queued').exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                for call in ('sh', 'agent'):
+                    assert not select.select([sys.stdin], [], [], .25)[0], f'cancelled during {call}'
+                    send(method='session/update', params=dict(sessionId=sid, update=dict(
+                        sessionUpdate='tool_call_update', toolCallId=call, status='completed')))
                 cancel = json.loads(sys.stdin.readline())
                 assert cancel['method'] == 'session/cancel' and cancel['params']['sessionId'] == sid
                 permission(sid, 'write', False)
@@ -475,6 +486,7 @@ def interactive(cmd, work, env):
         expect(b'^G view')
         os.write(master, b'queued correction\r')
         expect(b'queued 1')
+        (work / 'correction-queued').touch()
         expect(b'SECOND_ANSWER')
         expect(b'\x1b[?25h')
         assert (work / 'models').read_text().splitlines()[-1] == 'gemini-4-hydrogen'

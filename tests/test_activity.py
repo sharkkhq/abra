@@ -31,7 +31,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
         def call(i, name, **args):
             return dict(index=i, id=f'job-{i}', type='function', function=dict(name=name, arguments=json.dumps(args)))
 
-        if messages[-1]['role'] == 'tool':
+        if messages[-1]['content'] == 'change direction':
+            self.server.steered = messages
+            emit({'content': 'Correction received'}, 'stop')
+        elif messages[-1]['role'] == 'tool':
             if task == 'Review changes':
                 self.server.result = messages[-1]['content']
             emit({'content': 'Checks finished'}, 'stop')
@@ -103,6 +106,30 @@ def direct_shell(cmd, work):
         tty.close()
 
 
+def steer(cmd, work, server, standalone):
+    setup(work, server)
+    gates = [os.open(work / name, os.O_RDWR | os.O_NONBLOCK) for name in ('build.gate', 'lint.gate')]
+    flags = ['--standalone'] if standalone else []
+    tty = Terminal([*cmd, *flags, '--no-plugins', '--subagents', 'Review changes'], work)
+    try:
+        tty.expect(b'2 shells')
+        tty.send(b'change direction\r')
+        tty.expect(b'queued 1')
+        for fd in gates:
+            os.write(fd, b'go\n')
+        server.release.set()
+        tty.expect(b'Correction received')
+        turn = server.steered
+        assert [m['role'] for m in turn[-3:]] == ['assistant', 'tool', 'user'], turn
+        assert 'Parser ready.' in turn[-2]['content'] and 'Checks finished' in turn[-2]['content'], turn
+    finally:
+        server.release.set()
+        for fd in gates:
+            os.close(fd)
+        tty.close()
+        server.shutdown()
+
+
 def exercise(cmd, work, server, nested):
     setup(work, server)
     gates = [os.open(work / name, os.O_RDWR | os.O_NONBLOCK) for name in ('build.gate', 'lint.gate')]
@@ -165,6 +192,9 @@ if __name__ == '__main__':
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         direct_shell(cmd, Path(tmp))
+    for standalone in (False, True):
+        with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
+            steer(cmd, Path(tmp), server, standalone)
     for nested in (False, True):
         with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
             exercise(cmd, Path(tmp), server, nested)

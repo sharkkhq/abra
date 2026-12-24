@@ -35,9 +35,10 @@ def serve():
             name = req['params']['name']
             if name == 'slow':
                 Path('waiting').touch()
-                while True:
+                while not Path('release').exists():
                     print('{"jsonrpc":"2.0","method":"notifications/progress"}', flush=True)
                     time.sleep(.03)
+                name = 'echo'
             if name == 'crash':
                 return
             if name == 'rpc-error':
@@ -67,7 +68,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                                                       ('write', dict(path='stale', content='unexpected'))])]
             choice = dict(delta=dict(tool_calls=calls), finish_reason='tool_calls')
         elif messages[-1]['content'] == 'correction':
-            assert 'Interrupted by new instructions' in results[0] and 'Skipped' in results[1], messages
+            assert 'reply' in results[0] and 'Skipped' in results[1], messages
             choice = dict(delta=dict(content='steered'), finish_reason='stop')
         elif len(results) < 2:
             args = {'server': 'fixture'}
@@ -172,6 +173,8 @@ enabled = false
                 assert time.monotonic() < deadline
                 time.sleep(.01)
             tty.send(b'correction\r')
+            tty.expect(b'queued 1')
+            (cwd / 'release').touch()
             assert b'[aborted]' not in tty.expect(b'steered', 3)
             assert not (work / 'stale').exists()
         finally:
