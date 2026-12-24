@@ -1535,8 +1535,8 @@ function _http_request_impl(
 	local ok = true
 	ok = ok and buf.buf_push_bytes(&req, opts.method, opts.method_len)
 	ok = ok and buf.buf_push_byte(&req, 32)
+	local path_ptr = (url_base + (path_off as u64)) as *const u8
 	if path_len > 0 then
-		local path_ptr = (url_base + (path_off as u64)) as *const u8
 		ok = ok and buf.buf_push_bytes(&req, path_ptr, path_len)
 	else
 		ok = ok and buf.buf_push_byte(&req, 47)
@@ -1599,6 +1599,10 @@ function _http_request_impl(
 		safe_deadline_ns = now_s + _SAFE_TOTAL_MS * 1000000
 		safe_deadline_ms = safe_deadline_ns / 1000000
 	end
+	// Pairing talks to an untrusted service before a session exists. Bound
+	// its reply wait without imposing a deadline on prompts or event streams.
+	local read_deadline = safe_deadline_ns
+	if (device as u64) ~= 0 and buf.bytes_starts_with(path_ptr, path_len, "/road/", 6) then read_deadline = host.time_mono_ns() + _SAFE_IDLE_MS * 1000000 end
 	local tmp: [8192]u8
 	local dec: [3]u64
 	local attempt: i32 = 0
@@ -1796,11 +1800,11 @@ function _http_request_impl(
 		while true do
 			if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 			local n: i64 = 0
-			if (opts.progress as u64) ~= 0 or (safe_mode and not is_https) then
+			if (opts.progress as u64) ~= 0 or (read_deadline ~= 0 and not is_https) then
 				if is_https then
 					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress, safe_deadline_ns)
 				else
-					n = _read_interactive(fd, &tmp[0], 8192, opts.progress, safe_deadline_ns)
+					n = _read_interactive(fd, &tmp[0], 8192, opts.progress, read_deadline)
 				end
 				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
 			elseif is_https then
@@ -1823,7 +1827,7 @@ function _http_request_impl(
 				break
 			end
 			if out.first_byte_ns == 0 then out.first_byte_ns = host.time_mono_ns() end
-			if safe_mode and recv_buf.len > _SAFE_MAX_BODY + _SAFE_MAX_HEADER_BLOCK then return HTTP_ERR_LIMIT end
+			if read_deadline ~= 0 and recv_buf.len > _SAFE_MAX_BODY + _SAFE_MAX_HEADER_BLOCK then return HTTP_ERR_LIMIT end
 			if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
 				return _ERR_OOM
 			end
@@ -1890,7 +1894,7 @@ function _http_request_impl(
 						dec_buf.len = dec_buf.len + written
 						body_fed = body_fed + consumed
 						if written > 0 then
-							if safe_mode and (body_recv + (written as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
+							if read_deadline ~= 0 and (body_recv + (written as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 							local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
 							if drc ~= 0 then
 								return drc
@@ -1936,7 +1940,7 @@ function _http_request_impl(
 								take_u = need_u
 							end
 							if take_u > 0 then
-								if safe_mode and (body_recv + take_u) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
+								if read_deadline ~= 0 and (body_recv + take_u) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 								local bp = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
 								local drc2 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp, take_u as usize)
 								if drc2 ~= 0 then
@@ -1955,7 +1959,7 @@ function _http_request_impl(
 						if body_fed < recv_buf.len then
 							local bp2 = ((recv_buf.ptr as u64) + (body_fed as u64)) as *const u8
 							local take_raw = recv_buf.len - body_fed
-							if safe_mode and (body_recv + (take_raw as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
+							if read_deadline ~= 0 and (body_recv + (take_raw as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
 							local drc3 = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, bp2, take_raw)
 							if drc3 ~= 0 then
 								return drc3
@@ -2008,7 +2012,7 @@ function _http_request_impl(
 		// Automatically decompress gzip / deflate non-streaming response bodies
 		if not live and (out.content_enc == 1 or out.content_enc == 2) and out.body.len > 0 then
 			local dec_rc: i32 = 0
-			if safe_mode then
+			if read_deadline ~= 0 then
 				dec_rc = _decompress_body(out, _SAFE_MAX_BODY)
 			else
 				dec_rc = _decompress_body(out, 0)

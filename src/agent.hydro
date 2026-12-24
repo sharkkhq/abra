@@ -31,6 +31,9 @@ import "shades.hydro" as shade
 import "rpc.hydro" as rpc
 import "server.hydro" as server
 import "client.hydro" as client
+import "identity.hydro" as identity
+import "pairing.hydro" as pairing
+import "road.hydro" as road
 
 export const MODE_TUI:   u32 = 0
 export const MODE_PRINT: u32 = 1
@@ -186,6 +189,9 @@ export struct AgentState
 	live_child:         bool
 	child_streamed:     bool
 	remote_cli:         client.RemoteClient
+	road_peer: [16]u8
+	road_key: [64]u8
+	pairing_match: usize
 	settings:           cfgmod.AbraSettings
 	self_exe:           buf.Buf
 	is_subagent:        u32
@@ -381,6 +387,7 @@ function agent_free(a: *AgentState)
 			ci = ci + 1
 		end
 	end
+	if a.road_peer[0] ~= 0 then close_lease(&a.remote_cli) end
 	if a.remote_mode ~= 0 or a.shared then
 		client.client_free(&a.remote_cli)
 		a.remote_mode = 0
@@ -3670,6 +3677,7 @@ function print_help()
 	print_stdout("  abra server start|status|stop|restart  Manage the shared per-user server\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
+	print_stdout("  abra road approve|trusted|revoke        Manage Road devices locally\n")
 	print_stdout("  abra browse                             Pick a session on this machine's shared server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
@@ -5695,10 +5703,71 @@ function history_age(out: *buf.Buf, updated: u64)
 	local _age = buf.buf_push_u64(out, age) and buf.buf_push_cstr(out, unit)
 end
 
-function road_address(ip: *const u8, len: usize): bool
-	if len < 9 or len > 11 or not buf.bytes_starts_with(ip, len, "10.10.0.", 8) or ip[8] == 48 then return false end
-	local octet, valid = buf.parse_u64(&ip[8], len - 8)
-	return valid and octet >= 1 and octet <= 254
+function close_lease(c: *client.RemoteClient)
+	local result: buf.Buf
+	local _init = buf.buf_init(&result, 0)
+	defer buf.buf_free(&result)
+	if c.token.len == 32 then local _close = client.road_request(c, "/road/close", &c.token, &result) end
+end
+
+function pair_road(a: *AgentState, peer: *const u8, reconnect: bool): bool
+	local addr: buf.Buf
+	local device: buf.Buf
+	local hello: buf.Buf
+	local reply: buf.Buf
+	local proof: buf.Buf
+	local url: buf.Buf
+	local _init = buf.buf_init(&addr, 0) and buf.buf_init(&device, 0) and buf.buf_init(&hello, 0) and buf.buf_init(&reply, 0) and buf.buf_init(&proof, 0) and buf.buf_init(&url, 0)
+	defer buf.buf_free(&addr)
+	defer buf.buf_free(&device)
+	defer buf.buf_free(&hello)
+	defer buf.buf_free(&reply)
+	defer buf.buf_free(&proof)
+	defer buf.buf_free(&url)
+	local id: identity.Identity
+	defer host.mem_zero(&id as *u8, sizeof(identity.Identity))
+	local c: client.RemoteClient
+	if not road.address_ok(peer, buf.cstr_len(peer)) or not road.discover(a.safe_envp.ptr as *const u64, &addr, &device) or not identity.load(&a.home, &id) or
+		not buf.buf_push_cstr(&url, "http://") or not buf.buf_push_cstr(&url, peer) or not buf.buf_push_cstr(&url, ":7742") or not client.client_init(&c, url.ptr, url.len, "", 0, 0) then return false end
+	local keep = false
+	defer do if not keep then close_lease(&c); client.client_free(&c) end end
+	c.road = true
+	host.mem_copy(&c.device[0], device.ptr, device.len + 1)
+	if not pairing.random(&hello) or not client.road_request(&c, "/road/start", &hello, &reply) or not pairing.answer(&id, peer, &addr, &hello, &reply, &proof) then return false end
+	if reconnect and not buf.bytes_eq(&a.road_key[0], 64, &reply.ptr[32], 64) then return false end
+	host.mem_copy(&a.road_key[0], &reply.ptr[32], 64)
+	local endpoint: *const u8 = "/road/prove"
+	if reconnect then
+		endpoint = "/road/resume"
+		if client.road_request(&c, "/road/check", &a.remote_cli.token, &reply) and buf.bytes_eq(reply.ptr, reply.len, "allowed", 7) then
+			if not buf.buf_push_bytes(&c.token, a.remote_cli.token.ptr, a.remote_cli.token.len) then return false end
+		end
+	end
+	if c.token.len == 0 then
+		if not client.road_request(&c, endpoint, &proof, &reply) or reply.len ~= 32 or not pairing.hex(reply.ptr, reply.len) or not buf.buf_push_bytes(&c.token, reply.ptr, reply.len) then return false end
+	end
+	local waiting = false
+	local deadline = host.time_mono_ns() + 120000000000
+	while true do
+		if not client.road_request(&c, "/road/check", &c.token, &reply) then return false end
+		if buf.bytes_eq(reply.ptr, reply.len, "allowed", 7) then break end
+		if reconnect or not buf.bytes_eq(reply.ptr, reply.len, "pending", 7) or host.time_mono_ns() >= deadline then return false end
+		if not waiting then
+			print_stderr("Waiting for Road approval. Compare device key: ")
+			local _key = host.fd_write_all(2, &proof.ptr[32], 16)
+			print_stderr(" (Enter cancels)\n")
+			waiting = true
+		end
+		local input: i64 = 0
+		local ready: u32 = 0
+		if host.poll_fds(&input, 1, 500, &ready) > 0 then return false end
+	end
+	if reconnect then client.client_free(&a.remote_cli) end
+	a.remote_cli = c
+	a.shared_port = 7742
+	host.mem_copy(&a.road_peer[0], peer, buf.cstr_len(peer) + 1)
+	keep = true
+	return true
 end
 
 // A listener and each destination have independent credentials. Never use server.json here.
@@ -5713,7 +5782,12 @@ function road_endpoint(a: *AgentState, srv: *server.AbraServer, peer: *const u8)
 	defer buf.buf_free(&token)
 	if not state_path(a, &path, "road.json") then return false end
 	local fd = host.fs_open_existing(-100, path.ptr, 0)
-	if fd < 0 then return listening and fd == -2 end
+	if fd == -2 then
+		if not listening then return pair_road(a, peer, false) end
+		srv.road_env = a.safe_envp.ptr as *const u64
+		return server.refresh_road(srv)
+	end
+	if fd < 0 then return false end
 	defer do local _close = host.fs_close(fd as i64) end
 	if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 or buf.read_fd_status(fd as i64, &raw) ~= 0 then return false end
 	local doc: json.JsonDoc
@@ -5723,10 +5797,10 @@ function road_endpoint(a: *AgentState, srv: *server.AbraServer, peer: *const u8)
 	local entry = json.json_obj_get(&doc, 0, "listen", 6)
 	if listening then
 		if entry < 0 then return true end
-		if not extract_str_arg(&doc, entry, "address", 7, &path) or not road_address(path.ptr, path.len) then return false end
+		if not extract_str_arg(&doc, entry, "address", 7, &path) or not road.address_ok(path.ptr, path.len) then return false end
 	else
 		local peers = json.json_obj_get(&doc, 0, "peers", 5)
-		if peers < 0 or not road_address(peer, buf.cstr_len(peer)) then return false end
+		if peers < 0 or not road.address_ok(peer, buf.cstr_len(peer)) then return false end
 		entry = json.json_obj_get(&doc, peers, peer, buf.cstr_len(peer))
 	end
 	if entry < 0 or not extract_str_arg(&doc, entry, "token", 5, &token) or token.len < 32 then return false end
@@ -5751,34 +5825,21 @@ function road_endpoint(a: *AgentState, srv: *server.AbraServer, peer: *const u8)
 	return true
 end
 
-function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
-	local exe: [4096]u8
-	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
-	local argv: [3]u64
-	argv[0] = (&exe[0]) as u64
-	argv[1] = ("status" as *const u8) as u64
-	argv[2] = 0
-	local args: [6]u64
-	local fds: [3]i64
-	host.mem_zero(&args[0] as *u8, 48)
-	args[0] = argv[0]
-	args[1] = (&argv[0]) as u64
-	args[4] = 2 | 8 | 16
-	args[5] = (&fds[0]) as u64
-	local pid = host.proc_spawn_pg(&args[0], envp)
-	if pid <= 0 then return false end
+function road_peers(envp: *const u64, menu: *tui.TuiMenu, probe: bool, available_only: bool): bool
 	local status: buf.Buf
-	local ok = buf.buf_init(&status, 0)
+	local address: buf.Buf
+	local device: buf.Buf
+	local _init = buf.buf_init(&status, 0) and buf.buf_init(&address, 0) and buf.buf_init(&device, 0)
 	defer buf.buf_free(&status)
-	local chunk: [4096]u8
-	while ok do
-		local n = host.fd_read(fds[1], &chunk[0], 4096)
-		if n == -4 then continue end
-		if n == 0 then break end
-		ok = n > 0 and buf.buf_push_bytes(&status, &chunk[0], n as usize)
-	end
-	local _close = host.fs_close(fds[1])
-	if host.proc_wait(pid, 0) ~= 0 or not ok then return false end
+	defer buf.buf_free(&address)
+	defer buf.buf_free(&device)
+	if not road.status(envp, &status) then return false end
+	local auto = probe and road.tunnel(envp, &status, &address, &device)
+	local peers: [255]u8
+	host.mem_zero(&peers[0], 255)
+	local machines: tui.TuiMenu
+	tui.tui_menu_init(&machines)
+	defer tui.tui_menu_free(&machines)
 	// Only accept canonical peer rows from `silphroad status`, never the local address or hub label.
 	local detail: buf.Buf
 	if not buf.buf_init(&detail, 0) then return false end
@@ -5803,7 +5864,7 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 		end
 		local sep: usize = 0
 		while sep < len and line[sep] > 32 do sep += 1 end
-		if not road_address(line, sep) then continue end
+		if not road.address_ok(line, sep) then continue end
 		local col = sep
 		while col < len and (line[col] == 32 or line[col] == 9) do col += 1 end
 		if col == sep or col == len then continue end
@@ -5813,9 +5874,126 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 		if buf.bytes_eq(path, n, "Direct", 6) or buf.bytes_eq(path, n, "Relay", 5) then
 			buf.buf_clear(&detail)
 			if named > 0 and (not tui.tui_sanitize_into(&detail, name, named, false) or not buf.buf_push_cstr(&detail, "  ")) then return false end
-			if not buf.buf_push_bytes(&detail, path, n) or not tui.tui_menu_add(menu, line, sep, detail.ptr, detail.len) then return false end
+			local octet, valid = buf.parse_u64(&line[8], sep - 8)
+			if not valid or peers[octet as usize] ~= 0 then continue end
+			peers[octet as usize] = 1
+			if not buf.buf_push_bytes(&detail, path, n) or not tui.tui_menu_add(&machines, line, sep, detail.ptr, detail.len) then return false end
 		end
 	end
+	if available_only and not auto then return false end
+	if auto and not road.scan(device.ptr, &peers[0]) then return false end
+	local i: usize = 0
+	while i < machines.count do
+		local ip, len = tui.menu_get_label(&machines, i)
+		local desc, size = tui.menu_get_desc(&machines, i)
+		local octet, valid = buf.parse_u64(&ip[8], len - 8)
+		buf.buf_clear(&detail)
+		if not valid or not buf.buf_push_bytes(&detail, desc, size) then return false end
+		if available_only and peers[octet as usize] ~= 2 then i += 1; continue end
+		if auto then
+			local state: *const u8 = "  unavailable"
+			if peers[octet as usize] == 2 then state = "  Abra" end
+			if not buf.buf_push_cstr(&detail, state) then return false end
+		end
+		if not tui.tui_menu_add(menu, ip, len, detail.ptr, detail.len) then return false end
+		i += 1
+	end
+	return true
+end
+
+function road_admin(a: *AgentState, trusted: bool, interactive: bool, target: *const u8): bool
+	if not a.shared or a.remote_cli.road then return false end
+	local cmd: buf.Buf
+	local rows: buf.Buf
+	local title: buf.Buf
+	local _init = buf.buf_init(&cmd, 0) and buf.buf_init(&rows, 0) and buf.buf_init(&title, 0)
+	defer buf.buf_free(&cmd)
+	defer buf.buf_free(&rows)
+	defer buf.buf_free(&title)
+	local action: *const u8 = "pending"
+	if trusted then action = "trusted" end
+	if not buf.buf_push_cstr(&cmd, action) or not client.road_request(&a.remote_cli, "/v1/road", &cmd, &rows) then return false end
+	if rows.len == 0 then
+		local msg: *const u8 = "No pending Road requests."
+		if trusted then msg = "No trusted Road devices." end
+		if interactive then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, msg)
+		else print_stdout(msg); print_stdout("\n") end
+		return (target as u64) == 0
+	end
+	if trusted and not interactive and (target as u64) == 0 then return host.fd_write_all(1, rows.ptr, rows.len) == rows.len as i64 end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local keyoff: usize = 33
+	if trusted then keyoff = 0 end
+	local pos: usize = 0
+	local selected: usize = rows.len
+	while pos < rows.len do
+		local start = pos
+		while pos < rows.len and rows.ptr[pos] ~= 10 do pos += 1 end
+		if pos == rows.len or pos - start <= keyoff + 65 then return false end
+		local key = &rows.ptr[start + keyoff]
+		local name_len = pos - start - keyoff - 65
+		if not tui.tui_menu_add(&menu, &key[65], name_len, key, 64) then return false end
+		if (target as u64) ~= 0 and buf.bytes_eq(key, 64, target, buf.cstr_len(target)) then selected = start end
+		pos += 1
+	end
+	local saved = a.tui_st.update_fd
+	a.tui_st.update_fd = 0
+	defer do a.tui_st.update_fd = saved end
+	if interactive then
+		local choice: i32 = 0
+		if trusted then choice = tui.tui_select(&a.tui_st, "Silph Road / Trusted devices", &menu, 0, true)
+		elseif menu.count > 1 then choice = tui.tui_select(&a.tui_st, "Silph Road / Requests", &menu, 0, true) end
+		if choice < 0 then return true end
+		selected = 0
+		while choice > 0 do
+			while rows.ptr[selected] ~= 10 do selected += 1 end
+			selected += 1
+			choice -= 1
+		end
+	elseif not trusted and (target as u64) == 0 then
+		if menu.count > 1 then
+			print_stderr("Multiple requests. Use abra road approve PUBLIC_KEY:\n")
+			local _list = host.fd_write_all(2, rows.ptr, rows.len)
+			return false
+		end
+		selected = 0
+	end
+	if selected == rows.len then return false end
+	local key = &rows.ptr[selected + keyoff]
+	local endpos = selected + keyoff + 65
+	while rows.ptr[endpos] ~= 10 do endpos += 1 end
+	if not buf.buf_push_bytes(&title, &key[65], endpos - selected - keyoff - 65) or not buf.buf_push_cstr(&title, " [") or not buf.buf_push_bytes(&title, key, 16) or not buf.buf_push_cstr(&title, "]") then return false end
+	buf.buf_clear(&cmd)
+	if trusted then
+		if not buf.buf_push_cstr(&title, " - revoke access?") or not buf.buf_ensure_nul(&title) then return false end
+		if interactive and not tui.tui_confirm(&a.tui_st, title.ptr, false) then return true end
+		if not buf.buf_push_cstr(&cmd, "revoke ") or not buf.buf_push_bytes(&cmd, key, 64) then return false end
+	else
+		if not buf.buf_push_cstr(&title, " wants access to all sessions and tools") or not buf.buf_ensure_nul(&title) then return false end
+		local decision: u8 = 100
+		if interactive then
+			local options: tui.TuiMenu
+			tui.tui_menu_init(&options)
+			defer tui.tui_menu_free(&options)
+			if not tui.tui_menu_add_cstr(&options, "Allow once", "this browser only") or not tui.tui_menu_add_cstr(&options, "Always allow", "remember this device key") or not tui.tui_menu_add_cstr(&options, "Deny", "compare the key before approving") then return false end
+			local choice = tui.tui_select(&a.tui_st, title.ptr, &options, 2, false)
+			if choice < 0 then return true end
+			if choice == 0 then decision = 111 elseif choice == 1 then decision = 97 end
+		else
+			print_stdout(title.ptr)
+			print_stdout("\nCompare the device key. [o]nce / [a]lways / [d]eny: ")
+			local input: [16]u8
+			local n = host.fd_read(0, &input[0], 16)
+			if n < 1 or n > 2 or (n == 2 and input[1] ~= 10) then return false end
+			decision = input[0]
+			if decision ~= 97 and decision ~= 111 and decision ~= 100 then return false end
+		end
+		if not buf.buf_push_byte(&cmd, decision) or not buf.buf_push_byte(&cmd, 32) or not buf.buf_push_bytes(&cmd, &rows.ptr[selected], 32) then return false end
+	end
+	if not client.road_request(&a.remote_cli, "/v1/road", &cmd, &rows) then return false end
+	if interactive then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Road access updated.") else print_stdout("Road access updated.\n") end
 	return true
 end
 
@@ -5824,7 +6002,11 @@ function road_browser(a: *AgentState): bool
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
 	local envp = a.safe_envp.ptr as *const u64
-	if not road_peers(envp, &menu) then
+	local config: buf.Buf
+	local _init = buf.buf_init(&config, 0)
+	defer buf.buf_free(&config)
+	local auto = state_path(a, &config, "road.json") and host.fs_exists(config.ptr) == 0
+	if not road_peers(envp, &menu, auto, false) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read Silph Road peers. Check silphroad status.")
 		return true
 	end
@@ -5851,7 +6033,7 @@ function road_browser(a: *AgentState): bool
 	end
 	local ok = pid > 0 and host.proc_wait(pid, 0) == 0
 	if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot restore terminal after browsing.\n"); return false end
-	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check ~/.abra/road.json, peer connectivity and shared server.") end
+	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check approval, connectivity and the peer's shared server.") end
 	return true
 end
 
@@ -7090,7 +7272,7 @@ function shared_locked(a: *AgentState, gate: i64, action: u32): bool
 		local n = host.fd_read(fds[0] as i64, &ready, 1)
 		local _reader = host.fs_close(fds[0] as i64)
 		if pid < 0 or n ~= 1 or (ready ~= 1 and ready ~= 2) then return false end
-		if ready == 2 then print_stderr("Warning: loopback only. Check ~/.abra/road.json permissions (0600), interface, token, address and port.\n") end
+		if ready == 2 then print_stderr("Warning: loopback only. Check Road interface, port and private ~/.abra files.\n") end
 	elseif acquired ~= -11 then return false end
 	if not buf.read_file_all(path.ptr, &info) then return false end
 	local doc: json.JsonDoc
@@ -7743,13 +7925,35 @@ function restart_server(a: *AgentState): bool
 	return pid > 0 and host.proc_wait(pid, 0) == 0
 end
 
+// A reassigned address is never enough to renew a lease. Require the same
+// signed host key and never generate approval prompts during recovery.
+function renew_road(a: *AgentState): bool
+	if pair_road(a, &a.road_peer[0], true) then return true end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	if not road_peers(a.safe_envp.ptr as *const u64, &menu, true, true) then return false end
+	local i: usize = 0
+	while i < menu.count do
+		local ip, len = tui.menu_get_label(&menu, i)
+		i += 1
+		if buf.bytes_eq(ip, len, &a.road_peer[0], buf.cstr_len(&a.road_peer[0])) then continue end
+		local address: [16]u8
+		host.mem_copy(&address[0], ip, len)
+		address[len] = 0
+		if pair_road(a, &address[0], true) then return true end
+	end
+	return false
+end
+
 // Reattach before fetching a snapshot, so commits during recovery cannot be lost.
 function reconnect_road(a: *AgentState, t: *SessionTab)
 	a.tui_st.update_fd = 0
 	tui.reconnect_dialog(&a.tui_st)
 	while true do
 		if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
-		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
+		t.link_fd = -1
+		if a.road_peer[0] == 0 or renew_road(a) then t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id) end
 		if t.link_fd > 0 and refresh_transcript(a, t) then
 			a.tui_st.update_fd = t.link_fd
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
@@ -7822,6 +8026,19 @@ function on_session_update(ctx: u64): bool
 	local bytes: [4096]u8
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
+	if n > 0 and a.shared then
+		// Link events can straddle reads. Retain only the matched prefix.
+		local marker = "event: pairing\n"
+		local pending = false
+		local i: usize = 0
+		while i < n as usize do
+			if bytes[i] ~= marker[a.pairing_match] then a.pairing_match = 0 end
+			if bytes[i] == marker[a.pairing_match] then a.pairing_match += 1 end
+			if marker[a.pairing_match] == 0 then pending = true; a.pairing_match = 0 end
+			i += 1
+		end
+		if pending and not road_admin(a, false, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.") end
+	end
 	if n <= 0 or not refresh_transcript(a, t) then
 		if a.remote_cli.road then reconnect_road(a, t)
 		elseif a.browse then
@@ -8165,6 +8382,17 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		if rc == 64 then print_stderr("Usage: abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n       abra storage pin|unpin <log-basename>\n") end
 		return rc
 	end
+	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "road", 4) then
+		local trusted = false
+		local target: *const u8 = 0 as *const u8
+		if argc == 3 and buf.bytes_eq(argv[2] as *const u8, buf.cstr_len(argv[2] as *const u8), "trusted", 7) then trusted = true
+		elseif argc == 4 and buf.bytes_eq(argv[2] as *const u8, buf.cstr_len(argv[2] as *const u8), "revoke", 6) then trusted = true; target = argv[3] as *const u8
+		elseif (argc == 3 or argc == 4) and buf.bytes_eq(argv[2] as *const u8, buf.cstr_len(argv[2] as *const u8), "approve", 7) then
+			if argc == 4 then target = argv[3] as *const u8 end
+		else print_stderr("Usage: abra road approve [PUBLIC_KEY] | trusted | revoke PUBLIC_KEY\n"); return 2 end
+		if not shared_connect(&a, SERVER_STATUS) or not road_admin(&a, trusted, false, target) then print_stderr("Cannot manage Road access. Check the shared server, device key or pending request.\n"); return 1 end
+		return 0
+	end
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "server", 6) then
 		local action: *const u8 = "status"
 		if argc > 2 then action = argv[2] as *const u8 end
@@ -8385,7 +8613,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 	if a.browse then
 		if (road_peer as u64) ~= 0 then
 			a.no_plugins = 1
-			if not road_endpoint(&a, 0 as *server.AbraServer, road_peer) then print_stderr("Missing or invalid peer in private ~/.abra/road.json.\n"); return 1 end
+			if not road_endpoint(&a, 0 as *server.AbraServer, road_peer) then print_stderr("Road connection unavailable, denied or expired.\n"); return 1 end
 		elseif a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
 		a.shared = false
 		a.remote_mode = 1
@@ -8747,6 +8975,9 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
 		elseif info_command(&a, &line) then
+			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/road trusted", 13) or buf.bytes_eq(line.ptr, line.len, "/road approve", 13) then
+			if not road_admin(&a, line.ptr[6] == 116, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot manage Road access. Use a local shared terminal and a current request.") end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/road", 5) then
 			if not road_browser(&a) then return 1 end

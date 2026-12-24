@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from test_steering import Terminal
@@ -97,6 +98,99 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 return
             while data := peer.recv(16384):
                 self.wfile.write(data)
+
+
+def road_pairing(cmd, root):
+    # The isolated loopback carries both ends of this tunnel fixture.
+    subprocess.run(['ip', 'link', 'set', 'lo', 'down'], check=True)
+    subprocess.run(['ip', 'link', 'set', 'lo', 'name', 'roadtest'], check=True)
+    subprocess.run(['ip', 'link', 'set', 'roadtest', 'up'], check=True)
+    status = root / 'silphroad'
+    status.write_text("#!/bin/sh\necho 'Address: 10.10.0.3'\necho 'studio  10.10.0.3  Direct'\n")
+    status.chmod(0o700)
+    path = str(root) + ':' + os.environ['PATH']
+    env = dict(HOME=str(root), PATH=path)
+    def manage(*args, answer=None):
+        return subprocess.run([*cmd, *args], env=env, cwd=root, input=answer, text=True,
+                              capture_output=True, timeout=10, check=True).stdout
+    owner = Terminal([*cmd, '--no-plugins'], root, path)
+    try:
+        owner.expect(b'What would you like')
+        url = 'http://10.10.0.3:7742'
+        deadline = time.monotonic() + 6
+        while True:
+            try:
+                with urllib.request.urlopen(url + '/road/info', timeout=3) as res:
+                    assert res.read() == b'Abra Road v1'
+                break
+            except urllib.error.URLError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.05)
+        info = json.loads((root / '.abra/server.json').read_text())
+        api(url, info['token'], 'sessions', status=401)
+        api(url, '', 'road', {}, status=401)
+        session = api(f'http://127.0.0.1:{info["port"]}', info['token'], 'sessions',
+                      {'messages': [dict(role='user', content='persisted on Road')]}, status=201)
+        with tempfile.TemporaryDirectory() as home:
+            tty = Terminal([*cmd, '--standalone', '--no-plugins'], home, path)
+            def connect():
+                tty.send(b'/road\r')
+                tty.expect(b'Silph Road / Machines')
+                tty.expect(b'Direct  Abra')
+                tty.send(b'studio\r')
+            try:
+                tty.expect(b'What would you like')
+                connect()
+                tty.expect(b'Waiting for Road approval')
+                owner.expect(b'Always allow')
+                owner.send(b'\r')  # Deny is the default.
+                owner.expect(b'Road access updated')
+                tty.expect(b'Cannot open Road sessions')
+                connect()
+                tty.expect(b'Waiting for Road approval')
+                owner.expect(b'Always allow')
+                owner.send(b'\x1b[A\x1b[A\r')
+                tty.expect(b'Shared sessions')
+                assert 'No trusted' in manage('road', 'trusted')
+                tty.send(b'\x1b')
+                tty.expect(b'New chat')
+                connect()
+                tty.expect(b'Waiting for Road approval')
+                owner.expect(b'Always allow')
+                assert 'Road access updated' in manage('road', 'approve', answer='a\n')
+                owner.send(b'\x1b')
+                tty.expect(b'Shared sessions')
+                key = manage('road', 'trusted').split()[0]
+                assert len(key) == 64
+                tty.send(b'\x1b')
+                tty.expect(b'New chat')
+                connect()
+                tty.expect(b'Shared sessions')
+                tty.send(session['id'].encode() + b'\r')
+                tty.expect(b'persisted on Road')
+                manage('server', 'restart')
+                tty.expect(b'Reconnected to Road session.', timeout=12)
+                assert key in manage('road', 'trusted')
+                subprocess.run(['ip', 'addr', 'add', '10.10.0.4/32', 'dev', 'roadtest'], check=True)
+                status.write_text(status.read_text().replace('10.10.0.3', '10.10.0.4'))
+                tty.expect(b'Attempting to reconnect', timeout=12)
+                tty.expect(b'Reconnected to Road session.', timeout=15)
+                with urllib.request.urlopen('http://10.10.0.4:7742/road/info', timeout=3) as res:
+                    assert res.read() == b'Abra Road v1'
+                assert 'Road access updated' in manage('road', 'revoke', key)
+                tty.expect(b'Attempting to reconnect')
+                tty.send(b'\x1b')
+                tty.expect(b'Disconnected.', timeout=10)
+                tty.send(b'/quit\r')
+                tty.expect(b'New chat')
+                assert 'No trusted' in manage('road', 'trusted')
+                assert not (root / '.abra/road.json').exists()
+            finally:
+                tty.close()
+    finally:
+        owner.close()
+        manage('server', 'stop')
 
 
 def road_browser(cmd, root, provider):
@@ -584,8 +678,8 @@ if __name__ == '__main__':
     cmd = [*sys.argv[2 if road_only else 1:-1], str(Path(sys.argv[-1]).resolve())]
     if not road_only:
         if shutil.which('ip') and shutil.which('unshare') and subprocess.run(['unshare', '-Urn', 'true'], stderr=subprocess.DEVNULL).returncode == 0:
-            subprocess.run(['unshare', '-Urn', 'sh', '-ec',
-                            'ip link set lo up; ip addr add 10.10.0.3/32 dev lo; exec "$@"',
+            subprocess.run(['unshare', '-Urnm', 'sh', '-ec',
+                            'mount -t sysfs sysfs /sys; ip link set lo up; ip addr add 10.10.0.3/32 dev lo; exec "$@"',
                             'road', sys.executable, __file__, '--road-only', *cmd], check=True)
         else:
             print('SKIP Road integration: needs ip and unprivileged network namespaces')
@@ -598,6 +692,8 @@ if __name__ == '__main__':
         try:
             if road_only:
                 road_browser(cmd, Path(tmp), server)
+                with tempfile.TemporaryDirectory() as home:
+                    road_pairing(cmd, Path(home))
                 sys.exit(0)
             exercise(cmd, Path(tmp), server)
             shared_clients(cmd, Path(tmp), server)

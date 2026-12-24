@@ -6,6 +6,8 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "http.hydro" as http
+import "pairing.hydro" as pairing
+import "road.hydro" as discovery
 import "progress.hydro" as progress
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
@@ -99,6 +101,11 @@ end
 export struct AbraServer
 	listen_fd:    i64
 	road_fd:      i64 // optional Silph Road listener, never loopback
+	road_env: *const u64
+	road_next: u64
+	road_pid: i64
+	road_pipe: i64
+	access: pairing.State
 	port:         u16
 	require_auth: u16
 	stop_flag:    u32
@@ -154,6 +161,8 @@ struct Peer
 	closing: bool
 	eof: bool
 	road: bool // accepted on the Road listener: separate auth, no shutdown
+	source: u32
+	lease: [32]u8
 	sid: buf.Buf
 	input: buf.Buf
 	output: buf.Buf
@@ -545,6 +554,12 @@ export function server_free(srv: *AbraServer)
 	buf.buf_free(&srv.sessions)
 	buf.buf_free(&srv.token)
 	buf.buf_free(&srv.road_token)
+	if srv.road_pid > 0 then
+		local _kill = host.proc_kill(srv.road_pid, 9)
+		local _wait = host.proc_wait(srv.road_pid, 0)
+		local _pipe = host.fs_close(srv.road_pipe)
+	end
+	pairing.free(&srv.access)
 	srv.session_count = 0
 	srv.port = 0 as u16
 	srv.require_auth = 0 as u16
@@ -625,7 +640,7 @@ end
 // Add to the existing loop without changing the local listener or its discovery port.
 export function server_listen_road(srv: *AbraServer, address: *const u8, port: u16, token: *const buf.Buf, device: *const u8): bool
 	if (srv as u64) == 0 or (address as u64) == 0 or (token as u64) == 0 then return false end
-	if srv.listen_fd < 0 or srv.road_fd >= 0 or not _token_bytes_ok(token.ptr as *const u8, token.len) then return false end
+	if srv.listen_fd < 0 or srv.road_fd >= 0 or ((srv.road_env as u64) == 0 and not _token_bytes_ok(token.ptr as *const u8, token.len)) then return false end
 	local ip = host.net_resolve_ipv4(address)
 	if ip < 0 then return false end
 	local fd = http.interface_socket(ip as u32, port, device, true, 0 as *progress.Progress)
@@ -640,6 +655,86 @@ export function server_listen_road(srv: *AbraServer, address: *const u8, port: u
 		return false
 	end
 	srv.road_fd = fd
+	return true
+end
+
+function notify_pairing(srv: *AbraServer)
+	local peers = srv.peers.ptr as *const u64
+	local i: usize = 0
+	while i < srv.peers.len / 8 do
+		local p = peers[i] as *Peer
+		i += 1
+		if not p.road and p.state == LINK then
+			if not buf.buf_push_cstr(&p.output, "event: pairing\ndata: {}\n\n") then p.closing = true end
+			_arm(srv, p)
+		end
+	end
+end
+
+function set_tunnel(srv: *AbraServer, address: *buf.Buf, device: *buf.Buf): bool
+	local s = &srv.access
+	local index: buf.Buf
+	local path: buf.Buf
+	local _init = buf.buf_init(&index, 0) and buf.buf_init(&path, 0)
+	defer buf.buf_free(&index)
+	defer buf.buf_free(&path)
+	local active = address.len > 0 and device.len > 0 and buf.buf_push_cstr(&path, "/sys/class/net/") and buf.buf_push_bytes(&path, device.ptr, device.len) and buf.buf_push_cstr(&path, "/ifindex") and buf.buf_ensure_nul(&path) and buf.read_file_all(path.ptr, &index) and index.len > 0
+	if srv.road_fd >= 0 then
+		if active and buf.bytes_eq(s.address.ptr, s.address.len, address.ptr, address.len) and buf.bytes_eq(s.device.ptr, s.device.len, device.ptr, device.len) and buf.bytes_eq(s.index.ptr, s.index.len, index.ptr, index.len) then return true end
+		local _rm = poll.remove(&srv.loop, srv.road_fd)
+		local _close = host.net_close(srv.road_fd as i32)
+		srv.road_fd = -1
+		buf.buf_clear(&s.entries)
+	end
+	if not active then return address.len == 0 end
+	return pairing.init(s, &srv.home) and _buf_assign(&s.address, address.ptr, address.len) and buf.buf_ensure_nul(&s.address) and _buf_assign(&s.device, device.ptr, device.len) and _buf_assign(&s.index, index.ptr, index.len) and server_listen_road(srv, address.ptr, 7742, &srv.road_token, device.ptr)
+end
+
+// Run periodic CLI discovery outside the HTTP loop; even a stalled helper
+// must not stall local turns. The result fits in a single pipe write.
+export function refresh_road(srv: *AbraServer): bool
+	local addr: buf.Buf
+	local dev: buf.Buf
+	local _init = buf.buf_init(&addr, 0) and buf.buf_init(&dev, 0)
+	defer buf.buf_free(&addr)
+	defer buf.buf_free(&dev)
+	local now = host.time_mono_ns()
+	if srv.road_pid > 0 then
+		local rc = host.proc_wait(srv.road_pid, 1)
+		if rc == -2 then return true end
+		srv.road_pid = 0
+		local data: [32]u8
+		local n: isize = 0
+		if rc == 0 then n = host.fd_read(srv.road_pipe, &data[0], 32) end
+		local _close = host.fs_close(srv.road_pipe)
+		if n == 32 and data[15] == 0 and data[31] == 0 then
+			if not buf.buf_push_cstr(&addr, &data[0]) or not buf.buf_ensure_nul(&addr) or not buf.buf_push_cstr(&dev, &data[16]) or not buf.buf_ensure_nul(&dev) then return false end
+		end
+		srv.road_next = now + 5000000000
+		return set_tunnel(srv, &addr, &dev)
+	end
+	local exe: [4096]u8
+	srv.road_next = now + 5000000000
+	if host.proc_find_on_path("silphroad", srv.road_env as **const u8, &exe[0], 4096) == 0 then return set_tunnel(srv, &addr, &dev) end
+	local fds: [2]i32
+	if host.pipe_create(&fds[0]) < 0 then return false end
+	local parent = host.proc_getpid()
+	local pid = host.proc_fork()
+	if pid == 0 then
+		if host.proc_dup2(fds[1], 1) < 0 or host.worker_isolate(parent) < 0 then host.proc_exit(1) end
+		if not discovery.discover(srv.road_env, &addr, &dev) or addr.len >= 16 or dev.len >= 16 then host.proc_exit(1) end
+		local data: [32]u8
+		host.mem_zero(&data[0], 32)
+		host.mem_copy(&data[0], addr.ptr, addr.len)
+		host.mem_copy(&data[16], dev.ptr, dev.len)
+		if host.fd_write_all(1, &data[0], 32) ~= 32 then host.proc_exit(1) end
+		host.proc_exit(0)
+	end
+	local _writer = host.fs_close(fds[1] as i64)
+	if pid < 0 then local _reader = host.fs_close(fds[0] as i64); return false end
+	srv.road_pid = pid
+	srv.road_pipe = fds[0] as i64
+	srv.road_next = now
 	return true
 end
 
@@ -1208,7 +1303,15 @@ function _parse_req_head(raw: *const u8, hlen: usize, meta: *_ReqMeta): bool
 	return true
 end
 
-function _auth_ok(srv: *const AbraServer, head: *const u8, meta: *const _ReqMeta, road: bool): bool
+function _auth_ok(srv: *AbraServer, head: *const u8, meta: *const _ReqMeta, fd: *Peer): bool
+	local road = fd.road
+	if road and (srv.road_env as u64) ~= 0 then
+		if meta.auth_len ~= 39 or not buf.bytes_ieq(&head[meta.auth_off], 7, "Bearer ", 7) then return false end
+		local token = &head[meta.auth_off + 7]
+		if not pairing.authorized(&srv.access, fd.source, token) then return false end
+		host.mem_copy(&fd.lease[0], token, 32)
+		return true
+	end
 	local tok = &srv.token
 	if road then tok = &srv.road_token end
 	if not road and srv.require_auth == 0 and srv.token.len == 0 then
@@ -1820,8 +1923,9 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	if buf.bytes_eq(method_ptr, method_len, "GET" as *const u8, 3) and buf.bytes_eq(path_ptr, path_len, "/v1/health" as *const u8, 10) then
 		is_health = true
 	end
-	// Road peers authenticate every request, including health, against the Road token.
-	if not (is_health and not fd.road) and not _auth_ok(srv, reqbuf.ptr as *const u8, &meta, fd.road) then
+	local handshake = fd.road and (srv.road_env as u64) ~= 0 and buf.bytes_starts_with(path_ptr, path_len, "/road/", 6)
+	if handshake and meta.content_length > 288 then local _large = _send_error(fd, 413, "invalid pairing request"); return end
+	if not handshake and not (is_health and not fd.road) and not _auth_ok(srv, reqbuf.ptr as *const u8, &meta, fd) then
 		local _s401 = _send_error(fd, 401, "unauthorized" as *const u8)
 		return
 	end
@@ -1841,6 +1945,30 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	// ---- Route ----
 	local get = buf.bytes_eq(method_ptr, method_len, "GET", 3)
 	local post = buf.bytes_eq(method_ptr, method_len, "POST", 4)
+	if handshake or (srv.managed and not fd.road and post and buf.bytes_eq(path_ptr, path_len, "/v1/road", 8)) then
+		local result: buf.Buf
+		local _init = buf.buf_init(&result, 0)
+		defer buf.buf_free(&result)
+		local ok = false
+		local notify = false
+		if not handshake then
+			ok = pairing.init(&srv.access, &srv.home) and pairing.manage(&srv.access, &body, &result)
+		elseif get and buf.bytes_eq(path_ptr, path_len, "/road/info", 10) then
+			ok = buf.buf_push_cstr(&result, "Abra Road v1")
+		elseif post and buf.bytes_eq(path_ptr, path_len, "/road/start", 11) then
+			ok = pairing.start(&srv.access, fd.source, &body, &result)
+		elseif post and (buf.bytes_eq(path_ptr, path_len, "/road/prove", 11) or buf.bytes_eq(path_ptr, path_len, "/road/resume", 12)) then
+			ok = pairing.finish(&srv.access, fd.source, &body, &result, path_len == 12, &notify)
+		elseif post and body.len == 32 and (buf.bytes_eq(path_ptr, path_len, "/road/check", 11) or buf.bytes_eq(path_ptr, path_len, "/road/close", 11)) then
+			local status = pairing.check(&srv.access, fd.source, body.ptr, buf.bytes_eq(path_ptr, path_len, "/road/close", 11))
+			if status == pairing.WAITING then ok = buf.buf_push_cstr(&result, "pending")
+			elseif status == pairing.ACTIVE then ok = buf.buf_push_cstr(&result, "allowed") end
+		end
+		if notify then notify_pairing(srv) end
+		if ok then local _reply = _send_response(fd, 200, "text/plain", result.ptr, result.len)
+		else local _deny = _send_error(fd, 403, "pairing unavailable or expired") end
+		return
+	end
 	if get and buf.bytes_eq(path_ptr, path_len, "/v1/events", 10) then
 		fd.state = FEED
 		local _feed = _send_sse_headers(fd) and buf.buf_push_cstr(&fd.output, ": ready\n\n")
@@ -2540,6 +2668,7 @@ function _disconnect(srv: *AbraServer, p: *Peer)
 end
 
 function _service(srv: *AbraServer, p: *Peer, events: u32): bool
+	if p.lease[0] ~= 0 and not pairing.authorized(&srv.access, p.source, &p.lease[0]) then return false end
 	if (events & 13) ~= 0 and p.state ~= REPLY then
 		local chunk: [16384]u8
 		local n = host.net_recv_some(p.fd, &chunk[0], 16384)
@@ -2590,6 +2719,8 @@ end
 function _maintenance(srv: *AbraServer)
 	local now = host.time_mono_ns()
 	srv.last_sweep = now
+	if (srv.road_env as u64) ~= 0 and now >= srv.road_next then local _refresh = refresh_road(srv) end
+	pairing.sweep(&srv.access)
 	local heartbeat = now - srv.last_heartbeat >= 15000000000
 	if heartbeat then srv.last_heartbeat = now end
 	if srv.managed and host.fs_exists(srv.state_path) == 0 then srv.stop_flag = 1 end
@@ -2597,6 +2728,7 @@ function _maintenance(srv: *AbraServer)
 	local i: usize = 0
 	while i < srv.peers.len / 8 do
 		local p = peers[i] as *Peer
+		if p.lease[0] ~= 0 and not pairing.authorized(&srv.access, p.source, &p.lease[0]) then p.closing = true end
 		if heartbeat and p.state == FEED and p.output.len == 0 then
 			local _ping = buf.buf_push_cstr(&p.output, ": ping\n\n")
 			_arm(srv, p)
@@ -2646,7 +2778,10 @@ export function server_serve_one(srv: *AbraServer, timeout_ms: i64): i32
 			local fd = host.net_tcp_accept(listen_fd, 1)
 			if fd >= 0 then
 				local client = _peer(srv, fd, READING)
-				if (client as u64) ~= 0 and road then client.road = true end
+				if (client as u64) ~= 0 and road then
+					client.road = true
+					if (srv.road_env as u64) ~= 0 then client.source = pairing.source(fd) end
+				end
 			end
 		else
 			local p = event.user_data as *Peer
