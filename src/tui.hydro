@@ -13,6 +13,10 @@ import "markdown.hydro" as md
 import "shades.hydro" as shade
 import "progress.hydro" as progress
 
+export const REMOTE_ONLINE: u32 = 1
+const REMOTE_RETRY: u32 = 2
+export const REMOTE_OFFLINE: u32 = 3
+
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
 export const TUI_ACT_TAB_NEW: u32 = 10
@@ -115,6 +119,7 @@ export struct TuiState
 	in_tokens: u64
 	cached_tokens: u64
 	chai_on: u32
+	remote_status: u32
 	_pad: u32
 	tx_pool: buf.Buf
 	tx_offs: buf.Buf
@@ -313,6 +318,7 @@ struct TableScratch
 end
 
 struct RenderCtx
+	status_row: u32
 	streaming: bool
 	dialog: *const FrameLines
 	dialog_row: u32
@@ -1707,7 +1713,8 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 19 then return "GitHub sign-in and seat models" end
 	if idx == 20 then return "change reasoning effort" end
 	if idx == 21 then return "resume a project conversation" end
-	if idx == 22 or idx == 23 then return "exit Abra" end
+	if idx == 22 then return "leave this client or return from Road" end
+	if idx == 23 then return "exit Abra" end
 	if idx == 24 then return "start a new tab" end
 	if idx == 25 then return "switch to next tab" end
 	if idx == 26 then return "switch to previous tab" end
@@ -3711,9 +3718,27 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	local hint: buf.Buf
 	local _init = buf.buf_init(&hint, 0)
 	defer buf.buf_free(&hint)
+	if t.remote_status ~= 0 then
+		local color = "[0;35m"
+		if t.remote_status == REMOTE_OFFLINE then color = "[0;91m" end
+		local phase: u32 = 0
+		if t.remote_status == REMOTE_RETRY then
+			phase = (host.time_mono_ns() / 90000000 % 11) as u32
+			if phase < 2 then color = "[1;95m" end
+		end
+		local _dot = push_esc(line, color) and buf.buf_push_cstr(line, "●")
+		used += 1
+		if budget >= 12 then
+			if t.remote_status == REMOTE_RETRY then used += push_shine(line, " remote", phase, 7, true)
+			else local _label = buf.buf_push_cstr(line, " remote"); used += 7 end
+		end
+		push_spaces(line, 2)
+		used += 2
+		shade.paint(&t.palette, line, shade.SECONDARY)
+	end
 	local hint_color = status_hint(t, &hint)
 	local hint_w = str_display_width(hint.ptr, hint.len)
-	if t.tx_scroll > 0 and hint_w + 12 > budget then
+	if t.tx_scroll > 0 and used + hint_w + 10 > budget then
 		local _shown = push_trunc_str(line, hint.ptr, hint.len, budget - used)
 		local _end = push_esc(line, "[0m")
 		frame_push_line(frame, line.ptr, line.len)
@@ -4615,7 +4640,7 @@ end
 
 // Composite before diffing so closing or resizing a dialog restores exactly
 // the covered rows. Strip styles and links from the inactive background.
-function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32)
+function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const FrameLines, cols: u32, top: u32, status_row: u32)
 	local width = dialog_width(cols)
 	local left = dialog_left(cols, width)
 	local right = left + width
@@ -4631,8 +4656,14 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 	local r: u32 = 0
 	while r < screen.count do
 		local p, n = frame_line_get(&screen.pool, &screen.offs, r)
-		if home_screen(t) and t.tab_count <= 1 then n = 0 end
 		local covered = r >= top and r - top < height
+		// Keep the live connection indicator out of the reconnect dialog's dimmed backdrop.
+		if not covered and t.remote_status == REMOTE_RETRY and r + 1 == status_row then
+			frame_push_line(&result, p, n)
+			r += 1
+			continue
+		end
+		if home_screen(t) and t.tab_count <= 1 then n = 0 end
 		local drawn = false
 		buf.buf_clear(&line)
 		shade.paint(&t.palette, &line, shade.SCRIM)
@@ -5502,7 +5533,9 @@ function compose_and_flush_screen(
 	if (rc.dialog as u64) ~= 0 then
 		local width = dialog_width(cols)
 		local top = dialog_top(rows, rc.dialog.count)
-		overlay_dialog(t, &t.scratch_screen, rc.dialog, cols, top)
+		local status_row = rc.status_row
+		if status_row > 0 then status_row += dock_top end
+		overlay_dialog(t, &t.scratch_screen, rc.dialog, cols, top, status_row)
 		abs_row = top + rc.dialog_row + 1
 		abs_col = dialog_left(cols, width) + rc.dialog_col + 1
 		show_cursor = rc.dialog_cursor
@@ -5990,7 +6023,7 @@ function road_frame(ctx: u64): bool
 		local hint = road_phrase(step / 25)
 		local phase = (step % 25) as u32 * (buf.cstr_len(hint) as u32 + 3) / 24
 		buf.buf_clear(line)
-		width = push_shine(line, hint, phase, t.cols)
+		width = push_shine(line, hint, phase, t.cols, false)
 		local _end = push_esc(line, "[0m")
 		frame.indent = (t.cols - width) / 2
 		frame_push_line(frame, line.ptr, line.len)
@@ -6239,7 +6272,10 @@ function render_composer_frame(
 
 	if bordered then message_border(t, frame, line, width, shade.ACCENT, false) end
 	if padded then frame_push_line(frame, "", 0) end
-	if metadata then model_row(t, frame, line, width) end
+	if metadata then
+		model_row(t, frame, line, width)
+		rc.status_row = frame.count
+	else rc.status_row = 0 end
 	while below > 0 do
 		frame_push_line(frame, "", 0)
 		below -= 1
@@ -6973,17 +7009,21 @@ function push_thinking(line: *buf.Buf, elapsed_ms: u64, width: u32): u32
 	local phrase = thinking_phrase(elapsed_ms)
 	local n = buf.cstr_len(phrase) as u32
 	local phase = ((elapsed_ms % 4000) / 120) as u32 % (n + 5)
-	return push_shine(line, phrase, phase, width)
+	return push_shine(line, phrase, phase, width, false)
 end
 
-function push_shine(line: *buf.Buf, phrase: *const u8, phase: u32, width: u32): u32
+function push_shine(line: *buf.Buf, phrase: *const u8, phase: u32, width: u32, pink: bool): u32
+	local center = "[1;92m"
+	local edge = "[0;92m"
+	local base = "[0;32m"
+	if pink then center = "[1;95m"; edge = "[0;95m"; base = "[0;35m" end
 	local n = buf.cstr_len(phrase) as u32
 	// The built-in phrases are ASCII. Clip cells before adding color escapes.
 	local i: u32 = 0
 	while i < n and i < width do
-		if i + 2 == phase then local _center = push_esc(line, "[1;92m")
-		elseif i + 1 == phase or i + 3 == phase then local _edge = push_esc(line, "[0;92m")
-		elseif i == 0 or i == phase then local _base = push_esc(line, "[0;32m") end
+		if i + 2 == phase then local _center = push_esc(line, center)
+		elseif i + 1 == phase or i + 3 == phase then local _edge = push_esc(line, edge)
+		elseif i == 0 or i == phase then local _base = push_esc(line, base) end
 		local _char = buf.buf_push_byte(line, phrase[i as usize])
 		i += 1
 	end
@@ -8046,6 +8086,7 @@ function prepare_modal_frame(t: *TuiState)
 end
 
 export function reconnect_dialog(t: *TuiState)
+	if t.remote_status ~= 0 then t.remote_status = REMOTE_RETRY end
 	wait_dialog(t, "Attempting to reconnect...", "Esc to cancel")
 end
 
@@ -8070,7 +8111,15 @@ end
 export function wait_cancelable(t: *TuiState, title: *const u8, hint: *const u8): bool
 	local fd: i64 = host.STDIN_FD
 	local ready: u32 = 0
-	local rc = host.poll_fds(&fd, 1, 500, &ready)
+	local timeout: i64 = 500
+	if t.remote_status == REMOTE_RETRY then timeout = 100 end
+	local rc = host.poll_fds(&fd, 1, timeout, &ready)
+	local remaining = 500 - timeout
+	while rc == 0 and remaining > 0 do
+		wait_dialog(t, title, hint)
+		rc = host.poll_fds(&fd, 1, timeout, &ready)
+		remaining -= timeout
+	end
 	if rc <= 0 then
 		if host.term_take_winch() ~= 0 then wait_dialog(t, title, hint) end
 		return rc == 0 or rc == -4

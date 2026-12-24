@@ -101,7 +101,11 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 assert self.server.disconnect.wait(10)
                 return
             while data := peer.recv(16384):
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    # /exit detaches the client before the server finishes streaming.
+                    return
 
 
 def road_pairing(cmd, root):
@@ -199,6 +203,7 @@ def road_pairing(cmd, root):
                 tty.expect(b'Shared sessions')
                 tty.send(session['id'].encode() + b'\r')
                 tty.expect(b'persisted on Road')
+                tty.expect('\x1b[0;35m● remote'.encode())
                 manage('server', 'restart')
                 tty.expect(b'Reconnected to Road session.', timeout=12)
                 assert key in manage('road', 'trusted')
@@ -210,10 +215,13 @@ def road_pairing(cmd, root):
                     assert res.read() == b'Abra Road v1'
                 assert 'Road access updated' in manage('road', 'revoke', key)
                 tty.expect(b'Attempting to reconnect')
+                tty.expect(b'\x1b[1;95m')
                 tty.send(b'\x1b')
                 tty.expect(b'Disconnected.', timeout=10)
-                tty.send(b'/quit\r')
-                tty.expect(b'New chat')
+                tty.expect('\x1b[0;91m● remote'.encode())
+                tty.send(b'/exit\r')
+                tty.expect(b'\x1b[?1049l')
+                assert tty.proc.wait(timeout=5) == 0
                 assert 'No trusted' in manage('road', 'trusted')
                 assert not (root / '.abra/road.json').exists()
             finally:
@@ -268,10 +276,10 @@ def road_browser(cmd, root, provider):
             client.chmod(0o600)
             try:
                 browse_peer(cmd, Path(home), owner, request, path, proxy, provider)
-                assert [p['message'] for p in proxy.prompts] == ['from-road', 'on-peer', 'cancel']
+                assert [p['message'] for p in proxy.prompts] == ['from-road', 'on-peer', 'cancel', 'hold']
                 assert proxy.prompts[1]['skill'] == 'host-only' and not proxy.prompts[0].get('cancelOnDisconnect')
-                assert len(proxy.cursors) == 3 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
-                assert proxy.abort_cursor == proxy.cursors[-1]
+                assert len(proxy.cursors) == 4 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
+                assert proxy.abort_cursor == proxy.cursors[2]
             finally:
                 proxy.shutdown()
     finally:
@@ -361,10 +369,27 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'/quit\r')
             assert b'\x1b[?1049' not in tty.expect(b'New chat')
             assert request(path)['attached'] and not request(path)['busy']
+            connected = status.read_text()
             status.write_text('#!/bin/sh\necho Disconnected\n')
             tty.send(b'/road\r')
             tty.expect(b'No active Silph Road peers')
+            status.write_text(connected)
+            tty.send(b'/road\r')
+            tty.expect(b'Silph Road / Machines')
+            tty.send(b'studio\r')
+            tty.expect(b'Shared sessions')
+            tty.send(path.split('/')[-1].encode() + b'\r')
+            tty.expect('\x1b[0;35m● remote'.encode())
+            tty.send(b'hold\r')
+            assert provider.started.wait(5)
+            tty.send(b'/exit\r')
+            tty.expect(b'\x1b[?1049l')
+            assert tty.proc.wait(timeout=5) == 0
+            assert request(path)['streaming']
+            provider.release.set()
+            owner.expect(b'reply hold')
         finally:
+            provider.release.set()
             tty.close()
 
 

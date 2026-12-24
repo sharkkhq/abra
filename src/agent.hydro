@@ -189,6 +189,7 @@ export struct AgentState
 	activity:           tool_server.Output
 	activity_seq:       u64
 	remote_mode:        u32
+	exit_all:           bool
 	browse:             bool
 	shared:             bool
 	shared_port:        u16
@@ -6791,6 +6792,7 @@ function road_browser(a: *AgentState): bool
 		if remote.remote_cli.incompatible then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Incompatible Abra protocol. Update both machines.")
 		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check the host connection and session access.") end
 	end
+	a.exit_all = remote.exit_all
 	return true
 end
 
@@ -9340,12 +9342,14 @@ function reconnect_road(a: *AgentState, t: *SessionTab)
 		if a.road_peer[0] == 0 or renew_road(a) then t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id) end
 		if t.link_fd > 0 and refresh_transcript(a, t) then
 			a.tui_st.update_fd = t.link_fd
+			a.tui_st.remote_status = tui.REMOTE_ONLINE
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
 			return
 		end
 		if not tui.reconnect_wait(&a.tui_st) then
 			if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 			t.link_fd = -1
+			a.tui_st.remote_status = tui.REMOTE_OFFLINE
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Use /resume to reconnect.")
 			return
 		end
@@ -9361,14 +9365,17 @@ function reconnect_remote(a: *AgentState, t: *SessionTab)
 	tui.reconnect_dialog(&a.tui_st)
 	while not client.client_health(&a.remote_cli, &info) do
 		if not tui.reconnect_wait(&a.tui_st) then
+			a.tui_st.remote_status = tui.REMOTE_OFFLINE
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Reconnection cancelled.")
 			return
 		end
 	end
 	if not refresh_transcript(a, t) then
+		a.tui_st.remote_status = tui.REMOTE_OFFLINE
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Server reachable but session unavailable. Check the session and credentials.")
 		return
 	end
+	a.tui_st.remote_status = tui.REMOTE_ONLINE
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected. Send a prompt to continue.")
 end
 
@@ -9583,6 +9590,7 @@ function busy_command(ctx: u64, action: u32): bool
 	local server_turn = (tab as u64) ~= 0 and (tab.flags & 1) ~= 0
 	if action == tui.TUI_ACT_SUBMIT then
 		if exit_command(line) then
+			a.exit_all = buf.bytes_eq(line.ptr, line.len, "/exit", 5)
 			ui.busy_action = tui.TUI_ACT_QUIT
 			return true
 		end
@@ -9748,6 +9756,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		end
 		return -1
 	end
+	if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 	if rctx.saw_delta ~= 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
 	if a.view.folded > prior_folded then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Earlier context folded. Use /context folds to inspect.") end
 	return 0
@@ -10481,6 +10490,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		end
 	end
 	if not a.browse then local _te = tui.tui_enter(&a.tui_st) end
+	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 	if a.tui_st.raw_active ~= 0 then
 		a.tui_st.update_ctx = a as u64
 		if a.browse then a.tui_st.on_older = load_older end
@@ -10538,6 +10548,10 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			elseif active.link_fd == 0 and active.remote_id.len > 0 then
 				active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
 				if active.link_fd < 0 or not refresh_transcript(a, active) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+			end
+			if a.remote_cli.road then
+				a.tui_st.remote_status = tui.REMOTE_OFFLINE
+				if active.link_fd > 0 then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 			end
 			a.tui_st.update_fd = active.link_fd
 			a.tui_st.on_update = on_session_update
@@ -10682,6 +10696,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		end
 		if exit_command(&line) then
+			a.exit_all = buf.bytes_eq(line.ptr, line.len, "/exit", 5)
 			break
 		elseif info_command(a, &line) then
 			continue
@@ -10690,6 +10705,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/road", 5) then
 			if not road_browser(a) then return 1 end
+			if a.exit_all then break end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume all", 11) or buf.bytes_eq(line.ptr, line.len, "/resume --all", 13) then
 			if a.browse then
