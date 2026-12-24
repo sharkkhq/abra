@@ -204,7 +204,8 @@ def composer(cmd, work):
         assert home[19].startswith(' ' * 16 + '│  What would you like') and len(home[19]) == 92, home
         assert home[18].strip() == '╭' + '─' * 74 + '╮' and home[20].strip() == '╰' + '─' * 74 + '╯'
         assert initial.count('│'.encode()) == 2 and b'22;92m' + '│'.encode() in initial
-        assert 'Gemini 4 Neon · high · Google Antigravity ACP' in home[21] and home[21].endswith('/ commands   @ files')
+        assert not home[21].strip(), home
+        assert 'Gemini 4 Neon · high · Google Antigravity ACP' in home[22] and home[22].endswith('/ commands   @ files')
         tty.send(b'prefix \x1b[200~one\r\ntwo\r\n\x1b[201~ + \x1b[200~three\x1b[201~!')
         tty.expect(b'[ +1 line pasted ]!')
         folded = tty.redraw(108)
@@ -214,7 +215,7 @@ def composer(cmd, work):
         tty.send(b'\x03first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '│  first' in enlarged[19] and enlarged[20].strip(' │') == 'second' and enlarged[20].endswith('│'), enlarged
+        assert '│  first' in enlarged[18] and enlarged[19].strip(' │') == 'second' and enlarged[19].endswith('│'), enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
@@ -376,7 +377,7 @@ def allonsy(cmd, work):
         assigned = tomllib.loads(settings.read_text())['roles']['implementer']
         assert assigned == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
         tty.send(b'\x03\x03')
-        tty.expect(b'\x1b[29;6H\x1b[?25h')
+        tty.expect(b'\x1b[28;6H\x1b[?25h')
         assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
     finally:
         tty.close()
@@ -439,7 +440,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · Gemini 4 Carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'\x1b[29;6H\x1b[?25h')
+        tty.expect(b'\x1b[28;6H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect('Switched model -> custom/Gemini 4 Neon · xhigh'.encode())
         if not remote:
@@ -469,12 +470,12 @@ def model_picker(cmd, work, remote=False):
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
             tty.send(b'\x1b')  # leave settings
-            tty.expect(b'\x1b[29;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
             tty.send(b'/provider\rremove saved\r\r')
             tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
             tty.expect(b'[No]')
             tty.send(b'\r')
-            tty.expect(b'\x1b[29;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
             tty.send(b'/provider\radd custom\r\rhttp://localhost\r')
             tty.expect(b'API key (masked')
@@ -482,7 +483,7 @@ def model_picker(cmd, work, remote=False):
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[29;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
             assert 'name = "localhost"' not in config.read_text()
     finally:
         tty.close()
@@ -568,7 +569,7 @@ def provider_setup(cmd, work):
             tty.expect(b'Model list unavailable')
             assert calls[-1] == ('/missing/models', None, None)
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[29;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;6H\x1b[?25h')
             assert config.read_text() == saved
             tty.send(custom + b'\r' + base + b'/v1/\rlocal-key\r')
             tty.expect(b'Select Model')
@@ -845,7 +846,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\x1b')
             tty.expect(b'[aborted]')
             restored = tty.redraw(108)
-            assert [row.strip(' │') for row in restored[27:29]] == ['!touch unexpected', 'second draft'], restored
+            assert [row.strip(' │') for row in restored[26:28]] == ['!touch unexpected', 'second draft'], restored
             tty.send(b'\r')
             turn = requests.get(timeout=4)
             assert turn[-1]['content'] == '!touch unexpected\nsecond draft', turn
@@ -1134,9 +1135,9 @@ def provider(cmd, work, version=None, scenario='abort'):
                 rows = tty.redraw(108)
                 assert rows[0].strip().startswith('New chat') and 'original' not in rows[0], rows
                 assert not rows[1] and 'padding' in rows[2], rows
-                assert rows[26].strip() == ('Return to bottom' if key else ''), rows
+                assert rows[25].strip() == ('Return to bottom' if key else ''), rows
                 if key:
-                    assert 'padding' in rows[25], rows
+                    assert 'padding' in rows[24], rows
         elif scenario in ('detach', 'remote-detach'):
             tty.send(b'/context\r')
             tty.expect(b'Last reported context:')
@@ -1180,7 +1181,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'Switch Tab')
             tty.send(b'\x1b[B\r')
             tty.expect(b'SECOND_FINISHED')
-            assert 'keep this' in tty.redraw(108)[28]
+            assert 'keep this' in tty.redraw(108)[27]
             tty.send(b'\r')
             followup = requests.get(timeout=5)
             assert followup[-3]['content'].endswith('separate prompt'), followup
@@ -1200,7 +1201,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'COMMAND_READY')
             # Streaming frames also show the draft cursor. Wait for the idle footer.
             tty.expect('GPT-5 · OpenAI Compatible'.encode())
-            tty.expect(b'\x1b[29;12H\x1b[?25h')
+            tty.expect(b'\x1b[28;12H\x1b[?25h')
             tty.send(b'\r')
             tty.expect(b'Unknown or malformed command')
             tty.send(b'/help unexpected\r')
@@ -1229,7 +1230,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
             assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
-            assert chat[28].strip(' │') == 'Follow up…' and len(chat[28]) == 106, chat
+            assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
+            assert not chat[29].strip() and 'GPT-5' in chat[30], chat
             assert chat[2] == ' ' * 93 + '╭' + '─' * 11 + '╮', chat
             assert chat[4] == ' ' * 93 + '╰' + '─' * 11 + '╯', chat
             assert chat[3] == ' ' * 93 + '│  original │', chat
@@ -1295,7 +1297,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(f'\x1b[<0;{close};1M\x1b[<0;{close};1m'.encode())
             tty.expect(short_name.encode())
             single = tty.redraw(108)
-            assert 'Manual name' not in single[0] and 'keep draft' in single[28], single
+            assert 'Manual name' not in single[0] and 'keep draft' in single[27], single
             tty.send(' \x1b[200~東京\r\nmore\x1b[201~!'.encode())
             tty.expect(b'keep draft [ +2 lines pasted ]!')
             tty.send(b'\r')
