@@ -60,13 +60,23 @@ class Terminal:
         return [row.decode() for row in re.findall(rb'\x1b\[\d+;1H(.*?)\x1b\[K', frame)]
 
 
+def contrast(a, b):
+    def luminance(rgb):
+        channels = [v / 255 for v in rgb]
+        r, g, b = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channels]
+        return .2126 * r + .7152 * g + .0722 * b
+
+    low, high = sorted(map(luminance, (a, b)))
+    return (high + .05) / (low + .05)
+
+
 def palette(cmd, work):
     args = [*cmd, '--no-plugins', '--provider', 'acp']
     tty = Terminal(args, work, colorterm='truecolor')
     try:
         startup = tty.expect(b'\x1b[?25h')
         assert b'\x1b]11;?\x07' in startup and b'\x1b]10;?\x07' in startup
-        assert b'\x1b[0;100;97m' in startup and b'48;2;' not in startup
+        assert b'48;2;' not in startup and b'100;97m' not in startup
         tty.send(b'draft')
         tty.expect(b'draft')
         tty.expect(b'\x1b[?25h')
@@ -85,8 +95,13 @@ def palette(cmd, work):
             tty.send(b'\x15/')
             output += tty.expect(b'\x1b[?1003h')
             levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
-            assert len(levels) == 2, levels  # shared surface and stronger selection
-            assert all(sign * (sum(c) - sum(base)) > 0 for c in levels), levels
+            foreground = bytes.fromhex(ink.decode().replace('/', ''))
+            if base == (16, 24, 32):
+                assert b'38;2;238;240;255m/ commands   @ files' in output
+            floor = min(4.5, contrast(foreground, base))
+            assert levels and all(contrast(foreground, c) >= floor for c in levels), levels
+            assert all(sign * (sum(c) - sum(base)) >= 0 for c in levels), levels
+            assert len(levels) == 2 or b'\x1b[0;7m' in output, levels
             tty.send(b'\x15draft')
             tty.expect(b'draft')
             tty.expect(b'\x1b[?25h')
@@ -97,7 +112,7 @@ def palette(cmd, work):
         tty.send(b'\x15/')
         reddish = tty.expect(b'\x1b[?1003h')
         levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', reddish)}
-        assert len(levels) == 2 and all(r > b for r, g, b in levels), levels
+        assert levels and all(contrast((255, 0, 0), c) >= contrast((255, 0, 0), (16, 24, 32)) for c in levels), levels
         tty.send(b'\x15draft')
         tty.expect(b'draft')
         tty.expect(b'\x1b[?25h')
@@ -107,15 +122,44 @@ def palette(cmd, work):
         assert b'rgb:' not in tty.expect(b'draft!')
     finally:
         tty.close()
+    # Both green slots are deliberately too close to the canvas.
+    for base, ink, green, bright in [('101820', 'd0d4da', '004020', '12532b'),
+                                    ('faf8f6', '242628', '99dd99', 'aaffaa')]:
+        tty = Terminal(args, work, colorterm='truecolor')
+        try:
+            tty.expect(b'\x1b[?25h')
+            for slot, value in [('4;10', bright), ('4;2', green), ('11', base), ('10', ink)]:
+                rgb = '/'.join((value[:2], value[2:4], value[4:]))
+                tty.send(f'\x1b]{slot};rgb:{rgb}\x07'.encode())
+                output = tty.expect(b'\x1b[?25h')
+            tty.send(b'/')
+            output += tty.expect(b'\x1b[?1003h')
+            backgrounds = {tuple(map(int, m)) for m in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
+            edge = re.search(rb'38;2;(\d+);(\d+);(\d+)m' + '▍'.encode(), output)
+            assert edge and edge[0].removesuffix('▍'.encode()) + b'/ commands   @ files' in output
+            accent = tuple(map(int, edge.groups()))
+            assert accent[1] > max(accent[0], accent[2]), accent
+            assert len(backgrounds) == 2, backgrounds
+            for bg in backgrounds:
+                assert contrast(bytes.fromhex(ink), bg) >= 4.5, bg
+                assert contrast(accent, bg) >= 4.5, (accent, bg)
+        finally:
+            tty.close()
     tty = Terminal(args, work)
     try:
         initial = tty.expect(b'\x1b[?25h')
-        assert b'\x1b[0;100;97m' in initial and b'\x1b[22;2m' in initial
+        assert b'100;97m' not in initial and b'\x1b[22;92m/ commands   @ files' in initial
         assert not re.search(rb'(?:38|48);5;', initial)
         tty.send(b'\x1b]10;rgb:11/22/33\x07\x1b]11;rgb:fa/f8/f6\x07')
-        tty.expect(b'\x1b[0;47;30m')
-        tty.send(b'/')
-        assert b'\x1b[0;7m' in tty.expect(b'\x1b[?1003h')
+        light = tty.expect(b'\x1b[22;32m' + '▍'.encode())
+        assert b'47;30m' not in light
+        tty.send(b'\x1b]11;rgb:7f/7f/7f\x07/')
+        menu = tty.expect(b'\x1b[?1003h')
+        assert b'\x1b[0;7m' in menu and b'\x1b[22;32m/' in menu
+        tty.send(b'\x1b]4;2;rgb:70/80/70\x07')
+        tty.expect(b'\x1b[22;39m' + '▍'.encode())
+        tty.send(b'\x1b]4;10;rgb:00/10/00\x07')
+        tty.expect(b'\x1b[22;92m' + '▍'.encode())
     finally:
         tty.close()
     tty = Terminal(args, work, term='vt100')
@@ -132,7 +176,7 @@ def composer(cmd, work):
     try:
         initial = tty.expect(b'\x1b[?25h')
         assert b'\x1b[?1006h' in initial and b'\x1b[20;20H' in initial
-        assert b'\x1b[0;100;97m' in initial and b'ctx 0' not in initial and b'turn 0' not in initial
+        assert b'100;97m' not in initial and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
         assert home[19].startswith(' ' * 16 + '▍  What would you like') and len(home[19]) == 92, home
@@ -148,9 +192,9 @@ def composer(cmd, work):
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         title = tty.expect(b'Select Model')
-        assert b'\x1b[8;1H' in title and b' ' * 6 + b'\x1b[0;100;97m' in title, title[-160:]
+        assert b'\x1b[8;1H' in title and b' ' * 6 + b'\x1b[0m' in title, title[-160:]
         picker = tty.expect(b'\x1b[10;11H\x1b[?25h')
-        assert 'Search…'.encode() in picker and all(code in picker for code in (b'\x1b[0;100;97m', b'\x1b[0;7m', b'\x1b[0m\x1b[22;2m'))
+        assert 'Search…'.encode() in picker and all(code in picker for code in (b'\x1b[0;7m', b'\x1b[0m\x1b[22;2m'))
         assert b'Google Antigravity ACP' in picker and b'Claude Sonnet 5.5' in picker and b'xhigh' not in picker
         assert b'\x1b[23;1H' in picker and b'\x1b[1m+ Add Provider' in picker
         tty.send(b'neon')
@@ -713,7 +757,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b[1;92mi\x1b[0;92mn\x1b[0;32mking\x1b[0;2m')
             tty.send(b'wrong\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
-            muted = b'\x1b[22;2m' + '▍'.encode() + b'\x1b[0;100;97m  '
+            muted = b'\x1b[22;2m' + '▍'.encode() + b'\x1b[0m  '
             assert muted + b'> second' in queued and muted + b'line' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):

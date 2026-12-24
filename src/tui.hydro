@@ -3605,7 +3605,7 @@ function workspace_path(t: *TuiState, line: *buf.Buf, width: u32, used: u32)
 	local _end = push_esc(line, "[0m")
 end
 
-function status_hint(t: *const TuiState, hint: *buf.Buf)
+function status_hint(t: *const TuiState, hint: *buf.Buf): u32
 	if t.copied_ns > 0 and host.time_mono_ns() - t.copied_ns < 3000000000 then
 		local _copied = buf.buf_push_cstr(hint, "Copied to clipboard")
 	elseif t.tx_scroll > 0 then
@@ -3623,7 +3623,9 @@ function status_hint(t: *const TuiState, hint: *buf.Buf)
 		end
 	else
 		local _cmd = buf.buf_push_cstr(hint, "/ commands   @ files")
+		return shade.ACCENT
 	end
+	return shade.SECONDARY
 end
 
 function surface_row(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
@@ -3661,7 +3663,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	local hint: buf.Buf
 	local _init = buf.buf_init(&hint, 0)
 	defer buf.buf_free(&hint)
-	status_hint(t, &hint)
+	local hint_color = status_hint(t, &hint)
 	local hint_w = str_display_width(hint.ptr, hint.len)
 	if t.tx_scroll > 0 and hint_w + 12 > budget then
 		local _shown = push_trunc_str(line, hint.ptr, hint.len, budget - used)
@@ -3694,7 +3696,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	end
 	if used + hint_w + 3 <= width - 2 then
 		push_spaces(line, width - 2 - used - hint_w)
-		shade.paint(&t.palette, line, shade.SECONDARY)
+		shade.paint(&t.palette, line, hint_color)
 		local _hint = buf.buf_push_bytes(line, hint.ptr, hint.len)
 	end
 	local _end = push_esc(line, "[0m")
@@ -5775,7 +5777,7 @@ function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width:
 	if selected then
 		shade.paint(&t.palette, line, shade.FOCUS)
 		if width >= 2 then
-			if t.palette.rgb then shade.paint(&t.palette, line, shade.ACCENT) end
+			if shade.tinted_focus(&t.palette) then shade.paint(&t.palette, line, shade.ACCENT) end
 			local _mark = buf.buf_push_cstr(line, "› ")
 			shade.paint(&t.palette, line, shade.FOCUS)
 		end
@@ -5825,6 +5827,7 @@ function suggestions(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, wid
 		local ip = ((cl.items.ptr as u64) + (entries[k].off as u64)) as *const u8
 		local item_room: u32 = 0
 		if width > used + 2 then item_room = width - used - 2 end
+		if k ~= cl.selected then shade.paint(&t.palette, line, shade.ACCENT) end
 		used += push_trunc_str(line, ip, entries[k].len, item_room)
 		if entries[k].desc ~= 4294967295 and used + 4 < width then
 			local next = used + 2
@@ -8278,7 +8281,7 @@ function render_select_frame(
 			local is_sel = (vi == sc.sel)
 			local used = choice_start(t, &line, is_sel, max_w)
 			if action then
-				if not is_sel or t.palette.rgb then shade.paint(&t.palette, &line, shade.ACCENT) end
+				if not is_sel or shade.tinted_focus(&t.palette) then shade.paint(&t.palette, &line, shade.ACCENT) end
 				local _strong = push_esc(&line, "[1m")
 			end
 			local end_col = max_w

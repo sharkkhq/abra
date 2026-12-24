@@ -11,6 +11,10 @@ export const BACKDROP: u32 = 4
 export const ACCENT: u32 = 5
 export const LEAF: u32 = 6
 
+// Contrast ratios scaled by 1000, with a small margin for fixed-point rounding.
+const LEGIBLE: u32 = 4520
+const LUM_FLOOR: u32 = 3277
+
 export struct Palette
 	truecolor: bool
 	rgb: bool
@@ -24,6 +28,7 @@ export struct Palette
 	has_fg: bool
 	has_normal: bool
 	has_bright: bool
+	ansi_green: u32
 end
 
 region text
@@ -44,26 +49,104 @@ function tone(rgb: u32): u32
 	return (((rgb >> 16) * 3) + (((rgb >> 8) & 255) * 6) + (rgb & 255)) / 10
 end
 
-function contrast(a: u32, b: u32): u32
-	local x = tone(a)
-	local y = tone(b)
-	if x >= y then return x - y end
-	return y - x
+// sRGB transfer function in fixed point, 4096 == 1.0.
+function linear(c: u32): u32
+	if c <= 10 then
+		return (c * 4096 + 1647) / 3295
+	end
+	// t = ((c / 255) + 0.055) / 1.055 in 2^20, so u = t^2 sits in 2^40 and
+	// keeps relative precision even for near-black channels.
+	local t: u64 = (((c * 1000 + 14025) as u64) << 20) / 269025
+	local u = t * t
+	// r = u^(1/5) * 4096 by bisection: r^5 <= u * 2^20, and 4096^5 == 2^60.
+	local bound = u << 20
+	local lo: u64 = 0
+	local hi: u64 = 4096
+	while lo < hi do
+		local mid = (lo + hi + 1) / 2
+		local m2 = mid * mid
+		local m4 = m2 * m2
+		if (m4 * mid) <= bound then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	// u^(6/5) is the linear channel value in 4096.
+	return ((lo * u + 549755813888) >> 40) as u32
 end
 
+// WCAG relative luminance, 65536 == 1.0.
+function lum(rgb: u32): u32
+	local r = linear((rgb >> 16) & 255)
+	local g = linear((rgb >> 8) & 255)
+	local b = linear(rgb & 255)
+	return ((2126 * r + 7152 * g + 722 * b) * 16) / 10000
+end
+
+// WCAG contrast ratio of two sRGB colors, scaled by 1000.
+function ratio(a: u32, b: u32): u32
+	local x = lum(a)
+	local y = lum(b)
+	if x < y then
+		local t = x
+		x = y
+		y = t
+	end
+	return ((x + LUM_FLOOR) * 1000) / (y + LUM_FLOOR)
+end
+
+function weakest(c: u32, base: u32, surface: u32, focus: u32): u32
+	local result = ratio(c, base)
+	local panel = ratio(c, surface)
+	local selected = ratio(c, focus)
+	if panel < result then result = panel end
+	if selected < result then result = selected end
+	return result
+end
+
+// Only run when the terminal reports new colors, never during a frame.
 function derive(p: *Palette)
 	local base = p.base
 	local ink = p.fg
-	// Bright ANSI slots are not always brighter (e.g. Solarized).
-	local accent = ink
-	if p.has_normal then accent = p.normal end
-	if p.has_bright and (not p.has_normal or contrast(p.bright, base) > contrast(accent, base)) then accent = p.bright end
-	if contrast(accent, base) * 2 < contrast(ink, base) then accent = mix(accent, ink, 60) end
+	local goal = ratio(ink, base)
+	if goal > LEGIBLE then goal = LEGIBLE end
+	local green = ink
+	if p.has_normal then green = p.normal end
+	if p.has_bright and (not p.has_normal or ratio(p.bright, base) > ratio(green, base)) then green = p.bright end
+
+	// Scale both tints together so the surface leaves contrast for selection.
+	local surface = base
+	local focus = base
+	local w: u32 = 15
+	while w > 0 do
+		local panel = mix(base, ink, w / 3)
+		local selected = mix(panel, mix(ink, green, 60), w)
+		if ratio(ink, panel) >= goal and ratio(ink, selected) >= goal then
+			surface = panel
+			focus = selected
+			break
+		end
+		w -= 1
+	end
+	p.colors[SURFACE] = surface
+	p.colors[FOCUS] = focus
+
+	// Prefer an unmodified palette slot. Bright is not always lighter.
+	if p.has_normal and weakest(p.normal, base, surface, focus) >= goal then green = p.normal end
+	local accent = green
+	w = 0
+	while w < 100 and weakest(accent, base, surface, focus) < goal do
+		w += 1
+		accent = mix(green, ink, w)
+	end
 	p.colors[ACCENT] = accent
-	p.colors[LEAF] = mix(accent, base, 22)
-	p.colors[SURFACE] = mix(base, ink, 7)
-	p.colors[FOCUS] = mix(p.colors[SURFACE], accent, 19)
-	p.colors[SECONDARY] = mix(base, ink, 72)
+	w = 22
+	while w > 0 and ratio(mix(accent, base, w), base) < goal do w -= 1 end
+	p.colors[LEAF] = mix(accent, base, w)
+	w = 72
+	while w < 100 and weakest(mix(base, ink, w), base, surface, focus) < goal do w += 1 end
+	p.colors[SECONDARY] = mix(base, ink, w)
 	p.colors[SCRIM] = mix(base, 0, 55)
 	if p.light then p.colors[SCRIM] = mix(base, ink, 16) end
 	p.colors[BACKDROP] = mix(p.colors[SCRIM], ink, 42)
@@ -79,6 +162,7 @@ export function init(p: *Palette, envp: *const u64)
 	p.has_fg = false
 	p.has_normal = false
 	p.has_bright = false
+	p.ansi_green = 0
 	local fg_bg, n = buf.env_get(envp, "COLORFGBG", 9)
 	local start = n
 	while start > 0 and fg_bg[start - 1] ~= 59 do start -= 1 end
@@ -127,8 +211,19 @@ export function control(p: *Palette, s: *const u8, n: usize): bool
 	elseif start == 9 then p.bright = rgb; p.has_bright = true
 	elseif s[1] == 48 then p.fg = rgb; p.has_fg = true
 	else p.base = rgb; p.has_bg = true; p.light = tone(rgb) >= 128 end
+	if p.has_fg and p.has_bg then p.light = lum(p.base) > lum(p.fg) end
 	p.rgb = p.truecolor and p.has_fg and p.has_bg
-	if p.rgb then derive(p) end
+	if p.rgb then
+		derive(p)
+	elseif p.has_bg and (p.has_normal or p.has_bright) then
+		local best: u32 = 0
+		if p.has_normal then best = ratio(p.normal, p.base); p.ansi_green = 32 end
+		if p.has_bright and best < LEGIBLE and ratio(p.bright, p.base) > best then
+			best = ratio(p.bright, p.base)
+			p.ansi_green = 92
+		end
+		if best < LEGIBLE then p.ansi_green = 39 end
+	end
 	return true
 end
 
@@ -144,12 +239,21 @@ export function activity(p: *const Palette, line: *buf.Buf, shell: bool, frame: 
 	local _color = buf.buf_push_u64(line, code as u64) and buf.buf_push_byte(line, 109)
 end
 
+export function tinted_focus(p: *const Palette): bool
+	return p.rgb and p.colors[FOCUS] ~= p.colors[SURFACE]
+end
+
 export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 	local _esc = buf.buf_push_byte(line, 27)
+	if level == FOCUS and not tinted_focus(p) then
+		local _reverse = buf.buf_push_cstr(line, "[0;7m")
+		return
+	end
 	local text = level >= SECONDARY
-	if (level == ACCENT or level == LEAF) and (not p.rgb or not (p.has_normal or p.has_bright)) then
+	if (level == ACCENT or level == LEAF) and not p.rgb then
 		local code = "[22;32m"
-		if level == ACCENT and not p.light then code = "[22;92m" end
+		if p.ansi_green == 39 then code = "[22;39m"
+		elseif p.ansi_green == 92 or (p.ansi_green == 0 and not p.light) then code = "[22;92m" end
 		local _accent = buf.buf_push_cstr(line, code)
 		return
 	end
@@ -161,11 +265,9 @@ export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 		local _g = buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, ((rgb >> 8) & 255) as u64)
 		local _b = buf.buf_push_byte(line, 59) and buf.buf_push_u64(line, (rgb & 255) as u64) and buf.buf_push_byte(line, 109)
 	else
-		local code: *const u8 = "[0;100;97m"
-		if level == SCRIM then code = "[0m"
-		elseif text then code = "[22;2m"
-		elseif level == FOCUS then code = "[0;7m"
-		elseif p.light then code = "[0;47;30m" end
+		// Keep the terminal's own ink and canvas: no fixed grayscale ramp.
+		local code: *const u8 = "[0m"
+		if text then code = "[22;2m" end
 		local _bg = buf.buf_push_cstr(line, code)
 	end
 end
