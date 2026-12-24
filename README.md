@@ -46,9 +46,25 @@ abra --standalone    # private terminal session, no server
 abra browse          # choose a session from this account's running shared server
 ```
 
-**Silph Road:** Run `/road` to filter active peers by mesh address or path (Direct or Relay). Abra reads `silphroad status` on demand and connects only to the selected address. It runs `abra browse` over interactive SSH, so the shared server and its token stay on the peer. You need SSH access to the intended account, `abra` on its noninteractive shell PATH and a running shared server. Configure the user and key in `~/.ssh/config` for that Road address and verify the host key as usual. Road membership alone does not grant access.
+### Silph Road
 
-Filter sessions by title, directory, model or ID. Enter joins without changing the session's settings; `/resume` opens another session on that host. Prompts, tools and `!` commands run there. `/quit` returns to the original terminal. The browser lists the server catalog, not standalone journal files.
+`/road` reads `silphroad status` on demand. Filter active peers by name, address or path (Direct or Relay). Only the selected machine receives requests. The TUI runs locally, using authenticated HTTP/SSE over the encrypted Road tunnel, not SSH. Interrupted streams resume from the last complete event or refresh the session without resending your prompt.
+
+Create `~/.abra/road.json` privately (`umask 077`, mode `0600`) on each machine. Set `interface` to the local Road device shown by `ip -br addr`. On the host, use its assigned address and a fresh random token (`openssl rand -hex 32`), then run `abra server restart`:
+
+```json
+{"interface":"tun0","listen":{"address":"10.10.0.3","token":"<replace with generated host token>"}}
+```
+
+On the client, copy that token securely into the matching peer entry:
+
+```json
+{"interface":"tun0","peers":{"10.10.0.3":{"token":"<replace with generated host token>"}}}
+```
+
+You can combine `listen` and `peers`. Each entry accepts an optional TCP `port` (default `7742`). Use a different token per host, never the local `server.json` token. **A Road token grants account-level access** to all sessions and tools. Share it only with trusted users, rotate it when access changes, and verify the peer assignment before reusing an address. Without `listen`, the shared server stays loopback-only. Restart after changing the listener or recreating its tunnel interface.
+
+Filter sessions by title, directory, model or ID. Enter joins without changing the session's settings; `/resume` opens another session on that host. Prompts, skills, agents, tools and `!` commands run there under the session's permissions. Use `/model` to change its model; manage providers and configuration on the host. `/quit` returns to the original terminal. The browser lists the server catalog, not standalone journal files.
 
 Use **`/restart`** in a shared terminal to restart the server from the binary on disk without closing clients. All shared terminals show **Attempting to reconnect...** while reconnecting. Drafts stay editable and inactive tabs reconnect when selected. Restarting interrupts running turns; check any unfinished work and send a prompt to continue. Abra does not resend interrupted prompts. After `abra server stop`, clients wait for a new server; press Esc to cancel the wait. Standalone and explicit `--connect` clients cannot restart the shared service. If a `--connect` prompt loses its connection, the terminal retries the session at the original URL with the original credentials.
 
