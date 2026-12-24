@@ -154,6 +154,7 @@ export struct TuiState
 	tx_pool: buf.Buf
 	tx_offs: buf.Buf
 	tx_cur_line: buf.Buf
+	pending_tool_offs: buf.Buf
 	spinner_label: buf.Buf
 	spinner_elapsed_ms: u64
 	tx_count: u32
@@ -1144,6 +1145,7 @@ export function tui_init(t: *TuiState)
 	local _j = buf.buf_init(&t.tx_pool, 0)
 	local _k = buf.buf_init(&t.tx_offs, 0)
 	local _l = buf.buf_init(&t.tx_cur_line, 0)
+	local _pending = buf.buf_init(&t.pending_tool_offs, 0)
 	local _m = buf.buf_init(&t.spinner_label, 0)
 	local _window = buf.buf_init(&t.window_title, 0)
 	local _n = buf.buf_init(&t.tab_titles, 0)
@@ -1273,6 +1275,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tx_pool)
 	buf.buf_free(&t.tx_offs)
 	buf.buf_free(&t.tx_cur_line)
+	buf.buf_free(&t.pending_tool_offs)
 	buf.buf_free(&t.md_line)
 	buf.buf_free(&t.spinner_label)
 	buf.buf_free(&t.tab_titles)
@@ -1470,6 +1473,7 @@ export function tui_transcript_import(
 	t.tx_offs.len = new_offs.len
 	t.tx_offs.cap = new_offs.cap
 	t.tx_count = eff_count
+	buf.buf_clear(&t.pending_tool_offs)
 	buf.buf_clear(&t.tx_cur_line)
 	t.tx_scroll = 0
 	t.tx_anchor = 0
@@ -3830,7 +3834,7 @@ end
 // Retained Transcript Buffer & Fullscreen Differential Renderer
 // ============================================================================
 
-function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
+function tx_store_line(t: *TuiState, offs: *buf.Buf, ptr: *const u8, len: usize)
 	local off = t.tx_pool.len as u64
 	if len > 0 then
 		if not buf.buf_push_bytes(&t.tx_pool, ptr, len) then
@@ -3840,11 +3844,12 @@ function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
 	local pair: [2]u64
 	pair[0] = off
 	pair[1] = len as u64
-	if not buf.buf_push_bytes(&t.tx_offs, &pair[0] as *const u8, 16) then
-		t.tx_pool.len = off as usize
-		return
-	end
-	t.tx_count = t.tx_count + 1
+	if not buf.buf_push_bytes(offs, &pair[0] as *const u8, 16) then t.tx_pool.len = off as usize end
+end
+
+function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
+	tx_store_line(t, &t.tx_offs, ptr, len)
+	t.tx_count = (t.tx_offs.len / 16) as u32
 end
 
 function tx_get_line(t: *const TuiState, idx: u32): (*const u8, usize)
@@ -5794,6 +5799,7 @@ end
 export function tui_clear_transcript(t: *TuiState)
 	buf.buf_clear(&t.tx_pool)
 	buf.buf_clear(&t.tx_offs)
+	buf.buf_clear(&t.pending_tool_offs)
 	buf.buf_clear(&t.tx_cur_line)
 	t.tx_count = 0
 	t.tx_scroll = 0
@@ -5877,8 +5883,22 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 		else push_duration_s(&line, card.wall_ms) end
 	end
 	if not buf.buf_push_byte(&line, 10) or not tui_sanitize_into(&line, card.output, card.output_len, true) then return end
+	// Keep completed cards in the transcript pool, but publish their rows
+	// only between Markdown blocks. Activity counters update independently.
+	if t.last_stream_had_bytes ~= 0 and (t.md_line.len > 0 or t.in_code_fence ~= 0 or not tx_last_is_blank(t)) then
+		tx_store_line(t, &t.pending_tool_offs, line.ptr, line.len)
+		return
+	end
 	tx_push_line(t, line.ptr, line.len)
+	t.last_stream_had_bytes = 0
 	render_busy_screen(t, false)
+end
+
+function flush_tool_rows(t: *TuiState)
+	local pending = &t.pending_tool_offs
+	if pending.len == 0 then return end
+	if buf.buf_push_bytes(&t.tx_offs, pending.ptr, pending.len) then t.tx_count += (pending.len / 16) as u32 end
+	buf.buf_clear(pending)
 end
 
 function push_status_dot(line: *buf.Buf, level: u32)
@@ -8347,6 +8367,10 @@ export function tui_stream_delta(t: *TuiState, ptr: *const u8, len: usize)
 		if stop < raw.len then
 			t.in_code_fence = next_fence
 			tx_push_line(t, t.tx_cur_line.ptr, t.tx_cur_line.len)
+			if t.md_line.len == 0 and next_fence == 0 and t.pending_tool_offs.len > 0 then
+				flush_tool_rows(t)
+				tx_ensure_blank(t)
+			end
 			buf.buf_clear(&t.md_line)
 			buf.buf_clear(&t.tx_cur_line)
 		end
@@ -8378,6 +8402,7 @@ export function tui_stream_end(t: *TuiState)
 		buf.buf_clear(&t.tx_cur_line)
 		buf.buf_clear(&t.md_line)
 		if t.last_stream_had_bytes ~= 0 then tx_ensure_blank(t) end
+		flush_tool_rows(t)
 		if t.progress_active ~= 0 then tui_set_progress(t, false) end
 		t.spinner_active = 0
 		t.stream_dirty = false

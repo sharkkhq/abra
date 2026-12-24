@@ -825,13 +825,6 @@ function open_history(a: *AgentState, path: *const u8): bool
 	return true
 end
 
-function replay_text(t: *tui.TuiState, text: *const buf.Buf, first: usize, stop: usize)
-	if first >= stop then return end
-	tui.tui_stream_begin(t)
-	tui.tui_stream_delta(t, &text.ptr[first], stop - first)
-	tui.tui_stream_end(t)
-end
-
 // Keep diagnostics in the expanded card without counting routine attempts as tool failures.
 function detail_only(out: *const tools.ToolOut): bool
 	if out.is_error == 0 or out.timed_out or out.failure == tools.INTERNAL then return false end
@@ -897,6 +890,8 @@ function replay_history(a: *AgentState)
 	while i >= 0 or saved >= 0 do
 		local role, n = json.json_raw_slice(&doc, json.json_obj_get(&doc, i, "role", 4))
 		local _body = extract_str_arg(&doc, i, "content", 7, &text)
+		local assistant = buf.bytes_eq(role, n, "assistant", 9)
+		if assistant then tui.tui_stream_begin(t) end
 		local start: usize = 0
 		local native: i32 = -1
 		local response: i32 = -1
@@ -912,8 +907,8 @@ function replay_history(a: *AgentState)
 				continue
 			end
 			local offset = positive_field(&doc, saved, "offset", 0) as usize
-			if buf.bytes_eq(role, n, "assistant", 9) and offset > start and offset <= text.len then
-				replay_text(t, &text, start, offset)
+			if assistant and offset > start and offset <= text.len then
+				tui.tui_stream_delta(t, &text.ptr[start], offset - start)
 				start = offset
 			end
 			local _name_ok = extract_str_arg(&doc, saved, "name", 4, &name)
@@ -926,8 +921,9 @@ function replay_history(a: *AgentState)
 		pos += 1
 		if buf.bytes_eq(role, n, "user", 4) then
 			tui.commit_prompt_to_transcript(t, &text)
-		elseif buf.bytes_eq(role, n, "assistant", 9) then
-			replay_text(t, &text, start, text.len)
+		elseif assistant then
+			if start < text.len then tui.tui_stream_delta(t, &text.ptr[start], text.len - start) end
+			tui.tui_stream_end(t)
 			call = json.json_arr_get(&doc, json.json_obj_get(&doc, i, "tool_calls", 10), 0)
 			if call < 0 and text.len > 0 then
 				local _model = extract_str_arg(&doc, response, "responseModel", 13, &name)
@@ -3164,7 +3160,10 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 			return
 		end
 		if a.sse_out_fd >= 0 then return end
-		if a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
+		// Native provider rounds end before tools run. ACP and MCP completions
+		// can race the next token and are not message boundaries.
+		local native = size > 0 and json.json_obj_get(doc, idx, "toolCallId", 10) < 0 and sl == 0
+		if native and a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
 			tui.tui_stream_end(&a.tui_st)
 			tui.tui_stream_begin(&a.tui_st)
 		end

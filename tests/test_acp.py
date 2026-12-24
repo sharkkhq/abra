@@ -221,13 +221,21 @@ def peer():
                 update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
                 update('agent_thought_chunk', content=dict(type='text', text='private'))
                 update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
-                if text.endswith('split events'):
+                split = text.endswith(('split events', 'tail events'))
+                if split:
                     update('agent_message_chunk', content=dict(type='text', text='Before tools.'))
                 args = dict(ServerName='abra', ToolName='read', Arguments=dict(path='sample.txt'))
                 update('tool_call', rawInput=args, toolCallId='r', status='in_progress')
                 update('tool_call', name='grep', rawInput=dict(pattern='example', path='src'), toolCallId='g', status='in_progress')
+                if split:
+                    update('agent_message_chunk', content=dict(type='text', text=' **uninter'))
                 update('tool_call_update', toolCallId='g', status='completed', content=[dict(content=dict(type='text', text='matched line'))])
+                if split:
+                    update('agent_message_chunk', content=dict(type='text', text='rupted**\n```py\nprint('))
                 update('tool_call_update', toolCallId='r', status='completed', rawOutput='result')
+                if split:
+                    ending = '\n' if text.endswith('tail events') else '\n\n'
+                    update('agent_message_chunk', content=dict(type='text', text='42)\n\nsecond_line\n```' + ending))
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
             recall_turn = re.search(r'recall-([A-Za-z0-9_]+)-(\d+)\s*$', text)
@@ -470,11 +478,16 @@ def interactive(cmd, work, env):
         while marker not in seen:
             assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], (marker, seen[-300:])
             seen.extend(os.read(master, 32768))
+        return seen
 
     try:
         expect(b'Gemini 4 Neon')
         os.write(master, b'/model\rhydrogen\rlow\r')
         expect('Switched model -> Google Antigravity ACP/Gemini 4 Hydrogen · low'.encode())
+        os.write(master, b'tail events\r')
+        live = expect('+ 1 grep · 1 read'.encode())
+        for marker in (b'uninterrupted', b'print(42)', '╰──'.encode(), b'ack'):
+            assert marker in live, (marker, live[-1200:])
         os.write(master, b'hold-turn\r')
         expect(b'waiting-for-queue')
         expect(b'1 shell')
@@ -568,6 +581,9 @@ def main():
             tty.expect(b'What would you like')
             tty.send(b'/resume\rsplit events\r')
             tty.expect(b'Before tools.')
+            tty.expect(b'uninterrupted')
+            tty.expect(b'print(42)')
+            tty.expect('╰──'.encode())
             tty.expect('+ 1 grep · 1 read'.encode())
             tty.expect(b'ack')
             tty.send(b'\x0f')
