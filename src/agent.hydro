@@ -177,6 +177,7 @@ export struct AgentState
 	shared_port:        u16
 	explicit_endpoint:  bool
 	steering:           bool
+	yield_on_steer:     bool
 	aborting:          bool
 	stream_ready:      bool
 	following:         bool
@@ -2152,9 +2153,15 @@ function run_tool_server(a: *AgentState): i64
 	return 0
 end
 
+function yield_for_queue(a: *AgentState): bool
+	if not a.yield_on_steer or (not a.steering and tui.tui_queue_count(&a.tui_st) == 0) then return false end
+	a.ui_progress.steered = true
+	return true
+end
+
 function _tui_tick(ctx: u64): bool
 	local a = ctx as *AgentState
-	return tui.tui_poll_abort(&a.tui_st)
+	return tui.tui_poll_abort(&a.tui_st) or yield_for_queue(a)
 end
 
 function receive_activity(a: *AgentState, doc: *const json.JsonDoc, data: *buf.Buf): bool
@@ -2286,7 +2293,7 @@ end
 
 function _tui_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	local a = ctx_u as *AgentState
-	if progress.tick(a.p_cfg.progress) then
+	if progress.tick(a.p_cfg.progress) and not (a.ui_progress.steered and a.prompt_acp) then
 		return 1
 	end
 	if len > 0 then
@@ -3046,6 +3053,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	defer clear_pending_calls(a)
 	defer tui.tui_jobs_finish(&a.tui_st)
 	a.ui_progress.cancelled = false
+	a.ui_progress.steered = false
 	local settled = false
 	local started_ns: u64 = 0
 	if a.mode == MODE_TUI then started_ns = host.time_mono_ns() end
@@ -3150,12 +3158,14 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			a.p_cfg.stream_cb_fn = _title_stream_cb as u64
 		end
 		if peer and (a.has_session ~= 0 or a.sse_out_fd >= 0) then a.peer_text = &reply.text end
+		a.yield_on_steer = true
 		local ok = prov.provider_complete(
 			&a.p_cfg,
 			a.sys_prompt.ptr as *const u8, a.sys_prompt.len,
 			msg_arr.ptr as *const u8, msg_arr.len,
 			&reply
 		)
+		a.yield_on_steer = false
 		a.peer_text = 0 as *const buf.Buf
 		if (a.title_text as u64) ~= 0 then
 			if ok and reply.text.len > 0 and _title_stream_cb(a as u64, reply.text.ptr, 0) ~= 0 then a.p_cfg.aborted = 1 end
@@ -3237,7 +3247,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				local _rt = rpc.rpc_emit_event_text("assistant_message", reply.text.ptr as *const u8, reply.text.len)
 			end
 		elseif a.mode == MODE_TUI then
-			if a.p_cfg.aborted ~= 0 then
+			if a.p_cfg.aborted ~= 0 and not a.ui_progress.steered then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
 			end
 		elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
@@ -3245,8 +3255,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 
 		if tc_cnt == 0 then
-			settled = a.p_cfg.aborted == 0
-			if settled and a.mode == MODE_TUI and reply.text.len > 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
+			settled = a.p_cfg.aborted == 0 or a.ui_progress.steered
+			if a.p_cfg.aborted == 0 and a.mode == MODE_TUI and reply.text.len > 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
 			buf.buf_clear(out_final)
 			if reply.text.len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
@@ -3268,7 +3278,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_count(&a.tui_st) > 0 or (single and i > 0) then
 				local skipped: *const u8 = "Skipped: user supplied new instructions."
 				if single and i > 0 then skipped = "Skipped: one tool per response. Check the first result before continuing." end
-				if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then skipped = "Skipped: user interrupted." end
+				if not a.ui_progress.steered and (a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled) then skipped = "Skipped: user interrupted." end
 				while i < tc_cnt do
 					local pending = prov.llm_reply_tc_get(&reply, i)
 					local pid = ((reply.tc_pool.ptr as u64) + (pending.id_off as u64)) as *const u8
@@ -3525,7 +3535,13 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			tools.tool_out_init(&tout)
 			tout.progress = a.p_cfg.progress
 			local admitted = admit_tools(a, i + 1)
-			if admitted then dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout) end
+			if admitted then
+				// Let an already running shell finish; external waits can yield immediately.
+				a.yield_on_steer = not buf.bytes_ieq(nm_p, tc.name_len, "bash", 4) and not buf.bytes_ieq(nm_p, tc.name_len, "shell", 5)
+				dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
+				a.yield_on_steer = false
+				if a.ui_progress.steered and tout.is_error ~= 0 then tout.failure = tools.CANCELLED end
+			end
 			if not admitted or not append_native_result(a, id_p, tc.id_len, &tout) then
 				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
@@ -3539,7 +3555,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		prov.llm_reply_free(&reply)
 		if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) then
-			if a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
+			settled = a.ui_progress.steered
+			if not settled and a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
 			end
 			return 0
@@ -6294,7 +6311,7 @@ function _client_disconnected(ctx: u64): bool
 		if host.fd_read(fd, &signal as *u8, 8) ~= 8 or (signal ~= 0 and signal ~= server.UNSTEER) then return true end
 		a.steering = signal == 0
 	end
-	return false
+	return yield_for_queue(a)
 end
 
 function _worker_cleanup(host_ctx: u64)
@@ -7504,7 +7521,7 @@ function _server_tick(ctx: u64): bool
 		a.tui_st.busy_action = 0
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not background this turn.")
 	end
-	if not a.shared then return false end
+	if not a.stream_ready then return false end
 	local pending = tui.tui_queue_count(&a.tui_st) > 0
 	if a.steering ~= pending then
 		local t = tab_at(a, a.active_tab)

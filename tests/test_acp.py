@@ -167,6 +167,12 @@ def peer():
                     sessionUpdate='tool_call', name='waiting-for-cancel', status='in_progress')))
                 assert json.loads(sys.stdin.readline())['method'] == 'session/cancel'
                 return
+            if text.endswith('ignore-turn'):
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='agent_message_chunk', content=dict(type='text', text='UNFINISHED'))))
+                assert json.loads(sys.stdin.readline())['method'] == 'session/cancel'
+                time.sleep(30)
+                return
             if text.endswith('hold-turn'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call', name='waiting-for-queue', status='in_progress')))
@@ -179,12 +185,11 @@ def peer():
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call_update', toolCallId='agent', status='in_progress',
                     rawInput=dict(Role='Reviewer', Model='Gemini Neon', Prompt='Private assignment'))))
-                with open('resume', 'rb') as fifo:
-                    assert fifo.read(1) == b'1'
-                send(method='session/update', params=dict(sessionId=sid, update=dict(
-                    sessionUpdate='tool_call_update', toolCallId='sh', status='completed', rawOutput='ok')))
-                send(method='session/update', params=dict(sessionId=sid, update=dict(
-                    sessionUpdate='tool_call_update', toolCallId='agent', status='completed', rawOutput='Reviewed')))
+                cancel = json.loads(sys.stdin.readline())
+                assert cancel['method'] == 'session/cancel' and cancel['params']['sessionId'] == sid
+                permission(sid, 'write', False)
+                send(id=req['id'], result=dict(stopReason='cancelled'))
+                continue
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -429,8 +434,6 @@ def interactive(cmd, work, env):
     """Exercise Esc without text deltas, then pivot a saved conversation and reopen it."""
     args = [*cmd, '--provider', 'acp', '--session', 'saved.abra']
     master, slave = os.openpty()
-    os.mkfifo(work / 'resume')
-    resume = os.open(work / 'resume', os.O_RDWR | os.O_NONBLOCK)
     termios.tcsetwinsize(slave, (32, 110))
     proc = subprocess.Popen(args, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
@@ -458,12 +461,17 @@ def interactive(cmd, work, env):
         expect(b'^G view')
         os.write(master, b'queued correction\r')
         expect(b'queued 1')
-        os.write(resume, b'1')
         expect(b'SECOND_ANSWER')
         expect(b'\x1b[?25h')
         assert (work / 'models').read_text().splitlines()[-1] == 'gemini-4-hydrogen'
         assert (work / 'efforts').read_text().splitlines()[-1] == 'low'
         assert (work / 'inherited').read_text().splitlines()[-1] == 'acp/gemini-4-hydrogen-low'
+        os.write(master, b'ignore-turn\r')
+        expect(b'UNFINISHED')
+        os.write(master, b'recover here\r')
+        expect(b'ack')
+        replay = json.loads((work / 'requests').read_text().splitlines()[-1])[1]
+        assert 'UNFINISHED' in replay and replay.endswith('recover here'), replay
         os.write(master, b'quiet-turn\r')
         expect(b'waiting-for-cancel')
         os.write(master, b'\x1b')
@@ -476,7 +484,6 @@ def interactive(cmd, work, env):
         proc.terminate()
         proc.wait(timeout=5)
         os.close(master)
-        os.close(resume)
     subprocess.run([*args, '-p', 'reopen'], cwd=work, env=env, capture_output=True, timeout=10, check=True)
     last = json.loads((work / 'requests').read_text().splitlines()[-1])[1]
     assert last.endswith('reopen') and 'quiet-turn' not in last

@@ -159,8 +159,8 @@ def shared_clients(cmd, root, provider):
         provider.cancelled.clear()
         clients[0].send(b'cancel\r')
         assert provider.cancelling.wait(5)
-        clients[0].send(b'next-draft\r')
-        clients[0].expect(b'queued 1')
+        clients[0].send(b'next-draft')
+        clients[0].expect(b'next-draft')
         assert manage('restart').returncode == 0
         clients[0].expect(b'Attempting to reconnect...')
         clients[0].expect(b'Reconnected. Send a prompt to continue.')

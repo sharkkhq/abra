@@ -34,6 +34,7 @@ def serve():
             assert ready and method == 'tools/call'
             name = req['params']['name']
             if name == 'slow':
+                Path('waiting').touch()
                 while True:
                     print('{"jsonrpc":"2.0","method":"notifications/progress"}', flush=True)
                     time.sleep(.03)
@@ -60,7 +61,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
         messages = payload['messages']
         assert 'fixture' in messages[0]['content'] and 'server dir' not in messages[0]['content']
         results = [m['content'] for m in messages if m['role'] == 'tool']
-        if len(results) < 2:
+        if messages[-1]['content'].endswith('stall'):
+            calls = [dict(index=i, id=f'call-{i}', type='function', function=dict(name=name, arguments=json.dumps(args)))
+                     for i, (name, args) in enumerate([('mcp', dict(server='fixture', tool='slow')),
+                                                      ('write', dict(path='stale', content='unexpected'))])]
+            choice = dict(delta=dict(tool_calls=calls), finish_reason='tool_calls')
+        elif messages[-1]['content'] == 'correction':
+            assert 'Interrupted by new instructions' in results[0] and 'Skipped' in results[1], messages
+            choice = dict(delta=dict(content='steered'), finish_reason='stop')
+        elif len(results) < 2:
             args = {'server': 'fixture'}
             if results:
                 assert json.loads(results[0])['tools'][0]['name'] == 'echo'
@@ -151,6 +160,23 @@ enabled = false
     config.write_text(config.read_text().replace('timeout_ms = 500', 'timeout_ms = 0'))
     _, replies = bridge([], ('mcp', dict(server='fixture', tool='echo')))
     assert replies[0]['result']['content'][0]['text'] == 'reply\n{}', replies
+    from test_steering import Terminal
+    (cwd / 'waiting').unlink()
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        tty = Terminal([*cmd, '--standalone', '--provider', 'openai', '--api-key', 'local',
+                        '--base-url', f'http://127.0.0.1:{provider.server_port}/v1', 'stall'], work)
+        try:
+            deadline = time.monotonic() + 5
+            while not (cwd / 'waiting').exists():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            tty.send(b'correction\r')
+            assert b'[aborted]' not in tty.expect(b'steered', 3)
+            assert not (work / 'stale').exists()
+        finally:
+            tty.close()
+            provider.shutdown()
     config.write_text('[servers.bad]\ncommand = "broken"\nargs = [true]\n')
     run('mcp', 'list', ok=False)
 

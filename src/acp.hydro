@@ -328,7 +328,7 @@ function _handle_permission(c: *AcpClient, id_ptr: *const u8, id_len: usize, par
 	local opts = _get(doc, params, "options" as *const u8)
 	local chosen: i32 = -1
 	local otok = json.json_tok_get(doc, opts)
-	if (otok as u64) ~= 0 and otok.kind == json.JSON_ARR and _allow_tool(c, doc, _get(doc, params, "toolCall")) then
+	if ((c.progress as u64) == 0 or not c.progress.steered) and (otok as u64) ~= 0 and otok.kind == json.JSON_ARR and _allow_tool(c, doc, _get(doc, params, "toolCall")) then
 		local i: u32 = 0
 		while i < otok.size do
 			local oi = json.json_arr_get(doc, opts, i)
@@ -988,6 +988,8 @@ function _acp_handle_reverse(c: *AcpClient, doc: *const json.JsonDoc): bool
 	local handled = false
 	if _str_eq_tok(doc, method, "session/request_permission", 26) then
 		handled = _handle_permission(c, id_ptr, id_len, params, doc)
+	elseif (c.progress as u64) ~= 0 and c.progress.steered and (_str_eq_tok(doc, method, "terminal/create", 15) or _str_eq_tok(doc, method, "fs/write_text_file", 18)) then
+		handled = _make_error(c, id_ptr, id_len, "prompt cancelled", 16)
 	elseif c.reverse_tools == 0 then
 		handled = _make_error(c, id_ptr, id_len, "use Abra MCP tools", 18)
 	elseif _str_eq_tok(doc, method, "fs/read_text_file" as *const u8, 17) then
@@ -1994,6 +1996,8 @@ export function acp_client_set_model(c: *AcpClient, model_ptr: *const u8, model_
 	return buf.buf_push_bytes(&c.current_model, model_ptr, model_len)
 end
 
+const CANCEL_NS: u64 = 2000000000
+
 function _send_cancel(c: *AcpClient): bool
 	local b: buf.Buf
 	if not buf.buf_init(&b, c.session_id.len + 96) then
@@ -2003,7 +2007,7 @@ function _send_cancel(c: *AcpClient): bool
 	local ok = buf.buf_push_cstr(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&b, c.session_id.ptr as *const u8, c.session_id.len)
 	ok = ok and buf.buf_push_cstr(&b, "}}" as *const u8)
-	return ok and _send_deadline(c, b.ptr as *const u8, b.len, host.time_mono_ns() + 2000000000)
+	return ok and _send_deadline(c, b.ptr as *const u8, b.len, host.time_mono_ns() + CANCEL_NS)
 end
 
 export function acp_client_cancel(c: *AcpClient): bool
@@ -2210,6 +2214,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			local stop = _get(&doc, result, "stopReason" as *const u8)
 			if _str_eq_tok(&doc, stop, "cancelled" as *const u8, 9) then
 				if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
+				if (c.progress as u64) ~= 0 and c.progress.steered then return 1 end
 				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
 				return -1
 			elseif not _str_eq_tok(&doc, stop, "end_turn", 8) then
@@ -2356,6 +2361,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	defer buf.buf_free(&line)
+	local cancel_until: u64 = 0
 	while true do
 		_activity_drain(c)
 		if not _terminals_pump(c) then
@@ -2367,10 +2373,16 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			req.aborted_ptr[0] = 1
 		end
 		if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
-			local _ext_cancel = acp_client_cancel(c)
-			_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
-			_terminate_child(c)
-			return false
+			// Acknowledged steering keeps the peer, its context and background MCP jobs.
+			if cancel_until == 0 then
+				local until_ns = host.time_mono_ns() + CANCEL_NS
+				if acp_client_cancel(c) and (c.progress as u64) ~= 0 and c.progress.steered then cancel_until = until_ns end
+			end
+			if host.time_mono_ns() >= cancel_until then
+				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+				_terminate_child(c)
+				return false
+			end
 		end
 		local ls = _next_line(c, &line)
 		while ls > 0 do
@@ -2378,7 +2390,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			if ps > 0 then
 				return true
 			elseif ps < 0 then
-				local _pc = _send_cancel(c)
+				if cancel_until == 0 then local _pc = _send_cancel(c) end
 				_terminate_child(c)
 				return false
 			end
