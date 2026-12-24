@@ -8,6 +8,8 @@
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
+import "std/os/thread.asm" as thread
+import "std/os/sync.asm" as sync
 import "buf.hydro" as buf
 import "markdown.hydro" as md
 import "shades.hydro" as shade
@@ -70,7 +72,34 @@ const MOD_SHIFT: u32 = 1
 const MOD_ALT: u32 = 2
 const MOD_CTRL: u32 = 4
 
+const FRAME_NS: u64 = 16666667
+const ANIM_BUSY: u32 = 1
+const ANIM_PANEL: u32 = 2
+const ANIM_RETRY: u32 = 3
+const ANIM_ROAD: u32 = 4
+
+export struct Animator
+	lock: sync.Mutex
+	wake: sync.Condvar
+	worker: thread.Thread
+	stack: thread.ThreadStack
+	view: *TuiState
+	stop: bool
+	unavailable: bool
+	mode: u32
+	row: u32
+	margin: u32
+	width: u32
+	queued: usize
+	slash: bool
+	streaming: bool
+	start: u64
+	caption: *const u8
+	next_ns: u64
+end
+
 export struct TuiState
+	anim: Animator
 	update_fd: i64
 	update_ctx: u64
 	on_update: function(u64): bool
@@ -196,6 +225,8 @@ export struct TuiState
 	scratch_screen: FrameLines
 	scratch_dock: FrameLines
 	scratch_flush: buf.Buf
+	frame_fd: i64
+	frame_sent: usize
 	scratch_line: buf.Buf
 	scratch_wrap: buf.Buf
 	scratch_stream: buf.Buf
@@ -323,6 +354,8 @@ end
 
 struct RenderCtx
 	status_row: u32
+	activity_row: u32
+	activity_panel: bool
 	streaming: bool
 	dialog: *const FrameLines
 	dialog_row: u32
@@ -396,7 +429,9 @@ function push_csi_cup(out: *buf.Buf, row: u32, col: u32): bool
 	return buf.buf_push_byte(out, 72)
 end
 
-function send_esc_now(seq: *const u8)
+function send_esc_now(t: *TuiState, seq: *const u8)
+	lock_terminal(t)
+	defer sync.mutex_unlock(&t.anim.lock)
 	local b: buf.Buf
 	if buf.buf_init(&b, 32) then
 		local _a = push_esc(&b, seq)
@@ -1065,6 +1100,8 @@ export function tui_set_progress(t: *TuiState, active: bool)
 	if t.is_tty == 0 then
 		return
 	end
+	lock_terminal(t)
+	defer sync.mutex_unlock(&t.anim.lock)
 	local b: buf.Buf
 	if buf.buf_init(&b, 32) then
 		local _a = buf.buf_push_byte(&b, 27)
@@ -1163,6 +1200,7 @@ function drain_stdin_briefly()
 end
 
 export function tui_leave(t: *TuiState)
+	stop_animation(t)
 	if t.raw_active ~= 0 or t.alt_active ~= 0 then
 		local b: buf.Buf
 		if buf.buf_init(&b, 192) then
@@ -1214,6 +1252,7 @@ export function tui_leave(t: *TuiState)
 end
 
 export function tui_free(t: *TuiState)
+	stop_animation(t)
 	t.job_open = false
 	t.job_detail = false
 	tui_jobs_finish(t)
@@ -1261,6 +1300,8 @@ end
 
 export function tui_restore_title(t: *TuiState)
 	if t.raw_active ~= 0 and t.window_title.len > 0 then
+		lock_terminal(t)
+		defer sync.mutex_unlock(&t.anim.lock)
 		local _sent = host.fd_write_all(host.STDOUT_FD, t.window_title.ptr, t.window_title.len)
 	end
 end
@@ -2648,12 +2689,12 @@ function decode_csi_u(t: *TuiState, pbuf: *const u8, plen: usize, ev: *KeyEvent)
 		if flags ~= 0 then
 			t.kitty_active = 1
 			if t.modify_other_keys ~= 0 then
-				send_esc_now("[>4;0m")
+				send_esc_now(t, "[>4;0m")
 				t.modify_other_keys = 0
 			end
 		else
 			if t.modify_other_keys == 0 then
-				send_esc_now("[>4;2m")
+				send_esc_now(t, "[>4;2m")
 				t.modify_other_keys = 1
 			end
 		end
@@ -2912,7 +2953,7 @@ function decode_csi(t: *TuiState, pbuf: *const u8, plen: usize, fin: u8, ev: *Ke
 	// DA1 response: CSI ?...c
 	if fin == 99 and plen >= 1 and pbuf[0] == 63 then
 		if t.kitty_active == 0 and t.modify_other_keys == 0 then
-			send_esc_now("[>4;2m")
+			send_esc_now(t, "[>4;2m")
 			t.modify_other_keys = 1
 		end
 		ev.kind = KEY_NONE
@@ -3715,6 +3756,18 @@ function model_offset(t: *const TuiState): usize
 	return 0
 end
 
+function remote_badge(line: *buf.Buf, status: u32, budget: u32, now: u64): u32
+	local color = "[0;35m"
+	if status == REMOTE_OFFLINE then color = "[0;91m" end
+	local phase = (now / 90000000 % 11) as u32
+	if status == REMOTE_RETRY and phase < 2 then color = "[1;95m" end
+	local _dot = push_esc(line, color) and buf.buf_push_cstr(line, "●")
+	if budget < 12 then return 1 end
+	if status == REMOTE_RETRY then return 1 + push_shine(line, " remote", phase, 7, true) end
+	local _label = buf.buf_push_cstr(line, " remote")
+	return 8
+end
+
 function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32)
 	buf.buf_clear(line)
 	shade.paint(&t.palette, line, shade.SECONDARY)
@@ -3725,19 +3778,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	local _init = buf.buf_init(&hint, 0)
 	defer buf.buf_free(&hint)
 	if t.remote_status ~= 0 then
-		local color = "[0;35m"
-		if t.remote_status == REMOTE_OFFLINE then color = "[0;91m" end
-		local phase: u32 = 0
-		if t.remote_status == REMOTE_RETRY then
-			phase = (host.time_mono_ns() / 90000000 % 11) as u32
-			if phase < 2 then color = "[1;95m" end
-		end
-		local _dot = push_esc(line, color) and buf.buf_push_cstr(line, "●")
-		used += 1
-		if budget >= 12 then
-			if t.remote_status == REMOTE_RETRY then used += push_shine(line, " remote", phase, 7, true)
-			else local _label = buf.buf_push_cstr(line, " remote"); used += 7 end
-		end
+		used += remote_badge(line, t.remote_status, budget, host.time_mono_ns())
 		push_spaces(line, 2)
 		used += 2
 		local _reset = push_esc(line, "[0m")
@@ -3835,6 +3876,7 @@ function handle_sigcont_if_needed(t: *TuiState): bool
 	if host.term_take_cont() == 0 then
 		return false
 	end
+	stop_animation(t)
 	t.raw_active = 0
 	t.alt_active = 0
 	t.kitty_pushed = 0
@@ -4915,6 +4957,8 @@ function copy_text(t: *TuiState, p: *const u8, n: usize)
 	local b: buf.Buf
 	if not buf.buf_init(&b, n / 3 * 4 + 16) then return end
 	defer buf.buf_free(&b)
+	lock_terminal(t)
+	defer sync.mutex_unlock(&t.anim.lock)
 	if push_esc(&b, "]52;c;") and buf.push_base64(&b, p, n) and buf.buf_push_byte(&b, 7) and tui_flush(&b) then
 		t.copied_ns = host.time_mono_ns()
 	end
@@ -5369,7 +5413,7 @@ function compose_and_flush_screen(
 	if not home_screen(t) and pane_h >= 3 then gap = 1; pane_h -= 2 end
 	local pane_top = top_bar_h + gap
 	t.job_row = 0
-	if t.shells + t.subagents > 0 and dock_h > 0 then t.job_row = dock_top + 1 end
+	if rc.activity_row > 0 and rc.activity_row <= dock_h then t.job_row = dock_top + rc.activity_row end
 
 	buf.buf_clear(&t.tool_rows)
 	frame_clear(&t.scratch_vis)
@@ -5547,8 +5591,15 @@ function compose_and_flush_screen(
 	end
 	local di: u32 = 0
 	while di < dock_h do
-		local dp, dl = frame_line_get(&dock.pool as *const buf.Buf, &dock.offs as *const buf.Buf, di)
-		frame_push_line(&t.scratch_screen, dp, dl)
+		if di + 1 == rc.status_row then
+			// Layout above resolves the current anchored scroll distance.
+			t.scratch_screen.indent = dock.indent
+			model_row(t, &t.scratch_screen, &t.scratch_line, panel_width(cols, home_screen(t)))
+			t.scratch_screen.indent = 0
+		else
+			local dp, dl = frame_line_get(&dock.pool as *const buf.Buf, &dock.offs as *const buf.Buf, di)
+			frame_push_line(&t.scratch_screen, dp, dl)
+		end
 		di = di + 1
 	end
 	local abs_row = dock_top + dock_cur_row + 1
@@ -5565,6 +5616,14 @@ function compose_and_flush_screen(
 		show_cursor = rc.dialog_cursor
 	end
 	if t.sel_state == 2 then overlay_selection(t, &t.scratch_screen) end
+	lock_terminal(t)
+	defer sync.mutex_unlock(&t.anim.lock)
+	update_animation(t, rc, dock_top, dock.indent, cols, rows)
+	if t.anim.mode ~= 0 then
+		t.anim.view.prev_abs_row = abs_row
+		t.anim.view.prev_abs_col = abs_col
+		t.anim.view.prev_show_cursor = show_cursor
+	end
 	flush_screen(t, &t.scratch_screen as *const FrameLines, rows, cols, abs_row, abs_col, show_cursor, (rc.dialog as u64) ~= 0)
 end
 
@@ -5634,7 +5693,7 @@ function flush_screen(t: *TuiState, screen: *const FrameLines, rows: u32, cols: 
 	end
 
 	local _s2 = tui_end_sync(b)
-	local _fl = tui_flush(b)
+	if not flush_frame(t) then t.force_full_redraw = 1; return end
 	t.prev_abs_row = clamped_row
 	t.prev_abs_col = clamped_col
 	t.prev_show_cursor = show_cursor
@@ -5669,7 +5728,7 @@ function flush_screen(t: *TuiState, screen: *const FrameLines, rows: u32, cols: 
 end
 
 export function tui_adaptive_interval_ns(last_cost_ns: u64, scrolled_up: bool): u64
-	local interval: u64 = 16000000 // 16ms (~60fps) baseline
+	local interval: u64 = FRAME_NS
 	local scaled = last_cost_ns * 4
 	if scaled > interval then interval = scaled end
 	if scrolled_up and interval < 50000000 then interval = 50000000 end
@@ -5679,8 +5738,7 @@ end
 
 export function tui_idle_timeout_ms(t: *const TuiState, now_ns: u64): i64
 	if t.paste_active ~= 0 then return 50 end
-	if t.stream_dirty then return 16 end
-	if t.spinner_active ~= 0 or t.shells + t.subagents > 0 then return 120 end
+	if t.stream_dirty then return 17 end
 	if t.copied_ns > 0 then
 		if now_ns >= t.copied_ns and now_ns - t.copied_ns < 3000000000 then
 			local rem = ((3000000000 - (now_ns - t.copied_ns)) / 1000000) as i64
@@ -5978,22 +6036,241 @@ function wordmark(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: 
 	frame_push_line(frame, "", 0)
 end
 
-export struct RoadLoad
-	pump: progress.Progress
-	t: *TuiState
-	caption: *const u8
-	start: u64
+// Only a partially written frame must be completed. Never queue a second frame
+// behind it, or change O_NONBLOCK on the terminal inherited from the shell.
+function flush_frame(t: *TuiState): bool
+	local b = &t.scratch_flush
+	if t.frame_fd == 0 then return tui_flush(b) end
+	while t.frame_sent < b.len do
+		local n = host.fd_write(t.frame_fd, &b.ptr[t.frame_sent], b.len - t.frame_sent)
+		if n == -4 then continue end
+		if n == -11 then return t.frame_sent > 0 end
+		if n <= 0 then return false end
+		t.frame_sent += n as usize
+	end
+	t.frame_sent = 0
+	return true
 end
 
-export function road_load(load: *RoadLoad, t: *TuiState, caption: *const u8): *progress.Progress
-	host.mem_zero(load as *u8, sizeof(RoadLoad))
-	load.t = t
-	load.caption = caption
-	load.start = host.time_mono_ns() + 120000000
-	load.pump.next_ns = load.start
-	load.pump.ctx = load as u64
-	load.pump.on_tick = road_frame
-	return &load.pump
+function lock_terminal(t: *TuiState)
+	sync.mutex_lock(&t.anim.lock)
+	if t.anim.stack.base == 0 then return end
+	local v = t.anim.view
+	if v.frame_sent == 0 then return end
+	local b = &v.scratch_flush
+	local left = b.len - v.frame_sent
+	if host.fd_write_all(host.STDOUT_FD, &b.ptr[v.frame_sent], left) ~= left as i64 then t.force_full_redraw = 1 end
+	v.frame_sent = 0
+end
+
+// The animation thread owns a private render view. Only the visible indicators
+// cross the lock; it never reads live input, transcript or process buffers.
+function start_animation(a: *Animator): bool
+	if a.stack.base ~= 0 then return true end
+	if a.unavailable then return false end
+	if spawn_animation(a) then return true end
+	a.unavailable = true
+	tui_notify_cstr(TUI_NOTIFY_WARN, "Cannot start terminal animation. Using static indicators.")
+	return false
+end
+
+function spawn_animation(a: *Animator): bool
+	a.stack.size = 1048576
+	a.stack.base = host.vm_alloc(a.stack.size as usize) as u64
+	if a.stack.base == 0 then return false end
+	a.view = host.vm_alloc(sizeof(TuiState)) as *TuiState
+	if (a.view as u64) ~= 0 then
+		tui_init(a.view)
+		a.view.frame_fd = host.fs_open_existing(-100, "/proc/self/fd/1", 3) as i64
+		if a.view.frame_fd >= 0 then
+			if a.view.frame_fd > 0 and thread.spawn(&a.worker, animation_loop as *const u8, a as *u8, &a.stack) >= 0 then return true end
+			local _close = host.fs_close(a.view.frame_fd)
+		end
+		tui_free(a.view)
+		local _view = host.vm_free(a.view as *u8, sizeof(TuiState))
+	end
+	local _stack = host.vm_free(a.stack.base as *u8, a.stack.size as usize)
+	a.stack.base = 0
+	a.view = 0 as *TuiState
+	return false
+end
+
+export function stop_animation(t: *TuiState)
+	local a = &t.anim
+	if a.stack.base == 0 then return end
+	lock_terminal(t)
+	a.stop = true
+	sync.cond_signal(&a.wake)
+	sync.mutex_unlock(&a.lock)
+	while thread.join(&a.worker) ~= 0 do local _pause = host.sleep_ns(1000000) end
+	local _close = host.fs_close(a.view.frame_fd)
+	tui_free(a.view)
+	local _view = host.vm_free(a.view as *u8, sizeof(TuiState))
+	local _stack = host.vm_free(a.stack.base as *u8, a.stack.size as usize)
+	host.mem_zero(a as *u8, sizeof(Animator))
+	t.force_full_redraw = 1
+end
+
+function pause_animation(t: *TuiState)
+	if t.anim.mode == ANIM_ROAD then t.force_full_redraw = 1 end
+	t.anim.mode = 0
+end
+
+function animation_clock(t: *TuiState, now: u64)
+	if t.spinner_started_ns > 0 and now >= t.spinner_started_ns then
+		t.spinner_elapsed_ms = (now - t.spinner_started_ns) / 1000000
+		t.spinner_frame = ((t.spinner_elapsed_ms / 120) % 6) as u32
+	end
+end
+
+function update_animation(t: *TuiState, rc: *const RenderCtx, top: u32, margin: u32, cols: u32, rows: u32)
+	local a = &t.anim
+	local mode: u32 = 0
+	if t.raw_active ~= 0 and t.sel_state ~= 2 then
+		if t.remote_status == REMOTE_RETRY and rc.status_row > 0 then mode = ANIM_RETRY
+		elseif rc.activity_panel and t.job_visible > 0 and t.shells + t.subagents > 0 then mode = ANIM_PANEL
+		elseif (rc.dialog as u64) == 0 and t.job_row > 0 and (t.spinner_active ~= 0 or t.shells + t.subagents > 0) then mode = ANIM_BUSY end
+	end
+	if mode == 0 then pause_animation(t); return end
+	if not start_animation(a) then return end
+	local v = a.view
+	if mode ~= a.mode then
+		pause_animation(t)
+		a.start = host.time_mono_ns()
+		a.next_ns = a.start + 60000000
+		a.mode = mode
+		sync.cond_signal(&a.wake)
+	end
+	v.cols = cols; v.rows = rows; v.palette = t.palette
+	v.shells = t.shells; v.subagents = t.subagents
+	a.margin = margin
+	a.width = panel_width(cols, home_screen(t))
+	a.row = t.job_row
+	if mode == ANIM_RETRY then
+		a.row = top + rc.status_row
+		if (rc.dialog as u64) ~= 0 then
+			local first = dialog_top(rows, rc.dialog.count)
+			if a.row >= first and a.row <= first + rc.dialog.count + 1 then pause_animation(t) end
+		end
+	elseif mode == ANIM_PANEL then
+		v.job_open = false
+		tui_jobs_finish(v)
+		v.job_open = true
+		v.shells = t.shells; v.subagents = t.subagents
+		v.job_index = t.job_index - t.job_first
+		local jobs = t.jobs.ptr as *const Job
+		local i: usize = 0
+		while i < t.job_visible as usize do
+			local job = jobs[t.job_first + i]
+			local src = job.label
+			local _init = buf.buf_init(&job.output, 0) and buf.buf_init(&job.label, 0)
+			if not buf.buf_push_bytes(&job.label, src.ptr, src.len) or not buf.buf_push_bytes(&v.jobs, &job as *const u8, sizeof(Job)) then
+				buf.buf_free(&job.label); pause_animation(t); return
+			end
+			i += 1
+		end
+		a.width = dialog_width(cols)
+		a.margin = dialog_left(cols, a.width)
+		a.row = dialog_top(rows, rc.dialog.count) + 1
+	else
+		a.queued = tui_queue_count(t)
+		a.slash = slash_input(&t.busy_draft)
+		a.streaming = rc.streaming
+		v.queue_edit_id = t.queue_edit_id
+		v.busy_commands.count = t.busy_commands.count
+		v.spinner_started_ns = t.spinner_started_ns
+		buf.buf_clear(&v.spinner_label)
+		local _copy = buf.buf_push_bytes(&v.spinner_label, t.spinner_label.ptr, t.spinner_label.len)
+	end
+end
+
+function animation_loop(arg: *u8)
+	local a = arg as *Animator
+	sync.mutex_lock(&a.lock)
+	defer sync.mutex_unlock(&a.lock)
+	local earliest: u64 = 0
+	while not a.stop do
+		if a.mode == 0 then sync.cond_wait(&a.wake, &a.lock); continue end
+		local now = host.time_mono_ns()
+		local due = a.next_ns
+		if due < earliest then due = earliest end
+		if now < due then
+			local _wait = sync.cond_wait_timeout_ns(&a.wake, &a.lock, due - now)
+			continue
+		end
+		// Skip missed frames and sleep until the next visible cell change.
+		local period: u64 = 60000000
+		if a.mode == ANIM_ROAD then period = 40000000
+		elseif a.mode == ANIM_RETRY then period = 90000000
+		elseif a.mode == ANIM_BUSY and a.view.shells + a.view.subagents == 0 then period = 80000000 end
+		local step = (now - a.start) / period
+		a.next_ns = a.start + (step + 1) * period
+		earliest = now + FRAME_NS
+		if a.view.frame_sent > 0 then
+			if not flush_frame(a.view) then a.mode = 0 end
+			continue
+		end
+		if a.mode == ANIM_ROAD then road_frame(a.view, a.caption, step)
+		else indicator_frame(a, now, step) end
+	end
+end
+
+function indicator_frame(a: *Animator, now: u64, step: u64)
+	local v = a.view
+	local cols: u32 = 0
+	local rows: u32 = 0
+	local _size = host.term_winsize(&cols, &rows)
+	if v.cols ~= cols or v.rows ~= rows or a.row > rows then return end
+	local out = &v.scratch_flush
+	local line = &v.scratch_line
+	buf.buf_clear(out)
+	local _begin = tui_begin_sync(out) and push_esc(out, "[?25l")
+	v.job_frame = step
+	if a.mode == ANIM_PANEL then
+		local panel = &v.scratch_dock
+		frame_clear(panel)
+		activity_panel(v, panel, line, rows, a.width)
+		local r: u32 = 0
+		local jobs = v.jobs.ptr as *const Job
+		while r < panel.count and r <= v.job_visible and r + a.row <= rows do
+			if r > 0 and jobs[(r - 1) as usize].status ~= 0 then r += 1; continue end
+			local _pos = push_csi_cup(out, a.row + r, a.margin + 1)
+			dialog_row(v, out, panel, r, a.width, false)
+			r += 1
+		end
+	elseif a.mode == ANIM_RETRY then
+		local _pos = push_csi_cup(out, a.row, a.margin + 3)
+		local _badge = remote_badge(out, REMOTE_RETRY, a.width - 2, now)
+	else
+		animation_clock(v, now)
+		busy_status(v, line, a.width, a.streaming, a.queued, a.slash)
+		local _pos = push_csi_cup(out, a.row, 1)
+		push_spaces(out, a.margin)
+		local _text = buf.buf_push_bytes(out, line.ptr, line.len) and push_esc(out, "[K")
+	end
+	local _reset = push_esc(out, "[0m")
+	if v.prev_show_cursor then local _cursor = push_csi_cup(out, v.prev_abs_row, v.prev_abs_col) and push_esc(out, "[?25h") end
+	local _end = tui_end_sync(out) and flush_frame(v)
+end
+
+export function road_load(t: *TuiState, caption: *const u8)
+	local a = &t.anim
+	lock_terminal(t)
+	if not start_animation(a) then
+		sync.mutex_unlock(&a.lock)
+		wait_dialog(t, caption, "")
+		return
+	end
+	defer sync.mutex_unlock(&a.lock)
+	if a.mode ~= ANIM_ROAD then
+		a.view.force_full_redraw = 1
+		a.start = host.time_mono_ns() + 120000000
+	end
+	a.view.palette = t.palette
+	a.caption = caption
+	a.mode = ANIM_ROAD
+	a.next_ns = a.start
+	sync.cond_signal(&a.wake)
 end
 
 function road_phrase(cycle: u64): *const u8
@@ -6012,13 +6289,9 @@ function road_phrase(cycle: u64): *const u8
 	return "Reticulating splines..."
 end
 
-function road_frame(ctx: u64): bool
-	local load = ctx as *RoadLoad
-	local t = load.t
-	local step = (host.time_mono_ns() - load.start) / 80000000
-	load.pump.next_ns = load.start + (step + 1) * 80000000
+function road_frame(t: *TuiState, caption: *const u8, step: u64)
 	local _ws = host.term_winsize(&t.cols, &t.rows)
-	if t.rows == 0 or t.cols == 0 then return false end
+	if t.rows == 0 or t.cols == 0 then return end
 	local frame = &t.scratch_screen
 	local line = &t.scratch_line
 	frame_clear(frame)
@@ -6029,23 +6302,23 @@ function road_frame(ctx: u64): bool
 	end
 	while frame.count < (t.rows - height) / 2 do frame_push_line(frame, "", 0) end
 	if height >= 7 then
-		logo(t, frame, line, t.cols, (step % 25) as u32 * 2 + 1)
+		logo(t, frame, line, t.cols, (step % 50) as u32 + 1)
 		frame_push_line(frame, "", 0)
 	end
 	buf.buf_clear(line)
 	local width: u32 = 0
 	if height == 1 then
-		push_spinner(line, step as u32)
+		push_spinner(line, (step / 2) as u32)
 		local _reset = push_esc(line, "[0m")
 		width = 1
 		if t.cols > 1 then push_spaces(line, 1); width += 1 end
 	end
-	width += push_trunc_str(line, load.caption, buf.cstr_len(load.caption), t.cols - width)
+	width += push_trunc_str(line, caption, buf.cstr_len(caption), t.cols - width)
 	frame.indent = (t.cols - width) / 2
 	frame_push_line(frame, line.ptr, line.len)
 	if height == 8 then
-		local hint = road_phrase(step / 25)
-		local phase = (step % 25) as u32 * (buf.cstr_len(hint) as u32 + 3) / 24
+		local hint = road_phrase(step / 50)
+		local phase = (step % 50) as u32 * (buf.cstr_len(hint) as u32 + 3) / 49
 		buf.buf_clear(line)
 		width = push_shine(line, hint, phase, t.cols, false)
 		local _end = push_esc(line, "[0m")
@@ -6054,7 +6327,6 @@ function road_frame(ctx: u64): bool
 	end
 	while frame.count < t.rows do frame_push_line(frame, "", 0) end
 	flush_screen(t, frame, t.rows, t.cols, 0, 0, false, true)
-	return false
 end
 
 function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width: u32): u32
@@ -6182,6 +6454,9 @@ function render_composer_frame(
 
 	if t.job_open and t.job_detail and t.jobs.len > 0 and (rc.dialog as u64) == 0 then
 		activity_output_panel(t, frame, line, rows, cols)
+		lock_terminal(t)
+		defer sync.mutex_unlock(&t.anim.lock)
+		pause_animation(t)
 		flush_screen(t, frame as *const FrameLines, rows, cols, 0, 0, false, true)
 		return
 	end
@@ -6297,12 +6572,16 @@ function render_composer_frame(
 	end
 
 	if bordered then message_border(t, frame, line, width, shade.ACCENT, false) end
+	rc.activity_row = 0
+	rc.activity_panel = false
 	if show_activity then
-		busy_status(t, line, width, rc.streaming)
+		animation_clock(t, host.time_mono_ns())
+		busy_status(t, line, width, rc.streaming, tui_queue_count(t), slash_input(&t.busy_draft))
 		frame_push_line(frame, line.ptr, line.len)
+		rc.activity_row = frame.count
 	end
 	if metadata then
-		model_row(t, frame, line, width)
+		frame_push_line(frame, "", 0)
 		rc.status_row = frame.count
 	else rc.status_row = 0 end
 	while below > 0 do
@@ -6315,6 +6594,7 @@ function render_composer_frame(
 		if frame_init(&panel) then
 			defer frame_free(&panel)
 			activity_panel(t, &panel, line, rows, dialog_width(cols))
+			rc.activity_panel = true
 			rc.dialog = &panel
 			compose_and_flush_screen(t, frame as *const FrameLines, cur_row, cur_col, rc)
 			rc.dialog = 0 as *const FrameLines
@@ -6325,6 +6605,9 @@ function render_composer_frame(
 end
 
 function clear_screen(t: *TuiState)
+	lock_terminal(t)
+	defer sync.mutex_unlock(&t.anim.lock)
+	pause_animation(t)
 	local cb: buf.Buf
 	if buf.buf_init(&cb, 32) then
 		local _clear = push_esc(&cb, "[2J") and push_esc(&cb, "[H") and tui_flush(&cb)
@@ -6436,6 +6719,7 @@ export function tui_job(t: *TuiState, id: u64, parent: u64, event: u32, data: *c
 		elseif j.id == id then
 			if event == progress.OUTPUT then
 				local _out = tui_sanitize_into(&j.output, data, n, true)
+				if t.job_detail and t.job_index == i - 1 then t.job_dirty = true end
 			elseif event == progress.SUBAGENT and j.kind == event and n > 0 then
 				// ACP can send the task metadata after the start event.
 				buf.buf_clear(&j.label)
@@ -6482,8 +6766,7 @@ function job_count(t: *TuiState, line: *buf.Buf, shell: bool, width: u32, short:
 		local _name = buf.buf_push_cstr(&text, name)
 		if count ~= 1 then local _s = buf.buf_push_byte(&text, 115) end
 	end
-	shade.activity(&t.palette, line, shell, (t.job_frame % 6) as u32)
-	return push_trunc_str(line, text.ptr, text.len, width)
+	return shade.activity(line, shell, text.ptr, text.len, width, t.job_frame, false)
 end
 
 function job_counts(t: *TuiState, line: *buf.Buf, width: u32): u32
@@ -6600,6 +6883,7 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 		end
 	end
 	frame_push_line(frame, line.ptr, line.len)
+	t.job_visible = 0
 	if rows < 2 then return end
 	if t.job_index >= count then t.job_index = count - 1 end
 	if t.job_index < t.job_first then t.job_first = t.job_index end
@@ -6615,14 +6899,15 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 		buf.buf_clear(line)
 		if t.job_index == i then shade.paint(&t.palette, line, shade.FOCUS) end
 		local shell = j.kind == progress.SHELL
-		if j.status == 0 then shade.activity(&t.palette, line, shell, (t.job_frame % 6) as u32)
-		else shade.paint(&t.palette, line, shade.SECONDARY) end
+		if j.status ~= 0 then shade.paint(&t.palette, line, shade.SECONDARY) end
 		local mark: *const u8 = "  "
 		if i == t.job_index then mark = "› " end
 		local col = push_trunc_str(line, mark, buf.cstr_len(mark), w)
 		local name: *const u8 = "subagent"
 		if shell then name = "shell   " end
-		col += push_trunc_str(line, name, buf.cstr_len(name), w - col)
+		if j.status == 0 then
+			col += shade.activity(line, shell, name, buf.cstr_len(name), w - col, t.job_frame, t.job_index == i and not shade.tinted_focus(&t.palette))
+		else col += push_trunc_str(line, name, buf.cstr_len(name), w - col) end
 		local _fg = push_esc(line, "[22;39m")
 		local clock: buf.Buf
 		local _init = buf.buf_init(&clock, 0)
@@ -7040,7 +7325,7 @@ end
 function push_thinking(line: *buf.Buf, elapsed_ms: u64, width: u32): u32
 	local phrase = thinking_phrase(elapsed_ms)
 	local n = buf.cstr_len(phrase) as u32
-	local phase = ((elapsed_ms % 4000) / 120) as u32 % (n + 5)
+	local phase = ((elapsed_ms % 4000) / 80) as u32 % (n + 5)
 	return push_shine(line, phrase, phase, width, false)
 end
 
@@ -7062,7 +7347,7 @@ function push_shine(line: *buf.Buf, phrase: *const u8, phase: u32, width: u32, p
 	return i
 end
 
-function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
+function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool, qn: usize, slash: bool)
 	buf.buf_clear(line)
 	if t.subagents + t.shells > 0 then
 		local used = job_counts(t, line, max_w)
@@ -7070,9 +7355,9 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 		local hint: *const u8 = "  ^G view"
 		if max_w < used + 9 then hint = " ^G" end
 		used += push_trunc_str(line, hint, buf.cstr_len(hint), max_w - used)
-		if tui_queue_count(t) > 0 and used + 12 < max_w then
+		if qn > 0 and used + 12 < max_w then
 			local start = line.len
-			local _q = buf.buf_push_cstr(line, "  queued ") and buf.buf_push_u64(line, tui_queue_count(t) as u64)
+			local _q = buf.buf_push_cstr(line, "  queued ") and buf.buf_push_u64(line, qn as u64)
 			used += (line.len - start) as u32
 		end
 		if used + 6 < max_w then
@@ -7099,10 +7384,9 @@ function busy_status(t: *TuiState, line: *buf.Buf, max_w: u32, streaming: bool)
 		local _sep = buf.buf_push_cstr(&text, " · ")
 		push_duration_s(&text, t.spinner_elapsed_ms)
 	end
-	local qn = tui_queue_count(t)
 	if t.queue_edit_id ~= 0 then
 		local _ed = buf.buf_push_cstr(&text, " · editing queued · enter save · esc cancel")
-	elseif slash_input(&t.busy_draft) then
+	elseif slash then
 		if t.busy_commands.count > 0 then
 			local _cmd = buf.buf_push_cstr(&text, " · tab to complete")
 		else
@@ -7386,7 +7670,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	local tracking = false
 	defer do
 		t.tab_hover = 0
-		if tracking then send_esc_now("[?1003l"); send_esc_now("[?1002h") end
+		if tracking then send_esc_now(t, "[?1003l"); send_esc_now(t, "[?1002h") end
 	end
 
 	local hc = hist_count(t as *const TuiState)
@@ -7437,7 +7721,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		local hover = (cl.mode == 1 or cl.mode == 2) and rc.popup_rows > 0
 		local motion = hover or t.tab_hits.len > 0
 		if motion ~= tracking then
-			if motion then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1002h") end
+			if motion then send_esc_now(t, "[?1003h") else send_esc_now(t, "[?1003l"); send_esc_now(t, "[?1002h") end
 			tracking = motion
 		end
 
@@ -7943,7 +8227,7 @@ end
 export function track_busy_tabs(t: *TuiState, enabled: bool)
 	if t.raw_active == 0 then return end
 	t.tab_hover = 0
-	if enabled then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1002h") end
+	if enabled then send_esc_now(t, "[?1003h") else send_esc_now(t, "[?1003l"); send_esc_now(t, "[?1002h") end
 end
 
 export function update_busy_commands(t: *TuiState)
@@ -7959,10 +8243,8 @@ export function tui_poll_abort(t: *TuiState): bool
 		return false
 	end
 	local now_ns = host.time_mono_ns()
-	local animate = t.spinner_active ~= 0 and now_ns >= t.spinner_started_ns and (now_ns - t.spinner_started_ns) / 120000000 ~= t.spinner_elapsed_ms / 120
 	local stream_due = t.stream_dirty and (t.last_draw_ns == 0 or (now_ns >= t.last_draw_ns and now_ns - t.last_draw_ns >= tui_adaptive_interval_ns(t.last_draw_cost_ns, t.tx_scroll > 0)))
-	local changed = t.job_dirty or stream_due or (t.shells + t.subagents > 0 and t.job_frame ~= now_ns / 120000000)
-	t.job_frame = now_ns / 120000000
+	local changed = t.job_dirty or stream_due
 	t.job_dirty = false
 	while true do
 		local ev: KeyEvent
@@ -7984,11 +8266,7 @@ export function tui_poll_abort(t: *TuiState): bool
 		if t.busy_action ~= 0 then break end
 		changed = true
 	end
-	if animate or changed then
-		if animate then
-			t.spinner_elapsed_ms = (now_ns - t.spinner_started_ns) / 1000000
-			t.spinner_frame = ((t.spinner_elapsed_ms / 120) % 6) as u32
-		end
+	if changed then
 		if stream_due then
 			t.stream_dirty = false
 			t.stream_draws += 1
@@ -8232,15 +8510,7 @@ end
 export function wait_cancelable(t: *TuiState, title: *const u8, hint: *const u8): bool
 	local fd: i64 = host.STDIN_FD
 	local ready: u32 = 0
-	local timeout: i64 = 500
-	if t.remote_status == REMOTE_RETRY then timeout = 100 end
-	local rc = host.poll_fds(&fd, 1, timeout, &ready)
-	local remaining = 500 - timeout
-	while rc == 0 and remaining > 0 do
-		wait_dialog(t, title, hint)
-		rc = host.poll_fds(&fd, 1, timeout, &ready)
-		remaining -= timeout
-	end
+	local rc = host.poll_fds(&fd, 1, 500, &ready)
 	if rc <= 0 then
 		if host.term_take_winch() ~= 0 then wait_dialog(t, title, hint) end
 		return rc == 0 or rc == -4

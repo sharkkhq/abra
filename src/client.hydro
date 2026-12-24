@@ -15,7 +15,6 @@ export struct RemoteClient
 	insecure: u32
 	include_messages: u32
 	progress: *progress.Progress
-	loading: *progress.Progress
 	road: bool
 	incompatible: bool
 	history_tail: bool
@@ -26,7 +25,7 @@ export struct RemoteClient
 	sessions: buf.Buf
 	capabilities: buf.Buf
 end
-const assert(sizeof(RemoteClient) == 264)
+const assert(sizeof(RemoteClient) == 256)
 
 struct _ReqArgs
 	c:          *const RemoteClient
@@ -226,7 +225,6 @@ end
 function _req_make_opts(r: *const _ReqArgs, opts: *http.HttpReqOpts)
 	host.mem_zero(opts as *u8, sizeof(http.HttpReqOpts))
 	// Ordinary JSON requests must not run the turn's input/cancellation callback.
-	opts.progress = r.c.loading
 	opts.method = r.method
 	opts.method_len = r.method_len
 	opts.url = r.url.ptr as *const u8
@@ -557,7 +555,7 @@ end
 // the same poll as stdin; quiet tabs require no HTTP requests or timers.
 export function link_session(c: *const RemoteClient, port: u16, id: *const buf.Buf): i64
 	if (c as u64) == 0 or (id as u64) == 0 then return -1 end
-	local ui = c.loading
+	local ui = 0 as *progress.Progress
 	// Both managed endpoints have the form http://IPv4:port.
 	local url = &c.base_url
 	local colon, found = buf.bytes_find(url.ptr, url.len, ":", 1, 7)

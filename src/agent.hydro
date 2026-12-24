@@ -6851,7 +6851,9 @@ function road_browser(a: *AgentState): bool
 	local _init_remote = buf.buf_init(&prompt, 0) and buf.buf_init(&final, 0)
 	defer buf.buf_free(&prompt)
 	defer buf.buf_free(&final)
-	if interactive(&remote, &prompt, &final) ~= 0 then
+	local result = interactive(&remote, &prompt, &final)
+	tui.stop_animation(&remote.tui_st)
+	if result ~= 0 then
 		if remote.remote_cli.incompatible then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Incompatible Abra protocol. Update both machines.")
 		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check the host connection and session access.") end
 	end
@@ -8807,7 +8809,10 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "message", 7, &tmp) then
 		ctx.a.stream_ready = true
 		queue_dispatch_commit(ctx.a)
-		if ctx.a.following then tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp) end
+		if ctx.a.following then
+			tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp)
+			tui.tui_thinking(&ctx.a.tui_st)
+		end
 		return 0
 	end
 	if receive_activity(ctx.a, &doc, &tmp) then return 0 end
@@ -8962,10 +8967,10 @@ const BROWSE_CREATE_ERROR: i32 = 3
 const BROWSE_ATTACH_CREATED_ERROR: i32 = 4
 
 // Refresh the list after an uncertain write; never repeat creation automatically.
-function browse_session(a: *AgentState, load: *tui.RoadLoad): i32
+function browse_session(a: *AgentState): i32
 	local heading: *const u8 = "Shared sessions"
 	while true do
-		local result = browse_session_page(a, heading, load)
+		local result = browse_session_page(a, heading)
 		if result == BROWSE_DIRECTORY_ERROR then heading = "Shared sessions / Cannot list directory. Check access and server version."
 		elseif result == BROWSE_CREATE_ERROR then heading = "Shared sessions / Creation unconfirmed. Check the list before retrying."
 		elseif result == BROWSE_ATTACH_CREATED_ERROR then heading = "Shared sessions / Created but not attached. Select the session to retry."
@@ -8993,7 +8998,7 @@ function browser_before(pool: *const buf.Buf, x: *const BrowserRow, y: *const Br
 	return x.item < y.item
 end
 
-function browse_session_page(a: *AgentState, heading: *const u8, load: *tui.RoadLoad): i32
+function browse_session_page(a: *AgentState, heading: *const u8): i32
 	local data: buf.Buf
 	local field: buf.Buf
 	local title: buf.Buf
@@ -9006,10 +9011,8 @@ function browse_session_page(a: *AgentState, heading: *const u8, load: *tui.Road
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
-	defer do a.remote_cli.loading = 0 as *progress.Progress end
-	if a.remote_cli.road then a.remote_cli.loading = tui.road_load(load, &a.tui_st, "Fetching the Road session index...") end
+	if a.remote_cli.road then tui.road_load(&a.tui_st, "Fetching the Road session index...") end
 	if not client.client_list_sessions(&a.remote_cli, &data) or not json.json_parse(&doc, data.ptr, data.len) then return -1 end
-	a.remote_cli.loading = 0 as *progress.Progress
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
@@ -9095,16 +9098,12 @@ function browse_session_page(a: *AgentState, heading: *const u8, load: *tui.Road
 		while picked == 2 do picked = directory_page(a, &cwd) end
 		if picked == 0 then continue end
 		if picked < 0 then return BROWSE_DIRECTORY_ERROR end
-		if a.remote_cli.road then a.remote_cli.loading = tui.road_load(load, &a.tui_st, "Opening a fresh journal...") end
+		if a.remote_cli.road then tui.road_load(&a.tui_st, "Opening a fresh journal...") end
 		if not client.client_create_in_directory(&a.remote_cli, &cwd, &field) then return BROWSE_CREATE_ERROR end
 		attach_error = BROWSE_ATTACH_CREATED_ERROR
 		break
 	end
-	if a.remote_cli.road then
-		local caption = "Linking the event stream..."
-		if (a.remote_cli.loading as u64) == 0 then a.remote_cli.loading = tui.road_load(load, &a.tui_st, caption)
-		else load.caption = caption end
-	end
+	if a.remote_cli.road then tui.road_load(&a.tui_st, "Linking the event stream...") end
 	local i: usize = 0
 	while i < a.tab_count do
 		local existing = tab_at(a, i)
@@ -9455,6 +9454,8 @@ function reconnect_remote(a: *AgentState, t: *SessionTab)
 end
 
 function reconnect_shared(a: *AgentState, restart: bool)
+	// Recovery can fork a server that continues running without exec.
+	tui.stop_animation(&a.tui_st)
 	tui.reconnect_dialog(&a.tui_st)
 	if restart and not restart_server(a) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server restart failed.")
@@ -10563,10 +10564,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 end
 
 function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
-	local load: tui.RoadLoad
 	if a.browse then
 		if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot enter session browser.\n"); return 1 end
-		local picked = browse_session(a, &load)
+		local picked = browse_session(a)
 		if picked < 0 then
 			if not a.remote_cli.road then tui.tui_leave(&a.tui_st); print_stderr("Cannot list, create or attach to shared sessions.\n") end
 			return 1
@@ -10604,11 +10604,9 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	append_tui_banner(a)
 	if a.remote_mode ~= 0 and a.tab_count > 0 then
 		if a.browse and a.remote_cli.road then
-			load.caption = "Replaying the remote journal..."
-			a.remote_cli.loading = &load.pump
+			tui.road_load(&a.tui_st, "Replaying the remote journal...")
 		end
 		local loaded = refresh_transcript(a, tab_at(a, 0))
-		a.remote_cli.loading = 0 as *progress.Progress
 		if not loaded and a.browse then
 			if not a.remote_cli.road then tui.tui_leave(&a.tui_st); print_stderr("Cannot load the selected shared session.\n") end
 			return 1
@@ -10806,12 +10804,12 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume all", 11) or buf.bytes_eq(line.ptr, line.len, "/resume --all", 13) then
 			if a.browse then
-				if browse_session(a, &load) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
+				if browse_session(a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
 			else local _resumed_all = resume_all(a) end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
 			if a.browse then
-				if browse_session(a, &load) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
+				if browse_session(a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
 			else
 				local _resumed = resume_project(a, false)
 			end

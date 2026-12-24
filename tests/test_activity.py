@@ -77,10 +77,13 @@ def direct_shell(cmd, work):
         tty.expect(b'What would you like')
         tty.send(b'!sh output.sh\r')
         tty.expect(b'1 shell')
-        # Clock-driven animation even while the shell has nothing to write.
-        frames = [tty.expect(b'1 shell') for _ in range(3)]
-        colors = {re.findall(rb'\x1b\[22;((?:1;)?[39]3)m$', f)[0] for f in frames}
-        assert len(colors) > 1, colors
+        # A moving highlight must survive terminals mapping bold/bright to normal.
+        tty.expect(b'^G view')
+        start = time.monotonic()
+        frames = [tty.expect(b'^G view') for _ in range(12)]
+        assert time.monotonic() - start >= 11 / 60
+        cells = [m[1] for f in frames if (m := re.search(rb'\x1b\[7m(.)\x1b\[27m', f))]
+        assert b'she' in b''.join(cells), cells
         row = int(re.findall(rb'\x1b\[(\d+);1H', frames[-1])[-1])
         tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m'.encode())
         tty.expect(b'Live activity')
@@ -152,6 +155,10 @@ def exercise(cmd, work, server, nested):
             assert re.search(rb'\x1b\[22;(?:1;)?[39]4m2 subagents', before)
         assert re.search(rb'\x1b\[22;(?:1;)?[39]3m$', before)
         tty.expect(b'^G view')
+        if nested:
+            # Both counters sweep even with no provider or shell output.
+            sweep = [tty.expect(b'^G view') for _ in range(16)]
+            assert any(re.search(rb'\x1b\[22;94m[^\x1b]\x1b\[7m[a-z]\x1b\[27m', frame) for frame in sweep)
         tty.send(b'pending draft\x07')
         tty.expect(b'Live activity')
         menu = tty.expect(b'Esc back')
@@ -172,9 +179,9 @@ def exercise(cmd, work, server, nested):
         if b'Finished' not in tty.expect(b'Lint passed'):
             tty.expect(b'Finished')
         tty.send(b'\x1b')
-        tty.expect(b'^G view')
         tty.expect(b'pending draft')
         frame = tty.expect(b'1 shell')
+        tty.expect(b'^G view')
         row = int(re.findall(rb'\x1b\[(\d+);1H', frame)[-1])
         tty.send(f'\x1b[<0;{18 if nested else 6};{row}M\x1b[<0;{18 if nested else 6};{row}m'.encode())
         tty.expect(b'Live activity')

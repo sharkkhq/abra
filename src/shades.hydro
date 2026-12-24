@@ -231,16 +231,29 @@ export function control(p: *Palette, s: *const u8, n: usize): bool
 	return true
 end
 
-// Pulse the terminal's own blue and yellow rather than substituting RGB values.
-export function activity(p: *const Palette, line: *buf.Buf, shell: bool, frame: u32)
-	local phase = frame % 6
-	if phase > 3 then phase = 6 - phase end
-	local code: u32 = 34
-	if shell then code = 33 end
-	if phase >= 2 and not p.light then code += 60 end
-	local _esc = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, "[22;")
-	if phase == 1 or phase == 3 then local _bold = buf.buf_push_cstr(line, "1;") end
-	local _color = buf.buf_push_u64(line, code as u64) and buf.buf_push_byte(line, 109)
+// A moving inverse cell stays visible even when bold and bright ANSI slots
+// are identical. Preserve the underlying selection and background attributes.
+export function activity(line: *buf.Buf, shell: bool, text: *const u8, size: usize, width: u32, frame: u64, selected: bool): u32
+	local n = size as u32
+	if n > width then n = width end
+	local base = "[22;34m"
+	local bright = "[22;94m"
+	if shell then base = "[22;33m"; bright = "[22;93m" end
+	local phase = (frame % ((n as u64) + 4)) as u32
+	local on = "[7m"
+	local off = "[27m"
+	if selected then on = "[27m"; off = "[7m" end
+	local _base = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, base)
+	local i: u32 = 0
+	while i < n do
+		if i + 3 == phase or i + 1 == phase then local _edge = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, bright)
+		elseif i == phase and i > 0 then local _normal = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, base) end
+		if i + 2 == phase then local _on = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, on) end
+		local _ch = buf.buf_push_byte(line, text[i as usize])
+		if i + 2 == phase then local _off = buf.buf_push_byte(line, 27) and buf.buf_push_cstr(line, off) end
+		i += 1
+	end
+	return n
 end
 
 export function tinted_focus(p: *const Palette): bool
