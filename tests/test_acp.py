@@ -162,6 +162,20 @@ def peer():
             if text.endswith('truncated'):
                 send(id=req['id'], result=dict(stopReason='max_tokens'))
                 continue
+            if text.endswith('routine MCP error'):
+                raw = dict(ServerName='abra', ToolName='bash', Arguments=dict(command='exit 2'))
+                call = dict(sessionUpdate='tool_call', toolCallId='probe', name='call_mcp_tool',
+                            rawInput=raw, status='in_progress')
+                send(method='session/update', params=dict(sessionId=sid, update=call))
+                runner = json.loads(os.environ['ABRA_TEST_MCP_RUNNER'])
+                requests = [('initialize', {}), ('tools/call', dict(name='bash', arguments=raw['Arguments']))]
+                wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
+                               for i, (m, p) in enumerate(requests))
+                proc = subprocess.run([*runner, *mcp_server['args']], input=wire, text=True,
+                                      capture_output=True, timeout=8, check=True)
+                assert mcp_replies(proc.stdout, requests)[1]['result']['isError']
+                done = dict(sessionUpdate='tool_call_update', toolCallId='probe', status='failed', rawOutput='duplicate')
+                send(method='session/update', params=dict(sessionId=sid, update=done))
             if text.endswith('quiet-turn'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call', name='waiting-for-cancel', status='in_progress')))
@@ -548,6 +562,11 @@ def main():
             tty.expect(b'sample.txt')
         finally:
             tty.close()
+        probe = subprocess.run([*cmd, '--provider', 'acp', '--mode', 'json', '-p', 'routine MCP error'],
+                               cwd=work, env=dict(env, ABRA_TEST_MCP_RUNNER=json.dumps(cmd)),
+                               timeout=15, check=True, capture_output=True, text=True)
+        result, = [e for e in map(json.loads, probe.stdout.splitlines()) if e['type'] == 'tool_result']
+        assert result['isError'] and result['outcome'] == 'command_failed' and '[exit 2 |' in result['output'], result
         short = subprocess.run([*cmd, '--provider', 'acp', '-p', 'truncated'], cwd=work,
                                env=env, timeout=10, capture_output=True, text=True)
         assert short.returncode and 'max_tokens' in short.stderr

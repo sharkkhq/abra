@@ -1721,7 +1721,7 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr, c.cwd.len)
-	if c.copilot and _activity_open(c) then
+	if _activity_open(c) then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--activity-pipe\",\"/proc/") and buf.buf_push_i64(&params, host.proc_getpid()) and
 			buf.buf_push_cstr(&params, "/fd/") and buf.buf_push_i64(&params, c.activity_wr) and buf.buf_push_byte(&params, 34)
 	end
@@ -2048,7 +2048,7 @@ function _activity_open(c: *AcpClient): bool
 end
 
 // ACP and MCP assign unrelated request IDs. Pair one execution with one
-// qualified Copilot start, then use the ACP ID for all subsequent snapshots.
+// qualified Abra tool start, then use the ACP ID for all subsequent snapshots.
 struct Mirror
 	name: buf.Buf
 	target: buf.Buf
@@ -2074,8 +2074,9 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 	local entries = c.mirrors.ptr as *Mirror
 	local count = c.mirrors.len / sizeof(Mirror)
 	local status = _get(doc, idx, "status")
+	local input = _get(doc, idx, "rawInput")
 	if not direct then
-		if not c.activity_ready or n == 0 then return false end
+		if c.activity_rd < 0 or n == 0 then return false end
 		for i in 0 ..< count do
 			local m = &entries[i]
 			if buf.bytes_eq(m.id.ptr, m.id.len, id, n) then
@@ -2092,12 +2093,21 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 			end
 		end
 		if not _str_eq_tok(doc, _get(doc, idx, "sessionUpdate"), "tool_call", 9) then return false end
-		if not buf.bytes_starts_with(name, len, "abra-", 5) then
-			local title, size = json.json_raw_slice(doc, _get(doc, idx, "title"))
-			name = title; len = size
+		// Antigravity can announce a call before starting the MCP process.
+		if not c.activity_ready and not buf.bytes_eq(name, len, "call_mcp_tool", 13) then return false end
+		if _str_eq_tok(doc, _get(doc, input, "ServerName"), "abra", 4) then
+			local tool, size = json.json_raw_slice(doc, _get(doc, input, "ToolName"))
+			if size == 0 then return false end
+			name = tool; len = size
+			input = _get(doc, input, "Arguments")
+		else
+			if not buf.bytes_starts_with(name, len, "abra-", 5) then
+				local title, size = json.json_raw_slice(doc, _get(doc, idx, "title"))
+				name = title; len = size
+			end
+			if not buf.bytes_starts_with(name, len, "abra-", 5) then return false end
+			name = &name[5]; len -= 5
 		end
-		if not buf.bytes_starts_with(name, len, "abra-", 5) then return false end
-		name = &name[5]; len -= 5
 	end
 	// Parallel starts can reach us in either order. Do not pair an ACP
 	// rejection with a different execution just because both are reads.
@@ -2107,7 +2117,7 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 	if direct then
 		local _target = json.json_unescape(doc, _get(doc, idx, "target"), &target)
 	elseif c.tool_target ~= nil then
-		local args, size = json.json_raw_slice(doc, _get(doc, idx, "rawInput"))
+		local args, size = json.json_raw_slice(doc, input)
 		if size > 0 then c.tool_target(name, len, args, size, &target) end
 	end
 	local m: *Mirror = 0 as *Mirror
@@ -2259,6 +2269,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				local _output, n = json.json_raw_slice(&doc, output)
 				c.tool_bytes += n
 			end
+			_activity_drain(c)
 			if _mirror(c, &doc, update, false) then return 0 end
 			if _str_eq_tok(&doc, kind, "tool_call", 9) then _observe_tool(c, false) end
 		end
