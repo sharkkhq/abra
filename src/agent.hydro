@@ -5751,21 +5751,19 @@ function pair_road(a: *AgentState, peer: *const u8, reconnect: bool): bool
 	if c.token.len == 0 then
 		if not client.road_request(&c, endpoint, &proof, &reply) or reply.len ~= 32 or not pairing.hex(reply.ptr, reply.len) or not buf.buf_push_bytes(&c.token, reply.ptr, reply.len) then return false end
 	end
-	local waiting = false
+	local hint: buf.Buf
+	if not buf.buf_init(&hint, 0) then return false end
+	defer buf.buf_free(&hint)
 	local deadline = host.time_mono_ns() + 120000000000
 	while true do
 		if not client.road_request(&c, "/road/check", &c.token, &reply) then return false end
 		if buf.bytes_eq(reply.ptr, reply.len, "allowed", 7) then break end
 		if reconnect or not buf.bytes_eq(reply.ptr, reply.len, "pending", 7) or host.time_mono_ns() >= deadline then return false end
-		if not waiting then
-			print_stderr("Waiting for Road approval. Compare device key: ")
-			local _key = host.fd_write_all(2, &proof.ptr[32], 16)
-			print_stderr(" (Enter cancels)\n")
-			waiting = true
+		if hint.len == 0 then
+			if not buf.buf_push_cstr(&hint, "Compare device key: ") or not buf.buf_push_bytes(&hint, &proof.ptr[32], 16) or not buf.buf_push_cstr(&hint, "   Esc to cancel") or not buf.buf_ensure_nul(&hint) then return false end
+			tui.wait_dialog(&a.tui_st, "Waiting for Road approval", hint.ptr)
 		end
-		local input: i64 = 0
-		local ready: u32 = 0
-		if host.poll_fds(&input, 1, 500, &ready) > 0 then return false end
+		if not tui.wait_cancelable(&a.tui_st, "Waiting for Road approval", hint.ptr) then a.p_cfg.aborted = 1; return false end
 	end
 	if reconnect then client.client_free(&a.remote_cli) end
 	a.remote_cli = c
@@ -6025,20 +6023,41 @@ function road_browser(a: *AgentState): bool
 	local address: [16]u8
 	host.mem_copy(&address[0], ip, len)
 	address[len] = 0
-	// Keep the original TUI and its tabs parked while a local browser owns the terminal.
-	tui.tui_leave(&a.tui_st)
-	local pid = host.proc_fork()
-	if pid == 0 then
-		local _isolate = host.worker_isolate(0)
-		local args: [3]u64
-		args[0] = a.self_exe.ptr as u64
-		args[1] = ("browse" as *const u8) as u64
-		args[2] = 0
-		host.proc_exit(run_cli(2, &args[0], envp, &address[0]))
+	tui.wait_dialog(&a.tui_st, "Connecting to Abra", &address[0])
+	local remote: AgentState
+	if not agent_init(&remote, envp) then return false end
+	defer agent_free(&remote)
+	// Borrow terminal modes, not the local transcript, callbacks or session links.
+	remote.tui_st.raw_active = a.tui_st.raw_active
+	remote.tui_st.is_tty = a.tui_st.is_tty
+	remote.tui_st.kitty_active = a.tui_st.kitty_active
+	remote.tui_st.modify_other_keys = a.tui_st.modify_other_keys
+	remote.tui_st.palette = a.tui_st.palette
+	defer do
+		remote.tui_st.raw_active = 0
+		remote.tui_st.alt_active = 0
+		a.tui_st.force_full_redraw = 1
+		local _size = host.term_winsize(&a.tui_st.cols, &a.tui_st.rows)
 	end
-	local ok = pid > 0 and host.proc_wait(pid, 0) == 0
-	if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot restore terminal after browsing.\n"); return false end
-	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check approval, connectivity and the peer's shared server.") end
+	remote.mode = MODE_TUI
+	remote.browse = true
+	remote.no_plugins = 1
+	buf.buf_clear(&remote.p_cfg.model)
+	if not tui.tui_enter(&remote.tui_st) then return false end
+	if not road_endpoint(&remote, 0 as *server.AbraServer, &address[0]) then
+		if remote.p_cfg.aborted ~= 0 then return true end
+		local error: *const u8 = "Cannot open Road sessions. Check the peer entry and permissions (0600) in road.json."
+		if auto then error = "Cannot open Road sessions. Pairing failed, was denied or expired. Retry /road and approve on the host." end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, error)
+		return true
+	end
+	remote.remote_mode = 1
+	local prompt: buf.Buf
+	local final: buf.Buf
+	local _init_remote = buf.buf_init(&prompt, 0) and buf.buf_init(&final, 0)
+	defer buf.buf_free(&prompt)
+	defer buf.buf_free(&final)
+	if interactive(&remote, &prompt, &final) ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check the host connection and session access.") end
 	return true
 end
 
@@ -8463,10 +8482,6 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 end
 
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
-	return run_cli(argc, argv, envp, 0 as *const u8)
-end
-
-function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *const u8): i64
 	local _sp = host.proc_sigpipe_set(1)
 	local mcp_mode = false
 	local browse = false
@@ -8748,10 +8763,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		return run_tool_server(&a)
 	end
 	if a.browse then
-		if (road_peer as u64) ~= 0 then
-			a.no_plugins = 1
-			if not road_endpoint(&a, 0 as *server.AbraServer, road_peer) then print_stderr("Road connection unavailable, denied or expired.\n"); return 1 end
-		elseif a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
+		if a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
 		a.shared = false
 		a.remote_mode = 1
 	elseif not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
@@ -8923,49 +8935,54 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		return 0
 	end
 
-	// Interactive native-scrollback reactive TUI loop
 	shade.init(&a.tui_st.palette, envp)
+	return interactive(&a, &prompt_arg, &final)
+end
+
+function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	if a.browse then
 		if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot enter session browser.\n"); return 1 end
-		local picked = browse_session(&a)
-		if picked < 0 then tui.tui_leave(&a.tui_st); print_stderr("Cannot list, create or attach to shared sessions.\n"); return 1 end
+		local picked = browse_session(a)
+		if picked < 0 then
+			if not a.remote_cli.road then tui.tui_leave(&a.tui_st); print_stderr("Cannot list, create or attach to shared sessions.\n") end
+			return 1
+		end
 		if picked == 0 then return 0 end
 	elseif a.remote_mode ~= 0 then
-		remote_populate_tabs(&a)
+		remote_populate_tabs(a)
 	else
-		local _t0 = tab_append_empty(&a, "", 0)
+		local _t0 = tab_append_empty(a, "", 0)
 		if _t0 < 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
 		a.active_tab = 0
-		if a.saved_title ~= 0 then reset_tab_title(&a, a.saved_title) end
-		if a.shared and not shared_session(&a, tab_at(&a, 0)) then
+		if a.saved_title ~= 0 then reset_tab_title(a, a.saved_title) end
+		if a.shared and not shared_session(a, tab_at(a, 0)) then
 			print_stderr("Failed to register shared Abra session.\n")
 			return 1
 		end
 	end
 	if not a.browse then local _te = tui.tui_enter(&a.tui_st) end
 	if a.tui_st.raw_active ~= 0 then
-		a.tui_st.update_ctx = (&a) as u64
+		a.tui_st.update_ctx = a as u64
 		a.tui_st.on_command = busy_command
 		a.tui_st.busy_commands.plugins = &a.plugins_rt.cmd_pool
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.on_activity = job_event
-		a.ui_progress.ctx = (&a) as u64
+		a.ui_progress.ctx = a as u64
 		a.p_cfg.progress = &a.ui_progress
 		if a.remote_mode ~= 0 or a.shared then a.remote_cli.progress = &a.ui_progress end
 	end
-	sync_tui_status(&a)
-	tabs_sync_tui(&a)
-	append_tui_banner(&a)
+	sync_tui_status(a)
+	tabs_sync_tui(a)
+	append_tui_banner(a)
 	if a.remote_mode ~= 0 and a.tab_count > 0 then
-		if not refresh_transcript(&a, tab_at(&a, 0)) and a.browse then
-			tui.tui_leave(&a.tui_st)
-			print_stderr("Cannot load the selected shared session.\n")
+		if not refresh_transcript(a, tab_at(a, 0)) and a.browse then
+			if not a.remote_cli.road then tui.tui_leave(&a.tui_st); print_stderr("Cannot load the selected shared session.\n") end
 			return 1
 		end
-	elseif a.msg_count > 0 then replay_history(&a) end
+	elseif a.msg_count > 0 then replay_history(a) end
 	if prompt_arg.len > 0 then
-		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &prompt_arg) end
-		local _r0 = agent_run_prompt(&a, prompt_arg.ptr, prompt_arg.len, &final)
+		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, prompt_arg) end
+		local _r0 = agent_run_prompt(a, prompt_arg.ptr, prompt_arg.len, final)
 	end
 
 	local line: buf.Buf
@@ -8973,8 +8990,8 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 	defer buf.buf_free(&line)
 
 	while true do
-		sync_tui_status(&a)
-		local active = tab_at(&a, a.active_tab)
+		sync_tui_status(a)
+		local active = tab_at(a, a.active_tab)
 		local pending_action = a.tui_st.busy_action
 		a.tui_st.busy_action = 0
 		if (active as u64) == 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
@@ -8986,14 +9003,14 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 				a.tui_st.busy_wrap_width = 0
 				tui.update_busy_commands(&a.tui_st)
 			end
-			local _follow = remote_run_prompt(&a, 0 as *const u8, 0, 0 as *const buf.Buf, &final)
+			local _follow = remote_run_prompt(a, 0 as *const u8, 0, 0 as *const buf.Buf, final)
 			continue
 		end
 		if (a.shared or a.browse) and pending_action == 0 then
-			if a.shared then local _sync = shared_session(&a, active)
+			if a.shared then local _sync = shared_session(a, active)
 			elseif active.link_fd == 0 and active.remote_id.len > 0 then
 				active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
-				if active.link_fd < 0 or not refresh_transcript(&a, active) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+				if active.link_fd < 0 or not refresh_transcript(a, active) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
 			end
 			a.tui_st.update_fd = active.link_fd
 			a.tui_st.on_update = on_session_update
@@ -9021,25 +9038,25 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		if act == tui.TUI_ACT_QUIT then
 			break
 		elseif act == tui.TUI_ACT_TAB_NEW then
-			local _tn = tab_create(&a, "" as *const u8, 0, &line)
+			local _tn = tab_create(a, "" as *const u8, 0, &line)
 			continue
 		elseif act == tui.TUI_ACT_TAB_NEXT then
 			if a.tab_count > 1 then
-				tab_switch(&a, (a.active_tab + 1) % a.tab_count, &line)
+				tab_switch(a, (a.active_tab + 1) % a.tab_count, &line)
 			end
 			continue
 		elseif act == tui.TUI_ACT_TAB_PREV then
 			if a.tab_count > 1 then
-				tab_switch(&a, (a.active_tab + a.tab_count - 1) % a.tab_count, &line)
+				tab_switch(a, (a.active_tab + a.tab_count - 1) % a.tab_count, &line)
 			end
 			continue
 		elseif act == tui.TUI_ACT_TAB_CLOSE then
-			local _closed = tab_close(&a, a.tui_st.tab_close as usize, &line)
+			local _closed = tab_close(a, a.tui_st.tab_close as usize, &line)
 			continue
 		elseif act >= tui.TUI_ACT_TAB_GOTO_BASE then
 			local gidx = (act - tui.TUI_ACT_TAB_GOTO_BASE) as usize
 			if gidx < a.tab_count then
-				tab_switch(&a, gidx, &line)
+				tab_switch(a, gidx, &line)
 			end
 			continue
 		end
@@ -9058,7 +9075,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			continue
 		end
 		if literal then
-			local _queued = agent_run_prompt(&a, line.ptr, line.len, &final)
+			local _queued = agent_run_prompt(a, line.ptr, line.len, final)
 			continue
 		end
 		// Direct shell: same live process view, no model round trip.
@@ -9077,7 +9094,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			if was_raw then
 				a.ui_progress.cancelled = false
 				shout.progress = &a.ui_progress
-				tool_activity(&a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1)
+				tool_activity(a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1)
 			end
 			if a.remote_cli.road then
 				local failed = false
@@ -9111,55 +9128,55 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		end
 		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
 			break
-		elseif info_command(&a, &line) then
+		elseif info_command(a, &line) then
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/road trusted", 13) or buf.bytes_eq(line.ptr, line.len, "/road approve", 13) then
-			if not road_admin(&a, line.ptr[6] == 116, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot manage Road access. Use a local shared terminal and a current request.") end
+			if not road_admin(a, line.ptr[6] == 116, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot manage Road access. Use a local shared terminal and a current request.") end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/road", 5) then
-			if not road_browser(&a) then return 1 end
+			if not road_browser(a) then return 1 end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
 			if a.browse then
-				if browse_session(&a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
-			else local _resumed = resume_project(&a, false) end
+				if browse_session(a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
+			else local _resumed = resume_project(a, false) end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			tui.tui_clear_transcript(&a.tui_st)
-			append_tui_banner(&a)
+			append_tui_banner(a)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/restart", 8) then
-			if a.shared then reconnect_shared(&a, true)
+			if a.shared then reconnect_shared(a, true)
 			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "/restart requires the local shared server.") end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
-			if a.remote_cli.road then road_patch(&a, "{\"reload\":true", 0 as *const u8, 0); continue end
-			agent_reset_acp_session(&a)
-			sync_tool_flags(&a)
+			if a.remote_cli.road then road_patch(a, "{\"reload\":true", 0 as *const u8, 0); continue end
+			agent_reset_acp_session(a)
+			sync_tool_flags(a)
 			prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
-			if a.shared then buf.buf_clear(&tab_at(&a, a.active_tab).server_options) end
+			if a.shared then buf.buf_clear(&tab_at(a, a.active_tab).server_options) end
 			buf.buf_clear(&a.model_options)
 			buf.buf_clear(&a.prov_store.seat_models)
 			buf.buf_clear(&a.prov_store.acp_models)
 			if a.no_plugins == 0 then
 				local _np_r = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
 			end
-			local _rb = agent_rebuild_system_prompt(&a)
+			local _rb = agent_rebuild_system_prompt(a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt & project context.")
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/context", 8) or buf.bytes_eq(line.ptr, line.len, "/compact", 8) then
-			show_context(&a, line.ptr[3] == 109, false)
+			show_context(a, line.ptr[3] == 109, false)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/pivot", 6) then
 			if a.remote_mode ~= 0 then
-				local t = tab_at(&a, a.active_tab)
+				local t = tab_at(a, a.active_tab)
 				local reset = "{\"reset\":true,\"title\":\"\"}"
 				if (t as u64) == 0 or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, reset, buf.cstr_len(reset)) then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote conversation reset failed.")
 					continue
 				end
 			elseif a.automatic then
-				detach_history(&a)
+				detach_history(a)
 			elseif a.has_session ~= 0 and not sess.session_set_leaf(&a.session, 0) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to reset saved conversation.")
 				continue
@@ -9169,9 +9186,9 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			a.msg_count = 0
 			a.turn_count = 0; a.total_in_tok = 0; a.total_out_tok = 0; a.total_cached_tok = 0
 			a.uncertain = false
-			if a.shared then unlink_tab(tab_at(&a, a.active_tab)) end
-			reset_tab_title(&a, 0)
-			agent_reset_acp_session(&a)
+			if a.shared then unlink_tab(tab_at(a, a.active_tab)) end
+			reset_tab_title(a, 0)
+			agent_reset_acp_session(a)
 			context.free(&a.view)
 			// Rotate session prompt_cache_key for the fresh pivoted conversation
 			local prnd: [16]u8
@@ -9179,17 +9196,17 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 				buf.buf_clear(&a.p_cfg.cache_key)
 				local _pkx = buf.buf_push_hex(&a.p_cfg.cache_key, &prnd[0] as *const u8, 16)
 			end
-			local _rb = agent_rebuild_system_prompt(&a)
+			local _rb = agent_rebuild_system_prompt(a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Pivoted cleanly: fresh conversation context.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tree", 5) then
-			show_context(&a, false, true)
+			show_context(a, false, true)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
 			local cmarg = ((line.ptr as u64) + 11) as *const u8
 			if a.remote_cli.road then
-				if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then road_patch(&a, "{\"codeMode\":false", 0 as *const u8, 0)
-				elseif buf.bytes_ieq(cmarg, line.len - 11, "hybrid", 6) then road_patch(&a, "{\"codeMode\":true", 0 as *const u8, 0)
+				if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then road_patch(a, "{\"codeMode\":false", 0 as *const u8, 0)
+				elseif buf.bytes_ieq(cmarg, line.len - 11, "hybrid", 6) then road_patch(a, "{\"codeMode\":true", 0 as *const u8, 0)
 				else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Usage: /code-mode hybrid|off") end
 				continue
 			end
@@ -9206,13 +9223,13 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 				a.p_cfg.enable_chai = 1
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Chai Code Mode ON (hybrid).")
 			end
-			sync_tool_flags(&a)
-			local _rb = agent_rebuild_system_prompt(&a)
-			sync_tui_status(&a)
+			sync_tool_flags(a)
+			local _rb = agent_rebuild_system_prompt(a)
+			sync_tui_status(a)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/cd ", 4) and line.len > 4 then
 			local ndir = ((line.ptr as u64) + 4) as *const u8
-			if a.remote_cli.road then road_patch(&a, "{\"cwd\":", ndir, line.len - 4); continue end
+			if a.remote_cli.road then road_patch(a, "{\"cwd\":", ndir, line.len - 4); continue end
 			local prior: [8]u8
 			local known = sess.project_id(&a.cwd, &prior[0])
 			if host.fs_chdir(ndir) == 0 then
@@ -9226,10 +9243,10 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 					local project: [8]u8
 					if a.automatic and (not known or not sess.project_id(&a.cwd, &project[0]) or
 						not buf.bytes_eq(&project[0], 8, &prior[0], 8)) then
-						detach_history(&a)
-						reset_tab_title(&a, 0)
+						detach_history(a)
+						reset_tab_title(a, 0)
 						context.free(&a.view)
-						agent_reset_acp_session(&a)
+						agent_reset_acp_session(a)
 						buf.buf_clear(&a.messages)
 						buf.buf_clear(&a.cards)
 						a.msg_count = 0; a.turn_count = 0
@@ -9239,7 +9256,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 					if a.no_plugins == 0 then
 						local _cp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
 					end
-					local _rb = agent_rebuild_system_prompt(&a)
+					local _rb = agent_rebuild_system_prompt(a)
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Switched project directory.")
 				end
 			else
@@ -9247,28 +9264,28 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/copilot", 8) then
-			handle_cmd_copilot(&a)
+			handle_cmd_copilot(a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
-			handle_cmd_provider(&a, false)
+			handle_cmd_provider(a, false)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) then
-			handle_cmd_provider_direct(&a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
+			handle_cmd_provider_direct(a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/acp", 4) then
-			local _acp0 = handle_cmd_acp(&a, "" as *const u8, 0)
+			local _acp0 = handle_cmd_acp(a, "" as *const u8, 0)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/acp ", 5) then
-			local _acp1 = handle_cmd_acp(&a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
+			local _acp1 = handle_cmd_acp(a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/effort", 7) or buf.bytes_starts_with(line.ptr, line.len, "/effort ", 8) then
 			local start: usize = 7
 			while start < line.len and line.ptr[start] == 32 do start += 1 end
 			while line.len > start and line.ptr[line.len - 1] == 32 do line.len -= 1 end
-			if buf.buf_ensure_nul(&line) then handle_cmd_model(&a, ((line.ptr as u64) + (start as u64)) as *const u8) end
+			if buf.buf_ensure_nul(&line) then handle_cmd_model(a, ((line.ptr as u64) + (start as u64)) as *const u8) end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/model", 6) then
-			handle_cmd_model(&a, 0 as *const u8)
+			handle_cmd_model(a, 0 as *const u8)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) then
 			local ms: usize = 7
@@ -9280,16 +9297,16 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 				me = me - 1
 			end
 			if me == ms then
-				handle_cmd_model(&a, 0 as *const u8)
+				handle_cmd_model(a, 0 as *const u8)
 			else
 				local mspec = ((line.ptr as u64) + (ms as u64)) as *const u8
 				local mlen = me - ms
 				if a.remote_mode ~= 0 then
-					remote_sync_model(&a, mspec, mlen)
+					remote_sync_model(a, mspec, mlen)
 				elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, mspec, mlen, a.envp, &a.p_cfg) then
 					a.provider_configured = 1
-					sync_acp_client(&a)
-					notify_model_switched(&a, mspec, mlen)
+					sync_acp_client(a)
+					notify_model_switched(a, mspec, mlen)
 				elseif a.provider_configured == 0 then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No provider configured — run /provider first.")
 				else
@@ -9300,7 +9317,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tabs", 5) then
 			local sw_d1: buf.Buf
 			local _sd1 = buf.buf_init(&sw_d1, 0)
-			handle_cmd_tabs(&a, &sw_d1)
+			handle_cmd_tabs(a, &sw_d1)
 			if sw_d1.len > 0 then
 				local _cd1 = tab_buf_copy(&line, sw_d1.ptr as *const u8, sw_d1.len)
 			end
@@ -9309,7 +9326,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tab", 4) then
 			local sw_d2: buf.Buf
 			local _sd2 = buf.buf_init(&sw_d2, 0)
-			handle_cmd_tabs(&a, &sw_d2)
+			handle_cmd_tabs(a, &sw_d2)
 			if sw_d2.len > 0 then
 				local _cd2 = tab_buf_copy(&line, sw_d2.ptr as *const u8, sw_d2.len)
 			end
@@ -9318,7 +9335,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/tab ", 5) then
 			local sw_d3: buf.Buf
 			local _sd3 = buf.buf_init(&sw_d3, 0)
-			handle_cmd_tab(&a, ((line.ptr as u64) + 5) as *const u8, line.len - 5, &sw_d3)
+			handle_cmd_tab(a, ((line.ptr as u64) + 5) as *const u8, line.len - 5, &sw_d3)
 			if sw_d3.len > 0 then
 				local _cd3 = tab_buf_copy(&line, sw_d3.ptr as *const u8, sw_d3.len)
 			end
@@ -9327,7 +9344,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/new", 4) then
 			local sw_d4: buf.Buf
 			local _sd4 = buf.buf_init(&sw_d4, 0)
-			local _tn4 = tab_create(&a, "" as *const u8, 0, &sw_d4)
+			local _tn4 = tab_create(a, "" as *const u8, 0, &sw_d4)
 			buf.buf_free(&sw_d4)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/new ", 5) then
@@ -9341,33 +9358,33 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			while ne > ns and (line.ptr[ne - 1] == 32 or line.ptr[ne - 1] == 9) do
 				ne = ne - 1
 			end
-			local _tn5 = tab_create(&a, ((line.ptr as u64) + (ns as u64)) as *const u8, ne - ns, &sw_d5)
+			local _tn5 = tab_create(a, ((line.ptr as u64) + (ns as u64)) as *const u8, ne - ns, &sw_d5)
 			buf.buf_free(&sw_d5)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/skills", 7) then
-			handle_cmd_skills(&a, &final)
+			handle_cmd_skills(a, final)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/skill", 6) then
-			handle_cmd_skills(&a, &final)
+			handle_cmd_skills(a, final)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/skill ", 7) then
 			if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &line) end
-			handle_cmd_skill(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7, &final)
+			handle_cmd_skill(a, ((line.ptr as u64) + 7) as *const u8, line.len - 7, final)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/agent", 6) then
-			handle_cmd_agent(&a, "" as *const u8, 0)
+			handle_cmd_agent(a, "" as *const u8, 0)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/agent ", 7) then
-			handle_cmd_agent(&a, ((line.ptr as u64) + 7) as *const u8, line.len - 7)
+			handle_cmd_agent(a, ((line.ptr as u64) + 7) as *const u8, line.len - 7)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) then
-			handle_cmd_settings(&a)
+			handle_cmd_settings(a)
 			continue
 		end
 		if line.ptr[0] == 47 and a.no_plugins == 0 and plugins.plugins_try_command(&a.plugins_rt, line.ptr as *const u8, line.len) then
 			if a.plugins_rt.needs_prompt_rebuild ~= 0 then
 				a.plugins_rt.needs_prompt_rebuild = 0
-				local _rb_p = agent_rebuild_system_prompt(&a)
+				local _rb_p = agent_rebuild_system_prompt(a)
 			end
 			continue
 		end
@@ -9375,7 +9392,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unknown or malformed command. Use /help for commands.")
 			continue
 		end
-		local _rp = agent_run_prompt(&a, line.ptr, line.len, &final)
+		local _rp = agent_run_prompt(a, line.ptr, line.len, final)
 	end
 	return 0
 end

@@ -6513,6 +6513,10 @@ function prepare_modal_frame(t: *TuiState)
 end
 
 export function reconnect_dialog(t: *TuiState)
+	wait_dialog(t, "Attempting to reconnect...", "Esc to cancel")
+end
+
+export function wait_dialog(t: *TuiState, title: *const u8, hint: *const u8)
 	prepare_modal_frame(t)
 	local frame: FrameLines
 	if not frame_init(&frame) then return end
@@ -6521,22 +6525,26 @@ export function reconnect_dialog(t: *TuiState)
 	if not buf.buf_init(&line, 64) then return end
 	defer buf.buf_free(&line)
 	local width = dialog_width(t.cols)
-	dialog_title(&frame, &line, width, "Attempting to reconnect...")
-	if t.rows >= 2 then dialog_title(&frame, &line, width, "Esc to cancel") end
+	dialog_title(&frame, &line, width, title)
+	if t.rows >= 2 then dialog_title(&frame, &line, width, hint) end
 	render_dialog(t, &frame, 0, 0, false)
 end
 
 export function reconnect_wait(t: *TuiState): bool
+	return wait_cancelable(t, "Attempting to reconnect...", "Esc to cancel")
+end
+
+export function wait_cancelable(t: *TuiState, title: *const u8, hint: *const u8): bool
 	local fd: i64 = host.STDIN_FD
 	local ready: u32 = 0
 	local rc = host.poll_fds(&fd, 1, 500, &ready)
 	if rc <= 0 then
-		if host.term_take_winch() ~= 0 then reconnect_dialog(t) end
+		if host.term_take_winch() ~= 0 then wait_dialog(t, title, hint) end
 		return rc == 0 or rc == -4
 	end
 	local ev: KeyEvent
 	read_key(t, &ev, false)
-	if ev.kind == KEY_RESIZE then reconnect_dialog(t) end
+	if ev.kind == KEY_RESIZE then wait_dialog(t, title, hint) end
 	return ev.kind ~= KEY_ESC and ev.kind ~= KEY_EOF and not (ev.kind == KEY_CTRL and ev.cp == 99)
 end
 

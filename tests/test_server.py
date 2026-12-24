@@ -142,11 +142,11 @@ def road_pairing(cmd, root):
             try:
                 tty.expect(b'What would you like')
                 connect()
-                tty.expect(b'Waiting for Road approval')
+                assert b'\x1b[?1049' not in tty.expect(b'Waiting for Road approval')
                 owner.expect(b'Always allow')
                 owner.send(b'\r')  # Deny is the default.
                 owner.expect(b'Road access updated')
-                tty.expect(b'Cannot open Road sessions')
+                assert b'\x1b[?1049' not in tty.expect(b'Cannot open Road sessions')
                 connect()
                 tty.expect(b'Waiting for Road approval')
                 owner.expect(b'Always allow')
@@ -272,7 +272,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert b'10.10.0.2' in rows and b'10.10.0.300' not in rows and b'10.10.0.1' not in rows
             assert b'studio' in rows
             tty.send(b'studio\r')
-            tty.expect(b'Shared sessions')
+            assert b'\x1b[?1049' not in tty.expect(b'Shared sessions')
             tty.send(path.split('/')[-1].encode() + b'\r')
             tty.expect(b'10.10.0.3')
             tty.expect(b'reply continued')
@@ -321,7 +321,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'/tab close\r')
             tty.expect(b'/quit to disconnect')
             tty.send(b'/quit\r')
-            tty.expect(b'New chat')
+            assert b'\x1b[?1049' not in tty.expect(b'New chat')
             assert request(path)['attached'] and not request(path)['busy']
             status.write_text('#!/bin/sh\necho Disconnected\n')
             tty.send(b'/road\r')
