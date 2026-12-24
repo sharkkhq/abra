@@ -1041,6 +1041,12 @@ def provider(cmd, work, version=None, scenario='abort'):
                 assert b'Abra-Title:' not in output and candidate.encode() not in output, output[-600:]
                 tty.expect(b'Follow up')
                 assert candidate not in tty.redraw(108)[0]
+            tty.send(b'continue please\r')
+            retry = requests.get(timeout=5)
+            assert 'Abra-Title:' in retry[0]['content'] and retry[-1]['content'] == 'continue please'
+            replies.put(['Abra-Title: Layout improvements\nNAMED_REPLY'])
+            tty.expect(b'\x1b]0;Layout improvements - Abra\x07')
+            tty.expect(b'Follow up')
             tty.send(b'/rename Project notes\r')
             tty.expect(b'\x1b]0;Project notes - Abra\x07')
         elif scenario == 'stream':

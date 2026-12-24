@@ -1211,6 +1211,10 @@ function admit_tools(a: *AgentState, through: usize): bool
 	return buf.buf_push_u64(&data, through as u64) and save_record(a, sess.REC_CUSTOM, journal.DISPATCH, data.ptr, data.len)
 end
 
+function request_title(out: *buf.Buf): bool
+	return buf.buf_push_cstr(out, "\nStart this reply with one plain line: Abra-Title: <short topic>. Summarize the conversation goal in 2-4 words, at most 26 columns. Do not quote the prompt, instructions or paths. Then answer normally.\n")
+end
+
 function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: usize): bool
 	local p_exp: buf.Buf
 	local _pei = buf.buf_init(&p_exp, 0)
@@ -1257,7 +1261,7 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 				eok = buf.buf_push_byte(&enriched, 10)
 			end
 			if eok and a.naming then
-				eok = buf.buf_push_cstr(&enriched, "Only on this first request, start with one plain line: Abra-Title: <short topic>. Summarize the goal in 2-4 words, at most 26 columns. Do not quote the prompt, instructions or paths. Then answer normally.\nCurrent request:\n")
+				eok = request_title(&enriched) and buf.buf_push_cstr(&enriched, "Current request:\n")
 			end
 			if eok then
 				eok = buf.buf_push_bytes(&enriched, eff_ptr, eff_len)
@@ -1269,6 +1273,15 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 				end
 			end
 		end
+	end
+	if not content_ok and a.naming and a.prompt_acp then
+		// A warm ACP session receives only the new user message.
+		local retry: buf.Buf
+		if not buf.buf_init(&retry, 0) then return false end
+		defer buf.buf_free(&retry)
+		if not request_title(&retry) or not buf.buf_push_cstr(&retry, "Current request:\n") or
+			not buf.buf_push_bytes(&retry, eff_ptr, eff_len) or not buf.buf_push_json_str(&obj, retry.ptr, retry.len) then return false end
+		content_ok = true
 	end
 	if not content_ok then
 		if not buf.buf_push_json_str(&obj, eff_ptr, eff_len) then
@@ -2742,7 +2755,7 @@ function accept_chat_title(a: *AgentState, ptr: *const u8, len: usize): bool
 	end
 	if n == 0 then return true end
 	local p = name.ptr as *const u8
-	if not tui.fits_tab_name(p, n) or (n >= 3 and buf.bytes_eq(&p[n - 3], 3, "…", 3)) or
+	if buf.bytes_ieq(p, n, "New Tab", 7) or buf.bytes_ieq(p, n, "New chat", 8) or not tui.fits_tab_name(p, n) or (n >= 3 and buf.bytes_eq(&p[n - 3], 3, "…", 3)) or
 		title_echo(p, n, a.sys_prompt.ptr, a.sys_prompt.len) or
 		title_echo(p, n, a.title_request, a.title_request_len) or buf.bytes_starts_with(p, n, "Working directory:", 18) or
 		buf.bytes_starts_with(p, n, "Repo map:", 9) or buf.bytes_starts_with(p, n, "Current request:", 16) then return true end
@@ -3662,7 +3675,7 @@ end
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	if a.mode == MODE_TUI then
 		local t = tab_at(a, a.active_tab)
-		if (t as u64) ~= 0 and a.msg_count == 0 and a.turn_count == 0 then
+		if (t as u64) ~= 0 then
 			a.naming = t.title.len == 0
 		end
 	end
@@ -3772,6 +3785,9 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	end
 	queue_dispatch_commit(a)
 	if not prepare_model(a) then return -1 end
+	local system_len = a.sys_prompt.len
+	defer do a.sys_prompt.len = system_len end
+	if a.naming and previous_len > 0 and not a.prompt_acp and not request_title(&a.sys_prompt) then return -1 end
 	a.repeat_count = 0
 
 	local msg_arr: buf.Buf
@@ -8220,7 +8236,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	local old = a.messages.len
 	a.steering = false
 	a.sse_out_fd = sse_fd
-	a.naming = s.auto_title and a.msg_count == 0
+	a.naming = s.auto_title
 	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
 		a.ui_progress.on_tick = _client_disconnected
 		a.ui_progress.on_activity = job_event
