@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import time
 
 from test_activity import Provider, setup
 from test_mcp_parallel import content, line, next_reply, rpc
+from test_steering import Terminal
 
 
 def copilot():
@@ -28,19 +30,40 @@ def copilot():
             server, = req['params']['mcpServers']
             result = dict(sessionId='peer')
         elif req['method'] == 'session/prompt':
-            # A third read was rejected by the peer without reaching MCP.
-            # Delayed notifications replay that rejection first.
+            text = ''.join(b.get('text', '') for b in req['params'].get('prompt', [])).strip()
             runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
-            calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
-                     rpc(1, 'read', path='file-0'), rpc(2, 'read', path='file-1')]
-            subprocess.run([*runner, *server['args']], input=b''.join(map(line, calls)),
-                           capture_output=True, check=True, timeout=8)
-            for name in ['denied', 'file-1', 'file-0']:
-                update('tool_call', title='abra-read', rawInput=dict(path=name), toolCallId=name, status='pending')
-                update('tool_call_update', toolCallId=name, status='failed' if name == 'denied' else 'completed',
-                       rawOutput={'message': 'MCP error -32001: Request timed out'} if name == 'denied' else 'duplicate')
-            update('agent_message_chunk', content=dict(type='text', text='done'))
-            result = dict(stopReason='end_turn')
+            if text.endswith('soft-cards'):
+                calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
+                         rpc(1, 'bash', command='exit 2'),
+                         rpc(2, 'read', path='missing.txt'),
+                         rpc(3, 'subagent')]
+                subprocess.run([*runner, *server['args']], input=b''.join(map(line, calls)),
+                               capture_output=True, check=True, timeout=8)
+                update('agent_message_chunk', content=dict(type='text', text='SOFT_DONE'))
+                result = dict(stopReason='end_turn')
+            elif text.endswith('hard-cards'):
+                calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
+                         rpc(1, 'bash', command='exit 127')]
+                subprocess.run([*runner, *server['args']], input=b''.join(map(line, calls)),
+                               capture_output=True, check=True, timeout=8)
+                update('tool_call', title='abra-read', rawInput=dict(path='denied'), toolCallId='denied', status='pending')
+                update('tool_call_update', toolCallId='denied', status='failed',
+                       rawOutput={'message': 'MCP error -32001: Request timed out'})
+                update('agent_message_chunk', content=dict(type='text', text='HARD_DONE'))
+                result = dict(stopReason='end_turn')
+            else:
+                # A third read was rejected by the peer without reaching MCP.
+                # Delayed notifications replay that rejection first.
+                calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
+                         rpc(1, 'read', path='file-0'), rpc(2, 'read', path='file-1')]
+                subprocess.run([*runner, *server['args']], input=b''.join(map(line, calls)),
+                               capture_output=True, check=True, timeout=8)
+                for name in ['denied', 'file-1', 'file-0']:
+                    update('tool_call', title='abra-read', rawInput=dict(path=name), toolCallId=name, status='pending')
+                    update('tool_call_update', toolCallId=name, status='failed' if name == 'denied' else 'completed',
+                           rawOutput={'message': 'MCP error -32001: Request timed out'} if name == 'denied' else 'duplicate')
+                update('agent_message_chunk', content=dict(type='text', text='done'))
+                result = dict(stopReason='end_turn')
         print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
 
 
@@ -299,6 +322,93 @@ def cancel_one(cmd, work):
             proc.wait()
 
 
+def tool_cards(cmd, work):
+    """Routine MCP errors stay non-red; real MCP and ACP failures render red."""
+    calls = [dict(jsonrpc='2.0', id=0, method='initialize'),
+             rpc(1, 'bash', command='exit 2'),
+             rpc(2, 'read', path='missing.txt'),
+             rpc(3, 'subagent'),
+             rpc(4, 'bash', command='exit 127')]
+    rd, wr = os.pipe()
+    frames = []
+    with os.fdopen(rd, 'rb') as reader:
+        drain = threading.Thread(target=lambda: frames.extend(reader), daemon=True)
+        drain.start()
+        try:
+            proc = subprocess.run([*cmd, 'mcp', '--subagents', '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
+                                  cwd=work, env={'HOME': str(work), 'PATH': os.environ['PATH']},
+                                  input=b''.join(map(line, calls)), capture_output=True, check=True, timeout=15)
+        finally:
+            os.close(wr)
+        drain.join(5)
+        assert not drain.is_alive(), 'activity writer leaked'
+    replies = {r['id']: r for r in map(json.loads, proc.stdout.splitlines())}
+    for req_id, outcome in [(1, 'command_failed'), (2, 'tool_failed'), (3, 'validation_failed'), (4, 'command_failed')]:
+        res = replies[req_id]['result']
+        assert res['isError'] and res['_meta']['abra/outcome'] == outcome, (req_id, res)
+    updates = [e for e in map(json.loads, frames[1:]) if e.get('sessionUpdate') == 'tool_call_update']
+    by_call = {(e['name'], e['target']): e for e in updates}
+    assert by_call[('bash', 'exit 2')]['detailOnly'] is True
+    assert by_call[('read', 'missing.txt')]['detailOnly'] is True
+    assert by_call[('subagent', '')]['detailOnly'] is True
+    assert not by_call[('bash', 'exit 127')].get('detailOnly'), by_call[('bash', 'exit 127')]
+
+    peer = work / 'copilot'
+    peer.write_text(
+        '#!/bin/sh\n'
+        f'export ABRA_TEST_RUNNER={shlex.quote(json.dumps(cmd))}\n'
+        f'exec python3 {shlex.quote(str(Path(__file__).resolve()))} --peer\n'
+    )
+    peer.chmod(0o755)
+    path = f'{work}:{os.environ["PATH"]}'
+
+    def check_soft(rows):
+        soft_group = next(r for r in rows if '1 bash' in r and '1 read' in r and '1 subagent' in r)
+        assert 'failed' not in soft_group and '\x1b[31m' not in soft_group, soft_group
+        for needle in ('bash  exit 2', 'read  missing.txt', 'subagent'):
+            row = next(r for r in rows if needle in r and '1 ' + needle.split()[0] not in r)
+            assert '○ ' in row and '\x1b[31m' not in row and '× ' not in row, (needle, row)
+
+    def check_hard(rows):
+        hard_group = next(r for r in rows if '1 bash' in r and '1 read' in r and 'subagent' not in r)
+        assert '\x1b[31m · 2 failed\x1b[0m' in hard_group, hard_group
+        for needle in ('bash  exit 127', 'read  denied'):
+            row = next(r for r in rows if needle in r)
+            assert '\x1b[31m× ' in row, (needle, row)
+
+    args = [*cmd, '--standalone', '--no-plugins', '--provider', 'copilot-oauth', '--subagents', '--session', 'cards.abra']
+    tty = Terminal(args, work, path=path)
+    try:
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'soft-cards\r')
+        tty.expect(b'SOFT_DONE')
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'\x0f')
+        check_soft(tty.redraw(108, raw=True))
+        tty.send(b'hard-cards\r')
+        tty.expect(b'HARD_DONE')
+        tty.expect(b'\x1b[?25h')
+        tty.send(b'\x0f')
+        rows = tty.redraw(108, raw=True)
+        check_soft(rows)
+        check_hard(rows)
+    finally:
+        tty.close()
+
+    replayed = Terminal(args, work, path=path)
+    try:
+        replayed.expect(b'HARD_DONE')
+        replayed.expect(b'\x1b[?25h')
+        collapsed = replayed.redraw(108)
+        soft_row = next(i for i, r in enumerate(collapsed, 1) if '1 bash' in r and '1 read' in r and '1 subagent' in r)
+        replayed.send(f'\x1b[<0;3;{soft_row}M\x1b[<0;3;{soft_row}m\x0f'.encode())
+        rows = replayed.redraw(108, raw=True)
+        check_soft(rows)
+        check_hard(rows)
+    finally:
+        replayed.close()
+
+
 if __name__ == '__main__':
     if sys.argv[1] == '--peer':
         sys.exit(copilot())
@@ -308,6 +418,7 @@ if __name__ == '__main__':
         backpressure(command, Path(tmp))
         cancel_one(command, Path(tmp))
         mirrored(command, Path(tmp))
+        tool_cards(command, Path(tmp))
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as server:
         delegation(command, Path(tmp), server)
     print('PASS MCP activity framing:', *command)

@@ -46,7 +46,7 @@ class Terminal:
         self.proc.wait(timeout=5)
         os.close(self.fd)
 
-    def redraw(self, width, height=32):
+    def redraw(self, width, height=32, *, raw=False):
         termios.tcsetwinsize(self.fd, (height, width))
         os.kill(self.proc.pid, signal.SIGWINCH)
         self.send(b'\x0c')  # force a full redraw, including unchanged rows
@@ -55,8 +55,9 @@ class Terminal:
         frame = b'\x1b[1;1H' + self.expect(b'\x1b[?25h')
         assert b'\x1f' not in frame
         assert not re.search(rb'\x1b\[[\d;]*(?:38|48);2;', frame)
-        plain = re.sub(rb'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;]*m', b'', frame)
-        return [row.decode() for row in re.findall(rb'\x1b\[\d+;1H(.*?)\x1b\[K', plain)]
+        if not raw:
+            frame = re.sub(rb'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;]*m', b'', frame)
+        return [row.decode() for row in re.findall(rb'\x1b\[\d+;1H(.*?)\x1b\[K', frame)]
 
 
 def palette(cmd, work):
