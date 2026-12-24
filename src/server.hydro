@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as version
 import "http.hydro" as http
 import "pairing.hydro" as pairing
 import "road.hydro" as discovery
@@ -1372,7 +1373,10 @@ function _handle_health(srv: *const AbraServer, fd: *Peer)
 		return
 	end
 	defer buf.buf_free(&b)
-	local ok = buf.buf_push_cstr(&b, "{\"ok\":true,\"version\":\"0.1.0\",\"sessions\":" as *const u8)
+	local ver = version.version()
+	local ok = buf.buf_push_cstr(&b, "{\"ok\":true,\"version\":" as *const u8)
+	ok = ok and buf.buf_push_json_str(&b, ver, buf.cstr_len(ver))
+	ok = ok and buf.buf_push_cstr(&b, ",\"sessions\":" as *const u8)
 	ok = ok and buf.buf_push_u64(&b, srv.session_count as u64)
 	ok = ok and buf.buf_push_cstr(&b, ",\"pid\":") and buf.buf_push_i64(&b, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&b, ",\"port\":") and buf.buf_push_u64(&b, srv.port as u64)

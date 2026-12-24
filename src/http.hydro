@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as version
 import "progress.hydro" as progress
 import "std/os/thread.asm" as thread
 import "std/os/net.asm" as osnet
@@ -1557,10 +1558,12 @@ function _http_request_impl(
 		ok = ok and buf.buf_push_u64(&req, port_u16 as u64)
 	end
 	if (conn as u64) ~= 0 then
-		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: keep-alive\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: keep-alive\r\nUser-Agent: abra/" as *const u8)
 	else
-		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/0.1.0\r\nAccept: */*\r\n" as *const u8)
+		ok = ok and buf.buf_push_cstr(&req, "\r\nConnection: close\r\nUser-Agent: abra/" as *const u8)
 	end
+	ok = ok and buf.buf_push_cstr(&req, version.version())
+	ok = ok and buf.buf_push_cstr(&req, "\r\nAccept: */*\r\n" as *const u8)
 	if opts.extra_headers_len == 0 or not _contains_ci(opts.extra_headers, opts.extra_headers_len, "accept-encoding:" as *const u8, 16) then
 		if chunk_cb_fn == 0 then
 			ok = ok and buf.buf_push_cstr(&req, "Accept-Encoding: gzip, deflate\r\n" as *const u8)

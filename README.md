@@ -4,7 +4,22 @@
 
 Abra takes the core philosophy of [Pi](https://pi.dev) — radical minimalism, four razor-sharp core tools, a sub-1,000-token system prompt, transparent tree-structured sessions, and deep extensibility — and pushes it to its logical conclusion on a bare-metal native stack with an embedded Python 3.12 runtime (**Chai**) for both **Code Mode** and **extensions**.
 
-> **Status:** `v0.1.0` builds a single static Linux binary for x86-64 and AArch64. Tests run on native `x86_64` and `qemu-aarch64`.
+Abra builds a single static Linux binary for x86-64 and AArch64. Tests run on native `x86_64` and `qemu-aarch64`.
+
+## Install and update
+
+Download `abra_x64` (x86-64) or `abra_a64` (ARM64) and `SHA256SUMS` from the same [GitHub Release](https://github.com/sharkkhq/abra/releases). In a fresh directory containing those two files, run:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS && install -Dm755 abra_x64 ~/.local/bin/abra  # or abra_a64
+abra --version       # with ~/.local/bin on PATH
+abra update --check  # report availability without installing
+abra update          # install only a newer stable release
+```
+
+The updater uses Bash, curl, GNU coreutils, awk and flock. It follows symlinks to the actual executable, so run it on your installed copy, not a development build. The file must belong to you and its directory must be writable. It checks the release checksum, architecture and version before atomically replacing the binary. Checksums detect corruption; they rely on the same GitHub release as the binary. To roll back, manually install an earlier release the same way.
+
+Running clients and servers keep their existing code. After active turns finish, run `abra server restart` if using the shared server, then reopen clients. Update each Road host separately. Abra never checks for updates during normal startup.
 
 ## Build & Quick Start
 

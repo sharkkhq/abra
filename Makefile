@@ -14,6 +14,7 @@ HYDRO_FLAGS  := -t portable -I . -I abra -I src -I $(CHAI_DIR) -S $(SAPPHIRE_STD
 HYDRO_MODS := \
 	abra/buf.asm \
 	abra/bundled.asm \
+	abra/version.asm \
 	abra/progress.asm \
 	abra/markdown.asm \
 	abra/shades.asm \
@@ -59,14 +60,23 @@ abra:
 
 hydro: abra $(HYDRO_MODS)
 
-abra/bundled.hydro: tools/embed_skills.py src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
+abra/bundled.hydro: tools/embed_skills.py tools/update.sh src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
 	python3 tools/embed_skills.py $@
 
-$(HYDRO_MODS): | abra/bundled.hydro
+$(HYDRO_MODS): | abra/bundled.hydro abra/version.hydro
 abra/bundled.asm: abra/bundled.hydro src/buf.hydro
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/tools.asm abra/prompts.asm: abra/bundled.hydro
+abra/version.hydro: VERSION | abra
+	@version=$$(awk 'NR != 1 || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/ {exit 1} {print} END {if (!NR) exit 1}' $<) || \
+		{ echo 'Expected VERSION in X.Y.Z format' >&2; exit 1; }; \
+	printf 'module_version 1, 0, 0\nregion text\nexport function version(): *const u8\n\treturn "%s"\nend\nend\n' "$$version" > $@
+
+abra/version.asm: abra/version.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/tools.asm abra/prompts.asm abra/agent.asm: abra/bundled.hydro
+abra/http.asm abra/mcp.asm abra/tool_server.asm abra/acp.asm abra/provider.asm abra/server.asm abra/agent.asm: abra/version.hydro
 
 abra/buf.asm: src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
@@ -232,6 +242,11 @@ test-steering: cli
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
+.PHONY: test-update
+test-update: cli
+	python3 tests/test_update.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_update.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
+
 .PHONY: test-durable test-context test-storage
 test-storage: cli
 	python3 tests/test_storage.py ./$(BUILD_DIR)/abra_x64
@@ -274,6 +289,6 @@ test-copilot: cli
 	python3 tests/test_copilot.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 clean:
-	rm -rf $(BUILD_DIR) abra/*.asm abra/bundled.hydro $(VAPOR_CAP_GEN) $(VAPOR_HARNESS_GEN)
+	rm -rf $(BUILD_DIR) abra/*.asm abra/bundled.hydro abra/version.hydro $(VAPOR_CAP_GEN) $(VAPOR_HARNESS_GEN)
 
 include tests/vapor.mk

@@ -62,6 +62,8 @@ def build():
             pages[f'{key}/{ref.stem}'] = text
 
     yield 'module_version 1, 0, 0\nimport "buf.hydro" as buf\nregion text'
+    updater = Path('tools/update.sh').read_text(encoding='utf-8')
+    yield f'export function updater(): *const u8\n\treturn {literal(updater)}\nend'
     yield 'export function entry(i: usize): (*const u8, *const u8)'
     for i, (key, desc) in enumerate(entries):
         yield f'\tif i == {i} then return {literal(key)}, {literal(desc)} end'

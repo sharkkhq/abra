@@ -34,6 +34,8 @@ import "client.hydro" as client
 import "identity.hydro" as identity
 import "pairing.hydro" as pairing
 import "road.hydro" as road
+import "bundled.hydro" as bundled
+import "version.hydro" as version
 
 export const MODE_TUI:   u32 = 0
 export const MODE_PRINT: u32 = 1
@@ -3664,7 +3666,9 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 end
 
 function print_help()
-	print_stdout("abra 0.1.0 — hyper-minimal native agent harness (Sapphire + Hydro + Chai)\n\n")
+	print_stdout("abra ")
+	print_stdout(version.version())
+	print_stdout(" — hyper-minimal native agent harness (Sapphire + Hydro + Chai)\n\n")
 	print_stdout("Usage:\n")
 	print_stdout("  abra [options] [prompt]                 Interactive TUI (or seeded prompt)\n")
 	print_stdout("  abra -p \"<prompt>\" [options]            One-shot print mode\n")
@@ -3675,6 +3679,7 @@ function print_help()
 	print_stdout("  abra serve [--host 127.0.0.1] [--port 7742] [--token <secret>]\n")
 	print_stdout("                                          Start HTTP/1.1 + SSE multi-session server\n")
 	print_stdout("  abra server start|status|stop|restart  Manage the shared per-user server\n")
+	print_stdout("  abra update [--check]                   Install or check for a newer stable release\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
 	print_stdout("  abra road approve|trusted|revoke        Manage Road devices locally\n")
@@ -7982,18 +7987,52 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	return true
 end
 
+function executable_path(path: *buf.Buf): bool
+	while true do
+		local n = host.fs_readlinkat(-100, "/proc/self/exe", path.ptr, path.cap)
+		if n <= 0 then return false end
+		path.len = n as usize
+		if path.len < path.cap then return buf.buf_ensure_nul(path) end
+		if not buf.buf_reserve(path, 1) then return false end
+	end
+end
+
+function run_update(argc: i64, argv: *const u64, envp: *const u64): i64
+	local mode: *const u8 = "install"
+	if argc == 3 then mode = argv[2] as *const u8 end
+	if argc > 3 or (argc == 3 and not buf.bytes_eq(mode, buf.cstr_len(mode), "--check", 7)) then
+		print_stderr("Usage: abra update [--check]\n")
+		return 2
+	end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 256) then print_stderr("Cannot allocate executable path.\n"); return 1 end
+	defer buf.buf_free(&path)
+	// Keep the original inode across exec so a stale updater cannot replace a newer install.
+	local fd = host.fs_open_ro("/proc/self/exe")
+	if fd < 0 or not executable_path(&path) or (fd ~= 9 and host.proc_dup2(fd as i32, 9) < 0) then
+		print_stderr("Cannot resolve the running Abra executable.\n")
+		return 1
+	end
+	local args: [8]u64
+	args[0] = ("/bin/bash" as *const u8) as u64
+	args[1] = ("-pc" as *const u8) as u64
+	args[2] = bundled.updater() as u64
+	args[3] = ("abra update" as *const u8) as u64
+	args[4] = version.version() as u64
+	args[5] = path.ptr as u64
+	args[6] = mode as u64
+	args[7] = 0
+	local rc = host.proc_exec("/bin/bash", &args[0], envp)
+	print_stderr("Cannot start /bin/bash for abra update.\n")
+	return 1
+end
+
 // Run the binary on disk, not the client's possibly superseded image.
 function restart_server(a: *AgentState): bool
 	local path: buf.Buf
 	if not buf.buf_init(&path, 256) then return false end
 	defer buf.buf_free(&path)
-	while true do
-		local n = host.fs_readlinkat(-100, "/proc/self/exe", path.ptr, path.cap)
-		if n <= 0 then return false end
-		path.len = n as usize
-		if path.len < path.cap then break end
-		if not buf.buf_reserve(&path, 1) then return false end
-	end
+	if not executable_path(&path) then return false end
 	local replaced = path.len > 10 and buf.bytes_eq(&path.ptr[path.len - 10], 10, " (deleted)", 10)
 	if replaced then path.len -= 10 end
 	if not buf.buf_ensure_nul(&path) then return false end
@@ -8440,8 +8479,12 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 			print_help()
 			return 0
 		elseif buf.bytes_eq(a1, l1, "--version", 9) or buf.bytes_eq(a1, l1, "-V", 2) then
-			print_stdout("abra 0.1.0 (Sapphire + Hydro + Chai Python 3.12)\n")
+			print_stdout("abra ")
+			print_stdout(version.version())
+			print_stdout(" (Sapphire + Hydro + Chai Python 3.12)\n")
 			return 0
+		elseif buf.bytes_eq(a1, l1, "update", 6) then
+			return run_update(argc, argv, envp)
 		elseif buf.bytes_eq(a1, l1, "browse", 6) then
 			if argc ~= 2 or host.fd_isatty(0) == 0 or host.fd_isatty(1) == 0 then print_stderr("Usage: abra browse (interactive terminal only)\n"); return 2 end
 			browse = true

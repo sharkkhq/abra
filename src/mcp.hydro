@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as version
 import "http.hydro" as http
 import "json.hydro" as json
 import "progress.hydro" as progress
@@ -378,8 +379,15 @@ export function mcp_rpc(
 end
 
 export function mcp_initialize(c: *McpClient, out_caps: *buf.Buf): i32
-	local init_params: *const u8 = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}"
-	local rc = mcp_rpc(c, "initialize", 10, init_params, buf.cstr_len(init_params), out_caps)
+	local init_params: buf.Buf
+	if not buf.buf_init(&init_params, 128) then return -1 end
+	defer buf.buf_free(&init_params)
+	local ver = version.version()
+	local ok_p = buf.buf_push_cstr(&init_params, "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":")
+	ok_p = ok_p and buf.buf_push_json_str(&init_params, ver, buf.cstr_len(ver))
+	ok_p = ok_p and buf.buf_push_cstr(&init_params, "}}")
+	if not ok_p then return -1 end
+	local rc = mcp_rpc(c, "initialize", 10, init_params.ptr as *const u8, init_params.len, out_caps)
 	if rc == 0 then
 		// Send notifications/initialized for stdio classic servers
 		if c.transport == MCP_TRANS_STDIO then

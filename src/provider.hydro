@@ -7,6 +7,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as version
 import "json.hydro" as json
 import "http.hydro" as http
 import "progress.hydro" as progress
@@ -872,6 +873,12 @@ function _build_url(cfg: *ProviderCfg, out: *buf.Buf): bool
 	return false
 end
 
+function _editor_headers(out: *buf.Buf): bool
+	local ver = version.version()
+	local n = buf.cstr_len(ver)
+	return _push_hdr_kv(out, "Editor-Version: abra/", ver, n) and _push_hdr_kv(out, "Editor-Plugin-Version: abra/", ver, n)
+end
+
 function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
 	buf.buf_clear(out)
 	local ok = true
@@ -901,8 +908,7 @@ function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
 	elseif cfg.kind == PROV_GITHUB_COPILOT then
 		ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.copilot_token.ptr as *const u8, cfg.copilot_token.len)
 		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
-		ok = ok and buf.buf_push_cstr(out, "Editor-Version: abra/0.1.0\r\n" as *const u8)
-		ok = ok and buf.buf_push_cstr(out, "Editor-Plugin-Version: abra/0.1.0\r\n" as *const u8)
+		ok = ok and _editor_headers(out)
 		ok = ok and buf.buf_push_cstr(out, "Copilot-Integration-Id: vscode-chat\r\n" as *const u8)
 		ok = ok and buf.buf_push_cstr(out, "Openai-Intent: conversation-panel\r\n" as *const u8)
 		if cfg.is_agent_turn ~= 0 then
@@ -1115,8 +1121,7 @@ export function copilot_exchange_token(cfg: *ProviderCfg): bool
 	defer buf.buf_free(&hdrs)
 	local okh = _push_hdr_kv(&hdrs, "Authorization: token " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
 	okh = okh and buf.buf_push_cstr(&hdrs, "Accept: application/json\r\n" as *const u8)
-	okh = okh and buf.buf_push_cstr(&hdrs, "Editor-Version: abra/0.1.0\r\n" as *const u8)
-	okh = okh and buf.buf_push_cstr(&hdrs, "Editor-Plugin-Version: abra/0.1.0\r\n" as *const u8)
+	okh = okh and _editor_headers(&hdrs)
 	if not okh then
 		return false
 	end

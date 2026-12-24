@@ -9,6 +9,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as appver
 import "json.hydro" as json
 import "rpc.hydro" as rpc
 import "tools.hydro" as tools
@@ -864,7 +865,14 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		end
 		if not append_quoted_raw(&s.resp, version, 10) then return false end
 		s.initialized = true
-		if not buf.buf_push_cstr(&s.resp, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8) then
+		local ver = appver.version()
+		if not buf.buf_push_cstr(&s.resp, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"abra\",\"version\":" as *const u8) then
+			return false
+		end
+		if not buf.buf_push_json_str(&s.resp, ver, buf.cstr_len(ver)) then
+			return false
+		end
+		if not buf.buf_push_cstr(&s.resp, "}}" as *const u8) then
 			return false
 		end
 		return finish_result(s)

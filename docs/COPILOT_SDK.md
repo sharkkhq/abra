@@ -152,9 +152,9 @@ Raw GitHub OAuth tokens are rejected by `api.githubcopilot.com`. Before requests
 1. `GET https://api.github.com/copilot_internal/v2/token`
    - `Authorization: token <github_oauth_token>`
    - `Accept: application/json`
-   - `Editor-Version: abra/0.1.0`
-   - `Editor-Plugin-Version: abra/0.1.0`
-   - `User-Agent: abra/0.1.0`
+   - `Editor-Version: abra/<VERSION>`
+   - `Editor-Plugin-Version: abra/<VERSION>`
+   - `User-Agent: abra/<VERSION>`
 2. Parses `token`, `expires_at`, and `endpoints.api` (defaults to `https://api.githubcopilot.com`; automatically routes Business/Enterprise seats to their tenant endpoint).
 3. Caches in-memory inside `CopilotAuthState` (zero disk writes for ephemeral short-lived tokens).
 
@@ -162,8 +162,8 @@ Raw GitHub OAuth tokens are rejected by `api.githubcopilot.com`. Before requests
 - `GET <endpoints.api>/models` (with exchanged Bearer token) populates available models, capabilities (`vision`, `tool_calls`, `reasoning`), context window, max output tokens, and supported wire endpoint (`chat/completions`, `responses`, or `messages`).
 - Routes each request seamlessly through Abra's existing `openai-completions`, `openai-responses`, or `anthropic-messages` SSE drivers with Copilot's required headers:
   - `Authorization: Bearer <copilot_token>`
-  - `Editor-Version: abra/0.1.0`
-  - `Editor-Plugin-Version: abra/0.1.0`
+  - `Editor-Version: abra/<VERSION>`
+  - `Editor-Plugin-Version: abra/<VERSION>`
   - `Copilot-Integration-Id: vscode-chat` (or configured integration ID)
   - `Openai-Intent: conversation-panel`
   - `X-Initiator: user` **only** on turns initiated by a new user message; `X-Initiator: agent` on tool-result follow-up turns (prevents multi-step agent loops from multiplying premium request billing!)

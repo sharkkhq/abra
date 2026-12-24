@@ -4,6 +4,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "version.hydro" as version
 import "json.hydro" as json
 import "tools.hydro" as tools
 import "progress.hydro" as progress
@@ -1692,14 +1693,17 @@ export function acp_client_connect(c: *AcpClient, cwd_cstr: *const u8, readonly_
 	defer buf.buf_free(&result)
 	local ok = false
 	if c.copilot and c.interactive then
-		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"github.com/copilot\":{\"interactive\":true}}},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}")
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"github.com/copilot\":{\"interactive\":true}}},\"clientInfo\":{\"name\":\"abra\",\"version\":")
 	elseif c.reverse_tools == 0 then
-		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}")
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"abra\",\"version\":")
 	elseif readonly_mode == 0 then
-		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8)
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true},\"clientInfo\":{\"name\":\"abra\",\"version\":" as *const u8)
 	else
-		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"abra\",\"version\":\"0.1.0\"}}" as *const u8)
+		ok = buf.buf_push_cstr(&params, "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"abra\",\"version\":" as *const u8)
 	end
+	local ver = version.version()
+	ok = ok and buf.buf_push_json_str(&params, ver, buf.cstr_len(ver))
+	ok = ok and buf.buf_push_cstr(&params, "}}" as *const u8)
 	if not ok or not _request_simple(c, "initialize" as *const u8, &params, 1, 30000, &result) then
 		_terminate_child(c)
 		return false
