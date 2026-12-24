@@ -166,6 +166,8 @@ def shared_clients(cmd, root, provider):
             peer.send(b'/resume\rclient-00\r')
             peer.expect(b'reply preserved-recover')
             assert request(path)['busy']
+            joined = request('sessions', {'local': {'history': first['id']}, 'model': 'other', 'readOnly': False})
+            assert joined['id'] == first['id'] and joined['model'] == first['model'] and joined['readOnly']
             request(path + '/prompt', {'message': 'overlap'}, status=409)
             provider.release.set()
             peer.expect(b'reply hold')
@@ -175,6 +177,7 @@ def shared_clients(cmd, root, provider):
             clients[0].expect(b'unsent')
             peer.send(b'from-peer\r')
             peer.expect(b'reply from-peer')
+            peer.expect(b'Follow up')
             clients[0].expect(b'reply from-peer')
         finally:
             provider.release.set()
@@ -187,6 +190,8 @@ def shared_clients(cmd, root, provider):
         try:
             peer.expect(b'reply unsent-draft')
             peer.send(b'continued\r')
+            peer.expect(b'reply continued')
+            peer.expect(b'Follow up')
             clients[0].expect(b'reply continued')
             assert request(path)['msg_count'] == 16
         finally:

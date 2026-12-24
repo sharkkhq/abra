@@ -618,7 +618,6 @@ function open_history(a: *AgentState, path: *const u8): bool
 	a.session = next
 	a.saved_title = stats.title_id
 	if a.tab_count > 0 then reset_tab_title(a, stats.title_id) end
-	if a.shared and a.tab_count > 0 then unlink_tab(tab_at(a, a.active_tab)) end
 	a.has_session = 1
 	accepted = true
 	local old = a.messages
@@ -5682,6 +5681,12 @@ function resume_project(a: *AgentState, latest: bool): bool
 		end
 		i += 1
 	end
+	if a.shared then
+		if resume_shared(a, path, e.path_len) then return true end
+		if latest then print_stderr("abra: cannot continue the latest shared conversation.\n")
+		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot join this session. Check its permissions and availability.") end
+		return false
+	end
 	if not open_history(a, path) then
 		if latest then print_stderr("abra: cannot continue the latest conversation; it is in use or unreadable.\n")
 		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot resume: session is in use or unreadable.") end
@@ -7360,12 +7365,14 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 		local busy, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "busy", 4))
 		if known and not busy then t.flags = t.flags & (~1 as u32) end
 	end
-	local same_prefix = len >= a.messages.len and buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, a.messages.len)
-	if not same_prefix or count ~= a.msg_count then
+	local changed = not buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, len)
+	if changed or count ~= a.msg_count then
 		buf.buf_clear(&a.cards)
 		if not mirror_cards(a, &doc) or not tab_buf_copy(&a.messages, ptr, len) then return false end
 		a.msg_count = count
 		replay_history(a)
+		local uncertain, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "uncertain", 9))
+		if known and uncertain then print_stderr("abra: interrupted tool outcome unknown; verify effects before retrying.\n") end
 	end
 	tabs_sync_tui(a)
 	sync_tui_status(a)
@@ -7479,6 +7486,36 @@ function json_switch(out: *buf.Buf, field: *const u8, on: bool): bool
 	return buf.buf_push_cstr(out, "false")
 end
 
+// The server owns the journal lock. Keep the old link until the new snapshot arrives.
+function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
+	local next: buf.Buf
+	if not buf.buf_init(&next, len + 1) then return false end
+	defer buf.buf_free(&next)
+	if not buf.buf_push_bytes(&next, path, len) or not buf.buf_ensure_nul(&next) then return false end
+	local old = a.sess_path; a.sess_path = next; next = old
+	// --continue binds when the initial tab is created.
+	if a.tab_count == 0 then return true end
+	local t = tab_at(a, a.active_tab)
+	local pending: SessionTab
+	host.mem_zero(&pending as *u8, sizeof(SessionTab))
+	pending.parked.fd = -1
+	defer tab_free_fields(&pending)
+	if not shared_session(a, &pending) then
+		old = a.sess_path; a.sess_path = next; next = old
+		return false
+	end
+	old = t.remote_id; t.remote_id = pending.remote_id; pending.remote_id = old
+	old = t.server_options; t.server_options = pending.server_options; pending.server_options = old
+	old = t.title; t.title = pending.title; pending.title = old
+	local fd = t.link_fd; t.link_fd = pending.link_fd; pending.link_fd = fd
+	t.flags = 0
+	buf.buf_clear(&t.preview)
+	agent_reset_acp_session(a)
+	mcp.disconnect(&a.mcp_servers)
+	tabs_sync_tui(a)
+	return true
+end
+
 function shared_session(a: *AgentState, t: *SessionTab): bool
 	if a.shared_port == 0 then
 		client.client_free(&a.remote_cli)
@@ -7527,7 +7564,6 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 			ok = ok and buf.buf_push_cstr(&body, ",\"key\":") and buf.buf_push_json_str(&body, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len)
 		end
 		if not ok or not buf.buf_push_cstr(&body, "}}") then return false end
-		if a.has_session ~= 0 then sess.session_close(&a.session); a.has_session = 0 end
 		if not client.create_json(&a.remote_cli, &body, &t.remote_id) then return false end
 		if a.automatic and not from_disk and not journal.filename(&a.home, &a.cwd, &t.remote_id, &a.sess_path, false) then return false end
 		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
