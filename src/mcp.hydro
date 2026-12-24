@@ -62,10 +62,15 @@ region text
 
 // A single deadline covers partial writes, reads and intervening notifications.
 function wait_ms(c: *McpClient): i64
-	if progress.tick(c.progress) then return 0 end
+	if progress.tick(c.progress) then
+		buf.buf_clear(&c.last_err)
+		local _ce = buf.buf_push_cstr(&c.last_err, "request cancelled")
+		return 0
+	end
 	if c.timeout_ms == 0 then return progress.WAIT_MS end
 	local elapsed = (host.time_mono_ns() - c.started) / 1000000
 	if elapsed >= c.timeout_ms then
+		buf.buf_clear(&c.last_err)
 		local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
 		return 0
 	end
@@ -193,6 +198,43 @@ export function mcp_init(c: *McpClient, transport: u32, exposure: u32): bool
 	return true
 end
 
+export function mcp_disconnect(c: *McpClient)
+	if c.transport == MCP_TRANS_STDIO and c.child_pid ~= 0 then
+		if c.wr_fd >= 0 then
+			local _c1 = host.fs_close(c.wr_fd)
+		end
+		if c.rd_fd >= 0 and c.rd_fd ~= c.wr_fd then
+			local _c2 = host.fs_close(c.rd_fd)
+		end
+		if c.child_pid > 0 then
+			local st = host.proc_wait(c.child_pid, 1)
+			if st == -2 then
+				local _k1 = host.proc_kill(0 - c.child_pid, 15)
+				local _p1 = host.proc_kill(c.child_pid, 15)
+				local tries: u32 = 0
+				while st == -2 and tries < 10 do
+					local _s1 = host.sleep_ns(5000000)
+					st = host.proc_wait(c.child_pid, 1)
+					tries = tries + 1
+				end
+				if st == -2 then
+					local _k2 = host.proc_kill(0 - c.child_pid, 9)
+					local _p2 = host.proc_kill(c.child_pid, 9)
+					local _w2 = host.proc_wait(c.child_pid, 0)
+				end
+			end
+		end
+	end
+	c.connected = 0
+	c.stateless = 0
+	c.rd_fd = -1
+	c.wr_fd = -1
+	c.child_pid = -1
+	c.next_id = 0
+	c.progress = 0 as *progress.Progress
+	buf.buf_clear(&c.rx)
+end
+
 export function mcp_connect_stdio(c: *McpClient, exe_cstr: *const u8, argv: *const u64, cwd_cstr: *const u8, envp: *const u64): bool
 	local fds: [3]i64
 	fds[0] = -1
@@ -207,13 +249,22 @@ export function mcp_connect_stdio(c: *McpClient, exe_cstr: *const u8, argv: *con
 	args[5] = (&fds[0]) as u64
 	local pid = host.proc_spawn_pg(&args[0] as *const u64, envp)
 	if pid < 0 then
+		buf.buf_clear(&c.last_err)
+		local _se = buf.buf_push_cstr(&c.last_err, "failed to spawn server")
 		return false
 	end
 	c.child_pid = pid
 	c.wr_fd = fds[0]
 	c.rd_fd = fds[1]
+	if host.proc_fcntl(c.rd_fd as i32, 2, 1) < 0 or host.proc_fcntl(c.wr_fd as i32, 2, 1) < 0 or
+		host.net_set_nonblock(c.wr_fd, 1) < 0 or host.net_set_nonblock(c.rd_fd, 1) < 0 then
+		mcp_disconnect(c)
+		buf.buf_clear(&c.last_err)
+		local _pe = buf.buf_push_cstr(&c.last_err, "failed to configure server pipes")
+		return false
+	end
 	c.connected = 1
-	return host.proc_fcntl(c.rd_fd as i32, 2, 1) >= 0 and host.proc_fcntl(c.wr_fd as i32, 2, 1) >= 0 and host.net_set_nonblock(c.wr_fd, 1) >= 0
+	return true
 end
 
 export function mcp_connect_http(c: *McpClient, url_ptr: *const u8, url_len: usize, auth_ptr: *const u8, auth_len: usize): bool
@@ -232,31 +283,7 @@ export function mcp_connect_http(c: *McpClient, url_ptr: *const u8, url_len: usi
 end
 
 export function mcp_close(c: *McpClient)
-	if c.connected ~= 0 then
-		if c.transport == MCP_TRANS_STDIO then
-			if c.wr_fd >= 0 then
-				local _c1 = host.fs_close(c.wr_fd)
-			end
-			if c.rd_fd >= 0 and c.rd_fd ~= c.wr_fd then
-				local _c2 = host.fs_close(c.rd_fd)
-			end
-			if c.child_pid > 0 then
-				local _k1 = host.proc_kill(0 - c.child_pid, 15)
-				local _p1 = host.proc_kill(c.child_pid, 15)
-				local _s1 = host.sleep_ns(50000000)
-				local _w1 = host.proc_wait(c.child_pid, 1)
-				if _w1 == -2 then
-					local _k2 = host.proc_kill(0 - c.child_pid, 9)
-					local _p2 = host.proc_kill(c.child_pid, 9)
-					local _w2 = host.proc_wait(c.child_pid, 0)
-				end
-			end
-		end
-		c.connected = 0
-		c.rd_fd = -1
-		c.wr_fd = -1
-		c.child_pid = -1
-	end
+	mcp_disconnect(c)
 	buf.buf_free(&c.url)
 	buf.buf_free(&c.auth_hdr)
 	buf.buf_free(&c.rx)
@@ -371,6 +398,11 @@ export function mcp_rpc(
 					return -1
 				end
 				return 0
+			elseif msg.kind == mcp.ERROR then
+				buf.buf_clear(&c.last_err)
+				local eptr = ((resp.body.ptr as u64) + msg.error_msg.off) as *const u8
+				local _ep = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
+				return -2
 			end
 		end
 		return -1
@@ -445,12 +477,60 @@ export function mcp_tools_call(
 	return mcp_rpc(c, "tools/call", 10, params.ptr as *const u8, params.len, out_json)
 end
 
+function client_alive(c: *McpClient): bool
+	if c.connected == 0 then return false end
+	if c.transport == MCP_TRANS_STDIO then
+		if c.wr_fd < 0 or c.rd_fd < 0 or c.child_pid <= 0 then return false end
+		local st = host.proc_wait(c.child_pid, 1)
+		if st ~= -2 then
+			c.child_pid = -1
+			return false
+		end
+	end
+	return true
+end
+
 export function disconnect(r: *Registry)
+	if (r as u64) == 0 then return end
 	local servers = r.servers.ptr as *Server
 	for i in 0 ..< r.servers.len / sizeof(Server) do mcp_close(&servers[i].client) end
 end
 
+export function disconnect_server(r: *Registry, name: *const u8, n: usize): bool
+	if (r as u64) == 0 then return false end
+	local s = lookup(r, name, n)
+	if (s as u64) == 0 then return false end
+	mcp_close(&s.client)
+	return true
+end
+
+export function server_count(r: *const Registry): usize
+	if (r as u64) == 0 then return 0 end
+	return r.servers.len / sizeof(Server)
+end
+
+export function connected_count(r: *const Registry): usize
+	if (r as u64) == 0 then return 0 end
+	local servers = r.servers.ptr as *const Server
+	local count: usize = 0
+	for i in 0 ..< r.servers.len / sizeof(Server) do
+		if servers[i].client.connected ~= 0 then count += 1 end
+	end
+	return count
+end
+
+export function is_connected(r: *const Registry, name: *const u8, n: usize): bool
+	if (r as u64) == 0 then return false end
+	local servers = r.servers.ptr as *const Server
+	for i in 0 ..< r.servers.len / sizeof(Server) do
+		local s = &servers[i]
+		if buf.bytes_eq(s.name.ptr, s.name.len, name, n) then return s.client.connected ~= 0 end
+	end
+	return false
+end
+
 export function registry_free(r: *Registry)
+	if (r as u64) == 0 then return end
 	disconnect(r)
 	local servers = r.servers.ptr as *Server
 	for i in 0 ..< r.servers.len / sizeof(Server) do
@@ -558,14 +638,22 @@ end
 
 function connect(s: *Server, envp: *const u64, ui: *progress.Progress): bool
 	local c = &s.client
+	mcp_close(c)
 	if not mcp_init(c, MCP_TRANS_STDIO, MCP_EXPOSURE_CODEMODE) then return false end
 	c.progress = ui
 	if s.timeout > 0 then c.timeout_ms = s.timeout end
+	if s.cwd.len > 0 and host.fs_is_dir(s.cwd.ptr as *const u8) == 0 then
+		local _ce = buf.buf_push_cstr(&c.last_err, "working directory not found")
+		return false
+	end
 	local exe = s.command.ptr as *const u8
 	local resolved: [4096]u8
 	local _slash, has_path = buf.bytes_find(exe, s.command.len, "/", 1, 0)
 	if not has_path then
-		if host.proc_find_on_path(exe, envp as **const u8, &resolved[0], 4096) == 0 then return false end
+		if (envp as u64) == 0 or host.proc_find_on_path(exe, envp as **const u8, &resolved[0], 4096) == 0 then
+			local _ne = buf.buf_push_cstr(&c.last_err, "command not found")
+			return false
+		end
 		exe = &resolved[0]
 	end
 	local argv: buf.Buf
@@ -582,14 +670,19 @@ function connect(s: *Server, envp: *const u64, ui: *progress.Progress): bool
 		pos += buf.cstr_len(arg as *const u8) + 1
 	end
 	arg = 0
-	if not buf.buf_push_bytes(&argv, &arg as *const u8, 8) or not mcp_connect_stdio(c, exe, argv.ptr as *const u64, s.cwd.ptr, envp) or mcp_initialize(c, &caps) ~= 0 then return false end
+	if not buf.buf_push_bytes(&argv, &arg as *const u8, 8) or not mcp_connect_stdio(c, exe, argv.ptr as *const u64, s.cwd.ptr, envp) then return false end
+	if mcp_initialize(c, &caps) ~= 0 then
+		mcp_disconnect(c)
+		return false
+	end
 	// Keep initialization bounded even when subsequent requests have no deadline.
 	c.timeout_ms = s.timeout
 	return true
 end
 
-// Empty tool means discovery. A broken transport is discarded; never replay a
-// call automatically, since it may already have produced side effects.
+// Empty tool means discovery. A dead idle transport is reconnected before
+// sending; a transport that breaks in flight is discarded and never replayed,
+// since the call may already have produced side effects.
 export function invoke(r: *Registry, server: *const buf.Buf, tool: *const buf.Buf, args: *const buf.Buf, out: *buf.Buf, ui: *progress.Progress): bool
 	if not available(r, server.ptr, server.len) then
 		local _unknown = buf.buf_push_cstr(out, "MCP server unavailable. Configured servers: ") and buf.buf_push_bytes(out, r.names.ptr, r.names.len)
@@ -606,6 +699,9 @@ export function invoke(r: *Registry, server: *const buf.Buf, tool: *const buf.Bu
 	local c = &s.client
 	c.progress = ui
 	defer do c.progress = 0 as *progress.Progress end
+	if c.connected ~= 0 and not client_alive(c) then
+		mcp_close(c)
+	end
 	local result: buf.Buf
 	if not buf.buf_init(&result, 0) then return false end
 	defer buf.buf_free(&result)

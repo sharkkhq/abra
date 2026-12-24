@@ -1,0 +1,391 @@
+// Focused tests for lazy resilient independent MCP connections, on-demand
+// reconnect without replay, cleanup, and lazy skill metadata reuse.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "abra/buf.asm" as buf
+import "abra/json.asm" as json
+import "abra/progress.asm" as progress
+import "abra/mcp.asm" as mcp
+import "abra/prompts.asm" as prompts
+
+region text
+
+function check(ok: bool, msg: *const u8)
+	if not ok then
+		local _1 = host.fd_write_all(host.STDERR_FD, "ASSERT: ", 8)
+		local _2 = host.fd_write_all(host.STDERR_FD, msg, buf.cstr_len(msg))
+		local _3 = host.fd_write_all(host.STDERR_FD, "\n", 1)
+		host.proc_exit(92)
+	end
+end
+
+function has(b: *const buf.Buf, s: *const u8): bool
+	local _, ok = buf.bytes_find(b.ptr as *const u8, b.len, s, buf.cstr_len(s), 0)
+	return ok
+end
+
+function make_buf(dst: *buf.Buf, s: *const u8)
+	check(buf.buf_init(dst, 0), "make_buf init")
+	check(buf.buf_push_cstr(dst, s), "make_buf push")
+	check(buf.buf_ensure_nul(dst), "make_buf nul")
+end
+
+function join_cstr(base: *const buf.Buf, suffix: *const u8, out: *buf.Buf)
+	buf.buf_clear(out)
+	check(buf.buf_push_bytes(out, base.ptr as *const u8, base.len), "join base")
+	check(buf.buf_push_cstr(out, suffix), "join suffix")
+	check(buf.buf_ensure_nul(out), "join nul")
+end
+
+function write_text(path: *const u8, content: *const u8)
+	local fd = host.fs_open_write_trunc(path)
+	check(fd >= 0, "open write")
+	local n = buf.cstr_len(content)
+	check(host.fd_write_all(fd, content, n) == (n as i64), "write all")
+	local _c = host.fs_close(fd)
+end
+
+function count_lines(path: *const u8): usize
+	local raw: buf.Buf
+	check(buf.buf_init(&raw, 0), "count_lines init")
+	defer buf.buf_free(&raw)
+	if not buf.read_file_all(path, &raw) then return 0 end
+	local lines: usize = 0
+	for i in 0 ..< raw.len do
+		if raw.ptr[i] == 10 then lines += 1 end
+	end
+	return lines
+end
+
+function count_substr(path: *const u8, needle: *const u8): usize
+	local raw: buf.Buf
+	check(buf.buf_init(&raw, 0), "count_substr init")
+	defer buf.buf_free(&raw)
+	if not buf.read_file_all(path, &raw) then return 0 end
+	local nlen = buf.cstr_len(needle)
+	local cnt: usize = 0
+	local pos: usize = 0
+	while pos < raw.len do
+		local found, ok = buf.bytes_find(raw.ptr as *const u8, raw.len, needle, nlen, pos)
+		if not ok then break end
+		cnt += 1
+		pos = found + nlen
+	end
+	return cnt
+end
+
+function check_all_pids_dead(path: *const u8)
+	local raw: buf.Buf
+	check(buf.buf_init(&raw, 0), "pids init")
+	defer buf.buf_free(&raw)
+	check(buf.read_file_all(path, &raw), "read pids")
+	local pos: usize = 0
+	while pos < raw.len do
+		local start = pos
+		while pos < raw.len and raw.ptr[pos] ~= 10 do pos += 1 end
+		if pos > start then
+			local pid, ok = buf.parse_u64(((raw.ptr as u64) + (start as u64)) as *const u8, pos - start)
+			check(ok and pid > 0, "valid pid")
+			check(host.proc_kill(pid as i64, 0) < 0, "child process still alive after cleanup")
+		end
+		if pos < raw.len then pos += 1 end
+	end
+end
+
+function test_mcp(root: *const buf.Buf, envp: *const u64)
+	local home: buf.Buf
+	local abra_dir: buf.Buf
+	local script_path: buf.Buf
+	local toml_path: buf.Buf
+	local alpha_starts: buf.Buf
+	local alpha_calls: buf.Buf
+	local beta_starts: buf.Buf
+	local beta_calls: buf.Buf
+	check(buf.buf_init(&home, 0) and buf.buf_init(&abra_dir, 0) and buf.buf_init(&script_path, 0) and buf.buf_init(&toml_path, 0), "mcp path init 1")
+	check(buf.buf_init(&alpha_starts, 0) and buf.buf_init(&alpha_calls, 0) and buf.buf_init(&beta_starts, 0) and buf.buf_init(&beta_calls, 0), "mcp path init 2")
+	defer buf.buf_free(&home)
+	defer buf.buf_free(&abra_dir)
+	defer buf.buf_free(&script_path)
+	defer buf.buf_free(&toml_path)
+	defer buf.buf_free(&alpha_starts)
+	defer buf.buf_free(&alpha_calls)
+	defer buf.buf_free(&beta_starts)
+	defer buf.buf_free(&beta_calls)
+
+	join_cstr(root, "/mcp_home", &home)
+	check(host.fs_mkdir(home.ptr as *const u8, 493) == 0, "mkdir mcp_home")
+	join_cstr(&home, "/.abra", &abra_dir)
+	check(host.fs_mkdir(abra_dir.ptr as *const u8, 493) == 0, "mkdir .abra")
+	join_cstr(&home, "/mock_mcp.py", &script_path)
+	join_cstr(&abra_dir, "/mcp.toml", &toml_path)
+	join_cstr(&home, "/alpha.starts", &alpha_starts)
+	join_cstr(&home, "/alpha.calls", &alpha_calls)
+	join_cstr(&home, "/beta.starts", &beta_starts)
+	join_cstr(&home, "/beta.calls", &beta_calls)
+
+	local mock_py = "import json, os, sys\ntag, logdir = sys.argv[1], sys.argv[2]\nopen(f'{logdir}/{tag}.starts', 'a').write(f'{os.getpid()}\\n')\nfor line in sys.stdin:\n    req = json.loads(line)\n    m = req['method']\n    if m == 'notifications/initialized':\n        continue\n    if m == 'initialize':\n        res = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}, 'serverInfo': {'name': tag, 'version': '1'}}\n    elif m == 'tools/list':\n        res = {'tools': [{'name': 'echo', 'inputSchema': {'type': 'object'}}]}\n    else:\n        name = req['params']['name']\n        open(f'{logdir}/{tag}.calls', 'a').write(f'{name}\\n')\n        if name == 'crash-in-flight':\n            sys.exit(0)\n        if name == 'rpc-err':\n            print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32602, 'message': 'bad args'}}), flush=True)\n            continue\n        if name == 'exit-after-reply':\n            res = {'content': [{'type': 'text', 'text': f'dying:{os.getpid()}'}], 'isError': False}\n            print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n            sys.exit(0)\n        res = {'content': [{'type': 'text', 'text': f'{tag}:{os.getpid()}'}], 'isError': False}\n    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+	write_text(script_path.ptr as *const u8, mock_py)
+
+	local toml: buf.Buf
+	check(buf.buf_init(&toml, 0), "toml init")
+	defer buf.buf_free(&toml)
+	check(buf.buf_push_cstr(&toml, "[servers.alpha]\ncommand = \"python3\"\nargs = [\""), "t1")
+	check(buf.buf_push_bytes(&toml, script_path.ptr as *const u8, script_path.len), "t2")
+	check(buf.buf_push_cstr(&toml, "\", \"alpha\", \""), "t3")
+	check(buf.buf_push_bytes(&toml, home.ptr as *const u8, home.len), "t4")
+	check(buf.buf_push_cstr(&toml, "\"]\ntimeout_ms = 2000\n[servers.beta]\ncommand = \"python3\"\nargs = [\""), "t5")
+	check(buf.buf_push_bytes(&toml, script_path.ptr as *const u8, script_path.len), "t6")
+	check(buf.buf_push_cstr(&toml, "\", \"beta\", \""), "t7")
+	check(buf.buf_push_bytes(&toml, home.ptr as *const u8, home.len), "t8")
+	check(buf.buf_push_cstr(&toml, "\"]\ntimeout_ms = 2000\n[servers.broken_cmd]\ncommand = \"definitely_missing_mcp_bin_xyz\"\n[servers.broken_cwd]\ncommand = \"python3\"\ncwd = \"/nonexistent_mcp_cwd_xyz\"\n"), "t9")
+	check(buf.buf_ensure_nul(&toml), "t10")
+	write_text(toml_path.ptr as *const u8, toml.ptr as *const u8)
+
+	local reg: mcp.Registry
+	host.mem_zero(&reg as *u8, sizeof(mcp.Registry))
+	check(mcp.registry_load(&reg, &home, envp), "registry_load")
+
+	// 1. Lazy: no server started on load.
+	check(mcp.server_count(&reg) == 4, "server_count == 4")
+	check(mcp.connected_count(&reg) == 0, "connected_count == 0 on load")
+	check(not mcp.is_connected(&reg, "alpha", 5), "alpha not connected initially")
+	check(not mcp.is_connected(&reg, "beta", 4), "beta not connected initially")
+	check(host.fs_exists(alpha_starts.ptr as *const u8) == 0, "alpha not spawned on load")
+	check(host.fs_exists(beta_starts.ptr as *const u8) == 0, "beta not spawned on load")
+
+	local s_alpha: buf.Buf
+	local s_beta: buf.Buf
+	local s_bcmd: buf.Buf
+	local s_bcwd: buf.Buf
+	local t_echo: buf.Buf
+	local t_rpcerr: buf.Buf
+	local t_crash: buf.Buf
+	local t_die: buf.Buf
+	local empty: buf.Buf
+	local out: buf.Buf
+	make_buf(&s_alpha, "alpha")
+	make_buf(&s_beta, "beta")
+	make_buf(&s_bcmd, "broken_cmd")
+	make_buf(&s_bcwd, "broken_cwd")
+	make_buf(&t_echo, "echo")
+	make_buf(&t_rpcerr, "rpc-err")
+	make_buf(&t_crash, "crash-in-flight")
+	make_buf(&t_die, "exit-after-reply")
+	check(buf.buf_init(&empty, 0) and buf.buf_init(&out, 0), "empty/out init")
+	defer buf.buf_free(&s_alpha)
+	defer buf.buf_free(&s_beta)
+	defer buf.buf_free(&s_bcmd)
+	defer buf.buf_free(&s_bcwd)
+	defer buf.buf_free(&t_echo)
+	defer buf.buf_free(&t_rpcerr)
+	defer buf.buf_free(&t_crash)
+	defer buf.buf_free(&t_die)
+	defer buf.buf_free(&empty)
+	defer buf.buf_free(&out)
+
+	// 2. Independent resilient connections: connecting alpha leaves beta untouched;
+	// broken_cmd / broken_cwd failures leave alpha intact.
+	buf.buf_clear(&out)
+	check(mcp.invoke(&reg, &s_alpha, &t_echo, &empty, &out, 0 as *progress.Progress), "alpha echo 1")
+	check(has(&out, "alpha:"), "alpha reply")
+	check(mcp.is_connected(&reg, "alpha", 5) and not mcp.is_connected(&reg, "beta", 4), "only alpha connected")
+	check(mcp.connected_count(&reg) == 1, "connected_count == 1")
+	check(host.fs_exists(beta_starts.ptr as *const u8) == 0, "beta still not spawned")
+
+	buf.buf_clear(&out)
+	check(not mcp.invoke(&reg, &s_bcmd, &t_echo, &empty, &out, 0 as *progress.Progress), "broken_cmd fails")
+	check(has(&out, "command not found"), "broken_cmd diagnostic")
+	check(mcp.is_connected(&reg, "alpha", 5) and mcp.connected_count(&reg) == 1, "alpha unaffected by broken_cmd")
+
+	buf.buf_clear(&out)
+	check(not mcp.invoke(&reg, &s_bcwd, &t_echo, &empty, &out, 0 as *progress.Progress), "broken_cwd fails")
+	check(has(&out, "working directory not found"), "broken_cwd diagnostic")
+	check(mcp.is_connected(&reg, "alpha", 5) and mcp.connected_count(&reg) == 1, "alpha unaffected by broken_cwd")
+
+	buf.buf_clear(&out)
+	check(mcp.invoke(&reg, &s_beta, &t_echo, &empty, &out, 0 as *progress.Progress), "beta echo 1")
+	check(has(&out, "beta:"), "beta reply")
+	check(mcp.connected_count(&reg) == 2, "both alpha and beta connected")
+
+	// JSON-RPC error keeps healthy connection alive.
+	buf.buf_clear(&out)
+	check(not mcp.invoke(&reg, &s_alpha, &t_rpcerr, &empty, &out, 0 as *progress.Progress), "alpha rpc-err fails")
+	check(has(&out, "bad args"), "rpc-err message")
+	check(mcp.is_connected(&reg, "alpha", 5) and mcp.connected_count(&reg) == 2, "rpc-err keeps alpha alive")
+
+	// 3. In-flight crash: returns error, NO automatic replay, disconnects only alpha,
+	// does not eagerly reconnect; next call reconnects on demand.
+	buf.buf_clear(&out)
+	check(not mcp.invoke(&reg, &s_alpha, &t_crash, &empty, &out, 0 as *progress.Progress), "alpha crash-in-flight fails")
+	check(not mcp.is_connected(&reg, "alpha", 5), "alpha disconnected after crash")
+	check(mcp.is_connected(&reg, "beta", 4) and mcp.connected_count(&reg) == 1, "beta unaffected by alpha crash")
+	check(count_substr(alpha_calls.ptr as *const u8, "crash-in-flight") == 1, "no replay on crash-in-flight")
+	check(count_lines(alpha_starts.ptr as *const u8) == 1, "no eager reconnect after crash")
+
+	buf.buf_clear(&out)
+	check(mcp.invoke(&reg, &s_alpha, &t_echo, &empty, &out, 0 as *progress.Progress), "alpha reconnects on demand")
+	check(has(&out, "alpha:"), "alpha reconnected reply")
+	check(count_lines(alpha_starts.ptr as *const u8) == 2, "alpha started twice total")
+	check(mcp.connected_count(&reg) == 2, "connected_count == 2 after alpha reconnect")
+
+	// 4. Idle death between calls: beta exits cleanly after reply; next call detects
+	// dead idle process and reconnects on demand before sending (no replay, succeeds first try).
+	buf.buf_clear(&out)
+	check(mcp.invoke(&reg, &s_beta, &t_die, &empty, &out, 0 as *progress.Progress), "beta exit-after-reply succeeds")
+	check(has(&out, "dying:"), "beta dying reply")
+	local _sl = host.sleep_ns(80000000)
+
+	local beta_reply2: buf.Buf
+	check(buf.buf_init(&beta_reply2, 0), "beta_reply2 init")
+	defer buf.buf_free(&beta_reply2)
+	check(mcp.invoke(&reg, &s_beta, &t_echo, &empty, &beta_reply2, 0 as *progress.Progress), "beta idle reconnect succeeds")
+	check(has(&beta_reply2, "beta:"), "beta idle reconnect reply")
+	check(count_lines(beta_starts.ptr as *const u8) == 2, "beta started twice total")
+	check(count_substr(beta_calls.ptr as *const u8, "exit-after-reply") == 1, "no replay of exit-after-reply")
+
+	// 5. Independent disconnect_server and full registry_free cleanup (zero leftover PIDs).
+	check(mcp.disconnect_server(&reg, "alpha", 5), "disconnect_server alpha")
+	check(not mcp.is_connected(&reg, "alpha", 5) and mcp.is_connected(&reg, "beta", 4), "only alpha disconnected")
+	check(mcp.connected_count(&reg) == 1, "connected_count == 1 after disconnect_server")
+
+	buf.buf_clear(&out)
+	check(mcp.invoke(&reg, &s_beta, &t_echo, &empty, &out, 0 as *progress.Progress), "beta still alive after alpha disconnect")
+	check(buf.bytes_eq(out.ptr as *const u8, out.len, beta_reply2.ptr as *const u8, beta_reply2.len), "beta reused same pid")
+	check(count_lines(beta_starts.ptr as *const u8) == 2, "beta not restarted")
+
+	mcp.registry_free(&reg)
+	check(mcp.connected_count(&reg) == 0 and mcp.server_count(&reg) == 0, "registry_free cleared all")
+	check_all_pids_dead(alpha_starts.ptr as *const u8)
+	check_all_pids_dead(beta_starts.ptr as *const u8)
+end
+
+function test_skill_cache(root: *const buf.Buf)
+	local home: buf.Buf
+	local cwd1: buf.Buf
+	local cwd2: buf.Buf
+	local p: buf.Buf
+	check(buf.buf_init(&home, 0) and buf.buf_init(&cwd1, 0) and buf.buf_init(&cwd2, 0) and buf.buf_init(&p, 0), "sc path init")
+	defer buf.buf_free(&home)
+	defer buf.buf_free(&cwd1)
+	defer buf.buf_free(&cwd2)
+	defer buf.buf_free(&p)
+
+	join_cstr(root, "/sk_home", &home)
+	join_cstr(root, "/sk_cwd1", &cwd1)
+	join_cstr(root, "/sk_cwd2", &cwd2)
+	check(host.fs_mkdir(home.ptr as *const u8, 493) == 0, "mkdir sk_home")
+	check(host.fs_mkdir(cwd1.ptr as *const u8, 493) == 0, "mkdir sk_cwd1")
+	check(host.fs_mkdir(cwd2.ptr as *const u8, 493) == 0, "mkdir sk_cwd2")
+
+	join_cstr(&home, "/.abra", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir h/.abra")
+	join_cstr(&home, "/.abra/skills", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir h/skills")
+	join_cstr(&home, "/.abra/skills/hskill", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir hskill")
+	join_cstr(&home, "/.abra/skills/hskill/SKILL.md", &p)
+	write_text(p.ptr as *const u8, "---\nname: hskill\ndescription: Home skill\n---\nHome body $1\n")
+
+	join_cstr(&cwd1, "/.abra", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir c1/.abra")
+	join_cstr(&cwd1, "/.abra/skills", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir c1/skills")
+	join_cstr(&cwd1, "/.abra/skills/pskill", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir pskill")
+	join_cstr(&cwd1, "/.abra/skills/pskill/SKILL.md", &p)
+	// Write frontmatter + >6KB body to exercise early-stop frontmatter reading.
+	local big: buf.Buf
+	check(buf.buf_init(&big, 8192), "big init")
+	defer buf.buf_free(&big)
+	check(buf.buf_push_cstr(&big, "---\nname: pskill\ndescription: Project skill\n---\nOriginal body $1\n"), "big fm")
+	for i in 0 ..< 200 do
+		check(buf.buf_push_cstr(&big, "0123456789abcdef0123456789abcdef\n"), "big pad")
+	end
+	check(buf.buf_ensure_nul(&big), "big nul")
+	write_text(p.ptr as *const u8, big.ptr as *const u8)
+
+	join_cstr(&cwd2, "/.abra", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir c2/.abra")
+	join_cstr(&cwd2, "/.abra/skills", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir c2/skills")
+	join_cstr(&cwd2, "/.abra/skills/other", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir other")
+	join_cstr(&cwd2, "/.abra/skills/other/SKILL.md", &p)
+	write_text(p.ptr as *const u8, "---\nname: other\ndescription: Other dir skill\n---\nOther body\n")
+
+	// 1. Lazy init: zero allocations, zero loads.
+	local sc: prompts.SkillCache
+	prompts.skill_cache_init(&sc)
+	check(sc.loaded == 0 and sc.loads == 0, "lazy init not loaded")
+	check(sc.catalog.pool.cap == 0 and sc.catalog.entries.cap == 0, "lazy init zero alloc")
+
+	// 2. First get discovers once.
+	local cat1 = prompts.skill_cache_get(&sc, home.ptr as *const u8, home.len, cwd1.ptr as *const u8, cwd1.len)
+	check((cat1 as u64) ~= 0, "cat1 non-null")
+	check(sc.loaded == 1 and sc.loads == 1, "loaded once")
+	local pidx = prompts.ext_catalog_find(cat1, "pskill", 6)
+	local hidx = prompts.ext_catalog_find(cat1, "hskill", 6)
+	check(pidx >= 0 and hidx >= 0, "found pskill and hskill")
+
+	// Drop a new skill on disk; repeated get with same (home, cwd) reuses cache without rescanning.
+	join_cstr(&cwd1, "/.abra/skills/late", &p); check(host.fs_mkdir(p.ptr as *const u8, 493) == 0, "mkdir late")
+	join_cstr(&cwd1, "/.abra/skills/late/SKILL.md", &p)
+	write_text(p.ptr as *const u8, "---\nname: late\ndescription: Late skill\n---\nLate body\n")
+
+	local cat2 = prompts.skill_cache_get(&sc, home.ptr as *const u8, home.len, cwd1.ptr as *const u8, cwd1.len)
+	check(cat2 == cat1 and sc.loads == 1, "cache reused without rescan")
+	check(prompts.ext_catalog_find(cat2, "late", 4) < 0, "late not visible until invalidate")
+
+	local idx_out: buf.Buf
+	check(buf.buf_init(&idx_out, 0), "idx_out init")
+	defer buf.buf_free(&idx_out)
+	check(prompts.skill_cache_append_index(&sc, home.ptr as *const u8, home.len, cwd1.ptr as *const u8, cwd1.len, &idx_out), "append index")
+	check(sc.loads == 1, "append index reused cache")
+	check(has(&idx_out, "pskill") and has(&idx_out, "Project skill") and has(&idx_out, "hskill"), "index has metadata")
+	check(not has(&idx_out, "Original body"), "index excludes body")
+
+	// 3. Body loads lazily from disk on demand without rescanning metadata.
+	join_cstr(&cwd1, "/.abra/skills/pskill/SKILL.md", &p)
+	write_text(p.ptr as *const u8, "---\nname: pskill\ndescription: Project skill\n---\nUpdated body $1")
+	local exp: buf.Buf
+	check(buf.buf_init(&exp, 0), "exp init")
+	defer buf.buf_free(&exp)
+	check(prompts.load_skill_expanded(cat2, pidx as usize, "world", 5, &exp), "expand cached skill")
+	check(buf.bytes_eq(exp.ptr as *const u8, exp.len, "Updated body world", 18), "body loaded on demand")
+	check(sc.loads == 1, "expand did not reload metadata")
+
+	// 4. Changing cwd triggers reload.
+	local cat3 = prompts.skill_cache_get(&sc, home.ptr as *const u8, home.len, cwd2.ptr as *const u8, cwd2.len)
+	check((cat3 as u64) ~= 0 and sc.loads == 2, "cwd change reloaded")
+	check(prompts.ext_catalog_find(cat3, "other", 5) >= 0 and prompts.ext_catalog_find(cat3, "pskill", 6) < 0, "cwd2 skills active")
+
+	// 5. Invalidate clears entries while retaining buffer capacity; next get picks up new files.
+	local pool_cap = sc.catalog.pool.cap
+	local ent_cap = sc.catalog.entries.cap
+	prompts.skill_cache_invalidate(&sc)
+	check(sc.loaded == 0 and prompts.ext_catalog_count(&sc.catalog) == 0, "invalidated")
+	check(sc.catalog.pool.cap == pool_cap and sc.catalog.entries.cap == ent_cap, "backing buffers retained")
+
+	local cat4 = prompts.skill_cache_get(&sc, home.ptr as *const u8, home.len, cwd1.ptr as *const u8, cwd1.len)
+	check((cat4 as u64) ~= 0 and sc.loads == 3, "reloaded after invalidate")
+	check(prompts.ext_catalog_find(cat4, "late", 4) >= 0, "late skill discovered after invalidate")
+
+	// 6. Clean free.
+	prompts.skill_cache_free(&sc)
+	check(sc.loaded == 0 and sc.loads == 0 and sc.catalog.pool.cap == 0, "skill_cache_free cleaned up")
+end
+
+export function main(argc: i64, argv: *const u64, envp: *const u64): i64
+	local root: buf.Buf
+	check(buf.buf_init(&root, 0), "root init")
+	defer buf.buf_free(&root)
+	if argc >= 2 and argv[1] ~= 0 then
+		check(buf.buf_push_cstr(&root, argv[1] as *const u8), "root arg")
+	else
+		check(buf.buf_push_cstr(&root, "/tmp/abra_mcp_prompts_"), "root prefix")
+		check(buf.buf_push_u64(&root, host.proc_getpid() as u64), "root pid")
+	end
+	check(buf.buf_ensure_nul(&root), "root nul")
+	local _mk = host.fs_mkdir(root.ptr as *const u8, 493)
+
+	test_mcp(&root, envp)
+	test_skill_cache(&root)
+
+	local _ok = host.fd_write_all(host.STDOUT_FD, "PASS mcp_prompts\n", 17)
+	return 0
+end
+
+end
