@@ -28,15 +28,18 @@ jobs:
           persist-credentials: false
       - name: Install QEMU
         run: sudo apt-get update -qq && sudo apt-get install -y qemu-user
-      - name: Fetch pinned Sapphire toolchain
+      - name: Fetch latest stable Sapphire toolchain
         env:
-          GH_TOKEN: ${{ secrets.SAPPHIRE_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: sharkkhq/sapphire
         run: |
-          : "${GH_TOKEN:?Set SAPPHIRE_READ_TOKEN with contents read access to sharkkhq/sapphire}"
-          gh release download v0.28.0 -R sharkkhq/sapphire -p sapphire-v0.28.0-linux-x86_64.tar.gz -O sapphire.tar.gz
-          echo '6d019d40d9e41cd5a1b2793cb58e6f617069adbf5fe5296f8bfd969cac45426e  sapphire.tar.gz' | sha256sum -c -
+          tag=$(gh release view --json tagName --jq .tagName)
+          archive="sapphire-${tag}-linux-x86_64.tar.gz"
+          echo "Using Sapphire $tag"
+          gh release download "$tag" -p "$archive" -p SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
           mkdir sapphire
-          tar xzf sapphire.tar.gz -C sapphire --strip-components=1
+          tar xzf "$archive" -C sapphire --strip-components=1
       - name: Build and test Linux x86-64 and ARM64
         working-directory: abra
         run: |
