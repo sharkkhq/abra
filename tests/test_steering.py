@@ -169,15 +169,15 @@ def composer(cmd, work):
         menu = tty.redraw(108)
         commands = [row.strip().removeprefix('› ').split('  ')[0] for row in menu if re.match(r'\s*(?:› )?/\w', row)]
         assert len(commands) == 8 and commands[0] == '/help', menu
-        assert any('… 26 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
+        assert any('… 30 more below' in row for row in menu) and not any('more above' in row for row in menu), menu
         tty.send(b'\x1b[6~')
         middle = tty.redraw(108)
-        assert any('… 8 more above' in row for row in middle) and any('… 18 more below' in row for row in middle), middle
+        assert any('… 8 more above' in row for row in middle) and any('… 22 more below' in row for row in middle), middle
         tty.send(b'\x1b[6~\x1b[6~\x1b[6~')
         last = tty.redraw(108)
-        assert any('… 26 more above' in row for row in last) and not any('more below' in row for row in last), last
-        assert all(any(cmd in row for row in last) for cmd in ('/tab close', '/context', '/mcp', '/config', '/restart', '/road')), last
-        tty.send(b'\x1b[B\x1b[B')  # wrap to the first command
+        assert any('… 30 more above' in row for row in last) and not any('more below' in row for row in last), last
+        assert all(any(cmd in row for row in last) for cmd in ('/fork', '/export', '/tab reopen', '/resume all', '/restart', '/road')), last
+        tty.send(b'\x1b[B' * 6)  # wrap to the first command
         compact = tty.redraw(36, 8)
         assert any('more below' in row for row in compact) and any('› /help' in row for row in compact), compact
         assert tty.redraw(108) == menu
@@ -219,8 +219,8 @@ def plugin_commands(cmd, work):
     try:
         tty.expect(b'What would you like')
         tty.send(b'/')
-        tty.expect(b'66 more below')
-        tty.send(b'\x1b[6~' * 4)
+        tty.expect(b'72 more below')
+        tty.send(b'\x1b[6~' * 5)
         tty.expect(b'/probe')
         tty.send(b'\x15/probe39')
         filtered = tty.redraw(108)
@@ -714,7 +714,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'wrong\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
             muted = b'\x1b[22;2m' + '▍'.encode() + b'\x1b[0;100;97m  '
-            assert muted + b'second' in queued and muted + b'line' in queued, queued
+            assert muted + b'> second' in queued and muted + b'line' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
                 turn = requests.get(timeout=4)

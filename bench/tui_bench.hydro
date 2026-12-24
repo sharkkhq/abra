@@ -150,11 +150,11 @@ function bench_viewport_and_anchor(): i64
 	local t1 = host.time_mono_ns()
 	err_metric("viewport_100_us_per_frame", (t1 - t0) / (frames * 1000), "us")
 
-	// Populate up to 5000 lines and benchmark viewport-culled frame render (mid-scroll)
+	// Populate up to 50000 lines and benchmark viewport-culled frame render (mid-scroll)
 	t.replaying = true
-	push_n_lines(&t, 4900)
+	push_n_lines(&t, 49900)
 	t.replaying = false
-	if t.tx_count < 5000 then return fail("expected >= 5000 transcript lines") end
+	if t.tx_count < 50000 then return fail("expected >= 50000 transcript lines") end
 	t.tx_scroll = 2500
 	t.tx_anchor = 0
 	tui.tui_render_frame_bench(&t, &draft, draft.len) // warm height prefix cache once
@@ -168,7 +168,30 @@ function bench_viewport_and_anchor(): i64
 		i += 1
 	end
 	t1 = host.time_mono_ns()
-	err_metric("viewport_5000_us_per_frame", (t1 - t0) / (frames * 1000), "us")
+	err_metric("viewport_50000_us_per_frame", (t1 - t0) / (frames * 1000), "us")
+
+	local editor: buf.Buf
+	local changes: buf.Buf
+	local lines: buf.Buf
+	local _init_edit = buf.buf_init(&editor, 0) and buf.buf_init(&changes, 0) and buf.buf_init(&lines, 0)
+	defer buf.buf_free(&editor)
+	defer buf.buf_free(&changes)
+	defer buf.buf_free(&lines)
+	for row in 0 ..< 1000 do
+		local _line = buf.buf_push_cstr(&editor, "A prompt containing some text for wrapping\n")
+	end
+	// Start with the empty document's single visual row.
+	local zero_row: [3]u64
+	host.mem_zero(&zero_row[0] as *u8, 24)
+	if not buf.buf_push_bytes(&lines, &zero_row[0] as *const u8, 24) or not tui.rewrap_edit(&editor, 80, &lines, &changes, 0, editor.len, 0) then return fail("editor initial wrap") end
+	t0 = host.time_mono_ns()
+	for edit in 0 ..< 1000 do
+		local before = editor.len
+		if not buf.buf_push_byte(&editor, 97) or not tui.rewrap_edit(&editor, 80, &lines, &changes, before, editor.len, before) then return fail("edit wrap") end
+	end
+	t1 = host.time_mono_ns()
+	if lines.len / 24 ~= 1013 then return fail("editor wrap count") end
+	err_metric("editor_1000_lines_ns_per_edit", (t1 - t0) / 1000, "ns")
 
 	// No-op differential frame skip benchmark
 	tui.tui_render_frame_bench(&t, &draft, draft.len)

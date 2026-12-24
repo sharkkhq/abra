@@ -205,6 +205,9 @@ export struct TuiState
 	tx_vis_prefix: buf.Buf
 	tx_vis_valid: u32
 	tx_vis_width: u32
+	tx_vis_margin: u32
+	tx_vis_padded: bool
+	tx_view_top: u32
 end
 
 struct Job
@@ -1694,30 +1697,12 @@ end
 function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 	cl.mode = 1
 	cl.tok_start = 0
-	local qsub = q
-	local qsub_len = qlen
-	if qsub_len > 0 and qsub[0] == 47 then
-		qsub = ((qsub as u64) + 1) as *const u8
-		qsub_len -= 1
-	end
 	local i: usize = 0
 	while true do
 		local cmd = slash_cmd_at(i)
 		local clen = buf.cstr_len(cmd)
 		if clen == 0 then break end
-		local csub = cmd
-		local csub_len = clen
-		if csub_len > 0 and csub[0] == 47 then
-			csub = ((csub as u64) + 1) as *const u8
-			csub_len -= 1
-		end
-		local sc: i32 = 0
-		if qsub_len > 0 then
-			sc = tui_fuzzy_score(csub, csub_len, qsub, qsub_len)
-		end
-		if sc >= 0 then
-			comp_add_scored(cl, cmd, clen, i as u32, sc)
-		end
+		if bytes_istarts_with(cmd, clen, q, qlen) then comp_add(cl, cmd, clen, i as u32) end
 		i = i + 1
 	end
 	// Plugin registrations are validated slash-prefixed tokens; '/' cannot
@@ -1730,21 +1715,21 @@ function comp_fill_slash(q: *const u8, qlen: usize, cl: *CompList)
 			i += 1
 			while i < pool.len and pool.ptr[i] ~= 47 do i += 1 end
 			local p = ((pool.ptr as u64) + (start as u64)) as *const u8
-			local plen = i - start
-			local psub = p
-			local psub_len = plen
-			if psub_len > 0 and psub[0] == 47 then
-				psub = ((psub as u64) + 1) as *const u8
-				psub_len -= 1
-			end
-			local sc: i32 = 0
-			if qsub_len > 0 then
-				sc = tui_fuzzy_score(psub, psub_len, qsub, qsub_len)
-			end
-			if sc >= 0 then comp_add_scored(cl, p, plen, 4294967294, sc) end
+			if bytes_istarts_with(p, i - start, q, qlen) then comp_add(cl, p, i - start, 4294967294) end
 		end
 	end
-	if qsub_len > 0 then
+	// Keep prefix navigation predictable. Fuzzy suggestions need Tab before
+	// Enter can execute them, so a typo never invokes an unrelated command.
+	if cl.count == 0 and qlen > 1 then
+		i = 0
+		while true do
+			local cmd = slash_cmd_at(i)
+			local len = buf.cstr_len(cmd)
+			if len == 0 then break end
+			local score = tui_fuzzy_score(cmd, len, q, qlen)
+			if score >= 0 then comp_add_scored(cl, cmd, len, i as u32, score) end
+			i += 1
+		end
 		comp_sort(cl)
 	end
 end
@@ -2052,8 +2037,8 @@ const QUEUE_KEEP_KIND: u32 = 4294967295
 function queue_notify(t: *TuiState)
 	t.queue_rev = t.queue_rev + 1
 	t.force_full_redraw = 1
-	if t.on_queue ~= nil then
-		local _ok = t.on_queue(t.update_ctx)
+	if t.on_queue ~= nil and not t.on_queue(t.update_ctx) then
+		tui_append_notice_cstr(t, TUI_NOTIFY_ERR, "Cannot save pending messages. Check session storage.")
 	end
 end
 
@@ -2350,11 +2335,16 @@ export function tui_queue_begin(t: *TuiState, out: *buf.Buf, prefer_steer: bool,
 	local kind = recs[base2 + 3] as u32
 	local mutable = t.queue_offs.ptr as *u64
 	mutable[base2 + 4] = TUI_QUEUE_INFLIGHT as u64
+	if t.on_queue ~= nil and not t.on_queue(t.update_ctx) then
+		mutable[base2 + 4] = TUI_QUEUE_PENDING as u64
+		return false
+	end
 	id_out[0] = id
 	kind_out[0] = kind
 	commit_prompt_to_transcript(t, out as *const buf.Buf)
 	hist_push(t, out.ptr as *const u8, out.len)
-	queue_notify(t)
+	t.queue_rev += 1
+	t.force_full_redraw = 1
 	return true
 end
 
@@ -3390,6 +3380,56 @@ function compute_wrap_lines(out: *const buf.Buf, max_cols: u32, lb: *buf.Buf): u
 	end
 
 	return lb.len / 24
+end
+
+// For a local edit, rewrap just the hard lines between the two cursors.
+// Later lines keep their breaks; only the byte offsets move.
+export function rewrap_edit(out: *const buf.Buf, width: u32, lines: *buf.Buf, scratch: *buf.Buf, before: usize, cursor: usize, old_len: usize): bool
+	if lines.len == 0 or before > old_len or cursor > out.len then return false end
+	local start = before
+	if cursor < start then start = cursor end
+	start = logical_bol(out, start)
+	local stop = logical_eol(out, cursor)
+	local old_stop = old_len - (out.len - stop)
+	local first: usize = 0
+	local hi = lines.len / 24
+	while first < hi do
+		local mid = first + (hi - first) / 2
+		local off, _end = wrap_line_get(lines, mid)
+		if off < start then first = mid + 1 else hi = mid end
+	end
+	local last = first
+	while last < lines.len / 24 do
+		local off, _end = wrap_line_get(lines, last)
+		if off > old_stop then break end
+		last += 1
+	end
+	local part: buf.Buf
+	part.ptr = ((out.ptr as u64) + (start as u64)) as *u8
+	part.len = stop - start; part.cap = part.len
+	local count = compute_wrap_lines(&part, width, scratch)
+	if count == 0 then return false end
+	local rows = scratch.ptr as *u64
+	for i in 0 ..< count do
+		rows[i * 3] += start as u64
+		rows[i * 3 + 1] += start as u64
+	end
+	if count == last - first then host.mem_copy(&lines.ptr[first * 24], scratch.ptr, scratch.len)
+	else
+		if not buf.buf_reserve(lines, scratch.len) then return false end
+		buf_delete_range(lines, first * 24, last * 24)
+		if not buf_insert_bytes(lines, first * 24, scratch.ptr, scratch.len) then return false end
+	end
+	if out.len ~= old_len then
+		local all = lines.ptr as *u64
+		local j = first + count
+		while j < lines.len / 24 do
+			all[j * 3] = all[j * 3] + (out.len as u64) - (old_len as u64)
+			all[j * 3 + 1] = all[j * 3 + 1] + (out.len as u64) - (old_len as u64)
+			j += 1
+		end
+	end
+	return true
 end
 
 function cursor_to_visual(out: *const buf.Buf, lb: *const buf.Buf, nlines: usize, cursor: usize): (u32, u32)
@@ -4975,7 +5015,10 @@ function tx_invalidate_heights(t: *TuiState, from_idx: u32)
 end
 
 function tx_sync_heights(t: *TuiState, width: u32, margin: u32)
-	if t.tx_vis_width ~= width or t.tx_vis_prefix.len < 4 then
+	local padded = t.rows >= tab_height(t, t.rows) + 14 and width >= 28
+	if t.tx_vis_width ~= width or t.tx_vis_margin ~= margin or t.tx_vis_padded ~= padded or t.tx_vis_prefix.len < 4 then
+		t.tx_vis_margin = margin
+		t.tx_vis_padded = padded
 		buf.buf_clear(&t.tx_vis_prefix)
 		local zero: u32 = 0
 		local _z = buf.buf_push_bytes(&t.tx_vis_prefix, &zero as *const u8, 4)
@@ -5274,6 +5317,7 @@ function compose_and_flush_screen(
 			t.tool_anchor = 0
 		end
 
+		t.tx_view_top = top
 		if t.tx_scroll > 0 and tail_start > 0 and top < cached_vis then
 			local anchor_line = tx_find_row_line(t, tail_start, top)
 			if anchor_line < tail_start then
@@ -6043,7 +6087,7 @@ function click_chat(t: *TuiState, ev: *const KeyEvent)
 end
 
 function scroll_chat(t: *TuiState, up: bool, step: u32)
-	if up and t.on_older ~= nil and t.tx_scroll + step + t.rows >= tx_prefix_get(t, t.tx_count) then t.on_older(t.update_ctx) end
+	if up and t.on_older ~= nil and t.tx_view_top <= step then t.on_older(t.update_ctx) end
 	t.tx_anchor = 0
 	if up then
 		t.tx_scroll += step
@@ -6502,6 +6546,7 @@ function complete_command(out: *buf.Buf, cursor: *usize, cl: *const CompList, su
 	local entries = cl.entries.ptr as *const Completion
 	local item = &entries[cl.selected]
 	local idx = item.desc
+	if submit and item.score > 0 then return true end
 	if not buf.buf_reserve(out, item.len + 2) then return false end
 	buf.buf_clear(out)
 	local _cmd = buf.buf_push_bytes(out, &cl.items.ptr[item.off], item.len)
@@ -6953,6 +6998,12 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	local _ws0 = host.term_winsize(&t.cols, &t.rows)
 	local draft_ver: u64 = 1
 	local wrap_ver: u64 = 0
+	local edit_from: usize = 0
+	local old_size: usize = 0
+	local local_edit = false
+	local changed_rows: buf.Buf
+	local _rows = buf.buf_init(&changed_rows, 0)
+	defer buf.buf_free(&changed_rows)
 	local wrap_w: u32 = 0
 	local comp_ver: u64 = 0
 	local comp_cursor: usize = 0
@@ -6971,7 +7022,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		if cur_cols == 0 then cur_cols = 80 end
 		local cur_text_w = editor_width(panel_width(cur_cols, home_screen(t)))
 		if wrap_ver ~= draft_ver or wrap_w ~= cur_text_w or wlines.len == 0 then
-			local _nl = compute_wrap_lines(out, cur_text_w, &wlines)
+			if wrap_w ~= cur_text_w or not local_edit or not rewrap_edit(out, cur_text_w, &wlines, &changed_rows, edit_from, cursor, old_size) then
+				local _nl = compute_wrap_lines(out, cur_text_w, &wlines)
+			end
 			wrap_ver = draft_ver
 			wrap_w = cur_text_w
 		end
@@ -7003,6 +7056,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			if ev.mod_mask == 0 or hover then break end
 		end
 
+		edit_from = cursor
+		old_size = out.len
+		local_edit = ev.kind == KEY_CHAR or ev.kind == KEY_BACKSPACE or ev.kind == KEY_DELETE or ev.kind == KEY_PASTE
 		if t.job_open and activity_key(t, &ev) then continue end
 		if ev.kind == KEY_RESIZE then
 			local _ws1 = host.term_winsize(&t.cols, &t.rows)
