@@ -376,7 +376,7 @@ def allonsy(cmd, work):
         assigned = tomllib.loads(settings.read_text())['roles']['implementer']
         assert assigned == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
         tty.send(b'\x03\x03')
-        tty.expect(b'\x1b[28;6H\x1b[?25h')
+        tty.expect(b'\x1b[29;6H\x1b[?25h')
         assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
     finally:
         tty.close()
@@ -439,7 +439,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · Gemini 4 Carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'\x1b[28;6H\x1b[?25h')
+        tty.expect(b'\x1b[29;6H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect('Switched model -> custom/Gemini 4 Neon · xhigh'.encode())
         if not remote:
@@ -469,12 +469,12 @@ def model_picker(cmd, work, remote=False):
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
             tty.send(b'\x1b')  # leave settings
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[29;6H\x1b[?25h')
             tty.send(b'/provider\rremove saved\r\r')
             tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
             tty.expect(b'[No]')
             tty.send(b'\r')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[29;6H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
             tty.send(b'/provider\radd custom\r\rhttp://localhost\r')
             tty.expect(b'API key (masked')
@@ -482,7 +482,7 @@ def model_picker(cmd, work, remote=False):
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[29;6H\x1b[?25h')
             assert 'name = "localhost"' not in config.read_text()
     finally:
         tty.close()
@@ -568,7 +568,7 @@ def provider_setup(cmd, work):
             tty.expect(b'Model list unavailable')
             assert calls[-1] == ('/missing/models', None, None)
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[29;6H\x1b[?25h')
             assert config.read_text() == saved
             tty.send(custom + b'\r' + base + b'/v1/\rlocal-key\r')
             tty.expect(b'Select Model')
@@ -836,15 +836,16 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\r')
             assert requests.get(timeout=4)[-1]['content'] == 'draft π'
         elif scenario == 'restore':
-            tty.send(b'!touch unexpected\rcancel this\rsecond draft')
+            tty.send(b'!touch unexpected\rcancel this\r')
             tty.expect(b'queued 2')
+            tty.send(b'second draft')
             tty.expect(b'second draft')
             tty.send(b'\x1b[200~\x03')
             tty.expect(b'queued 1')
             tty.send(b'\x1b')
             tty.expect(b'[aborted]')
-            tty.expect(b'!touch unexpected')
-            tty.expect(b'second draft')
+            restored = tty.redraw(108)
+            assert [row.strip(' │') for row in restored[27:29]] == ['!touch unexpected', 'second draft'], restored
             tty.send(b'\r')
             turn = requests.get(timeout=4)
             assert turn[-1]['content'] == '!touch unexpected\nsecond draft', turn
@@ -1199,7 +1200,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'COMMAND_READY')
             # Streaming frames also show the draft cursor. Wait for the idle footer.
             tty.expect('GPT-5 · OpenAI Compatible'.encode())
-            tty.expect(b'\x1b[28;12H\x1b[?25h')
+            tty.expect(b'\x1b[29;12H\x1b[?25h')
             tty.send(b'\r')
             tty.expect(b'Unknown or malformed command')
             tty.send(b'/help unexpected\r')

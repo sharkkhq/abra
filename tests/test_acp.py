@@ -235,7 +235,7 @@ def peer():
                 tag, num = recall_turn.group(1), int(recall_turn.group(2))
                 answer = (f'summary {tag} {num}\nFOLDED_SOURCE_{tag}_{num}\n' + ('detail line\n' * 180))
             else:
-                answer = 'SECOND_ANSWER' if text == 'queued correction' else 'ack'
+                answer = 'SECOND_ANSWER' if text.rsplit('\nCurrent request:\n', 1)[-1] == 'queued correction' else 'ack'
             send(method='session/update', params=dict(sessionId=sid, update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text=answer))))
             result = {'stopReason': 'end_turn'}
@@ -319,7 +319,8 @@ def history(cmd, work, env):
             if kind in (3, 10):
                 records.append((kind, flags))
             offset += 40 + size
-        assert records == [(10, 8), (3, 0), (10, 16)] * 3, records
+        # DIRECT_START, assistant, DIRECT_END, then display-only RESPONSE_META.
+        assert records == [(10, 8), (3, 0), (10, 16), (10, 64)] * 3, records
         turns = [json.loads(s) for s in (work / 'requests').read_text().splitlines()]
         assert turns[0][0] == turns[1][0] and turns[1][1] == 'second A', turns
         assert turns[1][0] != turns[2][0] and 'first A' not in turns[2][1], turns
