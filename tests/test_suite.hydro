@@ -2528,6 +2528,9 @@ function test_shades(): i64
 	local name = "shades"
 	local p: shades.Palette
 	shades.init(&p, 0 as *const u64)
+	p.truecolor = true
+	local foreground = "10;rgb:88/88/88"
+	if not shades.control(&p, foreground, buf.cstr_len(foreground)) or p.rgb then return fail(name, "waiting for background") end
 	local dark = "11;rgb:1010/1818/2020"
 	local light = "11;rgb:FA/F8/F6"
 	local normal = "4;2;rgb:FF/88/FF"
@@ -3175,14 +3178,14 @@ function test_extensions(envp: *const u64): i64
 		return fail(name, "load_agent_body content mismatch")
 	end
 
-	// 13c. Plugin runtime: zero-plugin fast path, untrusted isolation, allonsy
+	// 13c. Built-in commands, untrusted isolation and legacy Allonsy deduplication.
 	local rt: plugins.PluginRuntime
 	plugins.plugins_init(&rt, envp, 0 as *tui.TuiState, 0)
 	defer plugins.plugins_free(&rt)
 
 	local pcnt0 = plugins.plugins_load(&rt, empty_dir, empty_len, empty_dir, empty_len, false)
-	if pcnt0 ~= 0 or (rt.vm as u64) ~= 0 or (rt.heap as u64) ~= 0 then
-		return fail(name, "zero-plugin fast path did not stay lazy")
+	if pcnt0 ~= 1 or rt.cmd_count ~= 2 then
+		return fail(name, "missing built-in Allonsy commands")
 	end
 
 	local untrusted_src = "def on_system_prompt(ctx=None):\n    return 'UNTRUSTED'\n"
@@ -3190,11 +3193,11 @@ function test_extensions(envp: *const u64): i64
 		return fail(name, "failed writing untrusted plugin")
 	end
 	local pcnt_u0 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, false)
-	if pcnt_u0 ~= 0 then
+	if pcnt_u0 ~= 1 then
 		return fail(name, "untrusted project plugin was loaded")
 	end
 	local pcnt_u1 = plugins.plugins_load(&rt, empty_dir, empty_len, p_proj, p_proj_len, true)
-	if pcnt_u1 ~= 1 then
+	if pcnt_u1 ~= 2 then
 		return fail(name, "trusted project plugin was not loaded")
 	end
 
@@ -3260,8 +3263,8 @@ function test_extensions(envp: *const u64): i64
 	if not plugins.plugins_format_list(&rt, &list_out) then
 		return fail(name, "plugins_format_list failed")
 	end
-	if not has_sub(&list_out, "/allonsy") or has_sub(&list_out, "/roles") or rt.cmd_count ~= 1 then
-		return fail(name, "Allonsy must register only /allonsy")
+	if not has_sub(&list_out, "/allonsy") or not has_sub(&list_out, "/allons-y") or rt.cmd_count ~= 2 then
+		return fail(name, "Allonsy command or alias missing")
 	end
 
 	pass(name)

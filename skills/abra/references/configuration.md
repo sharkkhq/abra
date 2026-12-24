@@ -1,7 +1,7 @@
 ~/.abra/settings.toml via /config or /settings:
 ```toml
 [code_mode]
-chai = false
+chai = true
 insist = false
 [subagents]
 enabled = true

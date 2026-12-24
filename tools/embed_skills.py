@@ -1,4 +1,4 @@
-"""Compile bundled Markdown to static Hydro strings. No runtime files or VM."""
+"""Compile bundled resources to static Hydro strings. No runtime files."""
 import ast
 import json
 from pathlib import Path
@@ -62,6 +62,8 @@ def build():
             pages[f'{key}/{ref.stem}'] = text
 
     yield 'module_version 1, 0, 0\nimport "buf.hydro" as buf\nregion text'
+    allonsy = Path('plugins/allonsy/plugin.py').read_text(encoding='utf-8')
+    yield f'export function allonsy(): *const u8\n\treturn {literal(allonsy)}\nend'
     updater = Path('install.sh').read_text(encoding='utf-8')
     yield f'export function updater(): *const u8\n\treturn {literal(updater)}\nend'
     yield 'export function entry(i: usize): (*const u8, *const u8)'

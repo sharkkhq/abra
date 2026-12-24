@@ -60,7 +60,7 @@ abra:
 
 hydro: abra $(HYDRO_MODS)
 
-abra/bundled.hydro: tools/embed_skills.py install.sh src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
+abra/bundled.hydro: tools/embed_skills.py install.sh src/plugins.hydro plugins/allonsy/plugin.py skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
 	python3 tools/embed_skills.py $@
 
 $(HYDRO_MODS): | abra/bundled.hydro abra/version.hydro
@@ -75,7 +75,7 @@ abra/version.hydro: VERSION | abra
 abra/version.asm: abra/version.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/tools.asm abra/prompts.asm abra/agent.asm: abra/bundled.hydro
+abra/tools.asm abra/prompts.asm abra/plugins.asm abra/agent.asm: abra/bundled.hydro
 abra/http.asm abra/mcp.asm abra/tool_server.asm abra/acp.asm abra/provider.asm abra/server.asm abra/agent.asm: abra/version.hydro
 
 abra/buf.asm: src/buf.hydro asm/host.asm | abra

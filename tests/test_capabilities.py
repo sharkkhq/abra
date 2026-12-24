@@ -119,9 +119,9 @@ def run(cmd, root, mock):
         assert 'tradeoffs and invariants' in prompt and 'focused tests' in prompt
         assert 'read(ranges=' in prompt and 'already in context' in prompt
         assert 'Do not search for patch utilities' in prompt and 'Adjacent bash' in prompt
-        assert 'Chai' not in prompt and 'MCP runs' not in prompt
+        assert 'Chai for predictable dependent steps' in prompt and 'use the chai tool first' not in prompt and 'MCP runs' not in prompt
         tools = {t['function']['name']:t['function']['description'] for t in first['tools']}
-        assert 'chai' not in tools and 'preconditions' in tools['bash'] and 'exit status' in tools['bash']
+        assert 'chai' in tools and '/bin/sh' in tools['bash'] and 'exit status' in tools['bash']
         assert all(s not in prompt.lower() for s in ('review', 'commit', 'push', 'gemini 4', 'deepseek'))
         assert (root/'made').read_text()=='ok'
         results = follow['messages'][-3:]
@@ -205,12 +205,13 @@ def run(cmd, root, mock):
         assert ('chai' in [t['function']['name'] for t in body['tools']]) == active
         if '--system-prompt' in flags:
             assert prompt.startswith('Custom only\n')
+    policy.write_text('[code_mode]\nchai = false\n')
+    subprocess.run([*cmd,'--no-session','--no-plugins','-p','brief'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    native = {t['function']['name']: t['function']['description'] for t in mock.requests[-1]['tools']}
+    assert 'chai' not in native and 'preconditions' in native['bash']
     policy.unlink()
 
-    # Model assignments come from Allonsy. Generic guidance appears once.
-    plugin = root/'.abra/plugins/allonsy/plugin.py'
-    plugin.parent.mkdir(parents=True)
-    plugin.symlink_to(Path(__file__).resolve().parents[1]/'plugins/allonsy/plugin.py')
+    # Built-in Allonsy needs no plugin files. Generic guidance appears once.
     subprocess.run([*cmd,'--no-session','--subagents','--code-mode','hybrid','-p','Fix it. carte blanche!'],
                    cwd=root,env=env,check=True,capture_output=True,timeout=8)
     body = mock.requests[-1]

@@ -318,7 +318,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	a.activity.fd = -1
 	a.session.fd = -1
 	prov.provider_cfg_init(&a.p_cfg)
-	a.p_cfg.enable_chai = 0 // native tools (off) by default; --code-mode hybrid opts in
+	a.p_cfg.enable_chai = 0 // Set after loading user settings and CLI overrides.
 	pstore.provider_store_init(&a.prov_store)
 	cfgmod.settings_init(&a.settings)
 
@@ -3708,7 +3708,7 @@ function print_help()
 	print_stdout("  --standalone              Run this terminal without the shared server\n")
 	print_stdout("  --context-window <tokens> Working window override (ABRA_CONTEXT_WINDOW)\n")
 	print_stdout("  --token <secret>          Bearer token for serve/--connect (or ABRA_SERVER_TOKEN)\n")
-	print_stdout("  --code-mode <off|hybrid>  Enable/disable embedded Chai Code Mode (default: off)\n")
+	print_stdout("  --code-mode <off|hybrid>  Enable/disable embedded Chai Code Mode (default: hybrid)\n")
 	print_stdout("  --continue                Continue the latest conversation in this project\n")
 	print_stdout("  --session <path.abra>     Open a specific ABRA1 file instead of project history\n")
 	print_stdout("  --no-session              Ephemeral run\n")
@@ -8409,7 +8409,7 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 		return true
 	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /road /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /road /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allons-y /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
 		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
@@ -8751,9 +8751,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local cmv = argv[i as usize] as *const u8
 			if buf.bytes_ieq(cmv, buf.cstr_len(cmv), "off", 3) then
 				a.p_cfg.enable_chai = 0
-			else
+			elseif buf.bytes_ieq(cmv, buf.cstr_len(cmv), "hybrid", 6) then
 				a.p_cfg.enable_chai = 1
-			end
+			else print_stderr("Expected --code-mode hybrid|off\n"); return 2 end
 		elseif buf.bytes_eq(arg, alen, "--mode", 6) and i + 1 < argc then
 			i = i + 1
 			local mv = argv[i as usize] as *const u8

@@ -248,8 +248,8 @@ def install_allonsy(work):
 
 def allonsy(cmd, work):
     # Run the bundled Chai plugin with a local-only catalog. No provider is executed.
-    install_allonsy(work)
     config = work / '.abra'
+    config.mkdir(exist_ok=True)
     settings = config / 'plugin-data' / 'allonsy.json'
     providers = config / 'providers.toml'
     providers.write_text('version = 1\nactive = "github-copilot"\n[[provider]]\nname = "github-copilot"\n'
@@ -299,7 +299,12 @@ def allonsy(cmd, work):
     tty = Terminal(args, work, path='/nonexistent')
     try:
         tty.expect(b'What would you like')
-        tty.send(b'/allonsy\r\r')
+        tty.send(b'/allons-y\redit prompts\rallons-y!\r')
+        tty.expect(b'Prompt: allons-y!')
+        tty.send(b'\x15Use my team\r')
+        tty.expect(b'Edit prompts')
+        assert json.loads(settings.read_text())['triggers']['allons-y!'] == 'Use my team'
+        tty.send(b'\x03\r')
         tty.expect('MAI Code 2 · low'.encode())
         tty.send(b'mai code\rremove\r')
         tty.expect(b'Remove from role')

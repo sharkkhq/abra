@@ -26,7 +26,7 @@ ROLE_LABELS = {
 
 GIT_GUIDANCE = "In Git repositories, make small, frequent commits."
 DEFAULT_ALL_TRIGGER = "carte blanche!"
-COMMANDS = ["/allonsy"]
+COMMANDS = ["/allons-y", "/allonsy"]
 
 
 # ============================================================================
@@ -299,6 +299,7 @@ def active_guidance(cfg):
 def default_config():
     return {
         "roles": clone_role_models(DEFAULT_ROLE_MODELS),
+        "git_guidance": GIT_GUIDANCE,
         "invariants_enabled": True,
         "invariants_custom": "",
         "triggers": {},
@@ -320,6 +321,9 @@ def load_config():
         return cfg
     if not isinstance(data, dict):
         return cfg
+
+    if isinstance(data.get("git_guidance"), str):
+        cfg["git_guidance"] = data["git_guidance"]
 
     if "roles" in data:
         cfg["roles"] = normalize_role_models(data["roles"], DEFAULT_ROLE_MODELS)
@@ -345,7 +349,7 @@ def load_config():
         for key in trigs.keys():
             value = trigs[key]
             if isinstance(key, str) and key != "" and isinstance(value, str):
-                clean[key] = value
+                clean[key.lower()] = value
         cfg["triggers"] = clean
 
     return cfg
@@ -406,7 +410,7 @@ def preview_lines(cfg):
     raw_lines.append("\u2022 Problem-Solver: " + format_role_summary(roles["problemSolver"]))
     raw_lines.append("")
     raw_lines.append("Always-on guidance:")
-    raw_lines.append(GIT_GUIDANCE)
+    raw_lines.append(cfg["git_guidance"] or "(disabled)")
     raw_lines.append("")
     raw_lines.append("Model guidance:")
 
@@ -516,6 +520,47 @@ def edit_role(role, cfg):
             save_config(cfg)
 
 
+def edit_prompts(cfg):
+    while True:
+        triggers = role_triggers(cfg)
+        keys = ["allons-y!", DEFAULT_ALL_TRIGGER, "j'accuse!"]
+        for key in triggers:
+            if key not in keys:
+                keys.append(key)
+        opts = ["Git guidance", "Delegation guidance"]
+        for key in keys:
+            kind = "custom" if key in cfg["triggers"] else "from roles"
+            opts.append({"label": key, "desc": kind})
+        opts.append("+ Add shortcut")
+        choice = abra.ui.select("Edit prompts", opts)
+        if choice < 0:
+            return
+        if choice < 2:
+            field = "git_guidance" if choice == 0 else "invariants_custom"
+            hint = "Empty disables Git guidance" if choice == 0 else "Empty restores role guidance"
+            value = abra.ui.input(opts[choice], hint, False, cfg[field])
+            if value is None:
+                continue
+            cfg[field] = value.strip()
+        else:
+            if choice == len(opts) - 1:
+                key = abra.ui.input("New shortcut", "Trigger phrase")
+                if not key or not key.strip():
+                    continue
+                key = key.strip().lower()
+            else:
+                key = keys[choice - 2]
+            current = triggers.get(key, "")
+            value = abra.ui.input("Prompt: " + key, "Empty removes override", False, current)
+            if value is None or value == current:
+                continue
+            if value.strip():
+                cfg["triggers"][key] = value.strip()
+            elif key in cfg["triggers"]:
+                del cfg["triggers"][key]
+        save_config(cfg)
+
+
 def open_menu():
     cfg = load_config()
     while True:
@@ -544,6 +589,7 @@ def open_menu():
             "desc": inv_kind,
         })
 
+        opts.append({"group": "Prompts", "label": "Edit prompts", "desc": "Guidance and shortcuts"})
         opts.append({
             "group": "Settings",
             "label": "Reset to defaults",
@@ -571,6 +617,8 @@ def open_menu():
             else:
                 notify("info", "Model guidance disabled.")
         elif choice == len(ROLE_KEYS) + 2:
+            edit_prompts(cfg)
+        elif choice == len(ROLE_KEYS) + 3:
             if abra.ui.confirm("Reset all Allonsy settings?", False):
                 cfg = default_config()
                 save_config(cfg)
@@ -584,8 +632,8 @@ def open_menu():
 # ============================================================================
 
 def on_system_prompt(ctx=None):
-    guidance = active_guidance(load_config())
-    return GIT_GUIDANCE + "\n" + guidance if guidance else GIT_GUIDANCE
+    cfg = load_config()
+    return (cfg["git_guidance"] + "\n" + active_guidance(cfg)).strip()
 
 
 def on_user_prompt(text, ctx=None):
@@ -594,5 +642,5 @@ def on_user_prompt(text, ctx=None):
 
 
 def on_command(cmd, args, ctx=None):
-    if cmd == "/allonsy":
+    if cmd in COMMANDS:
         open_menu()

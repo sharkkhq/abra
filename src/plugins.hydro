@@ -9,6 +9,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as cb
 import "buf.hydro" as buf
+import "bundled.hydro" as bundled
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
 import "tui.hydro" as tui
@@ -556,6 +557,12 @@ function _nat_ui_input(vm: *u8, rt: *PluginRuntime, args: *const u64, argc: u64)
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
 	end
 	defer buf.buf_free(&out)
+	if argc >= 4 then
+		local initial, n = cb.cb_val_as_str(args[3])
+		if (initial as u64) == 0 or not buf.buf_push_bytes(&out, initial, n) then
+			return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "Cannot initialize input")
+		end
+	end
 	if not tui.tui_input(rt.tui_st, tb.ptr as *const u8, pb.ptr as *const u8, masked, &out) then
 		return cb.VAL_NONE
 	end
@@ -983,7 +990,7 @@ end
 
 function _prelude_src(out: *buf.Buf): bool
 	buf.buf_clear(out)
-	local ok = buf.buf_push_cstr(out, "import json as _json\nclass _AbraUI:\n    def select(self, title, items):\n        opts = []\n        for it in items:\n            if isinstance(it, str):\n                opts.append({\"label\": it, \"desc\": \"\"})\n            else:\n                opts.append(it)\n        return _plug_ui_select(str(title), _json.dumps(opts))\n    def input(self, title, placeholder=\"\", mask=False):\n        v = _plug_ui_input(str(title), str(placeholder), 1 if mask else 0)\n        return None if v is None else v\n    def confirm(self, title, default_yes=False):\n        return bool(_plug_ui_confirm(str(title), 1 if default_yes else 0))\n    def notify(self, level, msg):\n        return _plug_ui_notify(str(level), str(msg))\nclass _AbraStore:\n    def get(self, plugin_id):\n        v = _plug_store_get(str(plugin_id))\n        return \"\" if v is None else v\n    def set(self, plugin_id, data):\n        return bool(_plug_store_set(str(plugin_id), str(data)))\nclass _AbraCtx:\n    def __init__(self, plugin_id, cwd, home):\n        self.plugin_id = plugin_id\n        self.cwd = cwd\n        self.home = home\nclass _AbraAPI:\n    def __init__(self):\n        self.ui = _AbraUI()\n        self.store = _AbraStore()\n    def models(self):\n        raw = _plug_models()\n        try:\n            return _json.loads(raw)\n        except Exception:\n            return []\n    def rebuild_system_prompt(self):\n        return _plug_rebuild_prompt()\nabra = _AbraAPI()\n_ABRA_NS = {}\n_ABRA_CTX = {}\n_ABRA_CWD = \"\"\n_ABRA_HOME = \"\"\ndef _abra_set_env(cwd, home):\n    global _ABRA_CWD, _ABRA_HOME\n    _ABRA_CWD = cwd\n    _ABRA_HOME = home\ndef _abra_sorted_indices():\n    idxs = list(_ABRA_NS.keys())\n    i = 1\n    while i < len(idxs):\n        j = i\n        while j > 0 and idxs[j] < idxs[j - 1]:\n            tmp = idxs[j]\n            idxs[j] = idxs[j - 1]\n            idxs[j - 1] = tmp\n            j = j - 1\n        i = i + 1\n    return idxs\ndef _abra_load_plugin(idx, pid, src):\n    ns = {\"__name__\": pid, \"abra\": abra}\n    try:\n        exec(src, ns)\n    except Exception as e:\n        _plug_ui_notify(\"error\", \"plugin \" + str(pid) + \" failed to load: \" + str(e))\n        return False\n    _ABRA_NS[idx] = ns\n    _ABRA_CTX[idx] = _AbraCtx(pid, _ABRA_CWD, _ABRA_HOME)\n    cmds = ns.get(\"COMMANDS\", [])\n    if isinstance(cmds, list):\n        for c in cmds:\n            if isinstance(c, str):\n                _plug_reg_cmd(c, idx)\n    return True\ndef _abra_hook_system(cwd):\n    global _ABRA_CWD\n    _ABRA_CWD = cwd\n    parts = []\n    for idx in _abra_sorted_indices():\n        ns = _ABRA_NS[idx]\n        ctx = _ABRA_CTX[idx]\n        ctx.cwd = cwd\n        fn = ns.get(\"on_system_prompt\")\n        if not callable(fn):\n            continue\n        try:\n            res = fn(ctx)\n        except Exception as e:\n            _plug_ui_notify(\"warn\", \"plugin \" + ctx.plugin_id + \" on_system_prompt error: \" + str(e))\n            continue\n        if isinstance(res, str) and len(res) > 0:\n            parts.append(res)\n    return \"\\n\\n\".join(parts)\ndef _abra_hook_user(text):\n    cur = text\n    for idx in _abra_sorted_indices():\n        ns = _ABRA_NS[idx]\n        ctx = _ABRA_CTX[idx]\n        fn = ns.get(\"on_user_prompt\")\n        if not callable(fn):\n            continue\n        try:\n            res = fn(cur, ctx)\n        except Exception as e:\n            _plug_ui_notify(\"warn\", \"plugin \" + ctx.plugin_id + \" on_user_prompt error: \" + str(e))\n            continue\n        if isinstance(res, str):\n            cur = res\n    return cur\ndef _abra_run_cmd(idx, cmd, args):\n    ns = _ABRA_NS.get(idx)\n    if ns is None:\n        return False\n    ctx = _ABRA_CTX.get(idx)\n    fn = ns.get(\"on_command\")\n    if not callable(fn):\n        return False\n    try:\n        fn(cmd, args, ctx)\n    except Exception as e:\n        _plug_ui_notify(\"error\", \"plugin \" + ctx.plugin_id + \" command error: \" + str(e))\n        return False\n    return True\n" as *const u8)
+	local ok = buf.buf_push_cstr(out, "import json as _json\nclass _AbraUI:\n    def select(self, title, items):\n        opts = []\n        for it in items:\n            if isinstance(it, str):\n                opts.append({\"label\": it, \"desc\": \"\"})\n            else:\n                opts.append(it)\n        return _plug_ui_select(str(title), _json.dumps(opts))\n    def input(self, title, placeholder=\"\", mask=False, initial=\"\"):\n        v = _plug_ui_input(str(title), str(placeholder), 1 if mask else 0, str(initial))\n        return None if v is None else v\n    def confirm(self, title, default_yes=False):\n        return bool(_plug_ui_confirm(str(title), 1 if default_yes else 0))\n    def notify(self, level, msg):\n        return _plug_ui_notify(str(level), str(msg))\nclass _AbraStore:\n    def get(self, plugin_id):\n        v = _plug_store_get(str(plugin_id))\n        return \"\" if v is None else v\n    def set(self, plugin_id, data):\n        return bool(_plug_store_set(str(plugin_id), str(data)))\nclass _AbraCtx:\n    def __init__(self, plugin_id, cwd, home):\n        self.plugin_id = plugin_id\n        self.cwd = cwd\n        self.home = home\nclass _AbraAPI:\n    def __init__(self):\n        self.ui = _AbraUI()\n        self.store = _AbraStore()\n    def models(self):\n        raw = _plug_models()\n        try:\n            return _json.loads(raw)\n        except Exception:\n            return []\n    def rebuild_system_prompt(self):\n        return _plug_rebuild_prompt()\nabra = _AbraAPI()\n_ABRA_NS = {}\n_ABRA_CTX = {}\n_ABRA_CWD = \"\"\n_ABRA_HOME = \"\"\ndef _abra_set_env(cwd, home):\n    global _ABRA_CWD, _ABRA_HOME\n    _ABRA_CWD = cwd\n    _ABRA_HOME = home\ndef _abra_sorted_indices():\n    idxs = list(_ABRA_NS.keys())\n    i = 1\n    while i < len(idxs):\n        j = i\n        while j > 0 and idxs[j] < idxs[j - 1]:\n            tmp = idxs[j]\n            idxs[j] = idxs[j - 1]\n            idxs[j - 1] = tmp\n            j = j - 1\n        i = i + 1\n    return idxs\ndef _abra_load_plugin(idx, pid, src):\n    ns = {\"__name__\": pid, \"abra\": abra}\n    try:\n        exec(src, ns)\n    except Exception as e:\n        _plug_ui_notify(\"error\", \"plugin \" + str(pid) + \" failed to load: \" + str(e))\n        return False\n    _ABRA_NS[idx] = ns\n    _ABRA_CTX[idx] = _AbraCtx(pid, _ABRA_CWD, _ABRA_HOME)\n    cmds = ns.get(\"COMMANDS\", [])\n    if isinstance(cmds, list):\n        for c in cmds:\n            if isinstance(c, str):\n                _plug_reg_cmd(c, idx)\n    return True\ndef _abra_hook_system(cwd):\n    global _ABRA_CWD\n    _ABRA_CWD = cwd\n    parts = []\n    for idx in _abra_sorted_indices():\n        ns = _ABRA_NS[idx]\n        ctx = _ABRA_CTX[idx]\n        ctx.cwd = cwd\n        fn = ns.get(\"on_system_prompt\")\n        if not callable(fn):\n            continue\n        try:\n            res = fn(ctx)\n        except Exception as e:\n            _plug_ui_notify(\"warn\", \"plugin \" + ctx.plugin_id + \" on_system_prompt error: \" + str(e))\n            continue\n        if isinstance(res, str) and len(res) > 0:\n            parts.append(res)\n    return \"\\n\\n\".join(parts)\ndef _abra_hook_user(text):\n    cur = text\n    for idx in _abra_sorted_indices():\n        ns = _ABRA_NS[idx]\n        ctx = _ABRA_CTX[idx]\n        fn = ns.get(\"on_user_prompt\")\n        if not callable(fn):\n            continue\n        try:\n            res = fn(cur, ctx)\n        except Exception as e:\n            _plug_ui_notify(\"warn\", \"plugin \" + ctx.plugin_id + \" on_user_prompt error: \" + str(e))\n            continue\n        if isinstance(res, str):\n            cur = res\n    return cur\ndef _abra_run_cmd(idx, cmd, args):\n    ns = _ABRA_NS.get(idx)\n    if ns is None:\n        return False\n    ctx = _ABRA_CTX.get(idx)\n    fn = ns.get(\"on_command\")\n    if not callable(fn):\n        return False\n    try:\n        fn(cmd, args, ctx)\n    except Exception as e:\n        _plug_ui_notify(\"error\", \"plugin \" + ctx.plugin_id + \" command error: \" + str(e))\n        return False\n    return True\n" as *const u8)
 	return ok and buf.buf_push_cstr(out, "def _abra_pick_model(title, current=''):\n    raw = _plug_ui_pick_model(str(title), str(current))\n    return None if raw is None else _json.loads(raw)\nabra.ui.pick_model = _abra_pick_model\n")
 end
 
@@ -1074,7 +1081,9 @@ function _load_one_plugin(rt: *PluginRuntime, idx: usize, path_ptr: *const u8, p
 		return false
 	end
 	defer buf.buf_free(&src)
-	if not buf.read_file_all(pathbuf.ptr as *const u8, &src) then
+	if buf.bytes_eq(path_ptr, path_len, "builtin:allonsy", 15) then
+		if not buf.buf_push_cstr(&src, bundled.allonsy()) then return false end
+	elseif not buf.read_file_all(pathbuf.ptr as *const u8, &src) then
 		return false
 	end
 
@@ -1174,6 +1183,8 @@ export function plugins_load(rt: *PluginRuntime, home_ptr: *const u8, home_len: 
 	end
 	defer buf.buf_free(&dirbuf)
 
+	// Reserve the ID before discovery so a legacy installation cannot run twice.
+	if not _disc_add(&dl, "allonsy", 7, "builtin:allonsy", 15) then return 0 end
 	if trust_project and (cwd_ptr as u64) ~= 0 and cwd_len > 0 then
 		buf.buf_clear(&dirbuf)
 		local _d1 = buf.buf_push_bytes(&dirbuf, cwd_ptr, cwd_len)
@@ -1191,12 +1202,6 @@ export function plugins_load(rt: *PluginRuntime, home_ptr: *const u8, home_len: 
 		end
 		local _h3 = buf.buf_push_cstr(&dirbuf, ".abra/plugins" as *const u8)
 		_scan_plugin_dir(dirbuf.ptr as *const u8, dirbuf.len, &dl)
-	end
-
-	if dl.count == 0 then
-		buf.buf_clear(&rt.home_buf)
-		buf.buf_clear(&rt.cwd_buf)
-		return 0
 	end
 
 	_disc_sort(&dl)
