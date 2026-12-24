@@ -46,13 +46,13 @@ Use a streaming `fetch` or your backend's SSE relay. Native browser `EventSource
 
 All paths below are relative to `/v1`. Use the returned opaque session ID for `:id`.
 
-`catalogETags` in capabilities indicates conditional reads. Send the quoted `ETag` from a previous catalog response in `If-None-Match` to receive a bodyless `304` if unchanged. Applies to sessions, models, providers, tools and capabilities. Root catalogs and session snapshots support sequential HTTP/1.1 keep-alive; authenticate every request. Never retry an uncertain mutation.
+`Abra-Protocol: 1` and `Abra-Features` advertise support on HTTP responses without a separate handshake. Older hosts without these headers use full snapshots. `catalogETags` in capabilities indicates conditional reads. Send the quoted `ETag` from a previous catalog response in `If-None-Match` to receive a bodyless `304` if unchanged. Applies to sessions, models, providers, tools and capabilities. Root catalogs and session snapshots support sequential HTTP/1.1 keep-alive; authenticate every request. Never retry an uncertain mutation.
 
 With `historyTail`, `GET /sessions/:id?tail=N` returns the last N committed messages and matching cards. `msg_count` remains the full count; `messageOffset` (default zero) is the number omitted. Card positions remain absolute. Increase N to load earlier history. Older servers may ignore the parameter and return the full snapshot.
 
 | Method and path | Behavior |
 | --- | --- |
-| `GET /health` | Public `{ok, version, pid, port, sessions}`. |
+| `GET /health` | Public on loopback: `{ok, version, protocol, road, pid, port, sessions}`. `road` reports whether a listener is bound. |
 | `GET /capabilities` | Version, supported operations, default `cwd`, `defaultModel`, tool settings, agents, skills and plugin commands. |
 | `GET /providers` | Configured provider IDs, wire types and default models. Credentials and endpoint overrides are omitted. |
 | `GET /models` | Array of `{id, name, provider}` plus optional `wire` and `efforts`. Use the full ID; append `#effort=high` only when offered. |
@@ -87,7 +87,7 @@ Choose one response style:
 - `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...], toolCards?:[...]}` with this turn's new records on the submitting stream.
 - `"async":true`: receive `202` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
 
-`GET /sessions/:id/events` replays the current or most recent turn, follows it live if busy, then closes. Send `Last-Event-ID` with the last complete SSE `id` string to resume after that frame. IDs are opaque; keep them as strings. The next prompt, idle eviction or restart can expire the replay. On `409`, fetch the committed session. Without a cursor replace the partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
+Adjacent text deltas can share a frame. Replay cursors are assigned after batching; tool and state transitions remain distinct. `GET /sessions/:id/events` replays the current or most recent turn, follows it live if busy, then closes. Send `Last-Event-ID` with the last complete SSE `id` string to resume after that frame. IDs are opaque; keep them as strings. The next prompt, idle eviction or restart can expire the replay. On `409`, fetch the committed session. Without a cursor replace the partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
 
 | SSE event | Data |
 | --- | --- |
@@ -106,7 +106,7 @@ For Copilot and Antigravity ACP, Abra's MCP server sends `tool_call` and `tool_c
 
 `POST /sessions/:id/abort` with `{}` requests cancellation. For abort and steering requests, send the acknowledged stream's `Last-Event-ID` to reject stale controls with `409` if that turn has ended. Wait for `done` or `busy:false` before submitting another turn. Completed tool effects can remain. `"cancelOnDisconnect":true` opts a synchronous prompt into cancellation when the client disconnects. `POST /sessions/:id/background` with `{}` releases that cancellation for the current streaming prompt. Wait for acknowledgment before disconnecting, then use `GET /sessions/:id/events` to follow the turn without resending it. `POST /sessions/:id/steer` requests a yield to the next main-agent message, preserving partial text and skipping unstarted native calls. Running foreground tools, including shells and subagents, finish before Abra interrupts generation or requests ACP cancellation. Background MCP jobs do not delay the yield. `POST /sessions/:id/unsteer` withdraws a pending request but cannot undo cancellation or replay skipped calls. Send the next message after the turn settles.
 
-For a live session list, subscribe to **`GET /events`** before fetching `/sessions`. Ignore SSE comments. Each `session` event includes `{type, id, busy, updatedMs}`. Types: `created`, `attached`, `detached`, `updated`, `started`, `completed`, `cancelled`, `failed`, `deleted`. Refresh a changed ID, follow the selected turn via `/sessions/:id/events`, and refetch the list after reconnecting. This feed carries no transcript and has no durable cursor.
+For a live session list, subscribe to **`GET /events`** before fetching `/sessions`. Use `GET /events?session=:id` for one session. Ignore SSE comments. Each `session` event includes `{type, id, busy, updatedMs}`. Types: `created`, `attached`, `detached`, `updated`, `started`, `completed`, `cancelled`, `failed`, `deleted`. Refresh a changed ID, follow the selected turn via `/sessions/:id/events`, and refetch the list after reconnecting. This feed carries no transcript and has no durable cursor.
 
 ### Request metrics and tool outcomes
 
