@@ -66,6 +66,7 @@ def palette(cmd, work):
     try:
         startup = tty.expect(b'\x1b[?25h')
         assert b'\x1b]11;?\x07' in startup and b'\x1b]10;?\x07' in startup
+        assert b'\x1b[0;100;97m' in startup and b'48;2;' not in startup
         tty.send(b'draft')
         tty.expect(b'draft')
         tty.expect(b'\x1b[?25h')
@@ -73,6 +74,11 @@ def palette(cmd, work):
                                      (b'6060/6060/6060', (96, 96, 96), 1, b'\x07'),
                                      (b'8080/8080/8080', (128, 128, 128), -1, b'\x1b\\'),
                                      (b'FA/F8/F6', (250, 248, 246), -1, b'\x07')]:
+            ink = b'ee/f0/ff' if sign > 0 else b'10/10/18'
+            tty.send(b'\x1b]10;rgb:' + ink + end)
+            partial = tty.expect(b'\x1b[?25h')
+            if base == (16, 24, 32):
+                assert b'48;2;' not in partial
             tty.send(b'\x1b]11;rgb:' + rgb + end)
             output = tty.expect(b'\x1b[?25h')
             assert b'draft' in output and b'rgb:' not in output
@@ -101,6 +107,17 @@ def palette(cmd, work):
         assert b'rgb:' not in tty.expect(b'draft!')
     finally:
         tty.close()
+    tty = Terminal(args, work)
+    try:
+        initial = tty.expect(b'\x1b[?25h')
+        assert b'\x1b[0;100;97m' in initial and b'\x1b[22;2m' in initial
+        assert not re.search(rb'(?:38|48);5;', initial)
+        tty.send(b'\x1b]10;rgb:11/22/33\x07\x1b]11;rgb:fa/f8/f6\x07')
+        tty.expect(b'\x1b[0;47;30m')
+        tty.send(b'/')
+        assert b'\x1b[0;7m' in tty.expect(b'\x1b[?1003h')
+    finally:
+        tty.close()
     tty = Terminal(args, work, term='vt100')
     try:
         assert b'48;' not in tty.expect(b'\x1b[?25h')
@@ -115,7 +132,7 @@ def composer(cmd, work):
     try:
         initial = tty.expect(b'\x1b[?25h')
         assert b'\x1b[?1006h' in initial and b'\x1b[20;20H' in initial
-        assert len(set(re.findall(rb'48;5;(\d+)m', initial))) == 1 and b'ctx 0' not in initial and b'turn 0' not in initial
+        assert b'\x1b[0;100;97m' in initial and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
         assert home[19].startswith(' ' * 16 + '▍  What would you like') and len(home[19]) == 92, home
@@ -131,9 +148,9 @@ def composer(cmd, work):
         tty.send(b'\x15\x7f\x15')  # erase both lines before opening the menu
         tty.send(b'/\x1b[B\r')
         title = tty.expect(b'Select Model')
-        assert b'\x1b[8;1H' in title and b' ' * 6 + b'\x1b[0;48;5;' in title, title[-160:]
+        assert b'\x1b[8;1H' in title and b' ' * 6 + b'\x1b[0;100;97m' in title, title[-160:]
         picker = tty.expect(b'\x1b[10;11H\x1b[?25h')
-        assert 'Search…'.encode() in picker and len(set(re.findall(rb'48;5;(\d+)m', picker))) == 3
+        assert 'Search…'.encode() in picker and all(code in picker for code in (b'\x1b[0;100;97m', b'\x1b[0;7m', b'\x1b[0m\x1b[22;2m'))
         assert b'Google Antigravity ACP' in picker and b'Claude Sonnet 5.5' in picker and b'xhigh' not in picker
         assert b'\x1b[23;1H' in picker and b'\x1b[1m+ Add Provider' in picker
         tty.send(b'neon')
@@ -668,7 +685,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'partial')
             tty.send(b'\x1b[<64;13;4M')
             scrolled = tty.expect(b'Return to bottom')
-            assert re.search(rb'\x1b\[0;48;5;\d+m\x1b\[1m', scrolled), scrolled
+            assert b'\x1b[0;7m\x1b[1m' in scrolled, scrolled
             y = int(re.findall(rb'\x1b\[(\d+);1H', scrolled)[-1])
             tty.expect(b'3 lines')
             replies.put('x' * 240)
@@ -690,8 +707,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b[1;92mi\x1b[0;92mn\x1b[0;32mking\x1b[0;2m')
             tty.send(b'wrong\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
-            gray = rb'\x1b\[22;38;5;2(?:3[2-9]|4\d|5[0-5])m' + '▍'.encode() + rb'\x1b\[0;48;5;\d+m  '
-            assert re.search(gray + b'second', queued) and re.search(gray + b'line', queued), queued
+            muted = b'\x1b[22;2m' + '▍'.encode() + b'\x1b[0;100;97m  '
+            assert muted + b'second' in queued and muted + b'line' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
                 turn = requests.get(timeout=4)
