@@ -31,6 +31,8 @@ export const REC_LABEL: u8 = 11
 export const REC_SESSION_INFO: u8 = 12
 export const REC_USAGE: u8 = 13
 export const REC_HEAD: u8 = 14
+export const INFO_TITLE: u16 = 4 // REC_SESSION_INFO, plain UTF-8 chat title
+export const INFO_CWD: u16 = 5 // REC_SESSION_INFO, absolute working directory
 export const FLAG_MESSAGE_JSON: u16 = 1
 // On-disk record flag for a validated backward content reference. EntryNode
 // exposes the public flags (FLAG_MESSAGE_JSON) without this internal bit.
@@ -161,6 +163,8 @@ export struct Recent
 	title_len: usize
 	updated: u64
 	created: u64
+	cwd_off: usize
+	cwd_len: usize
 end
 
 region text
@@ -929,7 +933,60 @@ export function history_create(s: *Session, home: *const buf.Buf, cwd: *const bu
 	if host.rand_fill(&nonce[0], 8) ~= 0 or not buf.buf_push_u64(path, host.time_real_ns()) or
 		not buf.buf_push_byte(path, 45) or not buf.buf_push_hex(path, &nonce[0], 8) or
 		not buf.buf_push_cstr(path, ".abra") or not buf.buf_ensure_nul(path) then return false end
-	return session_create_new(s, path.ptr, &id[0])
+	if not session_create_new(s, path.ptr, &id[0]) then return false end
+	// Remember the working directory so /resume can reopen sessions across projects.
+	if cwd.len > 0 and session_append(s, REC_SESSION_INFO, INFO_CWD, 0, cwd.ptr as *const u8, cwd.len) == 0 then
+		session_close(s)
+		return false
+	end
+	return true
+end
+
+// Copy the committed branch (root..leaf) of one journal into a new file.
+// Head markers are structural, so the fork starts from its own recorded leaf.
+function copy_branch(src: *const Session, dst_path: *const u8, project_id8: *const u8, out: *Session): bool
+	if not session_create_new(out, dst_path, project_id8) then return false end
+	local ids: buf.Buf
+	local pay: buf.Buf
+	if not buf.buf_init(&ids, 0) then session_close(out); return false end
+	defer buf.buf_free(&ids)
+	if not buf.buf_init(&pay, 0) then session_close(out); return false end
+	defer buf.buf_free(&pay)
+	if not session_branch_path(src, src.hdr.leaf_id, &ids) then session_close(out); return false end
+	local path = ids.ptr as *const u32
+	local parent: u32 = 0
+	local i: usize = 0
+	while i < ids.len / 4 do
+		local id = path[i]
+		local node = &src.nodes[(id - 1) as usize]
+		i = i + 1
+		if node.kind == REC_HEAD then continue end
+		buf.buf_clear(&pay)
+		if not session_read_payload(src, id, &pay) then session_close(out); return false end
+		local new_id = session_append(out, node.kind, node.flags, parent, pay.ptr as *const u8, pay.len)
+		if new_id == 0 then session_close(out); return false end
+		parent = new_id
+	end
+	if not session_sync(out) then session_close(out); return false end
+	return true
+end
+
+// Fork the active branch into a new session of the same project, optionally
+// retitled. The source journal is never modified.
+export function history_fork(src: *const Session, home: *const buf.Buf, out: *Session, path: *buf.Buf, title_ptr: *const u8, title_len: usize): bool
+	local nonce: [8]u8
+	buf.buf_clear(path)
+	if not history_dir(home, &src.hdr.project_id[0] as *const u8, true, path) then return false end
+	if host.rand_fill(&nonce[0], 8) ~= 0 or not buf.buf_push_u64(path, host.time_real_ns()) or
+		not buf.buf_push_byte(path, 45) or not buf.buf_push_cstr(path, "fork-") or
+		not buf.buf_push_hex(path, &nonce[0], 8) or not buf.buf_push_cstr(path, ".abra") or
+		not buf.buf_ensure_nul(path) then return false end
+	if not copy_branch(src, path.ptr as *const u8, &src.hdr.project_id[0] as *const u8, out) then return false end
+	if title_len > 0 and session_append(out, REC_SESSION_INFO, INFO_TITLE, out.hdr.leaf_id, title_ptr, title_len) == 0 then
+		session_close(out)
+		return false
+	end
+	return true
 end
 
 // Find the first committed user record (skipping any leading metadata).
@@ -974,10 +1031,34 @@ function preview_find_user(fd: i64, fsz: u64, out_rec: *AbraRecHdr, out_payload_
 	return 0
 end
 
+// Read the recorded working directory of a session. Only the leading records
+// are inspected; a session without the marker keeps an empty cwd.
+function preview_cwd(fd: i64, fsz: u64, out: *buf.Buf): bool
+	local off: u64 = ABRA_HDR_SZ as u64
+	local expected_id: u32 = 1
+	local scanned: usize = 0
+	while off < fsz and scanned < 8 do
+		if fsz - off < (ABRA_REC_HDR_SZ as u64) then return false end
+		local rec: AbraRecHdr
+		local rrc = pread_exact_rc(fd, &rec as *u8, ABRA_REC_HDR_SZ, off)
+		if rrc ~= 1 then return false end
+		local payload_off = off + (ABRA_REC_HDR_SZ as u64)
+		if not rec_header_sane(&rec, expected_id, fsz, payload_off) then return false end
+		if verify_rec_crc(fd, &rec, payload_off, rec.disk_len as u64) ~= 1 then return false end
+		if rec.kind == REC_SESSION_INFO and rec.flags == INFO_CWD then
+			return read_payload(fd, payload_off, rec.codec, rec.raw_len as usize, rec.disk_len as usize, out)
+		end
+		off = payload_off + (rec.disk_len as u64)
+		expected_id = expected_id + 1
+		scanned = scanned + 1
+	end
+	return false
+end
+
 // Look at headers and the first prompt only. Browsing never opens a writer,
 // takes no lock and triggers no repair. Leading metadata and a stale header
 // are tolerated because committed records are authoritative.
-function preview(path: *const u8, id: *const u8, entry: *Recent, title: *buf.Buf, want_title: bool): bool
+function preview(path: *const u8, id: *const u8, entry: *Recent, title: *buf.Buf, want_title: bool, cwd: *buf.Buf): bool
 	local fd = host.fs_open_ro(path)
 	if fd < 0 then return false end
 	defer do local _close = host.fs_close(fd) end
@@ -998,20 +1079,50 @@ function preview(path: *const u8, id: *const u8, entry: *Recent, title: *buf.Buf
 		if h.updated_ms < rec.ts_ms then entry.updated = rec.ts_ms end
 		if h.created_ms > 0 and h.created_ms <= rec.ts_ms then entry.created = h.created_ms end
 	end
+	if (cwd as u64) ~= 0 then
+		buf.buf_clear(cwd)
+		if not preview_cwd(fd, fsz, cwd) or cwd.len == 0 or cwd.ptr[0] ~= 47 then buf.buf_clear(cwd) end
+	end
 	buf.buf_clear(title)
 	return not want_title or read_payload(fd, payload_off, rec.codec, rec.raw_len as usize, rec.disk_len as usize, title)
 end
 
-export function history_list(home: *const buf.Buf, cwd: *const buf.Buf, pool: *buf.Buf, entries: *buf.Buf, latest: bool): bool
-	local id: [8]u8
-	local path: buf.Buf
+function hex_digit(c: u8): u8
+	if c >= 48 and c <= 57 then return c - 48 end
+	if c >= 97 and c <= 102 then return c - 87 end
+	if c >= 65 and c <= 70 then return c - 55 end
+	return 255
+end
+
+function hex16_valid(s: *const u8): bool
+	local i: usize = 0
+	while i < 16 do
+		if hex_digit(s[i]) == 255 then return false end
+		i = i + 1
+	end
+	return true
+end
+
+function hex16_decode(s: *const u8, out8: *u8)
+	local i: usize = 0
+	while i < 8 do
+		local hi = hex_digit(s[i * 2]) << 4
+		local lo = hex_digit(s[(i * 2) + 1])
+		out8[i] = hi | lo
+		i = i + 1
+	end
+end
+
+// Collect every session file inside one project directory, newest first.
+function scan_sessions(path: *buf.Buf, prefix: usize, id: *const u8, pool: *buf.Buf, entries: *buf.Buf, latest: bool, want_cwd: bool): bool
 	local title: buf.Buf
-	if not buf.buf_init(&path, 0) then return false end
-	defer buf.buf_free(&path)
+	local cwd: buf.Buf
 	if not buf.buf_init(&title, 0) then return false end
 	defer buf.buf_free(&title)
-	if not project_id(cwd, &id[0]) or not history_dir(home, &id[0], false, &path) then return false end
-	local prefix = path.len
+	if not buf.buf_init(&cwd, 0) then return false end
+	defer buf.buf_free(&cwd)
+	local cwd_p: *buf.Buf = &cwd
+	if not want_cwd then cwd_p = 0 as *buf.Buf end
 	local fd = host.fs_open_ro(path.ptr)
 	if fd < 0 then return fd == -2 end
 	defer do local _close = host.fs_close(fd) end
@@ -1031,9 +1142,11 @@ export function history_list(home: *const buf.Buf, cwd: *const buf.Buf, pool: *b
 			while n < span and p[n] ~= 0 do n += 1 end
 			if n == span or n <= 24 or not buf.bytes_eq(((p as u64) + ((n - 5) as u64)) as *const u8, 5, ".abra", 5) then continue end
 			path.len = prefix
-			if not buf.buf_push_bytes(&path, ((p as u64) + 19) as *const u8, n - 19) or not buf.buf_ensure_nul(&path) then return false end
+			if not buf.buf_push_bytes(path, ((p as u64) + 19) as *const u8, n - 19) or not buf.buf_ensure_nul(path) then return false end
 			local e: Recent
-			if not preview(path.ptr, &id[0], &e, &title, not latest) then continue end
+			e.cwd_off = 0
+			e.cwd_len = 0
+			if not preview(path.ptr, id, &e, &title, not latest, cwd_p) then continue end
 			if not buf.buf_reserve(entries, sizeof(Recent)) then return false end
 			local list = entries.ptr as *Recent
 			local i = entries.len / sizeof(Recent)
@@ -1052,8 +1165,63 @@ export function history_list(home: *const buf.Buf, cwd: *const buf.Buf, pool: *b
 			e.title_off = pool.len
 			e.title_len = title.len
 			if not buf.buf_push_bytes(pool, title.ptr, title.len) then return false end
+			e.cwd_off = pool.len
+			e.cwd_len = cwd.len
+			if not buf.buf_push_bytes(pool, cwd.ptr, cwd.len) then return false end
 			list[i] = e
 			entries.len += sizeof(Recent)
+		end
+	end
+	return true
+end
+
+export function history_list(home: *const buf.Buf, cwd: *const buf.Buf, pool: *buf.Buf, entries: *buf.Buf, latest: bool): bool
+	local id: [8]u8
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if not project_id(cwd, &id[0]) or not history_dir(home, &id[0], false, &path) then return false end
+	return scan_sessions(&path, path.len, &id[0], pool, entries, latest, false)
+end
+
+// List sessions from every project directory, newest first, with their
+// recorded working directories so /resume can cross projects.
+export function history_list_all(home: *const buf.Buf, pool: *buf.Buf, entries: *buf.Buf): bool
+	local root: buf.Buf
+	local path: buf.Buf
+	if not buf.buf_init(&root, 0) then return false end
+	defer buf.buf_free(&root)
+	if not buf.buf_init(&path, 0) then return false end
+	defer buf.buf_free(&path)
+	if home.len == 0 or home.ptr[0] ~= 47 then return false end
+	if not buf.buf_push_bytes(&root, home.ptr, home.len) or not buf.buf_push_cstr(&root, "/.abra/sessions") then return false end
+	if not buf.buf_ensure_nul(&root) then return false end
+	local fd = host.fs_open_ro(root.ptr)
+	if fd < 0 then return fd == -2 end
+	defer do local _close = host.fs_close(fd) end
+	local block: [8192]u8
+	while true do
+		local size = host.fs_getdents64(fd as i32, &block[0], 8192)
+		if size == -4 then continue end
+		if size <= 0 then return size == 0 end
+		local pos: usize = 0
+		while pos + 19 <= (size as usize) do
+			local p = ((&block[0] as u64) + (pos as u64)) as *const u8
+			local span = (p[16] as usize) | ((p[17] as usize) << 8)
+			if span < 20 or pos + span > (size as usize) then return false end
+			pos += span
+			if p[18] ~= 4 and p[18] ~= 0 then continue end
+			local n: usize = 19
+			while n < span and p[n] ~= 0 do n += 1 end
+			if n ~= 35 then continue end
+			local name = ((p as u64) + 19) as *const u8
+			if not hex16_valid(name) then continue end
+			local id: [8]u8
+			hex16_decode(name, &id[0])
+			buf.buf_clear(&path)
+			if not buf.buf_push_bytes(&path, root.ptr, root.len) or not buf.buf_push_byte(&path, 47) then return false end
+			if not buf.buf_push_bytes(&path, name, 16) or not buf.buf_push_byte(&path, 47) or not buf.buf_ensure_nul(&path) then return false end
+			if not scan_sessions(&path, path.len, &id[0], pool, entries, false, true) then return false end
 		end
 	end
 	return true
