@@ -135,8 +135,8 @@ def palette(cmd, work):
             tty.send(b'/')
             output += tty.expect(b'\x1b[?1003h')
             backgrounds = {tuple(map(int, m)) for m in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
-            edge = re.search(rb'38;2;(\d+);(\d+);(\d+)m' + '▍'.encode(), output)
-            assert edge and edge[0].removesuffix('▍'.encode()) + b'/ commands   @ files' in output
+            edge = re.search(rb'38;2;(\d+);(\d+);(\d+)m' + '│'.encode(), output)
+            assert edge and edge[0].removesuffix('│'.encode()) + b'/ commands   @ files' in output
             accent = tuple(map(int, edge.groups()))
             assert accent[1] > max(accent[0], accent[2]), accent
             assert len(backgrounds) == 2, backgrounds
@@ -151,15 +151,15 @@ def palette(cmd, work):
         assert b'100;97m' not in initial and b'\x1b[22;92m/ commands   @ files' in initial
         assert not re.search(rb'(?:38|48);5;', initial)
         tty.send(b'\x1b]10;rgb:11/22/33\x07\x1b]11;rgb:fa/f8/f6\x07')
-        light = tty.expect(b'\x1b[22;32m' + '▍'.encode())
+        light = tty.expect(b'\x1b[22;32m' + '│'.encode())
         assert b'47;30m' not in light
         tty.send(b'\x1b]11;rgb:7f/7f/7f\x07/')
         menu = tty.expect(b'\x1b[?1003h')
         assert b'\x1b[0;7m' in menu and b'\x1b[22;32m/' in menu
         tty.send(b'\x1b]4;2;rgb:70/80/70\x07')
-        tty.expect(b'\x1b[22;39m' + '▍'.encode())
+        tty.expect(b'\x1b[22;39m' + '│'.encode())
         tty.send(b'\x1b]4;10;rgb:00/10/00\x07')
-        tty.expect(b'\x1b[22;92m' + '▍'.encode())
+        tty.expect(b'\x1b[22;92m' + '│'.encode())
     finally:
         tty.close()
     tty = Terminal(args, work, term='vt100')
@@ -179,13 +179,20 @@ def composer(cmd, work):
         assert b'100;97m' not in initial and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
-        assert home[19].startswith(' ' * 16 + '▍  What would you like') and len(home[19]) == 92, home
-        assert initial.count('▍'.encode()) == 3 and b'22;92m' + '▍'.encode() in initial
+        assert home[19].startswith(' ' * 16 + '│  What would you like') and len(home[19]) == 92, home
+        assert home[18].strip() == '╭' + '─' * 74 + '╮' and home[20].strip() == '╰' + '─' * 74 + '╯'
+        assert initial.count('│'.encode()) == 2 and b'22;92m' + '│'.encode() in initial
         assert 'Gemini 4 Neon · high · Google Antigravity ACP' in home[22] and home[22].endswith('/ commands   @ files')
-        tty.send(b'first\x0asecond')
+        tty.send(b'prefix \x1b[200~one\r\ntwo\r\n\x1b[201~ + \x1b[200~three\x1b[201~!')
+        tty.expect(b'[ +1 line pasted ]!')
+        folded = tty.redraw(108)
+        assert 'prefix [ +2 lines pasted ] + [ +1 line pasted ]!' in folded[19], folded
+        tty.send(b'\x1b[D\x1b[D')
+        tty.expect(b'three!')
+        tty.send(b'\x03first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '▍  first' in enlarged[18] and enlarged[19].strip() == '▍  second', enlarged
+        assert '│  first' in enlarged[18] and enlarged[19].strip(' │') == 'second' and enlarged[19].endswith('│'), enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
@@ -755,9 +762,11 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b';1H  \x1b[0;32mthinking\x1b[0;2m')
             tty.expect(b';1H  \x1b[1;92mt\x1b[0;92mh')
             tty.expect(b'\x1b[1;92mi\x1b[0;92mn\x1b[0;32mking\x1b[0;2m')
-            tty.send(b'wrong\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
+            tty.send(b'\x1b[200~wrong\x1b[201~')
+            tty.expect(b'[ +1 line pasted ]')
+            tty.send(b'\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
-            muted = b'\x1b[22;2m' + '▍'.encode() + b'\x1b[0m  '
+            muted = b'\x1b[22;2m' + '│'.encode() + b'\x1b[0m  '
             assert muted + b'> second' in queued and muted + b'line' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
@@ -949,7 +958,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b[?25h')
             rows = tty.redraw(108)
             top = next(i for i, row in enumerate(rows, 1) if '╭── diff' in row)
-            bottom = next(i for i, row in enumerate(rows, 1) if '╰──' in row)
+            bottom = next(i for i, row in enumerate(rows, 1) if i > top and '╰──' in row)
             for start, end in [((1, top), (20, bottom)), ((20, bottom - 1), (5, top + 1))]:
                 x, y = start
                 a, b = end
@@ -974,12 +983,12 @@ def provider(cmd, work, version=None, scenario='abort'):
             narrow = tty.redraw(40)
             assert any('description' in row and '│' in row for row in narrow), narrow
             assert all(len(row) < 40 for row in narrow), narrow
-            tiny = tty.redraw(24, 34)
+            tiny = tty.redraw(24, 36)
             assert any('Name: Rosa' in row for row in tiny), tiny
             assert any('description' in row for row in tiny), tiny
             assert wide == tty.redraw(108)
-            top = next(i for i, row in enumerate(wide, 1) if '╭─' in row)
-            bottom = next(i for i, row in enumerate(wide, 1) if '╰─' in row)
+            top = next(i for i, row in enumerate(wide, 1) if '┬' in row)
+            bottom = next(i for i, row in enumerate(wide, 1) if '┴' in row)
             tty.send(f'\x1b[<0;1;{top}M\x1b[<32;90;{bottom}M\x1b[<0;90;{bottom}m'.encode())
             tty.expect(b'\x1b]52;c;')
             copied = base64.b64decode(tty.expect(b'\x07')).decode()
@@ -1055,12 +1064,18 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(' · GPT-5 · '.encode())
             chat = tty.redraw(108)
             short_name = 'Fix 東京 terminal layou...'
-            assert chat[0].strip().startswith(short_name) and chat[3].strip() == '▍  original', chat
+            assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
             assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
-            assert chat[27].strip() == '▍  Follow up…' and len(chat[27]) == 106, chat
-            assert chat[2] == chat[4] == chat[26] == chat[28], chat
+            assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
+            assert chat[2] == ' ' * 20 + '╭' + '─' * 84 + '╮', chat
+            assert chat[4] == ' ' * 20 + '╰' + '─' * 84 + '╯', chat
+            assert chat[3].index('│') == 20 and chat[3].rindex('│') == 105, chat
             assert not any('What would you like' in row for row in chat)
+            assert '\x1b[22;92moriginal' in tty.redraw(108, raw=True)[3]
+            tty.send(b'\x1b[<0;1;3M\x1b[<32;107;5M\x1b[<0;107;5m')
+            tty.expect(b'\x1b]52;c;')
+            assert base64.b64decode(tty.expect(b'\x07')) == b'original'
             tty.send(b'keep draft\x14')  # Ctrl+T
             tty.expect(b'What would you like')
             tabs = tty.redraw(108)
@@ -1085,7 +1100,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             narrow = tty.redraw(24)[0]
             assert 'Fix 東京' in narrow and '...' in narrow, narrow
             short = tty.redraw(24, 6)
-            assert not short[1] and not short[3] and 'keep draft' in short[4], short
+            assert short[2] == '╭' + '─' * 21 + '╮' and 'keep draft' in short[3] and short[4] == '╰' + '─' * 21 + '╯', short
             tty.redraw(108)
             # Two double-width characters precede the inactive tab.
             col = bar.index('Manual name') + 3
@@ -1102,9 +1117,11 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(short_name.encode())
             single = tty.redraw(108)
             assert 'Manual name' not in single[0] and 'keep draft' in single[27], single
+            tty.send(' \x1b[200~東京\r\nmore\x1b[201~!'.encode())
+            tty.expect(b'keep draft [ +2 lines pasted ]!')
             tty.send(b'\r')
             turn = requests.get(timeout=5)
-            assert turn[-2]['content'] == 'A short response.' and turn[-1]['content'] == 'keep draft', turn
+            assert turn[-2]['content'] == 'A short response.' and turn[-1]['content'] == 'keep draft 東京\nmore!', turn
             replies.put(['Ab', 'ra is ready.'])
             tty.expect(b'Abra is ready.')
     finally:

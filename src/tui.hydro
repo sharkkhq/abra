@@ -172,6 +172,10 @@ export struct TuiState
 	paste_match: u32
 	paste_saw_cr: u32
 	paste_pending: buf.Buf
+	paste_bytes: usize
+	paste_end: usize
+	paste_prefix: buf.Buf
+	paste_wrap: buf.Buf
 	// Mouse selection in one-based screen cells: 0 idle, 1 pressed, 2 dragging.
 	sel_state: u32
 	sel_row0: u32
@@ -203,7 +207,6 @@ export struct TuiState
 	tx_vis_valid: u32
 	tx_vis_width: u32
 	tx_vis_margin: u32
-	tx_vis_padded: bool
 	tx_view_top: u32
 end
 
@@ -1103,6 +1106,8 @@ export function tui_init(t: *TuiState)
 	local _q = buf.buf_init(&t.queue_pool, 0)
 	local _r = buf.buf_init(&t.queue_offs, 0)
 	local _s = buf.buf_init(&t.paste_pending, 0)
+	local _prefix = buf.buf_init(&t.paste_prefix, 0)
+	local _paste_wrap = buf.buf_init(&t.paste_wrap, 0)
 	local _sv1 = buf.buf_init(&t.scratch_vis.pool, 0)
 	local _sv2 = buf.buf_init(&t.scratch_vis.offs, 0)
 	local _ss1 = buf.buf_init(&t.scratch_screen.pool, 0)
@@ -1228,6 +1233,8 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.queue_pool)
 	buf.buf_free(&t.queue_offs)
 	buf.buf_free(&t.paste_pending)
+	buf.buf_free(&t.paste_prefix)
+	buf.buf_free(&t.paste_wrap)
 	frame_free(&t.scratch_vis)
 	frame_free(&t.scratch_screen)
 	frame_free(&t.scratch_dock)
@@ -2493,6 +2500,7 @@ export function tui_queue_restore(t: *TuiState)
 		end
 		local _d = buf.buf_push_bytes(&restored, t.busy_draft.ptr as *const u8, t.busy_draft.len)
 	end
+	t.paste_end = 0
 	buf.buf_free(&t.busy_draft)
 	t.busy_draft.ptr = restored.ptr
 	t.busy_draft.len = restored.len
@@ -3634,18 +3642,27 @@ function surface_row(frame: *FrameLines, line: *buf.Buf, width: u32, used: u32)
 	frame_push_line(frame, line.ptr, line.len)
 end
 
-// Keep the accent inside the existing horizontal padding on every visual row.
-function message_edge(t: *const TuiState, line: *buf.Buf, color: u32)
+function message_border(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, color: u32, top: bool)
+	if width < 8 then return end
+	local left = "╭"
+	local right = "╮"
+	if not top then left = "╰"; right = "╯" end
 	buf.buf_clear(line)
-	shade.paint(&t.palette, line, shade.SURFACE)
 	shade.paint(&t.palette, line, color)
-	local _edge = buf.buf_push_cstr(line, "▍")
-	shade.paint(&t.palette, line, shade.SURFACE)
+	local _left = buf.buf_push_cstr(line, left)
+	push_dashes(line, width - 2)
+	local _right = buf.buf_push_cstr(line, right) and push_esc(line, "[0m")
+	frame_push_line(frame, line.ptr, line.len)
 end
 
-function editor_pad(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, color: u32)
-	message_edge(t, line, color)
-	surface_row(frame, line, width, 1)
+function message_end(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width: u32, used: u32, color: u32)
+	if width >= 8 then
+		if used < width - 1 then push_spaces(line, width - 1 - used) end
+		shade.paint(&t.palette, line, color)
+		local _edge = buf.buf_push_cstr(line, "│")
+	end
+	local _reset = push_esc(line, "[0m")
+	frame_push_line(frame, line.ptr, line.len)
 end
 
 function model_offset(t: *const TuiState): usize
@@ -3823,10 +3840,13 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 	local _ri = buf.buf_init(&row, 0)
 	defer buf.buf_free(&wrapped)
 	defer buf.buf_free(&row)
-	local padded = t.rows >= tab_height(t, t.rows) + 14 and width >= 28
+	local indent_before = vis.indent
+	local box = t.cols * 4 / 5
+	if box > width or box == 0 then box = width end
+	vis.indent += width - box
 	local color = shade.ACCENT
 	if (pending as u64) ~= 0 then color = shade.SECONDARY end
-	if padded then editor_pad(t, vis, &row, width, color) end
+	message_border(t, vis, &row, box, color, true)
 	local i = start
 	while true do
 		local draft: buf.Buf
@@ -3841,26 +3861,31 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 			draft.len = len - 1
 		end
 		draft.cap = draft.len
-		local text_w = editor_width(width)
+		local text_w = editor_width(box)
 		local n = compute_wrap_lines(&draft, text_w, &wrapped)
 		local j: usize = 0
 		while j < n do
 			local s, e = wrap_line_get(&wrapped, j)
-			local indent = message_start(t, &row, width, color)
+			local indent = message_start(t, &row, box, color)
+			if (pending as u64) == 0 then shade.paint(&t.palette, &row, color) end
 			local w = push_trunc_str(&row, ((draft.ptr as u64) + (s as u64)) as *const u8, e - s, text_w)
-			surface_row(vis, &row, width, indent + w)
+			message_end(t, vis, &row, box, indent + w, color)
 			j += 1
 		end
 		if (pending as u64) ~= 0 then break end
 		i += 1
 	end
-	if padded then editor_pad(t, vis, &row, width, color) end
+	message_border(t, vis, &row, box, color, false)
+	vis.indent = indent_before
 	return i
 end
 
 function message_start(t: *const TuiState, line: *buf.Buf, width: u32, color: u32): u32
 	if width < 8 then buf.buf_clear(line); return 0 end
-	message_edge(t, line, color)
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, color)
+	local _edge = buf.buf_push_cstr(line, "│")
+	shade.paint(&t.palette, line, shade.SURFACE)
 	push_spaces(line, 2)
 	return 3
 end
@@ -4627,7 +4652,7 @@ function overlay_selection(t: *const TuiState, screen: *FrameLines)
 end
 
 // Match renderer styles even when the selection overlay inserts reverse video.
-function selection_prefix(p: *const u8, n: usize): (u32, bool)
+function selection_prefix(p: *const u8, n: usize, boxed: *bool): (u32, bool)
 	local i: usize = 0
 	local pad: u32 = 0
 	local dim = false
@@ -4649,12 +4674,16 @@ function selection_prefix(p: *const u8, n: usize): (u32, bool)
 	local left = n - i
 	if dim and (buf.bytes_starts_with(text, left, "╭", 3) or buf.bytes_starts_with(text, left, "╰", 3) or
 		buf.bytes_starts_with(text, left, "├", 3) or buf.bytes_starts_with(text, left, "─", 3)) then return 4294967295, false end
+	if buf.bytes_starts_with(text, left, "╭─", 6) or buf.bytes_starts_with(text, left, "╰─", 6) then return 4294967295, false end
+	if not dim and left > 3 and text[3] == 27 and buf.bytes_eq(text, 3, "│", 3) then
+		boxed[0] = true
+		return pad + 3, false
+	end
 	if dim or green then
 		if buf.bytes_starts_with(text, left, "│", 3) then return pad + 2, dim and left > 3 and text[3] == 32 end
 		if buf.bytes_starts_with(text, left, "•", 3) or buf.bytes_starts_with(text, left, "○", 3) or
 			buf.bytes_starts_with(text, left, "●", 3) then return pad + 2, false end
 	end
-	if pad == 0 and left > 3 and text[3] == 27 and buf.bytes_eq(text, 3, "▍", 3) then return 3, false end
 	return 0, false
 end
 
@@ -4672,7 +4701,8 @@ function selection_text(t: *const TuiState, out: *buf.Buf)
 	while r <= r1 and r <= t.prev_rows do
 		local p, n = frame_line_get(&t.prev_pool, &t.prev_offs, r - 1)
 		local from, to = selection_span(r, r0, c0, r1, c1)
-		local prefix, code = selection_prefix(p, n)
+		local boxed = false
+		local prefix, code = selection_prefix(p, n, &boxed)
 		if prefix >= to then r += 1; continue end
 		if from < prefix then from = prefix end
 		if code then indent = 0 end
@@ -4689,6 +4719,11 @@ function selection_text(t: *const TuiState, out: *buf.Buf)
 			end
 			local cp, size = utf8_decode_at(p, n, i)
 			if size == 0 then break end
+			if boxed and cp == 0x2502 then
+				local tail = i + size
+				while tail < n and p[tail] == 27 do tail = ansi_end(p, n, tail) end
+				if tail == n then break end
+			end
 			if separator and cp == 0x2502 then
 				if col >= from then local _space = buf.buf_push_byte(&line, 32) end
 			elseif col >= from and (code or rows.count > 0 or line.len > 0 or cp ~= 32) then
@@ -4975,10 +5010,8 @@ function tx_invalidate_heights(t: *TuiState, from_idx: u32)
 end
 
 function tx_sync_heights(t: *TuiState, width: u32, margin: u32)
-	local padded = t.rows >= tab_height(t, t.rows) + 14 and width >= 28
-	if t.tx_vis_width ~= width or t.tx_vis_margin ~= margin or t.tx_vis_padded ~= padded or t.tx_vis_prefix.len < 4 then
+	if t.tx_vis_width ~= width or t.tx_vis_margin ~= margin or t.tx_vis_prefix.len < 4 then
 		t.tx_vis_margin = margin
-		t.tx_vis_padded = padded
 		buf.buf_clear(&t.tx_vis_prefix)
 		local zero: u32 = 0
 		local _z = buf.buf_push_bytes(&t.tx_vis_prefix, &zero as *const u8, 4)
@@ -5877,7 +5910,9 @@ function render_composer_frame(
 	local metadata = eff_rows >= 3 and width >= 10 and (home or eff_rows >= 5)
 	local chrome: u32 = 0
 	if metadata then chrome += 1 end
-	if padded then chrome += 4 end
+	local bordered = width >= 8 and eff_rows >= chrome + 3
+	if bordered then chrome += 2 end
+	if padded then chrome += 2 end
 	local max_vis = (eff_rows * 30) / 100
 	if max_vis < 3 then max_vis = 3 end
 	local room = eff_rows - chrome
@@ -5896,8 +5931,21 @@ function render_composer_frame(
 		return
 	end
 
+	local prefix_len = t.paste_prefix.len
+	defer do t.paste_prefix.len = prefix_len end
+	local folded = t.paste_end > 0 and t.paste_end <= cursor and cursor <= out.len
+	if folded then
+		folded = buf.buf_push_bytes(&t.paste_prefix, &out.ptr[t.paste_end], out.len - t.paste_end)
+		if folded then
+			cursor = cursor - t.paste_end + prefix_len
+			out = &t.paste_prefix
+			wlines = &t.paste_wrap
+		end
+	end
 	local nlines = wlines.len / 24
-	if not rc.wrap_valid or nlines == 0 then
+	if folded then
+		nlines = compute_wrap_lines(out, text_w, wlines)
+	elseif not rc.wrap_valid or nlines == 0 then
 		if (cl as u64) ~= 0 or t.busy_wrap_width ~= text_w or nlines == 0 then
 			nlines = compute_wrap_lines(out, text_w, wlines)
 			if (cl as u64) == 0 then t.busy_wrap_width = text_w end
@@ -5967,7 +6015,7 @@ function render_composer_frame(
 		busy_status(t, line, width, rc.streaming)
 		frame_push_line(frame, line.ptr, line.len)
 	end
-	if padded then editor_pad(t, frame, line, width, shade.ACCENT) end
+	if bordered then message_border(t, frame, line, width, shade.ACCENT, true) end
 	local cur_row = frame.count + cur_vline - soff
 	local cur_col = margin + cur_vcol
 	if width >= 8 then cur_col += 3 end
@@ -5987,14 +6035,12 @@ function render_composer_frame(
 		else
 			used = push_trunc_str(line, seg, le - ls, text_w)
 		end
-		surface_row(frame, line, width, used + indent)
+		message_end(t, frame, line, width, used + indent, shade.ACCENT)
 		vi += 1
 	end
 
-	if padded then
-		editor_pad(t, frame, line, width, shade.ACCENT)
-		frame_push_line(frame, "", 0)
-	end
+	if bordered then message_border(t, frame, line, width, shade.ACCENT, false) end
+	if padded then frame_push_line(frame, "", 0) end
 	if metadata then model_row(t, frame, line, width) end
 	while below > 0 do
 		frame_push_line(frame, "", 0)
@@ -6591,7 +6637,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 		if tui_queue_count(t) == 0 then return true end
 		queue_cancel_latest(t)
 	elseif ev.kind == KEY_PASTE then
-		paste_flush(t, &t.busy_draft, &t.busy_cursor, t.paste_active == 0)
+		composer_paste(t, &t.busy_draft, &t.busy_cursor)
 	elseif ev.kind == KEY_ALT_CHAR and ev.cp == 101 then
 		if t.queue_edit_id == 0 and tui_queue_count(t) > 0 then
 			local _eb = queue_edit_begin(t)
@@ -6613,7 +6659,7 @@ function apply_busy_event(t: *TuiState, ev: *const KeyEvent): bool
 				buf.buf_clear(&t.busy_draft)
 				t.busy_cursor = 0
 			end
-		elseif t.busy_cursor > 0 and t.busy_draft.ptr[t.busy_cursor - 1] == 92 then
+		elseif t.busy_cursor > t.paste_end and t.busy_draft.ptr[t.busy_cursor - 1] == 92 then
 			t.busy_draft.ptr[t.busy_cursor - 1] = 10
 		elseif t.queue_edit_id ~= 0 then
 			local _es = queue_edit_submit(t, QUEUE_KEEP_KIND)
@@ -6841,6 +6887,7 @@ export function commit_prompt_to_transcript(t: *TuiState, out: *const buf.Buf)
 end
 
 function paste_begin(t: *TuiState)
+	t.paste_bytes = 0
 	t.paste_active = 1
 	t.paste_match = 0
 	t.paste_saw_cr = 0
@@ -6893,6 +6940,32 @@ function paste_flush(t: *TuiState, out: *buf.Buf, cursor_ptr: *usize, final: boo
 	end
 end
 
+// Keep the editable bytes intact. Only the prefix through the last completed
+// paste is projected; moving back into it restores ordinary editing.
+function composer_paste(t: *TuiState, out: *buf.Buf, cursor: *usize)
+	local before = cursor[0]
+	paste_flush(t, out, cursor, t.paste_active == 0)
+	t.paste_bytes += cursor[0] - before
+	if t.paste_active ~= 0 or t.paste_bytes == 0 or t.paste_bytes > cursor[0] then return end
+	local start = cursor[0] - t.paste_bytes
+	if start < t.paste_end then t.paste_end = 0 end
+	local prefix = &t.paste_prefix
+	if t.paste_end == 0 then buf.buf_clear(prefix) end
+	local lines: u64 = 1
+	local i = start
+	while i + 1 < cursor[0] do
+		if out.ptr[i] == 10 then lines += 1 end
+		i += 1
+	end
+	local suffix = " lines pasted ]"
+	if lines == 1 then suffix = " line pasted ]" end
+	if buf.buf_push_bytes(prefix, &out.ptr[t.paste_end], start - t.paste_end) and buf.buf_push_cstr(prefix, "[ +") and buf.buf_push_u64(prefix, lines) and buf.buf_push_cstr(prefix, suffix) then
+		t.paste_end = cursor[0]
+	else
+		t.paste_end = 0
+	end
+end
+
 // ============================================================================
 // Ultra-Reactive Raw-Mode Multi-Line Composer
 // ============================================================================
@@ -6911,7 +6984,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 	end
 
 	local cursor: usize = 0
+	defer do t.paste_end = 0 end
 	if (t._pad & 1) ~= 0 then
+		t.paste_end = 0
 		t._pad = t._pad & (~1 as u32)
 		cursor = out.len
 	elseif t.busy_draft.len > 0 then
@@ -6972,9 +7047,15 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 
 	local ev: KeyEvent
 	while true do
+		if cursor < t.paste_end then t.paste_end = 0 end
 		if out.len == 0 then t.literal_draft = false end
 		if comp_ver ~= draft_ver or comp_cursor ~= cursor or comp_literal ~= t.literal_draft then
-			if t.literal_draft then comp_clear(&cl) else comp_update(out, cursor, &cl, true) end
+			if t.literal_draft or (t.paste_end > 0 and cursor == t.paste_end) then
+				comp_clear(&cl)
+			else
+				comp_update(out, cursor, &cl, true)
+				if cl.tok_start < t.paste_end then comp_clear(&cl) end
+			end
 			comp_ver = draft_ver
 			comp_cursor = cursor
 			comp_literal = t.literal_draft
@@ -6982,14 +7063,16 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		local cur_cols = t.cols
 		if cur_cols == 0 then cur_cols = 80 end
 		local cur_text_w = editor_width(panel_width(cur_cols, home_screen(t)))
-		if wrap_ver ~= draft_ver or wrap_w ~= cur_text_w or wlines.len == 0 then
+		if t.paste_end > 0 then
+			wrap_w = 0
+		elseif wrap_ver ~= draft_ver or wrap_w ~= cur_text_w or wlines.len == 0 then
 			if wrap_w ~= cur_text_w or not local_edit or not rewrap_edit(out, cur_text_w, &wlines, &changed_rows, edit_from, cursor, old_size) then
 				local _nl = compute_wrap_lines(out, cur_text_w, &wlines)
 			end
 			wrap_ver = draft_ver
 			wrap_w = cur_text_w
 		end
-		rc.wrap_valid = true
+		rc.wrap_valid = t.paste_end == 0
 		render_composer_frame(t, out as *const buf.Buf, cursor, &cl as *const CompList, &wlines, &rc)
 		local hover = (cl.mode == 1 or cl.mode == 2) and rc.popup_rows > 0
 		local motion = hover or t.tab_hits.len > 0
@@ -7017,6 +7100,11 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			if ev.mod_mask == 0 or hover then break end
 		end
 
+		// Vertical navigation needs real offsets, not positions in the summary.
+		if t.paste_end > 0 and (ev.kind == KEY_UP or ev.kind == KEY_DOWN or ev.kind == KEY_PGUP or ev.kind == KEY_PGDN or
+			((ev.kind == KEY_CTRL or ev.kind == KEY_ALT_CHAR) and (ev.cp == 112 or ev.cp == 110))) then
+			local _raw_lines = compute_wrap_lines(out, cur_text_w, &wlines)
+		end
 		edit_from = cursor
 		old_size = out.len
 		local_edit = ev.kind == KEY_CHAR or ev.kind == KEY_BACKSPACE or ev.kind == KEY_DELETE or ev.kind == KEY_PASTE
@@ -7048,7 +7136,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			scroll_chat(t, ev.kind == KEY_WHEEL_UP, 3)
 			continue
 		elseif ev.kind == KEY_PASTE then
-			paste_flush(t, out, &cursor, t.paste_active == 0)
+			composer_paste(t, out, &cursor)
 			draft_ver += 1
 			t.tx_scroll = 0
 			t.tx_anchor = 0
@@ -7070,7 +7158,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 				rc.popup_dismissed = 0
 				continue
 			end
-			if cursor > 0 and out.ptr[cursor - 1] == 92 then
+			if cursor > t.paste_end and out.ptr[cursor - 1] == 92 then
 				out.ptr[cursor - 1] = 10
 				draft_ver += 1
 				t.tx_scroll = 0
@@ -7177,6 +7265,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 					buf.buf_clear(&draft)
 					local _sd = buf.buf_push_bytes(&draft, out.ptr as *const u8, out.len)
 				end
+				t.paste_end = 0
 				hist_pos = hist_pos - 1
 				local hp, hl = hist_get(t as *const TuiState, hist_pos)
 				buf.buf_clear(out)
@@ -7196,6 +7285,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			if ((cvl2 as usize) + 1) < nlines2 then
 				cursor = visual_pos_to_cursor(out as *const buf.Buf, &wlines as *const buf.Buf, (cvl2 + 1) as usize, cvc2)
 			elseif hist_pos < hc then
+				t.paste_end = 0
 				hist_pos = hist_pos + 1
 				buf.buf_clear(out)
 				if hist_pos == hc then
@@ -7487,7 +7577,8 @@ end
 
 export function update_busy_commands(t: *TuiState)
 	local shown = t.busy_commands.count > 0
-	if t.literal_draft then comp_clear(&t.busy_commands)
+	if t.busy_cursor < t.paste_end then t.paste_end = 0 end
+	if t.literal_draft or t.paste_end > 0 then comp_clear(&t.busy_commands)
 	else comp_update(&t.busy_draft, t.busy_cursor, &t.busy_commands, false) end
 	if t.busy_commands.count == 0 then t.busy_first = 0 end
 	if shown ~= (t.busy_commands.count > 0) then
