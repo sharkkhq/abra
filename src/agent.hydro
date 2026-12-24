@@ -4490,6 +4490,7 @@ function handle_cmd_provider(a: *AgentState, adding: bool)
 end
 
 struct _ModelOption
+	window: u64
 	spec_off: usize
 	base_len: usize
 	provider_len: usize
@@ -4526,10 +4527,11 @@ end
 
 // One record per provider/model. A saved default may precede the other variants
 // by many entries, so collect levels by base name, independent of catalog order.
-function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, efforts: u32): bool
+function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, efforts: u32, window: u64): bool
 	local sp = spec.ptr as *const u8
 	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
 	local o: _ModelOption
+	o.window = window
 	o.spec_off = pool.len
 	o.base_len = spec.len
 	o.provider_len = 0
@@ -4553,6 +4555,7 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 		local i: usize = 0
 		while i < recs.len / sizeof(_ModelOption) do
 			if buf.bytes_eq(_model_spec_ptr(pool, &options[i]), options[i].base_len, sp, o.base_len) then
+				if options[i].window == 0 then options[i].window = window end
 				options[i].levels = options[i].levels | o.levels
 				options[i].plain = options[i].plain or o.plain
 				return true
@@ -4624,13 +4627,13 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
 			end
 			local levels = acp.effort_options(&doc, json.json_obj_get(&doc, ei, "efforts", 7))
-			if not _model_add(is_acp, pool, recs, &tmp, levels) then return false end
+			if not _model_add(is_acp, pool, recs, &tmp, levels, positive_field(&doc, ei, "contextWindow", 0)) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
 	// An endpoint supplied on the command line need not have a saved entry.
 	local _prefix, active_levels = active_deepseek(a, &tmp)
-	if active_levels ~= 0 then return _model_add(false, pool, recs, &tmp, active_levels) end
+	if active_levels ~= 0 then return _model_add(false, pool, recs, &tmp, active_levels, a.view.window) end
 	return true
 end
 
@@ -4697,6 +4700,9 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local pretty: buf.Buf
 	if not buf.buf_init(&pretty, 128) then return 0 end
 	defer buf.buf_free(&pretty)
+	local detail: buf.Buf
+	if not buf.buf_init(&detail, 64) then return 0 end
+	defer buf.buf_free(&detail)
 	local options = recs.ptr as *const _ModelOption
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
@@ -4743,7 +4749,16 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		end
 		if (requested as u64) == 0 then
 			buf.buf_clear(&pretty)
-			if not display_spec(&pretty, label, opt.base_len, true) or not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, "", 0) then return 0 end
+			buf.buf_clear(&detail)
+			if opt.window > 0 and (not buf.buf_push_u64(&detail, opt.window) or not buf.buf_push_cstr(&detail, " context")) then return 0 end
+			if opt.levels ~= 0 then
+				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
+				local bits = opt.levels
+				local count_levels: u64 = 0
+				while bits ~= 0 do bits = bits & (bits - 1); count_levels += 1 end
+				if not buf.buf_push_u64(&detail, count_levels) or not buf.buf_push_cstr(&detail, " efforts") then return 0 end
+			end
+			if not display_spec(&pretty, label, opt.base_len, true) or not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return 0 end
 			tui.tui_menu_alias(&menu, label, opt.base_len)
 		end
 		i += 1

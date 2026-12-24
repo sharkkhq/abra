@@ -256,7 +256,7 @@ def allonsy(cmd, work):
                          'wire = "copilot-oauth"\nbase_url = "acp://copilot"\ndefault_model = "auto"\n'
                          '[[provider]]\nname = "local"\nwire = "openai-compat"\n'
                          'base_url = "http://127.0.0.1:1/v1"\ndefault_model = "local-only"\n')
-    (config / 'copilot-models').write_text('auto\t0\nmai-code-2\t84\n')
+    (config / 'copilot-models').write_text('auto\t0\nmai-code-2\t84\t262144\n')
     args = [shutil.which(cmd[0]), *cmd[1:], '--no-session', '--readonly']
     tty = Terminal(args, work, path='/nonexistent')
     try:
@@ -273,6 +273,7 @@ def allonsy(cmd, work):
         menu = tty.expect(b'Esc cancel')
         for name in [b'Google Antigravity ACP', b'Gemini 4 Neon', b'GitHub Copilot', b'MAI Code 2', b'local-only']:
             assert name in menu, (name, menu)
+        assert b'262144 context' in menu and b'3 efforts' in menu
         assert b'xhigh' not in menu and b'inherit active' not in menu
         tty.send(b'github-copilot/mai-code-2\r')
         tty.expect('Select effort · MAI Code 2'.encode())
