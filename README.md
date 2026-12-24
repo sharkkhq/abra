@@ -48,9 +48,15 @@ abra browse          # choose a session from this account's running shared serve
 
 ### Silph Road
 
-`/road` reads `silphroad status` on demand. Filter active peers by name, address or path (Direct or Relay). Only the selected machine receives requests. The TUI runs locally, using authenticated HTTP/SSE over the encrypted Road tunnel, not SSH. Interrupted streams resume from the last complete event or refresh the session without resending your prompt.
+Run Abra on both machines with Silph Road connected. The shared server detects the tunnel using `silphroad status` and `ip -o -4 addr show`, binds TCP 7742 only on that device in addition to loopback, and checks for tunnel changes every five seconds. No configuration or SSH is required. `/road` checks the listed Direct and Relay peers in parallel for an Abra service. Only the selected machine receives a pairing request or session traffic.
 
-Create `~/.abra/road.json` privately (`umask 077`, mode `0600`) on each machine. Set `interface` to the local Road device shown by `ip -br addr`. On the host, use its assigned address and a fresh random token (`openssl rand -hex 32`), then run `abra server restart`:
+On first connection, **compare the device key shown on both terminals**. Names are self-reported. In a local shared terminal on the host, choose **Allow once** (this browser), **Always allow** (remember this device key), or **Deny** (default). Requests expire after two minutes. Use `/road approve` to reopen a request. On a headless host, run `abra server start` and `abra road approve` in a local shell. With multiple requests, specify the full public key.
+
+Approval grants access to **all sessions and tools, including shell execution** on that account, in one direction only. `/road trusted` lists remembered devices; select one to revoke access and disconnect its browsers. Shell equivalents: `abra road trusted` and `abra road revoke PUBLIC_KEY`. Protect `~/.abra/identity.key` (private Ed25519 seed) and `~/.abra/road.trusted`. Never copy the identity between devices. Removing trust does not undo already submitted work.
+
+The TUI runs locally over the encrypted tunnel. Interrupted streams resume without resending prompts. Trusted browsers can renew access after a server restart; one-time access requires approval again if the server loses the lease.
+
+**Optional manual mode.** An existing `~/.abra/road.json` overrides automatic discovery and pairing. Use `{}` to keep the shared server loopback-only, or remove the file and restart to switch to automatic mode. For static tokens, create `~/.abra/road.json` privately (`umask 077`, mode `0600`) on each machine. Set `interface` to the local Road device shown by `ip -br addr`. On the host, use its assigned address and a fresh random token (`openssl rand -hex 32`), then run `abra server restart`:
 
 ```json
 {"interface":"tun0","listen":{"address":"10.10.0.3","token":"<replace with generated host token>"}}
