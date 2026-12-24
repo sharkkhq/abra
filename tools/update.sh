@@ -7,7 +7,7 @@ mode=$3
 releases=https://github.com/sharkkhq/abra/releases
 
 fail() { echo "abra update: $*" >&2; exit 1; }
-fetch() { curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 180 "$@"; }
+fetch() { curl -q -fsS --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 180 "$@"; }
 
 # Resolve latest once so a concurrent publication cannot mix release assets.
 url=$(fetch -o /dev/null -w '%{redirect_url}' "$releases/latest") || fail 'cannot query GitHub Releases'
@@ -26,31 +26,35 @@ if [[ $mode == --check ]]; then
     exit 0
 fi
 
+flock -n 9 || fail 'cannot lock executable for update'
+[[ $exe -ef /proc/self/fd/9 ]] || fail 'installation changed; retry'
+[[ -O $exe && -f $exe && ! -L $exe ]] || fail 'install a user-owned copy of Abra before updating'
+
 # Select by the running ELF, including when launched under user-mode QEMU.
 machine() { od -An -tu2 -j18 -N2 -- "$1" | tr -d ' '; }
-arch=$(machine "$exe")
+arch=$(machine /proc/self/fd/9)
 case $arch in
     62) asset=abra_x64 ;;
     183) asset=abra_a64 ;;
     *) fail 'unsupported executable architecture' ;;
 esac
-[[ -O $exe && -f $exe && ! -L $exe ]] || fail 'install a user-owned copy of Abra before updating'
-flock -n 9 || fail 'cannot lock executable for update'
-[[ $exe -ef /proc/self/fd/9 ]] || fail 'installation changed; retry'
 work=$(mktemp -d -- "${exe%/*}/.abra-update.XXXXXXXXXX") || fail 'install directory is not writable'
 trap 'rm -f -- "$work/SHA256SUMS" "$work/$asset"; rmdir -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
 base=$releases/download/$tag
-fetch -L -o "$work/SHA256SUMS" "$base/SHA256SUMS"
+fetch -L -o "$work/SHA256SUMS" "$base/SHA256SUMS" || fail "cannot download checksums for $tag"
 expected=$(awk -v name="$asset" 'NF == 2 && $2 == name {print $1}' "$work/SHA256SUMS")
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || fail "invalid checksum manifest for $asset"
-fetch -L -o "$work/$asset" "$base/$asset"
+fetch -L -o "$work/$asset" "$base/$asset" || fail "cannot download $asset for $tag"
 actual=$(sha256sum < "$work/$asset")
 [[ ${actual%% *} == "$expected" ]] || fail "checksum mismatch for $asset"
 [[ $(machine "$work/$asset") == "$arch" ]] || fail 'release architecture mismatch'
 permissions=$(stat -c %a -- "$exe")
 chmod "$(printf '%o' "$((8#$permissions & 0755))")" "$work/$asset"
 runner=()
-if [[ $arch == 183 && $(uname -m) == x86_64 ]]; then runner=(qemu-aarch64); fi
+if [[ $arch == 183 && $(uname -m) == x86_64 ]] && command -v qemu-aarch64 >/dev/null; then
+    runner=(qemu-aarch64)
+fi
 reported=$("${runner[@]}" "$work/$asset" --version) || fail 'release cannot run on this system'
 [[ $reported == "abra $latest "* ]] || fail 'release version mismatch'
 [[ $exe -ef /proc/self/fd/9 ]] || fail 'installation changed; retry'

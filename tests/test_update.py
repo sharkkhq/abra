@@ -53,10 +53,18 @@ esac
         fcntl.flock(active, fcntl.LOCK_EX)
         assert 'cannot lock' in run('update', status=1)
     manifest = root / 'SHA256SUMS'
+    assert 'cannot download checksums' in run('update', status=1)
+    other = 'abra_a64' if asset.name == 'abra_x64' else 'abra_x64'
+    other_entry = '0' * 64 + '  ' + other + '\n'
+    manifest.write_text(other_entry)
+    assert 'invalid checksum manifest' in run('update', status=1)
     manifest.write_text('0' * 64 + '  ' + asset.name + '\n')
     assert 'checksum mismatch' in run('update', status=1)
     assert exe.read_bytes() == old
-    manifest.write_text(hashlib.sha256(asset.read_bytes()).hexdigest() + '  ' + asset.name + '\n')
+    entry = hashlib.sha256(asset.read_bytes()).hexdigest() + '  ' + asset.name + '\n'
+    manifest.write_text(entry * 2)
+    assert 'invalid checksum manifest' in run('update', status=1)
+    manifest.write_text(other_entry + entry)
     future = f'v{int(version.split(".")[0]) + 1}.0.0'
     assert 'version mismatch' in run('update', tag=future, status=1)
     assert exe.read_bytes() == old
