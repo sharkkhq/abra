@@ -481,6 +481,156 @@ function _parse_headers(raw: *const u8, hlen: usize, out: *HttpResp): bool
 	return true
 end
 
+// ============================================================================
+// Failure Classification & Retry-After
+// ============================================================================
+
+// A transport error is safe to retry only when the peer or link failed before
+// a complete response arrived. Configuration, DNS, certificate, protocol and
+// resource-limit failures are terminal.
+export function http_error_retryable(rc: i32): bool
+	return rc == _ERR_TCP or rc == _ERR_SEND or rc == _ERR_RECV or rc == _ERR_TLS
+end
+
+export function http_status_retryable(status: u32): bool
+	if status == 408 or status == 425 or status == 429 then return true end
+	if status == 500 or status == 502 or status == 503 or status == 504 then return true end
+	if status == 520 or status == 521 or status == 522 or status == 523 or status == 524 or
+		status == 525 or status == 526 or status == 527 or status == 528 or status == 529 then
+		return true
+	end
+	return false
+end
+
+// Case-insensitive response header lookup. Returns (pointer, length); a
+// missing header returns (null, 0). The returned slice aliases resp.headers.
+export function http_header_get(resp: *const HttpResp, name: *const u8, name_len: usize): (*const u8, usize)
+	if (resp as u64) == 0 or (name as u64) == 0 or name_len == 0 then
+		return 0 as *const u8, 0
+	end
+	local raw = resp.headers.ptr as *const u8
+	local hlen = resp.headers.len
+	local p: usize = 0
+	while p < hlen and raw[p] ~= 10 do p += 1 end
+	if p < hlen then p += 1 end
+	while p < hlen do
+		local ls = p
+		while p < hlen and raw[p] ~= 10 do p += 1 end
+		local le = p
+		if p < hlen then p += 1 end
+		if le > ls and raw[le - 1] == 13 then le -= 1 end
+		local colon = ls
+		while colon < le and raw[colon] ~= 58 do colon += 1 end
+		if colon < le then
+			local ns = ls
+			local ne = colon
+			while ne > ns and (raw[ne - 1] == 32 or raw[ne - 1] == 9) do ne -= 1 end
+			local vs = colon + 1
+			local ve = le
+			while vs < ve and (raw[vs] == 32 or raw[vs] == 9) do vs += 1 end
+			while ve > vs and (raw[ve - 1] == 32 or raw[ve - 1] == 9) do ve -= 1 end
+			local np = ((raw as u64) + (ns as u64)) as *const u8
+			if ne - ns == name_len and buf.bytes_ieq(np, name_len, name, name_len) then
+				return ((raw as u64) + (vs as u64)) as *const u8, ve - vs
+			end
+		end
+	end
+	return 0 as *const u8, 0
+end
+
+function _http_days_from_civil(y_in: i64, m_in: i64, d_in: i64): i64
+	local y = y_in
+	if m_in <= 2 then y = y - 1 end
+	local era = y
+	if era >= 0 then era = era / 400 else era = (era - 399) / 400 end
+	local yoe = y - era * 400
+	local m = m_in + 9
+	if m_in > 2 then m = m_in - 3 end
+	local doy = (153 * m + 2) / 5 + d_in - 1
+	local doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+	return era * 146097 + doe - 719468
+end
+
+// Parse an HTTP-date (IMF-fixdate, e.g. Sun, 06 Nov 1994 08:49:37 GMT) into
+// seconds since the Unix epoch. Returns (seconds, valid).
+function _http_date_seconds(p: *const u8, n: usize): (u64, bool)
+	local pos: usize = 0
+	while pos < n and p[pos] ~= 44 do pos += 1 end
+	if pos >= n then return 0, false end
+	pos += 1
+	while pos < n and (p[pos] == 32 or p[pos] == 9) do pos += 1 end
+	local ds = pos
+	while pos < n and p[pos] >= 48 and p[pos] <= 57 do pos += 1 end
+	if pos == ds or pos - ds > 2 then return 0, false end
+	local day, dok = buf.parse_u64(((p as u64) + (ds as u64)) as *const u8, pos - ds)
+	if not dok or day < 1 or day > 31 then return 0, false end
+	while pos < n and p[pos] == 32 do pos += 1 end
+	if pos + 3 > n then return 0, false end
+	local mon_ok = false
+	local mon: i64 = 0
+	if buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Jan" as *const u8, 3) then mon = 1; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Feb" as *const u8, 3) then mon = 2; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Mar" as *const u8, 3) then mon = 3; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Apr" as *const u8, 3) then mon = 4; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "May" as *const u8, 3) then mon = 5; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Jun" as *const u8, 3) then mon = 6; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Jul" as *const u8, 3) then mon = 7; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Aug" as *const u8, 3) then mon = 8; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Sep" as *const u8, 3) then mon = 9; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Oct" as *const u8, 3) then mon = 10; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Nov" as *const u8, 3) then mon = 11; mon_ok = true
+	elseif buf.bytes_ieq(((p as u64) + (pos as u64)) as *const u8, 3, "Dec" as *const u8, 3) then mon = 12; mon_ok = true
+	end
+	if not mon_ok then return 0, false end
+	pos += 3
+	while pos < n and p[pos] == 32 do pos += 1 end
+	local ys = pos
+	while pos < n and p[pos] >= 48 and p[pos] <= 57 do pos += 1 end
+	if pos - ys ~= 4 then return 0, false end
+	local year, yok = buf.parse_u64(((p as u64) + (ys as u64)) as *const u8, 4)
+	if not yok then return 0, false end
+	local is_leap = (year % 4 == 0 and year % 100 ~= 0) or year % 400 == 0
+	local mdays: u64 = 31
+	if mon == 4 or mon == 6 or mon == 9 or mon == 11 then mdays = 30
+	elseif mon == 2 then
+		mdays = 28
+		if is_leap then mdays = 29 end
+	end
+	if day > mdays then return 0, false end
+	while pos < n and p[pos] == 32 do pos += 1 end
+	if pos + 8 > n then return 0, false end
+	if p[pos + 2] ~= 58 or p[pos + 5] ~= 58 then return 0, false end
+	local hh, hok = buf.parse_u64(((p as u64) + (pos as u64)) as *const u8, 2)
+	local mm, mok = buf.parse_u64(((p as u64) + ((pos + 3) as u64)) as *const u8, 2)
+	local ss, sok = buf.parse_u64(((p as u64) + ((pos + 6) as u64)) as *const u8, 2)
+	if not hok or not mok or not sok or hh > 23 or mm > 59 or ss > 60 then return 0, false end
+	local days = _http_days_from_civil(year as i64, mon, day as i64)
+	if days < 0 then return 0, false end
+	local secs = (days as u64) * 86400 + hh * 3600 + mm * 60 + ss
+	return secs, true
+end
+
+// Parse Retry-After (delta-seconds or HTTP-date) into delay milliseconds.
+// Returns (milliseconds, present-and-valid). Past dates yield 0 ms and true.
+export function http_retry_after_ms(resp: *const HttpResp): (u64, bool)
+	local p, n = http_header_get(resp, "Retry-After" as *const u8, 11)
+	if (p as u64) == 0 or n == 0 then return 0, false end
+	if p[0] >= 48 and p[0] <= 57 then
+		local secs, ok = buf.parse_u64(p, n)
+		if not ok then return 0, false end
+		// Saturate near 49 days; the provider applies its own wait cap.
+		if secs > 4294967 then return 4294967000, true end
+		return secs * 1000, true
+	end
+	local target, vok = _http_date_seconds(p, n)
+	if not vok then return 0, false end
+	local now = host.time_real_ns() / 1000000000
+	if target <= now then return 0, true end
+	local delta = target - now
+	if delta > 4294967 then return 4294967000, true end
+	return delta * 1000, true
+end
+
 // Check whether payload is the SSE `[DONE]` sentinel (trimmed of spaces/tabs).
 function _sse_is_done(ptr: *const u8, len: usize): bool
 	local s: usize = 0
@@ -1247,6 +1397,12 @@ export function http_request_stream(
 	chunk_cb_ctx: u64
 ): i32
 	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0 as *const u8)
+end
+
+// The owner keeps one pool per remote client, bound to its immutable device.
+export function pooled_read(conn: *HttpConn, opts: *const HttpReqOpts, out: *HttpResp, device: *const u8): i32
+	if not buf.bytes_eq(opts.method, opts.method_len, "GET", 3) then return _ERR_ARG end
+	return _http_request_impl(conn, opts, out, 0, 0, false, device)
 end
 
 // Perform an HTTP request with persistent connection + IPv4 DNS reuse via `conn`.

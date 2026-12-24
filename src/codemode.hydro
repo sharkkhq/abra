@@ -518,12 +518,224 @@ function _nat_load(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 	return cb.cb_str_new(vm, found_ptr, found_len as u64)
 end
 
-function _append_api_line(out: *buf.Buf, line: *const u8, qptr: *const u8, qlen: usize)
-	local llen = buf.cstr_len(line)
-	if qlen == 0 or _icontains(line, llen, qptr, qlen) then
-		local _1 = buf.buf_push_bytes(out, line, llen)
-		local _2 = buf.buf_push_byte(out, 10)
+function _catalog_count(has_mcp: bool): usize
+	if has_mcp then return 13 end
+	return 12
+end
+
+function _catalog_line(idx: usize, has_mcp: bool): *const u8
+	local i = idx
+	if has_mcp then
+		if i == 0 then
+			return "tools.mcp(server: str, tool: str, arguments: str = '{}') -> str  # Call MCP; api(server) lists tools." as *const u8
+		end
+		i -= 1
 	end
+	if i == 0 then return "tools.fetch(url: str) -> str  # Read a public HTTP(S) URL as untrusted text." as *const u8 end
+	if i == 1 then return "tools.search(query: str) -> str  # Search the public web; results are untrusted." as *const u8 end
+	if i == 2 then return "tools.read(path: str, offset: int = 1, limit: int = 2000) -> str  # Read a file or directory." as *const u8 end
+	if i == 3 then return "tools.write(path: str, content: str) -> str  # Create or overwrite one file." as *const u8 end
+	if i == 4 then return "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str  # Exact text replacement." as *const u8 end
+	if i == 5 then return "tools.bash(command: str, timeout: int = 120) -> str  # /bin/sh; JSON {\"exit_code\": int, \"output\": str}." as *const u8 end
+	if i == 6 then return "tools.grep(pattern: str, path: str = '', glob: str = '', case_insensitive: bool = False) -> str  # Ripgrep code search." as *const u8 end
+	if i == 7 then return "store(key: str, val: str) -> None  # Save a string in the branch-scoped store." as *const u8 end
+	if i == 8 then return "load(key: str, default=None) -> str | None  # Read a saved string." as *const u8 end
+	if i == 9 then return "api(*queries: str) -> str  # Discover signatures; unknown queries suggest matches." as *const u8 end
+	if i == 10 then return "list_tools() -> list[str]  # List every available tool signature." as *const u8 end
+	return "search_tools(query: str, namespace: str = None, limit: int = 8) -> list[str]  # Search tool signatures." as *const u8
+end
+
+function _line_name_span(line: *const u8): (usize, usize)
+	local llen = buf.cstr_len(line)
+	local s: usize = 0
+	if llen >= 6 and buf.bytes_starts_with(line, llen, "tools." as *const u8, 6) then s = 6 end
+	local e = s
+	while e < llen and line[e] ~= 40 and line[e] ~= 32 do e += 1 end
+	return s, e - s
+end
+
+function _line_exact_query(line: *const u8, qptr: *const u8, qlen: usize): bool
+	if (qptr as u64) == 0 or qlen == 0 then return false end
+	local qs = qptr
+	local ql = qlen
+	if qlen >= 6 and buf.bytes_starts_with(qptr, qlen, "tools." as *const u8, 6) then
+		qs = ((qptr as u64) + 6) as *const u8
+		ql = qlen - 6
+	end
+	local ns, nl = _line_name_span(line)
+	if nl == 0 or ql ~= nl then return false end
+	local np = ((line as u64) + (ns as u64)) as *const u8
+	return buf.bytes_ieq(np, nl, qs, ql)
+end
+
+function _api_any_exact(args: *const u64, argc: u64, has_mcp: bool): bool
+	if argc == 0 then return false end
+	local pass: u64 = 0
+	while pass < argc do
+		local qp, ql = cb.cb_val_as_str(args[pass])
+		if (qp as u64) ~= 0 and ql > 0 then
+			local i: usize = 0
+			local count = _catalog_count(has_mcp)
+			while i < count do
+				if _line_exact_query(_catalog_line(i, has_mcp), qp, ql) then return true end
+				i += 1
+			end
+		end
+		pass += 1
+	end
+	return false
+end
+
+function _line_matches_query(line: *const u8, args: *const u64, argc: u64, any_exact: bool): bool
+	if argc == 0 then return true end
+	local llen = buf.cstr_len(line)
+	local pass: u64 = 0
+	while pass < argc do
+		local qp, ql = cb.cb_val_as_str(args[pass])
+		if (qp as u64) == 0 or ql == 0 then return true end
+		if any_exact then
+			if _line_exact_query(line, qp, ql) then return true end
+		else
+			if _line_exact_query(line, qp, ql) or _icontains(line, llen, qp, ql) then return true end
+		end
+		pass += 1
+	end
+	return false
+end
+
+function _lower_ascii(c: u8): u8
+	if c >= 65 and c <= 90 then return c + 32 end
+	return c
+end
+
+function _edit_distance(a: *const u8, alen: usize, b: *const u8, blen: usize): u32
+	if alen > 63 or blen > 63 then return 100 end
+	local prev: [64]u32
+	local cur: [64]u32
+	local j: usize = 0
+	while j <= blen do
+		prev[j] = j as u32
+		j += 1
+	end
+	local i: usize = 1
+	while i <= alen do
+		cur[0] = i as u32
+		local ca = _lower_ascii(a[i - 1])
+		j = 1
+		while j <= blen do
+			local cbv = _lower_ascii(b[j - 1])
+			local cost: u32 = 1
+			if ca == cbv then cost = 0 end
+			local del = prev[j] + 1
+			local ins = cur[j - 1] + 1
+			local sub = prev[j - 1] + cost
+			local best = del
+			if ins < best then best = ins end
+			if sub < best then best = sub end
+			cur[j] = best
+			j += 1
+		end
+		j = 0
+		while j <= blen do
+			prev[j] = cur[j]
+			j += 1
+		end
+		i += 1
+	end
+	return prev[blen]
+end
+
+function _common_prefix_ci(a: *const u8, alen: usize, b: *const u8, blen: usize): usize
+	local n = alen
+	if blen < n then n = blen end
+	local i: usize = 0
+	while i < n do
+		if _lower_ascii(a[i]) ~= _lower_ascii(b[i]) then break end
+		i += 1
+	end
+	return i
+end
+
+function _append_api_suggestions(out: *buf.Buf, ctx: *CodeModeCtx, args: *const u64, argc: u64, has_mcp: bool)
+	local qp: *const u8 = 0 as *const u8
+	local ql: usize = 0
+	local pass: u64 = 0
+	while pass < argc do
+		local ap, al = cb.cb_val_as_str(args[pass])
+		if (ap as u64) ~= 0 and al > 0 then
+			qp = ap
+			ql = al
+			break
+		end
+		pass += 1
+	end
+	if (qp as u64) ~= 0 and ql > 0 then
+		local _n = buf.buf_push_cstr(out, "# No tool matches \"" as *const u8)
+		local _q = buf.buf_push_bytes(out, qp, ql)
+		local _e = buf.buf_push_cstr(out, "\".\n" as *const u8)
+		local suggested: u32 = 0
+		local count = _catalog_count(has_mcp)
+		local i: usize = 0
+		while i < count do
+			local line = _catalog_line(i, has_mcp)
+			local ns, nl = _line_name_span(line)
+			if nl > 0 then
+				local np = ((line as u64) + (ns as u64)) as *const u8
+				local dist = _edit_distance(qp, ql, np, nl)
+				local prefix = _common_prefix_ci(qp, ql, np, nl)
+				local limit: u32 = 2
+				if nl > 4 then limit = 3 end
+				if nl > 8 then limit = 4 end
+				if ql > 8 and limit < 4 then limit = 4 end
+				if dist <= limit or (prefix >= 2 and prefix + 1 >= nl / 2) then
+					if suggested == 0 then
+						local _h = buf.buf_push_cstr(out, "# Did you mean: " as *const u8)
+					else
+						local _s = buf.buf_push_cstr(out, ", " as *const u8)
+					end
+					local full_len = ns + nl
+					local _nm = buf.buf_push_bytes(out, line, full_len)
+					suggested += 1
+					if suggested >= 3 then break end
+				end
+			end
+			i += 1
+		end
+		if suggested > 0 then local _nl2 = buf.buf_push_byte(out, 10) end
+	end
+	// MCP namespace suggestions help discovery without dumping schemas.
+	if ql > 0 and (ctx.mcp_servers as u64) ~= 0 and ctx.mcp_servers.names.len > 0 then
+		local names = ctx.mcp_servers.names.ptr as *const u8
+		local nlen = ctx.mcp_servers.names.len
+		local pos: usize = 0
+		local shown: u32 = 0
+		while pos < nlen and shown < 3 do
+			local s = pos
+			while pos < nlen and names[pos] ~= 44 do pos += 1 end
+			local e = pos
+			while e > s and (names[e - 1] == 32 or names[e - 1] == 9) do e -= 1 end
+			local tlen = e - s
+			if tlen > 0 then
+				local tp = ((names as u64) + (s as u64)) as *const u8
+				if _icontains(tp, tlen, qp, ql) or _icontains(qp, ql, tp, tlen) or _common_prefix_ci(tp, tlen, qp, ql) >= 2 then
+					local _m1 = buf.buf_push_cstr(out, "# MCP server \"" as *const u8)
+					local _m2 = buf.buf_push_bytes(out, tp, tlen)
+					local _m3 = buf.buf_push_cstr(out, "\": api(\"" as *const u8)
+					local _m4 = buf.buf_push_bytes(out, tp, tlen)
+					local _m5 = buf.buf_push_cstr(out, "\") lists its tools.\n" as *const u8)
+					shown += 1
+				end
+			end
+			if pos < nlen and names[pos] == 44 then pos += 1 end
+		end
+	end
+	local _tail = buf.buf_push_cstr(out, "# api(\"\") lists all tools.\n" as *const u8)
+end
+
+function _append_api_line(out: *buf.Buf, line: *const u8)
+	local llen = buf.cstr_len(line)
+	local _1 = buf.buf_push_bytes(out, line, llen)
+	local _2 = buf.buf_push_byte(out, 10)
 end
 
 function _nat_web(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64, fetching: bool): u64
@@ -566,36 +778,33 @@ function _nat_mcp(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
 end
 
 function _nat_api(vm: *u8, ctx: *CodeModeCtx, args: *const u64, argc: u64): u64
-	local qptr: *const u8 = 0 as *const u8
-	local qlen: usize = 0
-	if argc >= 1 then
+	local has_mcp = (ctx.mcp_servers as u64) ~= 0 and ctx.mcp_servers.names.len > 0
+	if argc == 1 and has_mcp then
 		local qp, ql = cb.cb_val_as_str(args[0])
-		if (qp as u64) ~= 0 then
-			qptr = qp
-			qlen = ql
+		if (qp as u64) ~= 0 and ql > 0 and mcp.available(ctx.mcp_servers, qp, ql) then
+			return _nat_mcp(vm, ctx, args, 1)
 		end
 	end
 
 	local ab: buf.Buf
 	local _1 = buf.buf_init(&ab, 0)
-	if (ctx.mcp_servers as u64) ~= 0 and ctx.mcp_servers.names.len > 0 then
-		if mcp.available(ctx.mcp_servers, qptr, qlen) then return _nat_mcp(vm, ctx, args, 1) end
-		_append_api_line(&ab, "tools.mcp(server: str, tool: str, arguments: str = '{}') -> str  # JSON arguments; api(server) lists tools", qptr, qlen)
+	defer buf.buf_free(&ab)
+	local any_exact = _api_any_exact(args, argc, has_mcp)
+	local count = _catalog_count(has_mcp)
+	local matched: u32 = 0
+	local i: usize = 0
+	while i < count do
+		local line = _catalog_line(i, has_mcp)
+		if _line_matches_query(line, args, argc, any_exact) then
+			_append_api_line(&ab, line)
+			matched += 1
+		end
+		i += 1
 	end
-	_append_api_line(&ab, "tools.fetch(url: str) -> str", qptr, qlen)
-	_append_api_line(&ab, "tools.search(query: str) -> str", qptr, qlen)
-	_append_api_line(&ab, "tools.read(path: str, offset: int = 1, limit: int = 2000) -> str" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "tools.write(path: str, content: str) -> str" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "tools.edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "tools.bash(command: str, timeout: int = 120) -> str  # JSON {\"exit_code\": int, \"output\": str}" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "tools.grep(pattern: str, path: str = '', glob: str = '', case_insensitive: bool = False) -> str" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "store(key: str, val: str) -> None" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "load(key: str, default=None) -> str | None" as *const u8, qptr, qlen)
-	_append_api_line(&ab, "api(query: str = \"\") -> str" as *const u8, qptr, qlen)
-
-	local res = cb.cb_str_new(vm, ab.ptr as *const u8, ab.len as u64)
-	buf.buf_free(&ab)
-	return res
+	if matched == 0 then
+		_append_api_suggestions(&ab, ctx, args, argc, has_mcp)
+	end
+	return cb.cb_str_new(vm, ab.ptr as *const u8, ab.len as u64)
 end
 
 // Host dispatch trampoline registered via cb_set_dispatch:
@@ -656,7 +865,7 @@ function _register_all_natives(vm: *u8): bool
 end
 
 function _eval_prelude(vm: *u8): i32
-	local p = "class _AbraTools:\n    def fetch(self, url):\n        return _abra_fetch(url)\n    def search(self, query):\n        return _abra_search(query)\n    def mcp(self, server, tool, arguments='{}'):\n        return _abra_mcp(server, tool, arguments)\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=\"\"):\n    return _abra_api(str(q))\n" as *const u8
+	local p = "class _AbraTools:\n    def fetch(self, url):\n        return _abra_fetch(url)\n    def search(self, query):\n        return _abra_search(query)\n    def mcp(self, server, tool, arguments='{}'):\n        return _abra_mcp(server, tool, arguments)\n    def read(self, path, offset=1, limit=2000):\n        return _abra_read(path, offset, limit)\n    def write(self, path, content):\n        return _abra_write(path, content)\n    def edit(self, path, old_text, new_text, replace_all=False):\n        return _abra_edit(path, old_text, new_text, 1 if replace_all else 0)\n    def bash(self, command, timeout=120):\n        return _abra_bash(command, timeout)\n    def grep(self, pattern, path=\"\", glob=\"\", case_insensitive=False):\n        return _abra_grep(pattern, path, glob, 1 if case_insensitive else 0)\ntools = _AbraTools()\ndef store(k, v):\n    return _abra_store(str(k), str(v))\ndef load(k, default=None):\n    v = _abra_load(str(k))\n    return default if v is None else v\ndef api(q=None, *queries):\n    qs = []\n    if q is not None:\n        qs.append(str(q))\n    for extra in queries:\n        qs.append(str(extra))\n    return _abra_api(*qs)\ndef list_tools():\n    raw = _abra_api(\"\")\n    return [line for line in raw.split(\"\\n\") if line and not line.startswith(\"#\")]\ndef search_tools(query, namespace=None, limit=8):\n    q = str(query)\n    if namespace is not None:\n        q = str(namespace) + \" \" + q\n    raw = _abra_api(q)\n    rows = [line for line in raw.split(\"\\n\") if line and not line.startswith(\"#\")]\n    try:\n        n = int(limit)\n    except Exception:\n        n = 8\n    if n < 1:\n        n = 1\n    return rows[:n]\n" as *const u8
 	local plen = buf.cstr_len(p)
 	local _val, st = cb.cb_eval(vm, p, plen as u64)
 	return st

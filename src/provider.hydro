@@ -35,6 +35,24 @@ export const CALLS_AUTO: u16 = 0
 export const CALLS_MULTI: u16 = 1
 export const CALLS_SINGLE: u16 = 2
 
+// ---- Provider Failure Classification ----
+
+export const FAILURE_NONE: u32 = 0
+export const FAILURE_CANCELLED: u32 = 1
+export const FAILURE_TRANSPORT: u32 = 2
+export const FAILURE_RATE_LIMIT: u32 = 3
+export const FAILURE_SERVER: u32 = 4
+export const FAILURE_AUTH: u32 = 5
+export const FAILURE_REQUEST: u32 = 6
+export const FAILURE_OVERFLOW: u32 = 7
+export const FAILURE_EMPTY: u32 = 8
+export const FAILURE_INVALID_RESPONSE: u32 = 9
+export const FAILURE_TRUNCATED: u32 = 10
+
+const MAX_RETRIES: u32 = 3
+const MAX_RETRY_AFTER_MS: u64 = 30000
+const MAX_BACKOFF_NS: u64 = 8000000000
+
 // ---- Canonical Wire Structures ----
 
 export struct ToolCallItem
@@ -60,9 +78,11 @@ export struct LlmReply
 	cached_tokens: u64
 	http_status: u32
 	is_error: u32
+	failure_class: u32
+	attempts: u32
 	timing: progress.RequestTiming
 end
-const assert(sizeof(LlmReply) == 200 + sizeof(progress.RequestTiming))
+const assert(sizeof(LlmReply) == 208 + sizeof(progress.RequestTiming))
 
 export struct ProviderCfg
 	kind: u32
@@ -240,6 +260,8 @@ export function llm_reply_init(r: *LlmReply)
 	r.cached_tokens = 0
 	r.http_status = 0
 	r.is_error = 0
+	r.failure_class = FAILURE_NONE
+	r.attempts = 0
 end
 
 export function llm_reply_free(r: *LlmReply)
@@ -258,6 +280,8 @@ export function llm_reply_free(r: *LlmReply)
 	r.cached_tokens = 0
 	r.http_status = 0
 	r.is_error = 0
+	r.failure_class = FAILURE_NONE
+	r.attempts = 0
 end
 
 function _reply_reset(r: *LlmReply)
@@ -274,6 +298,175 @@ function _reply_reset(r: *LlmReply)
 	r.cached_tokens = 0
 	r.http_status = 0
 	r.is_error = 0
+	r.failure_class = FAILURE_NONE
+	r.attempts = 0
+end
+
+// Clear the response of a failed attempt before a guarded recovery request.
+// Timing is restarted so the next attempt reports its own wire boundaries.
+function _reply_clear_result(r: *LlmReply)
+	_reply_reset(r)
+end
+
+function _contains_ci(hay: *const u8, hlen: usize, needle: *const u8): bool
+	local nlen = buf.cstr_len(needle)
+	if nlen == 0 then return true end
+	if (hay as u64) == 0 or nlen > hlen then return false end
+	local limit = hlen - nlen
+	local i: usize = 0
+	while i <= limit do
+		local j: usize = 0
+		while j < nlen do
+			local ca = hay[i + j]
+			local cb = needle[j]
+			if ca >= 65 and ca <= 90 then ca += 32 end
+			if cb >= 65 and cb <= 90 then cb += 32 end
+			if ca ~= cb then break end
+			j += 1
+		end
+		if j == nlen then return true end
+		i += 1
+	end
+	return false
+end
+
+// Provider error bodies vary by vendor; recognize context pressure without
+// echoing or retrying arbitrary malformed requests.
+export function provider_error_is_overflow(msg: *const u8, msg_len: usize): bool
+	if (msg as u64) == 0 or msg_len == 0 then return false end
+	if _contains_ci(msg, msg_len, "context length" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "context_length" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "context window" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "context_window" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "maximum context" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "max context" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "too many tokens" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "prompt is too long" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "input is too long" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "reduce the length" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "token limit" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "context limit" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "context overflow" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "exceeds the context" as *const u8) then return true end
+	return false
+end
+
+export function provider_classify_status(status: u32, msg: *const u8, msg_len: usize): u32
+	if status == 0 then return FAILURE_TRANSPORT end
+	if status >= 200 and status < 300 then
+		if provider_error_is_overflow(msg, msg_len) then return FAILURE_OVERFLOW end
+		return FAILURE_INVALID_RESPONSE
+	end
+	if provider_error_is_overflow(msg, msg_len) or status == 413 then return FAILURE_OVERFLOW end
+	if status == 429 or status == 425 then return FAILURE_RATE_LIMIT end
+	if status == 401 or status == 403 then return FAILURE_AUTH end
+	if status == 408 or status >= 500 then return FAILURE_SERVER end
+	return FAILURE_REQUEST
+end
+
+function _classify_reply_error(out: *LlmReply, status: u32)
+	if out.failure_class ~= FAILURE_NONE then return end
+	if provider_error_is_overflow(out.error_msg.ptr as *const u8, out.error_msg.len) then
+		out.failure_class = FAILURE_OVERFLOW
+		return
+	end
+	if status == 0 then
+		out.failure_class = FAILURE_TRANSPORT
+	else
+		out.failure_class = provider_classify_status(status, out.error_msg.ptr as *const u8, out.error_msg.len)
+	end
+end
+
+// Exponential backoff with bounded jitter; an explicit Retry-After overrides
+// the client schedule and is capped so a hostile header cannot stall a turn.
+function _retry_delay_ns(retry: u32, retry_after_ms: u64, has_retry_after: bool): u64
+	if has_retry_after then
+		local ms = retry_after_ms
+		if ms > MAX_RETRY_AFTER_MS then ms = MAX_RETRY_AFTER_MS end
+		return ms * 1000000
+	end
+	local base: u64 = 500000000
+	if retry >= 2 then base = 1000000000 end
+	if retry >= 3 then base = 2000000000 end
+	if base > MAX_BACKOFF_NS then base = MAX_BACKOFF_NS end
+	local rnd: [4]u8
+	local jv: u64 = 0
+	if host.rand_fill(&rnd[0], 4) == 0 then
+		jv = (rnd[0] as u64) | ((rnd[1] as u64) << 8) | ((rnd[2] as u64) << 16) | ((rnd[3] as u64) << 24)
+	else
+		jv = host.time_mono_ns()
+	end
+	local jitter = ((base / 4) / 100) * (jv % 101)
+	return base + jitter
+end
+
+function _retry_wait(cfg: *ProviderCfg, delay_ns: u64): bool
+	if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+		cfg.aborted = 1
+		return true
+	end
+	if delay_ns > 0 and progress.delay(cfg.progress, delay_ns) then
+		cfg.aborted = 1
+		return true
+	end
+	if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+		cfg.aborted = 1
+		return true
+	end
+	return false
+end
+
+// Guarded overflow recovery: retain the latest user turn and its complete
+// tool exchanges, dropping only earlier turns at a valid user boundary.
+// Returns false when no safe reduction exists.
+function _compact_messages_for_overflow(src: *const u8, src_len: usize, out: *buf.Buf): bool
+	if (src as u64) == 0 or src_len == 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, src, src_len) then return false end
+	local root = json.json_tok_get(&doc, 0)
+	if (root as u64) == 0 or root.kind ~= json.JSON_ARR or root.size < 2 then return false end
+	local n = root.size
+	local role_buf: buf.Buf
+	if not buf.buf_init(&role_buf, 32) then return false end
+	defer buf.buf_free(&role_buf)
+	local cut: i32 = -1
+	local k: u32 = 0
+	while k < n do
+		local item = json.json_arr_get(&doc, 0, k)
+		if item >= 0 then
+			buf.buf_clear(&role_buf)
+			local ridx = json.json_obj_get(&doc, item, "role" as *const u8, 4)
+			if ridx >= 0 then
+				local tok = json.json_tok_get(&doc, ridx)
+				if (tok as u64) ~= 0 and tok.kind == json.JSON_STR and json.json_unescape(&doc, ridx, &role_buf) then
+					if buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "user" as *const u8, 4) then
+						cut = k as i32
+					end
+				end
+			end
+		end
+		k += 1
+	end
+	if cut <= 0 then return false end
+	buf.buf_clear(out)
+	if not buf.buf_push_byte(out, 91) then return false end
+	local first = true
+	local ki = cut as u32
+	while ki < n do
+		local item = json.json_arr_get(&doc, 0, ki)
+		if item < 0 then return false end
+		local ptr, slen = json.json_raw_slice(&doc, item)
+		if (ptr as u64) == 0 or slen == 0 then return false end
+		if not first then
+			if not buf.buf_push_byte(out, 44) then return false end
+		end
+		if not buf.buf_push_bytes(out, ptr, slen) then return false end
+		first = false
+		ki += 1
+	end
+	return buf.buf_push_byte(out, 93)
 end
 
 export function llm_reply_tc_count(r: *const LlmReply): usize
@@ -559,7 +752,7 @@ function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "\"name\":\"grep\",\"description\":\"Ripgrep code search.\"" as *const u8)
 	elseif which == 5 then
-		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Run Python 3.12 with tools.* and api(). Chain predictable steps, loop or filter results locally. Print only relevant evidence.\"")
+		return buf.buf_push_cstr(out, "\"name\":\"chai\",\"description\":\"Run Python 3.12 with tools.* and api(). Combine predictable steps; print only needed evidence.\"")
 	elseif which == 6 then
 		return buf.buf_push_cstr(out, "\"name\":\"subagent\",\"description\":\"Spawn one or parallel isolated child subagents.\"" as *const u8)
 	elseif which == 8 then
@@ -595,7 +788,7 @@ function _emit_tool_params(out: *buf.Buf, which: u32): bool
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
-		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3.12 source.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Seconds.\"},\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Output token cap.\"}},\"required\":[\"code\"]}" as *const u8)
 	elseif which == 6 then
 		return _subagent_params(out, false)
 	end
@@ -615,7 +808,7 @@ function _emit_tool_params_gemini(out: *buf.Buf, which: u32): bool
 	elseif which == 4 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"pattern\":{\"type\":\"STRING\"},\"path\":{\"type\":\"STRING\"},\"glob\":{\"type\":\"STRING\",\"description\":\"File glob (e.g. *.py).\"},\"case_insensitive\":{\"type\":\"BOOLEAN\"}},\"required\":[\"pattern\"]}" as *const u8)
 	elseif which == 5 then
-		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source code to run.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Optional wall-clock timeout in seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Optional output token cap (default 4000).\"}},\"required\":[\"code\"]}" as *const u8)
+		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"code\":{\"type\":\"STRING\",\"description\":\"Python 3.12 source.\"},\"timeout\":{\"type\":\"NUMBER\",\"description\":\"Seconds.\"},\"max_output_tokens\":{\"type\":\"INTEGER\",\"description\":\"Output token cap.\"}},\"required\":[\"code\"]}" as *const u8)
 	elseif which == 6 then
 		return buf.buf_push_cstr(out, "{\"type\":\"OBJECT\",\"properties\":{\"tasks\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"description\":{\"type\":\"STRING\"},\"prompt\":{\"type\":\"STRING\"},\"model\":{\"type\":\"STRING\"},\"agent\":{\"type\":\"STRING\"},\"readonly\":{\"type\":\"BOOLEAN\"}},\"required\":[\"prompt\"]}}},\"required\":[\"tasks\"]}" as *const u8)
 	end
@@ -2219,6 +2412,36 @@ function _fill_error_from_obj(doc: *const json.JsonDoc, obj_idx: i32, out: *LlmR
 	if out.error_msg.len == 0 then
 		local _e5 = buf.buf_push_cstr(&out.error_msg, "provider error" as *const u8)
 	end
+	if provider_error_is_overflow(out.error_msg.ptr as *const u8, out.error_msg.len) then
+		out.failure_class = FAILURE_OVERFLOW
+	elseif tok.kind == json.JSON_OBJ then
+		local code_buf: buf.Buf
+		if buf.buf_init(&code_buf, 64) then
+			local matched_overflow = false
+			buf.buf_clear(&code_buf)
+			if _json_field_str(doc, eidx, "code" as *const u8, &code_buf) then
+				if provider_error_is_overflow(code_buf.ptr as *const u8, code_buf.len) or
+					_contains_ci(code_buf.ptr as *const u8, code_buf.len, "context_length" as *const u8) or
+					_contains_ci(code_buf.ptr as *const u8, code_buf.len, "context_window" as *const u8) or
+					_contains_ci(code_buf.ptr as *const u8, code_buf.len, "too_many_tokens" as *const u8) then
+					matched_overflow = true
+				end
+			end
+			if not matched_overflow then
+				buf.buf_clear(&code_buf)
+				if _json_field_str(doc, eidx, "type" as *const u8, &code_buf) then
+					if provider_error_is_overflow(code_buf.ptr as *const u8, code_buf.len) or
+						_contains_ci(code_buf.ptr as *const u8, code_buf.len, "context_length" as *const u8) or
+						_contains_ci(code_buf.ptr as *const u8, code_buf.len, "context_window" as *const u8) or
+						_contains_ci(code_buf.ptr as *const u8, code_buf.len, "too_many_tokens" as *const u8) then
+						matched_overflow = true
+					end
+				end
+			end
+			if matched_overflow then out.failure_class = FAILURE_OVERFLOW end
+			buf.buf_free(&code_buf)
+		end
+	end
 	out.is_error = 1
 	return true
 end
@@ -3397,7 +3620,9 @@ end
 function _mark_reply_aborted(out: *LlmReply)
 	buf.buf_clear(&out.stop_reason)
 	local _sa = buf.buf_push_cstr(&out.stop_reason, "aborted" as *const u8)
+	buf.buf_clear(&out.error_msg)
 	out.is_error = 0
+	out.failure_class = FAILURE_CANCELLED
 end
 
 function _fail_reply(out: *LlmReply, msg: *const u8): bool
@@ -3405,6 +3630,7 @@ function _fail_reply(out: *LlmReply, msg: *const u8): bool
 	local _fr = buf.buf_push_cstr(&out.error_msg, msg)
 	out.is_error = 1
 	out.http_status = 0
+	out.failure_class = FAILURE_REQUEST
 	return false
 end
 
@@ -3413,9 +3639,89 @@ function _check_batch(out: *LlmReply): bool
 	if out.tc_items.len > 0 and (buf.bytes_eq(reason.ptr, reason.len, "length", 6) or
 		buf.bytes_ieq(reason.ptr, reason.len, "max_tokens", 10) or buf.bytes_eq(reason.ptr, reason.len, "max_output_tokens", 17) or
 		buf.bytes_eq(reason.ptr, reason.len, "incomplete", 10)) then
-		return _fail_reply(out, "Truncated tool response; no tools executed. Request a smaller batch.")
+		buf.buf_clear(&out.error_msg)
+		local _cb = buf.buf_push_cstr(&out.error_msg, "Truncated tool response; no tools executed. Request a smaller batch.")
+		out.is_error = 1
+		out.failure_class = FAILURE_TRUNCATED
+		return false
 	end
 	return true
+end
+
+function _reply_is_empty(out: *const LlmReply): bool
+	return out.text.len == 0 and out.reasoning.len == 0 and out.tc_items.len == 0
+end
+
+// Recovery retries are safe only before any visible or tool output reached
+// the caller. A partial reply must never be duplicated.
+function _reply_can_retry(out: *const LlmReply): bool
+	if not _reply_is_empty(out) then return false end
+	if out.timing.first_text ~= 0 or out.timing.first_tool ~= 0 or out.timing.tool_ready ~= 0 then return false end
+	if out.tc_pool.len ~= 0 then return false end
+	return true
+end
+
+export function provider_error_is_transient(msg: *const u8, msg_len: usize, status: u32): bool
+	if provider_error_is_overflow(msg, msg_len) then return false end
+	if status ~= 0 and http.http_status_retryable(status) then return true end
+	if (msg as u64) == 0 or msg_len == 0 then return false end
+	if _contains_ci(msg, msg_len, "overloaded" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "rate limit" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "rate_limit" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "too many requests" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "temporarily unavailable" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "service unavailable" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "try again" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "server error" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "timed out" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "timeout" as *const u8) then return true end
+	if _contains_ci(msg, msg_len, "connection reset" as *const u8) then return true end
+	return false
+end
+
+function _fail_empty_reply(out: *LlmReply, status: u32): bool
+	buf.buf_clear(&out.error_msg)
+	if status >= 200 and status < 300 then
+		local ok = buf.buf_push_cstr(&out.error_msg, "empty provider response" as *const u8)
+		if status ~= 200 then
+			ok = ok and buf.buf_push_cstr(&out.error_msg, " (HTTP " as *const u8) and
+				buf.buf_push_u64(&out.error_msg, status as u64) and buf.buf_push_byte(&out.error_msg, 41)
+		end
+		out.http_status = status
+	else
+		local _e1 = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		local _e2 = buf.buf_push_u64(&out.error_msg, status as u64)
+		out.http_status = status
+	end
+	out.is_error = 1
+	out.failure_class = FAILURE_EMPTY
+	return false
+end
+
+function _sse_reset_for_retry(st: *SseStream, out: *LlmReply)
+	local n = st.tc_accs.len / sizeof(SseTcAcc)
+	local k: usize = 0
+	while k < n do
+		local e = _tc_acc_at(&st.tc_accs, k)
+		buf.buf_free(&e.id)
+		buf.buf_free(&e.name)
+		buf.buf_free(&e.args)
+		k += 1
+	end
+	buf.buf_clear(&st.tc_accs)
+	buf.buf_clear(&st.line_buf)
+	buf.buf_clear(&st.event_data)
+	buf.buf_clear(&st.delta_buf)
+	buf.buf_clear(&st.tmp_buf)
+	json.json_doc_free(&st.doc)
+	json.json_doc_init(&st.doc)
+	st.raw_bytes = 0
+	st.first_tool_end = 0
+	st.aborted = 0
+	st.has_error = 0
+	st.got_chunk = 0
+	st.done = 0
+	_reply_clear_result(out)
 end
 
 function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply, mode: u32): bool
@@ -3444,6 +3750,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		out.timing.sent = resp.sent_ns
 		out.timing.first_byte = resp.first_byte_ns
 		out.timing.retries = retry as u64
+		out.attempts = retry + 1
 		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
 			cfg.aborted = 1
 			state.aborted = 1
@@ -3451,38 +3758,59 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		if resp.status_code ~= 0 then
 			out.http_status = resp.status_code
 		end
-		if state.aborted ~= 0 or state.has_error ~= 0 then
+		if state.aborted ~= 0 then
+			break
+		end
+		if state.has_error ~= 0 then
+			if _reply_can_retry(out) and provider_error_is_transient(out.error_msg.ptr as *const u8, out.error_msg.len, 0) and retry < MAX_RETRIES then
+				retry += 1
+				if _retry_wait(cfg, _retry_delay_ns(retry, 0, false)) then
+					state.aborted = 1
+					break
+				end
+				_sse_reset_for_retry(&state, out)
+				continue
+			end
 			break
 		end
 		if last_rc < 0 then
+			if state.raw_bytes == 0 and http.http_error_retryable(last_rc) and retry < MAX_RETRIES then
+				retry += 1
+				if _retry_wait(cfg, _retry_delay_ns(retry, 0, false)) then
+					state.aborted = 1
+					break
+				end
+				_sse_reset_for_retry(&state, out)
+				continue
+			end
 			buf.buf_clear(&out.error_msg)
 			local _sp1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
 			local _sp2 = buf.buf_push_i64(&out.error_msg, last_rc as i64)
 			out.is_error = 1
 			out.http_status = 0
+			out.failure_class = FAILURE_TRANSPORT
 			return false
 		end
 		local stc = resp.status_code
 		out.http_status = stc
-		if (stc == 429 or stc == 500 or stc == 502 or stc == 503 or stc == 529) and retry < 3 then
+		// Retry only a response that has not started streaming to the caller.
+		if state.raw_bytes == 0 and http.http_status_retryable(stc) and retry < MAX_RETRIES then
+			local ra_ms, has_ra = http.http_retry_after_ms(&resp)
 			retry += 1
-			local delay: u64 = 500000000
-			if retry == 2 then
-				delay = 1000000000
-			elseif retry == 3 then
-				delay = 2000000000
-			end
-			if progress.delay(cfg.progress, delay) then
-				cfg.aborted = 1
+			out.timing.retries = retry as u64
+			out.attempts = retry + 1
+			if _retry_wait(cfg, _retry_delay_ns(retry, ra_ms, has_ra)) then
 				state.aborted = 1
 				break
 			end
+			_sse_reset_for_retry(&state, out)
 			continue
 		end
 		break
 	end
 
 	if state.has_error ~= 0 then
+		if out.failure_class == FAILURE_NONE then _classify_reply_error(out, resp.status_code) end
 		return false
 	end
 	if state.aborted ~= 0 then
@@ -3494,6 +3822,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		local trc = _sse_flush_tail(&state)
 		if trc ~= 0 then
 			if state.has_error ~= 0 then
+				if out.failure_class == FAILURE_NONE then _classify_reply_error(out, resp.status_code) end
 				return false
 			end
 			if state.aborted ~= 0 then
@@ -3501,6 +3830,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 				return true
 			end
 			_sse_fail(&state, "stream decode failed" as *const u8)
+			out.failure_class = FAILURE_INVALID_RESPONSE
 			return false
 		end
 	end
@@ -3513,6 +3843,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 			local okp = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
 			okp = okp and buf.buf_push_u64(&out.error_msg, st2 as u64)
 			out.is_error = 1
+			out.failure_class = provider_classify_status(st2, out.error_msg.ptr as *const u8, out.error_msg.len)
 			return false
 		end
 		local errdoc: json.JsonDoc
@@ -3521,6 +3852,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		local parsed = json.json_parse(&errdoc, resp.body.ptr as *const u8, resp.body.len)
 		if parsed then
 			if _fill_error_from_doc(&errdoc, out) then
+				_classify_reply_error(out, st2)
 				return false
 			end
 		end
@@ -3534,43 +3866,44 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		end
 		local _sebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, show_len)
 		out.is_error = 1
+		_classify_reply_error(out, st2)
 		return false
 	end
 
 	if state.raw_bytes == 0 then
-		buf.buf_clear(&out.error_msg)
-		local okz = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
-		okz = okz and buf.buf_push_u64(&out.error_msg, st2 as u64)
-		if not buf.buf_push_cstr(&out.error_msg, " with empty body" as *const u8) then
-			okz = false
-		end
-		out.is_error = 1
+		_fail_empty_reply(out, st2)
 		return false
 	end
 	if state.got_chunk == 0 then
-		buf.buf_clear(&out.error_msg)
-		local _seip = buf.buf_push_cstr(&out.error_msg, "invalid JSON response" as *const u8)
-		out.is_error = 1
+		_fail_empty_reply(out, st2)
 		return false
 	end
 	if state.mode == SSE_MODE_ANTHROPIC or state.mode == SSE_MODE_RESPONSES then
 		if state.done == 0 then
 			_sse_fail(&state, "incomplete SSE stream" as *const u8)
+			if _reply_is_empty(out) then out.failure_class = FAILURE_EMPTY else out.failure_class = FAILURE_INVALID_RESPONSE end
 			return false
 		end
 	elseif state.done == 0 and out.stop_reason.len == 0 then
 		_sse_fail(&state, "incomplete SSE stream" as *const u8)
+		if _reply_is_empty(out) then out.failure_class = FAILURE_EMPTY else out.failure_class = FAILURE_INVALID_RESPONSE end
 		return false
 	end
 	if not _sse_flush_tools(&state) then
 		buf.buf_clear(&out.error_msg)
 		local _setc = buf.buf_push_cstr(&out.error_msg, "failed to assemble streamed tool calls" as *const u8)
 		out.is_error = 1
+		out.failure_class = FAILURE_INVALID_RESPONSE
 		return false
 	end
 	// Publish the protocol boundary only after the collected arguments validate.
 	if state.first_tool_end ~= 0 then out.timing.tool_ready = state.first_tool_end end
+	if _reply_is_empty(out) then
+		_fail_empty_reply(out, st2)
+		return false
+	end
 	out.is_error = 0
+	out.failure_class = FAILURE_NONE
 	return _check_batch(out)
 end
 
@@ -3584,6 +3917,161 @@ end
 
 function _complete_responses_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
 	return _sse_run_stream(cfg, opts, out, SSE_MODE_RESPONSES)
+end
+
+function _build_body_for_cfg(
+	cfg: *ProviderCfg,
+	sys_ptr: *const u8,
+	sys_len: usize,
+	msg_ptr: *const u8,
+	msg_len: usize,
+	body: *buf.Buf
+): bool
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+		return _build_body_openai(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
+	elseif cfg.kind == PROV_ANTHROPIC then
+		return _build_body_anthropic(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		return _build_body_responses(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
+	elseif cfg.kind == PROV_GEMINI then
+		return _build_body_gemini(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
+	end
+	return false
+end
+
+function _complete_nonstream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: *LlmReply): bool
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+
+	local retry: u32 = 0
+	while true do
+		local rc = http.http_request_pooled(&cfg.conn, opts, &resp, 0 as u64, 0 as u64)
+		out.timing.sent = resp.sent_ns
+		out.timing.first_byte = resp.first_byte_ns
+		out.timing.retries = retry as u64
+		out.attempts = retry + 1
+		if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+			cfg.aborted = 1
+			_mark_reply_aborted(out)
+			return true
+		end
+		if rc < 0 then
+			if http.http_error_retryable(rc) and retry < MAX_RETRIES then
+				retry += 1
+				if _retry_wait(cfg, _retry_delay_ns(retry, 0, false)) then
+					_mark_reply_aborted(out)
+					return true
+				end
+				_reply_clear_result(out)
+				continue
+			end
+			buf.buf_clear(&out.error_msg)
+			local _p1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
+			local _p2 = buf.buf_push_i64(&out.error_msg, rc as i64)
+			out.is_error = 1
+			out.http_status = 0
+			out.failure_class = FAILURE_TRANSPORT
+			return false
+		end
+		local st = resp.status_code
+		out.http_status = st
+		if http.http_status_retryable(st) and retry < MAX_RETRIES then
+			local ra_ms, has_ra = http.http_retry_after_ms(&resp)
+			retry += 1
+			if _retry_wait(cfg, _retry_delay_ns(retry, ra_ms, has_ra)) then
+				_mark_reply_aborted(out)
+				return true
+			end
+			_reply_clear_result(out)
+			continue
+		end
+		break
+	end
+
+	local st2 = resp.status_code
+	out.http_status = st2
+	if resp.body.len == 0 then
+		if st2 >= 200 and st2 < 300 then
+			_fail_empty_reply(out, st2)
+		else
+			buf.buf_clear(&out.error_msg)
+			local _ep = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+			local _ep2 = _ep and buf.buf_push_u64(&out.error_msg, st2 as u64)
+			if not _ep or not _ep2 then buf.buf_clear(&out.error_msg) end
+			out.is_error = 1
+			out.failure_class = provider_classify_status(st2, out.error_msg.ptr as *const u8, out.error_msg.len)
+		end
+		return false
+	end
+
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	local parsed = json.json_parse(&doc, resp.body.ptr as *const u8, resp.body.len)
+
+	if parsed then
+		if _fill_error_from_doc(&doc, out) then
+			_classify_reply_error(out, st2)
+			return false
+		end
+	end
+
+	if st2 < 200 or st2 >= 300 then
+		buf.buf_clear(&out.error_msg)
+		local okh = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
+		okh = okh and buf.buf_push_u64(&out.error_msg, st2 as u64)
+		okh = okh and buf.buf_push_cstr(&out.error_msg, ": " as *const u8)
+		local show_len = resp.body.len
+		if show_len > 512 then
+			show_len = 512
+		end
+		local _ebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, show_len)
+		out.is_error = 1
+		_classify_reply_error(out, st2)
+		return false
+	end
+
+	if not parsed then
+		buf.buf_clear(&out.error_msg)
+		local _eip = buf.buf_push_cstr(&out.error_msg, "invalid JSON response" as *const u8)
+		out.is_error = 1
+		out.failure_class = FAILURE_INVALID_RESPONSE
+		return false
+	end
+
+	capture_model(&doc, 0, out)
+	local pok = false
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+		pok = _parse_openai_chat(&doc, out)
+	elseif cfg.kind == PROV_ANTHROPIC then
+		pok = _parse_anthropic(&doc, out)
+	elseif cfg.kind == PROV_OPENAI_RESPONSES then
+		pok = _parse_responses(&doc, out)
+	elseif cfg.kind == PROV_GEMINI then
+		pok = _parse_gemini(&doc, out)
+	end
+	if not pok then
+		buf.buf_clear(&out.error_msg)
+		local _epr = buf.buf_push_cstr(&out.error_msg, "failed to parse provider response" as *const u8)
+		out.is_error = 1
+		out.failure_class = FAILURE_INVALID_RESPONSE
+		return false
+	end
+	if _reply_is_empty(out) then
+		_fail_empty_reply(out, st2)
+		return false
+	end
+	if out.text.len > 0 and out.timing.first_text == 0 then out.timing.first_text = host.time_mono_ns() end
+	if cfg.stream_cb_fn ~= 0 then
+		local crc = host.call_stream_cb(cfg.stream_cb_fn, cfg.stream_cb_ctx, out.text.ptr as *const u8, out.text.len)
+		if crc ~= 0 then
+			cfg.aborted = 1
+		end
+	end
+	out.is_error = 0
+	out.failure_class = FAILURE_NONE
+	return _check_batch(out)
 end
 
 // ============================================================================
@@ -3794,24 +4282,6 @@ export function provider_complete(
 		return false
 	end
 
-	local built = false
-	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
-		built = _build_body_openai(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
-	elseif cfg.kind == PROV_ANTHROPIC then
-		built = _build_body_anthropic(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
-	elseif cfg.kind == PROV_OPENAI_RESPONSES then
-		built = _build_body_responses(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
-	elseif cfg.kind == PROV_GEMINI then
-		built = _build_body_gemini(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body)
-	end
-	if not built then
-		buf.buf_clear(&out.error_msg)
-		local _eb = buf.buf_push_cstr(&out.error_msg, "failed to build request body" as *const u8)
-		out.is_error = 1
-		out.http_status = 0
-		return false
-	end
-
 	// Cache system CA bundle once per cfg/session for HTTPS.
 	if cfg.insecure_tls == 0 and cfg.ca_pem.len == 0 then
 		local is_https = false
@@ -3842,122 +4312,91 @@ export function provider_complete(
 		opts.ca_pem_len = 0
 	end
 
-	if cfg.stream_cb_fn ~= 0 then
-		if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
-			return _complete_openai_stream(cfg, &opts, out)
-		elseif cfg.kind == PROV_ANTHROPIC then
-			return _complete_anthropic_stream(cfg, &opts, out)
-		elseif cfg.kind == PROV_OPENAI_RESPONSES then
-			return _complete_responses_stream(cfg, &opts, out)
-		end
-	end
+	local active_msg_ptr = msg_ptr
+	local active_msg_len = msg_len
+	local recovered_empty = false
+	local recovered_overflow = false
+	local recovery_retries: u64 = 0
+	local compacted: buf.Buf
+	local compact_ok = buf.buf_init(&compacted, 0)
+	defer buf.buf_free(&compacted)
 
-	local resp: http.HttpResp
-	http.http_resp_init(&resp)
-	defer http.http_resp_free(&resp)
-
-	local retry: u32 = 0
 	while true do
-		local rc = http.http_request_pooled(&cfg.conn, &opts, &resp, 0 as u64, 0 as u64)
-		out.timing.sent = resp.sent_ns
-		out.timing.first_byte = resp.first_byte_ns
-		out.timing.retries = retry as u64
-		if rc < 0 then
+		buf.buf_clear(&body)
+		if not compact_ok or not _build_body_for_cfg(cfg, sys_ptr, sys_len, active_msg_ptr, active_msg_len, &body) then
 			buf.buf_clear(&out.error_msg)
-			local _p1 = buf.buf_push_cstr(&out.error_msg, "HTTP request failed: " as *const u8)
-			local _p2 = buf.buf_push_i64(&out.error_msg, rc as i64)
+			local _eb = buf.buf_push_cstr(&out.error_msg, "failed to build request body" as *const u8)
 			out.is_error = 1
 			out.http_status = 0
+			out.failure_class = FAILURE_REQUEST
 			return false
 		end
-		local st = resp.status_code
-		out.http_status = st
-		if (st == 429 or st == 500 or st == 502 or st == 503 or st == 529) and retry < 3 then
-			retry += 1
-			local delay: u64 = 500000000
-			if retry == 2 then
-				delay = 1000000000
-			elseif retry == 3 then
-				delay = 2000000000
+		opts.body = body.ptr as *const u8
+		opts.body_len = body.len
+
+		local ok = false
+		if cfg.stream_cb_fn ~= 0 then
+			if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+				ok = _complete_openai_stream(cfg, &opts, out)
+			elseif cfg.kind == PROV_ANTHROPIC then
+				ok = _complete_anthropic_stream(cfg, &opts, out)
+			elseif cfg.kind == PROV_OPENAI_RESPONSES then
+				ok = _complete_responses_stream(cfg, &opts, out)
+			else
+				ok = _complete_nonstream(cfg, &opts, out)
 			end
-			local _sl = host.sleep_ns(delay)
+		else
+			ok = _complete_nonstream(cfg, &opts, out)
+		end
+
+		if ok or out.is_error == 0 then
+			if recovery_retries > 0 then
+				out.timing.retries = out.timing.retries + recovery_retries
+				out.attempts = out.attempts + (recovery_retries as u32)
+			end
+			return ok
+		end
+		if cfg.aborted ~= 0 or ((cfg.progress as u64) ~= 0 and cfg.progress.cancelled) then
+			if cfg.aborted == 0 then cfg.aborted = 1 end
+			_mark_reply_aborted(out)
+			return true
+		end
+
+		// Guarded empty recovery: one repeat only, before any output reached the caller.
+		if out.failure_class == FAILURE_EMPTY and not recovered_empty then
+			recovered_empty = true
+			recovery_retries += 1
+			_reply_clear_result(out)
+			if _retry_wait(cfg, 200000000) then
+				_mark_reply_aborted(out)
+				return true
+			end
 			continue
 		end
-		break
-	end
 
-	local st2 = resp.status_code
-	if resp.body.len == 0 then
-		buf.buf_clear(&out.error_msg)
-		local okp = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
-		okp = okp and buf.buf_push_u64(&out.error_msg, st2 as u64)
-		if st2 >= 200 and st2 < 300 then
-			if not buf.buf_push_cstr(&out.error_msg, " with empty body" as *const u8) then
-				okp = false
+		// Guarded overflow recovery: one retry after dropping only complete
+		// older user turns. Never retry when no safe cut exists or after output.
+		if out.failure_class == FAILURE_OVERFLOW and not recovered_overflow and _reply_can_retry(out) then
+			recovered_overflow = true
+			if compact_ok and _compact_messages_for_overflow(active_msg_ptr, active_msg_len, &compacted) and compacted.len > 0 then
+				active_msg_ptr = compacted.ptr as *const u8
+				active_msg_len = compacted.len
+				recovery_retries += 1
+				_reply_clear_result(out)
+				if _retry_wait(cfg, 0) then
+					_mark_reply_aborted(out)
+					return true
+				end
+				continue
 			end
 		end
-		out.is_error = 1
-		return false
-	end
 
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	local parsed = json.json_parse(&doc, resp.body.ptr as *const u8, resp.body.len)
-
-	if parsed then
-		if _fill_error_from_doc(&doc, out) then
-			return false
+		if recovery_retries > 0 then
+			out.timing.retries = out.timing.retries + recovery_retries
+			out.attempts = out.attempts + (recovery_retries as u32)
 		end
-	end
-
-	if st2 < 200 or st2 >= 300 then
-		buf.buf_clear(&out.error_msg)
-		local okh = buf.buf_push_cstr(&out.error_msg, "HTTP " as *const u8)
-		okh = okh and buf.buf_push_u64(&out.error_msg, st2 as u64)
-		okh = okh and buf.buf_push_cstr(&out.error_msg, ": " as *const u8)
-		local show_len = resp.body.len
-		if show_len > 512 then
-			show_len = 512
-		end
-		local _ebd = buf.buf_push_bytes(&out.error_msg, resp.body.ptr as *const u8, show_len)
-		out.is_error = 1
 		return false
 	end
-
-	if not parsed then
-		buf.buf_clear(&out.error_msg)
-		local _eip = buf.buf_push_cstr(&out.error_msg, "invalid JSON response" as *const u8)
-		out.is_error = 1
-		return false
-	end
-
-	capture_model(&doc, 0, out)
-	local pok = false
-	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
-		pok = _parse_openai_chat(&doc, out)
-	elseif cfg.kind == PROV_ANTHROPIC then
-		pok = _parse_anthropic(&doc, out)
-	elseif cfg.kind == PROV_OPENAI_RESPONSES then
-		pok = _parse_responses(&doc, out)
-	elseif cfg.kind == PROV_GEMINI then
-		pok = _parse_gemini(&doc, out)
-	end
-	if not pok then
-		buf.buf_clear(&out.error_msg)
-		local _epr = buf.buf_push_cstr(&out.error_msg, "failed to parse provider response" as *const u8)
-		out.is_error = 1
-		return false
-	end
-	if out.text.len > 0 and out.timing.first_text == 0 then out.timing.first_text = host.time_mono_ns() end
-	if cfg.stream_cb_fn ~= 0 then
-		local crc = host.call_stream_cb(cfg.stream_cb_fn, cfg.stream_cb_ctx, out.text.ptr as *const u8, out.text.len)
-		if crc ~= 0 then
-			cfg.aborted = 1
-		end
-	end
-	out.is_error = 0
-	return _check_batch(out)
 end
 
 export function provider_complete_stream(
