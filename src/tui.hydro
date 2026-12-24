@@ -3734,6 +3734,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 		end
 		push_spaces(line, 2)
 		used += 2
+		local _reset = push_esc(line, "[0m")
 		shade.paint(&t.palette, line, shade.SECONDARY)
 	end
 	local hint_color = status_hint(t, &hint)
@@ -3748,6 +3749,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	if t.agent_label.len > 0 and not buf.bytes_eq(t.agent_label.ptr, t.agent_label.len, "Abra", 4) then
 		shade.paint(&t.palette, line, shade.ACCENT)
 		used += push_trunc_str(line, t.agent_label.ptr, t.agent_label.len, budget - used)
+		local _reset = push_esc(line, "[0m")
 		shade.paint(&t.palette, line, shade.SECONDARY)
 		if used + 3 < budget then local _sep = buf.buf_push_cstr(line, " · "); used += 3 end
 	end
@@ -3769,6 +3771,7 @@ function model_row(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, width
 	end
 	if used + hint_w + 3 <= width - 2 then
 		push_spaces(line, width - 2 - used - hint_w)
+		local _reset = push_esc(line, "[0m")
 		shade.paint(&t.palette, line, hint_color)
 		local _hint = buf.buf_push_bytes(line, hint.ptr, hint.len)
 	end
@@ -6143,7 +6146,7 @@ function render_composer_frame(
 	if metadata then chrome += 1 end
 	local bordered = width >= 8 and eff_rows >= chrome + 3
 	if bordered then chrome += 2 end
-	if padded then chrome += 2 end
+	if padded then chrome += 1 end
 	local max_vis = (eff_rows * 30) / 100
 	if max_vis < 3 then max_vis = 3 end
 	local room = eff_rows - chrome
@@ -6242,10 +6245,6 @@ function render_composer_frame(
 		frame_push_line(frame, "", 0)
 	end
 	frame.indent = margin
-	if show_activity then
-		busy_status(t, line, width, rc.streaming)
-		frame_push_line(frame, line.ptr, line.len)
-	end
 	if bordered then message_border(t, frame, line, width, shade.ACCENT, true) end
 	local cur_row = frame.count + cur_vline - soff
 	local cur_col = margin + cur_vcol
@@ -6271,7 +6270,10 @@ function render_composer_frame(
 	end
 
 	if bordered then message_border(t, frame, line, width, shade.ACCENT, false) end
-	if padded then frame_push_line(frame, "", 0) end
+	if show_activity then
+		busy_status(t, line, width, rc.streaming)
+		frame_push_line(frame, line.ptr, line.len)
+	end
 	if metadata then
 		model_row(t, frame, line, width)
 		rc.status_row = frame.count
