@@ -155,6 +155,43 @@ def shared_clients(cmd, root, provider):
         assert len(request('sessions')) == len(sessions)
         assert 'fake-local-only' not in (root / '.abra/live-local.json').read_text()
 
+        # Join a live journal mid-turn, then take turns from both terminals.
+        provider.started.clear()
+        provider.release.clear()
+        peer = Terminal(args, root)
+        try:
+            peer.expect(b'What would you like')
+            clients[0].send(b'hold\r')
+            assert provider.started.wait(5)
+            peer.send(b'/resume\rclient-00\r')
+            peer.expect(b'reply preserved-recover')
+            assert request(path)['busy']
+            request(path + '/prompt', {'message': 'overlap'}, status=409)
+            provider.release.set()
+            peer.expect(b'reply hold')
+            clients[0].expect(b'reply hold')
+            clients[0].expect(b'Follow up')
+            clients[0].send(b'unsent')
+            clients[0].expect(b'unsent')
+            peer.send(b'from-peer\r')
+            peer.expect(b'reply from-peer')
+            clients[0].expect(b'reply from-peer')
+        finally:
+            provider.release.set()
+            peer.close()
+        assert request(path)['attached']
+        clients[0].send(b'-draft\r')
+        clients[0].expect(b'reply unsent-draft')
+        assert request(path)['msg_count'] == 14
+        peer = Terminal([*args, '--continue'], root)
+        try:
+            peer.expect(b'reply unsent-draft')
+            peer.send(b'continued\r')
+            clients[0].expect(b'reply continued')
+            assert request(path)['msg_count'] == 16
+        finally:
+            peer.close()
+
         provider.cancelling.clear()
         provider.cancelled.clear()
         clients[0].send(b'cancel\r')
