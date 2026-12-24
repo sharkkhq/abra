@@ -5870,7 +5870,7 @@ export function tui_append_blank(t: *TuiState)
 end
 
 // Half blocks give the wordmark square pixels in a typical 1:2 terminal font.
-function wordmark(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: u32)
+function logo(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: u32, sweep: u32)
 	frame.indent = (cols - 34) / 2
 	local i: u32 = 0
 	while i < 5 do
@@ -5882,10 +5882,28 @@ function wordmark(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: 
 		buf.buf_clear(line)
 		if i < 3 then shade.paint(&t.palette, line, shade.ACCENT)
 		else shade.paint(&t.palette, line, shade.LEAF) end
+		if sweep > i * 2 then
+			local edge = sweep - i * 2
+			local before = line.len
+			local left: u32 = 0
+			if edge > 6 then left = edge - 6 end
+			local _prefix = push_trunc_str(line, pixels, buf.cstr_len(pixels), left)
+			pixels = &pixels[line.len - before]
+			local _shine = push_esc(line, "[1;39m")
+			before = line.len
+			local _band = push_trunc_str(line, pixels, buf.cstr_len(pixels), edge - left)
+			pixels = &pixels[line.len - before]
+			local _normal = push_esc(line, "[22m")
+			shade.paint(&t.palette, line, shade.ACCENT)
+		end
 		local _row = buf.buf_push_cstr(line, pixels) and push_esc(line, "[0m")
 		frame_push_line(frame, line.ptr, line.len)
 		i += 1
 	end
+end
+
+function wordmark(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: u32)
+	logo(t, frame, line, cols, 0)
 	frame_push_line(frame, "", 0)
 	local path: buf.Buf
 	if not buf.buf_init(&path, 0) then return end
@@ -5901,6 +5919,71 @@ function wordmark(t: *const TuiState, frame: *FrameLines, line: *buf.Buf, cols: 
 	frame_push_line(frame, line.ptr, line.len)
 	frame_push_line(frame, "", 0)
 	frame_push_line(frame, "", 0)
+end
+
+export struct RoadLoad
+	pump: progress.Progress
+	t: *TuiState
+	caption: *const u8
+	start: u64
+end
+
+export function road_load(load: *RoadLoad, t: *TuiState, caption: *const u8): *progress.Progress
+	host.mem_zero(load as *u8, sizeof(RoadLoad))
+	load.t = t
+	load.caption = caption
+	load.start = host.time_mono_ns() + 120000000
+	load.pump.next_ns = load.start
+	load.pump.ctx = load as u64
+	load.pump.on_tick = road_frame
+	return &load.pump
+end
+
+function road_frame(ctx: u64): bool
+	local load = ctx as *RoadLoad
+	local t = load.t
+	local step = (host.time_mono_ns() - load.start) / 80000000
+	load.pump.next_ns = load.start + (step + 1) * 80000000
+	local _ws = host.term_winsize(&t.cols, &t.rows)
+	if t.rows == 0 or t.cols == 0 then return false end
+	local frame = &t.scratch_screen
+	local line = &t.scratch_line
+	frame_clear(frame)
+	local height: u32 = 1
+	if t.cols >= 34 and t.rows >= 7 then
+		height = 7
+		if t.rows >= 8 then height = 8 end
+	end
+	while frame.count < (t.rows - height) / 2 do frame_push_line(frame, "", 0) end
+	if height >= 7 then
+		logo(t, frame, line, t.cols, (step % 25) as u32 * 2 + 1)
+		frame_push_line(frame, "", 0)
+	end
+	buf.buf_clear(line)
+	local width: u32 = 0
+	if height == 1 then
+		push_spinner(line, step as u32)
+		local _reset = push_esc(line, "[0m")
+		width = 1
+		if t.cols > 1 then push_spaces(line, 1); width += 1 end
+	end
+	width += push_trunc_str(line, load.caption, buf.cstr_len(load.caption), t.cols - width)
+	frame.indent = (t.cols - width) / 2
+	frame_push_line(frame, line.ptr, line.len)
+	if height == 8 then
+		local phrase = (step / 25) % 3
+		local hint: *const u8 = "Remote cycles. Local pixels."
+		if phrase == 1 then hint = "Events over the wire, not frames."
+		elseif phrase == 2 then hint = "Two nodes. One journal." end
+		buf.buf_clear(line)
+		shade.paint(&t.palette, line, shade.SECONDARY)
+		width = push_trunc_str(line, hint, buf.cstr_len(hint), t.cols)
+		frame.indent = (t.cols - width) / 2
+		frame_push_line(frame, line.ptr, line.len)
+	end
+	while frame.count < t.rows do frame_push_line(frame, "", 0) end
+	flush_screen(t, frame, t.rows, t.cols, 0, 0, false, true)
+	return false
 end
 
 function choice_start(t: *const TuiState, line: *buf.Buf, selected: bool, width: u32): u32

@@ -96,6 +96,7 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 self.server.abort_cursor = headers.get('Last-Event-ID')
             if b'/link ' in request and self.server.cut:
                 self.server.cut = False
+                assert self.server.link_ready.wait(10)
                 self.wfile.write(peer.recv(4096))
                 assert self.server.disconnect.wait(10)
                 return
@@ -257,6 +258,7 @@ def road_browser(cmd, root, provider):
         with socketserver.ThreadingTCPServer(('10.10.0.3', 0), RoadProxy) as proxy, tempfile.TemporaryDirectory() as home:
             proxy.daemon_threads = True
             proxy.cut = True
+            proxy.link_ready = threading.Event()
             proxy.disconnect = threading.Event()
             proxy.prompts, proxy.cursors = [], []
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -303,6 +305,12 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'studio\r')
             assert b'\x1b[?1049' not in tty.expect(b'Shared sessions')
             tty.send(path.split('/')[-1].encode() + b'\r')
+            loading = tty.expect(b'Linking the event stream')
+            assert '████'.encode() in loading
+            tty.expect(b'Remote cycles. Local pixels.')
+            sweep = tty.expect(b'Events over the wire, not frames.')
+            assert sweep.count('█'.encode()) > 34
+            proxy.link_ready.set()
             tty.expect(b'10.10.0.3')
             tty.expect(b'reply continued')
             tty.send(b'from-')

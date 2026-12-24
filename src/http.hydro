@@ -1417,7 +1417,7 @@ export function http_request_pooled(
 end
 
 // Only interactive requests need a wakeup while waiting for the next bytes.
-function _read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress, deadline_ns: u64): i64
+export function read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress, deadline_ns: u64): i64
 	local ready: u32 = 0
 	while not progress.tick(ui) do
 		local wait_ms: i64 = progress.WAIT_MS as i64
@@ -1455,7 +1455,7 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 		local need: usize = 5
 		local got: usize = 0
 		while got < need do
-			local n = _read_interactive(c.fd as i64, &c.rec_buf[got], need - got, ui, deadline_ns)
+			local n = read_interactive(c.fd as i64, &c.rec_buf[got], need - got, ui, deadline_ns)
 			if n == 0 and got == 0 then return 0 end
 			if n <= 0 then return -1 end
 			got += n as usize
@@ -1963,7 +1963,7 @@ function _http_request_impl(
 				if is_https then
 					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress, safe_deadline_ns)
 				else
-					n = _read_interactive(fd, &tmp[0], 8192, opts.progress, read_deadline)
+					n = read_interactive(fd, &tmp[0], 8192, opts.progress, read_deadline)
 				end
 				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
 			elseif is_https then

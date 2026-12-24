@@ -553,6 +553,10 @@ end
 // Keep one notification socket per tab. The composer waits for it in
 // the same poll as stdin; quiet tabs require no HTTP requests or timers.
 export function link_session(c: *const RemoteClient, port: u16, id: *const buf.Buf): i64
+	return link_interactive(c, port, id, 0 as *progress.Progress)
+end
+
+export function link_interactive(c: *const RemoteClient, port: u16, id: *const buf.Buf, ui: *progress.Progress): i64
 	if (c as u64) == 0 or (id as u64) == 0 then return -1 end
 	// Both managed endpoints have the form http://IPv4:port.
 	local url = &c.base_url
@@ -572,7 +576,7 @@ export function link_session(c: *const RemoteClient, port: u16, id: *const buf.B
 		not buf.buf_push_cstr(&r.url, "\r\n") or not buf.buf_push_bytes(&r.url, r.headers.ptr, r.headers.len) or
 		not buf.buf_push_cstr(&r.url, "\r\n") then return -1 end
 	local fd: i64 = -1
-	if c.road then fd = http.interface_socket(ip as u32, port, &c.device[0], false, 0 as *progress.Progress)
+	if c.road then fd = http.interface_socket(ip as u32, port, &c.device[0], false, ui)
 	else fd = host.net_tcp_connect(ip as u32, port) end
 	if fd < 0 then return -1 end
 	local keep = false
@@ -580,10 +584,8 @@ export function link_session(c: *const RemoteClient, port: u16, id: *const buf.B
 	if host.net_send_all(fd, r.url.ptr, r.url.len) < 0 or host.net_set_nonblock(fd, 1) < 0 then return -1 end
 	buf.buf_clear(&r.headers)
 	local bytes: [1024]u8
-	local ready: u32 = 0
 	while r.headers.len < 16384 do
-		if host.poll_fds(&fd, 1, 5000, &ready) <= 0 then return -1 end
-		local n = host.net_recv_some(fd, &bytes[0], 1024)
+		local n = http.read_interactive(fd, &bytes[0], 1024, ui, host.time_mono_ns() + 5000000000)
 		if n <= 0 or not buf.buf_push_bytes(&r.headers, &bytes[0], n as usize) then return -1 end
 		local last, done = buf.bytes_find(r.headers.ptr, r.headers.len, "\r\n\r\n", 4, 0)
 		if done then
