@@ -106,13 +106,16 @@ end
 export function sweep(s: *State)
 	local now = host.time_mono_ns()
 	local off: usize = 0
+	local keep: usize = 0
 	while off < s.entries.len do
 		local e = at(s, off)
-		if e.expires <= now then
-			s.entries.len -= sizeof(Entry)
-			if off < s.entries.len then host.mem_copy(e as *u8, &s.entries.ptr[s.entries.len], sizeof(Entry)) end
-		else off += sizeof(Entry) end
+		if e.expires > now then
+			if keep ~= off then host.mem_copy(&s.entries.ptr[keep], e as *u8, sizeof(Entry)) end
+			keep += sizeof(Entry)
+		end
+		off += sizeof(Entry)
 	end
+	s.entries.len = keep
 end
 
 export function source(fd: i64): u32

@@ -1,5 +1,6 @@
 """Concurrent clients and the authenticated HTTP/SSE API. No real providers."""
 import concurrent.futures
+import http.client
 import http.server
 import json
 import os
@@ -77,7 +78,9 @@ class RoadProxy(socketserver.StreamRequestHandler):
         headers = dict(line.decode().strip().split(': ', 1) for line in lines)
         body = self.rfile.read(int(headers.get('Content-Length', 0)))
         with socket.create_connection(('10.10.0.3', 7742)) as peer:
-            peer.sendall(request + b''.join(lines) + b'\r\n' + body)
+            # This fault proxy forwards a single request per connection.
+            lines = [line for line in lines if not line.lower().startswith(b'connection:')]
+            peer.sendall(request + b''.join(lines) + b'Connection: close\r\n\r\n' + body)
             if b'/prompt ' in request:
                 self.server.prompts.append(json.loads(body))
                 data = b''
@@ -644,11 +647,32 @@ def exercise(cmd, root, provider):
             api(url, '', 'sessions', status=401)
             defaults = request('capabilities')
             assert defaults['abort'] and [s['name'] for s in defaults['skills']] == ['abra']
+            assert defaults['catalogETags'] and defaults['historyTail']
+            conn = http.client.HTTPConnection('127.0.0.1', actual, timeout=3)
+            headers = {'Authorization': 'Bearer test-only', 'Connection': 'keep-alive'}
+            conn.request('GET', '/v1/sessions', headers=headers)
+            initial = conn.getresponse()
+            assert initial.status == 200 and isinstance(json.loads(initial.read()), list)
+            sock = conn.sock
+            headers['If-None-Match'] = initial.headers['ETag']
+            conn.request('GET', '/v1/sessions', headers=headers)
+            unchanged = conn.getresponse()
+            assert unchanged.status == 304 and unchanged.read() == b'' and conn.sock is sock and sock
+            conn.request('GET', '/v1/sessions', headers={'If-None-Match': headers['If-None-Match']})
+            assert conn.getresponse().status == 401
+            conn.close()
             assert {tool['name'] for tool in request('tools')} == {'read', 'grep'}
             assert 'mock-value' not in json.dumps(request('providers'))
             request('sessions', {'readOnly': False}, status=400)
             request('sessions', {'cwd': '/does-not-exist'}, status=400)
             request('sessions', {'messages': [123]}, status=400)
+            history = [dict(role='user', content=s) for s in ['first', 'a,}{"\\', 'last']]
+            paged = 'sessions/' + request('sessions', {'messages': history}, status=201)['id']
+            page = request(paged + '?tail=2')
+            assert page['msg_count'] == 3 and page['messageOffset'] == 1 and page['messages'] == history[-2:]
+            assert request(paged + '?tail=4')['messages'] == history
+            request(paged + '?tail=0', status=400)
+            request(paged, method='DELETE')
             large = [{'role': 'user', 'content': 'x' * (4 * 1024 * 1024 + 1)}]
             imported = request('sessions', {'messages': large}, status=201, timeout=15)
             target = 'sessions/' + imported['id']

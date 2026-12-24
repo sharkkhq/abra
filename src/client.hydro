@@ -18,8 +18,12 @@ export struct RemoteClient
 	road: bool
 	device: [16]u8
 	cursor: *u64
+	reads: http.HttpConn
+	models: buf.Buf
+	sessions: buf.Buf
+	capabilities: buf.Buf
 end
-const assert(sizeof(RemoteClient) == 96)
+const assert(sizeof(RemoteClient) == 256)
 
 struct _ReqArgs
 	c:          *const RemoteClient
@@ -96,6 +100,7 @@ export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize
 	end
 
 	host.mem_zero(c as *u8, sizeof(RemoteClient))
+	http.http_conn_init(&c.reads)
 	c.insecure = insecure
 	c.include_messages = 0
 	c.road = false
@@ -127,6 +132,10 @@ export function client_free(c: *RemoteClient)
 	end
 	buf.buf_free(&c.base_url)
 	buf.buf_free(&c.token)
+	http.http_conn_free(&c.reads)
+	buf.buf_free(&c.models)
+	buf.buf_free(&c.sessions)
+	buf.buf_free(&c.capabilities)
 	c.insecure = 0
 	c.include_messages = 0
 	c.road = false
@@ -330,7 +339,29 @@ export function client_health(c: *const RemoteClient, out_json: *buf.Buf): bool
 	return _copy_resp_body(&resp, out_json)
 end
 
-export function client_list_models(c: *const RemoteClient, out_json: *buf.Buf): bool
+function read_json(c: *RemoteClient, r: *_ReqArgs, cache: *buf.Buf, out: *buf.Buf): bool
+	local cached = (cache as u64) ~= 0 and cache.len > 0
+	if cached and (not buf.buf_push_cstr(&r.headers, "If-None-Match: ") or not buf.entity_tag(&r.headers, cache.ptr, cache.len) or not buf.buf_push_cstr(&r.headers, "\r\n")) then return false end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local opts: http.HttpReqOpts
+	_req_make_opts(r, &opts)
+	local device: *const u8 = 0 as *const u8
+	if c.road then device = &c.device[0] end
+	if http.pooled_read(&c.reads, &opts, &resp, device) ~= 0 then return false end
+	if cached and resp.status_code == 304 then
+		buf.buf_clear(out)
+		return buf.buf_push_bytes(out, cache.ptr, cache.len)
+	end
+	if not _resp_ok(&resp) or not _copy_resp_body(&resp, out) then return false end
+	if (cache as u64) ~= 0 then
+		local old = cache[0]; cache[0] = resp.body; resp.body = old
+	end
+	return true
+end
+
+export function client_list_models(c: *RemoteClient, out_json: *buf.Buf): bool
 	if (c as u64) == 0 or (out_json as u64) == 0 then
 		return false
 	end
@@ -342,17 +373,10 @@ export function client_list_models(c: *const RemoteClient, out_json: *buf.Buf): 
 	if not _req_url_root(&r, "/v1/models" as *const u8, 10) then
 		return false
 	end
-	local resp: http.HttpResp
-	http.http_resp_init(&resp)
-	defer http.http_resp_free(&resp)
-	local rc = _req_exec(&r, &resp)
-	if rc ~= 0 or not _resp_ok(&resp) then
-		return false
-	end
-	return _copy_resp_body(&resp, out_json)
+	return read_json(c, &r, &c.models, out_json)
 end
 
-export function client_list_sessions(c: *const RemoteClient, out_json: *buf.Buf): bool
+export function client_list_sessions(c: *RemoteClient, out_json: *buf.Buf): bool
 	if (c as u64) == 0 or (out_json as u64) == 0 then
 		return false
 	end
@@ -364,14 +388,7 @@ export function client_list_sessions(c: *const RemoteClient, out_json: *buf.Buf)
 	if not _req_url_root(&r, "/v1/sessions" as *const u8, 12) then
 		return false
 	end
-	local resp: http.HttpResp
-	http.http_resp_init(&resp)
-	defer http.http_resp_free(&resp)
-	local rc = _req_exec(&r, &resp)
-	if rc ~= 0 or not _resp_ok(&resp) then
-		return false
-	end
-	return _copy_resp_body(&resp, out_json)
+	return read_json(c, &r, &c.sessions, out_json)
 end
 
 export function client_directories(c: *const RemoteClient, path: *const buf.Buf, out_json: *buf.Buf): bool
@@ -514,15 +531,14 @@ export function session_context(c: *const RemoteClient, id: *const buf.Buf, forc
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out)
 end
 
-export function get_session(c: *const RemoteClient, id: *const buf.Buf, suffix: *const u8, out: *buf.Buf): bool
+export function get_session(c: *RemoteClient, id: *const buf.Buf, suffix: *const u8, out: *buf.Buf): bool
 	local r: _ReqArgs
 	if not _req_init(&r, c, "GET", 3, 0) then return false end
 	defer _req_free(&r)
 	if not _req_url_session(&r, id.ptr, id.len, suffix) then return false end
-	local resp: http.HttpResp
-	http.http_resp_init(&resp)
-	defer http.http_resp_free(&resp)
-	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out)
+	local cache: *buf.Buf = 0 as *buf.Buf
+	if (suffix as u64) ~= 0 and buf.bytes_eq(suffix, buf.cstr_len(suffix), "/capabilities", 13) then cache = &c.capabilities end
+	return read_json(c, &r, cache, out)
 end
 
 // Keep one notification socket per tab. The composer waits for it in

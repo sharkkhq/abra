@@ -46,6 +46,10 @@ Use a streaming `fetch` or your backend's SSE relay. Native browser `EventSource
 
 All paths below are relative to `/v1`. Use the returned opaque session ID for `:id`.
 
+`catalogETags` in capabilities indicates conditional reads. Send the quoted `ETag` from a previous catalog response in `If-None-Match` to receive a bodyless `304` if unchanged. Applies to sessions, models, providers, tools and capabilities. Root catalogs and session snapshots support sequential HTTP/1.1 keep-alive; authenticate every request. Never retry an uncertain mutation.
+
+With `historyTail`, `GET /sessions/:id?tail=N` returns the last N committed messages and matching cards. `msg_count` remains the full count; `messageOffset` (default zero) is the number omitted. Card positions remain absolute. Increase N to load earlier history. Older servers may ignore the parameter and return the full snapshot.
+
 | Method and path | Behavior |
 | --- | --- |
 | `GET /health` | Public `{ok, version, pid, port, sessions}`. |
