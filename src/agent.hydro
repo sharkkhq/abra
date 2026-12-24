@@ -5338,7 +5338,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		local opt = &options[i]
 		local label = _model_spec_ptr(pool, opt)
 		if opt.provider_len > 0 and (i == 0 or not buf.bytes_eq(label, opt.provider_len, _model_spec_ptr(pool, &options[i - 1]), options[i - 1].provider_len)) then
-			menu.provider_groups += 1
+			menu.group_count += 1
 		end
 		local base = label
 		local n = opt.base_len
@@ -9285,6 +9285,26 @@ function browse_session(a: *AgentState): i32
 	end
 end
 
+struct BrowserRow
+	item: i32
+	off: usize
+	len: usize
+	updated: u64
+end
+
+function browser_before(pool: *const buf.Buf, x: *const BrowserRow, y: *const BrowserRow): bool
+	local i: usize = 0
+	while i < x.len and i < y.len do
+		local left = pool.ptr[x.off + i]
+		local right = pool.ptr[y.off + i]
+		if left ~= right then return left < right end
+		i += 1
+	end
+	if x.len ~= y.len then return x.len < y.len end
+	if x.updated ~= y.updated then return x.updated > y.updated end
+	return x.item < y.item
+end
+
 function browse_session_page(a: *AgentState, heading: *const u8): i32
 	local data: buf.Buf
 	local field: buf.Buf
@@ -9303,18 +9323,59 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
 	if doc.toks[0].kind ~= json.JSON_ARR or not tui.tui_menu_add_cstr(&menu, "+ New session", "choose working directory") then return -1 end
+	local dirs: buf.Buf
+	local order: buf.Buf
+	if not buf.buf_init(&dirs, 0) then return -1 end
+	defer buf.buf_free(&dirs)
+	if not buf.buf_init(&order, (doc.toks[0].size as usize) * sizeof(BrowserRow)) then return -1 end
+	defer buf.buf_free(&order)
+	local rows = order.ptr as *BrowserRow
+	local count: usize = 0
 	local item = json.json_arr_get(&doc, 0, 0)
 	while item >= 0 do
+		if not extract_str_arg(&doc, item, "cwd", 3, &field) then return -1 end
+		local row = &rows[count]
+		row.item = item
+		row.updated = positive_field(&doc, item, "updatedMs", 0)
+		row.off = dirs.len
+		if not tui.tui_sanitize_into(&dirs, field.ptr, field.len, false) then return -1 end
+		if dirs.len == row.off and not buf.buf_push_cstr(&dirs, "Default directory") then return -1 end
+		row.len = dirs.len - row.off
+		count += 1
+		item = doc.toks[item as usize].next_sib
+	end
+	local gap: usize = 1
+	while gap < count / 3 do gap = gap * 3 + 1 end
+	while gap > 0 do
+		local k = gap
+		while k < count do
+			local current = rows[k]
+			local j = k
+			while j >= gap and browser_before(&dirs, &current, &rows[j - gap]) do
+				rows[j] = rows[j - gap]
+				j -= gap
+			end
+			rows[j] = current
+			k += 1
+		end
+		gap = gap / 3
+	end
+	menu.group_separator = 9
+	local pos: usize = 0
+	while pos < count do
+		local row = &rows[pos]
+		item = row.item
+		if pos == 0 or not buf.bytes_eq(&dirs.ptr[row.off], row.len, &dirs.ptr[rows[pos - 1].off], rows[pos - 1].len) then menu.group_count += 1 end
 		buf.buf_clear(&title)
 		buf.buf_clear(&desc)
+		if not buf.buf_push_bytes(&title, &dirs.ptr[row.off], row.len) or not buf.buf_push_byte(&title, menu.group_separator) then return -1 end
 		if not extract_str_arg(&doc, item, "title", 5, &field) or field.len == 0 then
 			if not extract_str_arg(&doc, item, "id", 2, &field) then return -1 end
 		end
 		if not tui.tui_sanitize_into(&title, field.ptr, field.len, false) then return -1 end
 		local busy, _known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, item, "busy", 4))
 		if busy then local _busy = buf.buf_push_cstr(&desc, "busy  ") end
-		history_age(&desc, positive_field(&doc, item, "updatedMs", 0))
-		if not extract_str_arg(&doc, item, "cwd", 3, &field) or not buf.buf_push_cstr(&desc, "  ") or not tui.tui_sanitize_into(&desc, field.ptr, field.len, false) then return -1 end
+		history_age(&desc, row.updated)
 		if not tui.tui_menu_add(&menu, title.ptr, title.len, desc.ptr, desc.len) then return -1 end
 		if not extract_str_arg(&doc, item, "id", 2, &field) then return -1 end
 		tui.tui_menu_alias(&menu, field.ptr, field.len)
@@ -9322,7 +9383,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 			tui.tui_menu_alias(&menu, " ", 1)
 			tui.tui_menu_alias(&menu, field.ptr, field.len)
 		end
-		item = doc.toks[item as usize].next_sib
+		pos += 1
 	end
 	local initial: i32 = 0
 	if menu.count > 1 then initial = 1 end
@@ -9334,7 +9395,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 		local choice = tui.tui_select(&a.tui_st, heading, &menu, initial, true)
 		if choice < 0 then return 0 end
 		if choice > 0 then
-			item = json.json_arr_get(&doc, 0, (choice - 1) as u32)
+			item = rows[(choice - 1) as usize].item
 			if not extract_str_arg(&doc, item, "id", 2, &field) or field.len == 0 or not extract_str_arg(&doc, item, "cwd", 3, &cwd) then return -1 end
 			break
 		end

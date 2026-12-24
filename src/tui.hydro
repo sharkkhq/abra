@@ -330,7 +330,8 @@ export struct TuiMenu
 	pool: buf.Buf     // UTF-8 string bytes
 	entries: buf.Buf  // label offset, then lengths of label, description and search alias
 	count: usize
-	provider_groups: usize // Display-only headings; labels retain the searchable provider/model.
+	group_count: usize // Display-only headings; labels retain the searchable prefix.
+	group_separator: u8
 	action: usize // one-based index of a separated action, zero for ordinary menus
 end
 
@@ -7943,8 +7944,9 @@ end
 export function tui_menu_init(m: *TuiMenu)
 	local _a = buf.buf_init(&m.pool, 0)
 	local _b = buf.buf_init(&m.entries, 0)
+	m.group_separator = 47
 	m.count = 0
-	m.provider_groups = 0
+	m.group_count = 0
 	m.action = 0
 end
 
@@ -7952,15 +7954,16 @@ export function tui_menu_free(m: *TuiMenu)
 	buf.buf_free(&m.pool)
 	buf.buf_free(&m.entries)
 	m.count = 0
-	m.provider_groups = 0
+	m.group_count = 0
 	m.action = 0
 end
 
 export function tui_menu_clear(m: *TuiMenu)
 	buf.buf_clear(&m.pool)
 	buf.buf_clear(&m.entries)
+	m.group_separator = 47
 	m.count = 0
-	m.provider_groups = 0
+	m.group_count = 0
 	m.action = 0
 end
 
@@ -8052,19 +8055,19 @@ end
 
 // Headings occupy rows, never selection indices. A viewport starting in the
 // middle of a group repeats its heading. Keep the full ID on one-row screens.
-function provider_length(p: *const u8, n: usize): usize
-	local slash, found = buf.bytes_find(p, n, "/", 1, 0)
-	if found and slash + 1 < n then return slash end
+function heading_length(menu: *const TuiMenu, p: *const u8, n: usize): usize
+	local split, found = buf.bytes_find(p, n, &menu.group_separator, 1, 0)
+	if found and split + 1 < n then return split end
 	return 0
 end
 
 function needs_heading(menu: *const TuiMenu, matches: *const buf.Buf, i: usize, adjacent: usize): bool
-	if menu.provider_groups == 0 then return false end
+	if menu.group_count == 0 then return false end
 	local p, n = menu_get_label(menu, match_get(matches, i))
-	local len = provider_length(p, n)
+	local len = heading_length(menu, p, n)
 	if len == 0 or i == adjacent then return len > 0 end
 	local other, size = menu_get_label(menu, match_get(matches, adjacent))
-	return not buf.bytes_eq(p, len, other, provider_length(other, size))
+	return not buf.bytes_eq(p, len, other, heading_length(menu, other, size))
 end
 
 function select_window(menu: *const TuiMenu, matches: *const buf.Buf, sc: *SelectCtx, rows: usize): usize
@@ -8180,10 +8183,10 @@ function select_refilter(menu: *const TuiMenu, query: *const buf.Buf, matches: *
 	end
 	local count = matches.len / 8
 	if query.len > 0 and count > 1 and scores.len / 4 == count then
-		if menu.provider_groups == 0 then
+		if menu.group_count == 0 then
 			sort_match_range(matches, &scores, 0, count)
 		else
-			// Preserve contiguous provider headings while ranking best matches first within each group.
+			// Preserve contiguous headings while ranking best matches first within each group.
 			local gstart: usize = 0
 			while gstart < count do
 				local gend = gstart + 1
@@ -8319,7 +8322,7 @@ function render_select_frame(
 	local max_vis = dialog_list_rows(rows, chrome)
 	local mcount = matches.len / 8
 	local vis_end = select_window(menu, matches, sc, max_vis)
-	local grouped = menu.provider_groups > 0 and max_vis > 1
+	local grouped = menu.group_count > 0 and max_vis > 1
 
 	local frame: FrameLines
 	if not frame_init(&frame) then
@@ -8382,7 +8385,7 @@ function render_select_frame(
 		if dl > 0 then
 			local lp, ll = menu_get_label(menu, idx)
 			local skip: usize = 0
-			if grouped then skip = provider_length(lp, ll); if skip > 0 then skip += 1 end end
+			if grouped then skip = heading_length(menu, lp, ll); if skip > 0 then skip += 1 end end
 			local w = str_display_width(((lp as u64) + (skip as u64)) as *const u8, ll - skip)
 			if w > widest and w + 16 < max_w then widest = w end
 		end
@@ -8416,7 +8419,7 @@ function render_select_frame(
 			local lp, ll = menu_get_label(menu, orig_idx)
 			local dp, dl = menu_get_desc(menu, orig_idx)
 			if grouped then
-				local len = provider_length(lp, ll)
+				local len = heading_length(menu, lp, ll)
 				if len > 0 then
 					if vi == sc.scroll_off or needs_heading(menu, matches, vi, vi - 1) then
 						buf.buf_clear(&line)
@@ -8493,7 +8496,7 @@ function render_select_frame(
 
 	// Keep the search field stationary as filtering changes the match count.
 	if filter then
-		local slots = menu.count + menu.provider_groups
+		local slots = menu.count + menu.group_count
 		if menu.action > 1 then slots += 1 end
 		if slots > max_vis then slots = max_vis end
 		local filled = (frame.count - first_item) as usize

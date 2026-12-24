@@ -551,11 +551,22 @@ def empty_browser(cmd, root):
             tty.expect(b'picked=' + os.fsencode(project))
             first, = req('sessions')
             assert first['cwd'] == str(project) and first['attached'] and first['durable']
-            for directory in (other, root, other):
-                req('sessions', {'cwd': str(directory)}, status=201)
+            older = req('sessions', {'cwd': str(other), 'title': 'older'}, status=201)
+            req('sessions', {'cwd': str(root), 'title': 'parent'}, status=201)
+            req('sessions', {'cwd': str(other), 'title': 'newer'}, status=201)
+            time.sleep(.01)
+            req('sessions/' + older['id'], {'title': 'active again'}, method='PATCH')
             req('sessions/' + first['id'], {'title': 'changed'}, method='PATCH')
             assert req('directories', {})['recent'] == list(map(str, (other, root, project)))
             assert req('directories', {'path': str(root)})['recent'] == []
+            tty.send(b'/resume\r')
+            tty.expect(b'Shared sessions')
+            menu = '\n'.join(tty.redraw(120)).split('Shared sessions', 1)[1]
+            assert menu.index('parent') < menu.index(str(other)) < menu.index('active again') < menu.index('newer') < menu.index('changed'), menu
+            assert menu.count(str(other)) == 1, menu
+            tty.send(b'another\r')
+            tty.expect(b'What would you like')
+            assert [s['title'] for s in req('sessions') if s['attached'] and s['cwd'] == str(other)] == ['active again']
             tty.send(b'/resume\r+ New session\r')
             tty.expect(b'Working directory')
             tty.send(b'\r!printf "picked=%s" "$PWD"\r')
