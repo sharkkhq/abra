@@ -637,6 +637,18 @@ function enqueue(s: *Server, doc: *const json.JsonDoc, id: i32, token: i32): boo
 	return (token < 0 or push_id(&item.token, doc, token)) and request_key(&item.key, doc, id) and buf.buf_push_bytes(&item.line, doc.src, doc.src_len)
 end
 
+// Only zero-argument server listing is pure read-only discovery; any server
+// lookup or tool call may connect, read, or close a live MCP transport.
+function mcp_discovery(doc: *const json.JsonDoc, args: i32): bool
+	if args < 0 then return true end
+	local tok = json.json_tok_get(doc, args)
+	if (tok as u64) == 0 or tok.kind == json.JSON_NULL then return true end
+	if tok.kind ~= json.JSON_OBJ then return false end
+	return json.json_obj_get(doc, args, "server", 6) < 0 and
+		json.json_obj_get(doc, args, "tool", 4) < 0 and
+		json.json_obj_get(doc, args, "arguments", 9) < 0
+end
+
 function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming: bool): bool
 	local tp, tl = trim_span(line_ptr, line_len)
 	if tl == 0 then
@@ -819,7 +831,8 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i, token) end
 		local reading = buf.bytes_eq(name_buf.ptr, name_buf.len, "read", 4)
 		local delegation = buf.bytes_eq(name_buf.ptr, name_buf.len, "subagent", 8)
-		local parallel = reading or delegation or buf.bytes_eq(name_buf.ptr, name_buf.len, "fetch", 5) or
+		local discovery = buf.bytes_eq(name_buf.ptr, name_buf.len, "mcp", 3) and mcp_discovery(&doc, a_i)
+		local parallel = reading or delegation or discovery or buf.bytes_eq(name_buf.ptr, name_buf.len, "fetch", 5) or
 			buf.bytes_eq(name_buf.ptr, name_buf.len, "search", 6) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4)
 		if parallel and launch(s, &doc, id_i, token, reading) then
 			if not s.worker then return true end
