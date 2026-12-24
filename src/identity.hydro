@@ -1,0 +1,314 @@
+// src/identity.hydro — Persistent Ed25519 Identity & Signed Proofs
+//
+// One long-lived Ed25519 identity per HOME, stored as a 32-byte seed in
+// $HOME/.abra/identity.key. The file is created once and never rewritten:
+//   * created through an exclusive 0600 temp file (fs_open_excl_temp),
+//     written in full, fsync'd, then rename()d into place (atomic replace);
+//   * the whole load/create path runs under an exclusive flock on ~/.abra,
+//     so concurrent first runs cannot mint two identities;
+//   * reads go through O_NOFOLLOW and require a regular file owned by the
+//     effective uid with no group/other permission bits, exactly 32 non-zero
+//     seed bytes. Anything else fails closed instead of minting a new key.
+//
+// Public keys and signatures are exported as lowercase hex (64 / 128 chars).
+// std/crypto/ed25519.asm (reached through asm/host.asm) does all curve work.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "providers_store.hydro" as store
+
+export struct Identity
+	seed: [32]u8
+	pub: [32]u8
+end
+const assert(sizeof(Identity) == 64)
+
+const SEED_LEN: usize = 32
+const PUB_LEN: usize = 32
+const SIG_LEN: usize = 64
+const PUB_HEX_LEN: usize = 64
+const SIG_HEX_LEN: usize = 128
+
+const S_IFMT: i32 = 61440   // 0xF000
+const S_IFDIR: i32 = 16384  // 0x4000
+const S_IFREG: i32 = 32768  // 0x8000
+const DIR_GROUP_OTHER_WRITE: i32 = 18 // 0o022
+const FILE_GROUP_OTHER_ANY: i32 = 63  // 0o077
+const LOCK_EX: u32 = 2
+
+const ENOENT: i64 = -2
+const EEXIST: i64 = -17
+const AT_FDCWD: i32 = -100
+const DIR_MODE_PRIVATE: u32 = 448 // 0o700
+
+region text
+
+// ============================================================================
+// Byte helpers
+// ============================================================================
+
+function _any_nonzero(p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		if p[i] ~= 0 then
+			return true
+		end
+		i += 1
+	end
+	return false
+end
+
+function _hex_digit(c: u8): i32
+	if c >= 48 and c <= 57 then
+		return (c - 48) as i32
+	end
+	if c >= 97 and c <= 102 then
+		return ((c - 87) as i32)
+	end
+	if c >= 65 and c <= 70 then
+		return ((c - 55) as i32)
+	end
+	return -1
+end
+
+// Strict hex decode: exactly n input chars, lowercase or uppercase, no slack.
+function _hex_decode(src: *const u8, n: usize, dst: *u8): bool
+	local i: usize = 0
+	while i < n do
+		local hi = _hex_digit(src[i])
+		local lo = _hex_digit(src[i + 1])
+		if hi < 0 or lo < 0 then
+			return false
+		end
+		dst[i >> 1] = ((hi << 4) | lo) as u8
+		i += 2
+	end
+	return true
+end
+
+// Derive the public key from the seed when the caller only has a seed.
+function _ensure_pub(id: *Identity): bool
+	if (id as u64) == 0 then
+		return false
+	end
+	if not _any_nonzero(&id.seed[0] as *const u8, SEED_LEN) then
+		return false
+	end
+	if not _any_nonzero(&id.pub[0] as *const u8, PUB_LEN) then
+		host.ed25519_pubkey(&id.pub[0], &id.seed[0] as *const u8)
+		if not _any_nonzero(&id.pub[0] as *const u8, PUB_LEN) then
+			return false
+		end
+	end
+	return true
+end
+
+// ============================================================================
+// Paths
+// ============================================================================
+
+function _home_join(home: *const buf.Buf, rel: *const u8, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local base = home.len
+	while base > 1 and home.ptr[base - 1] == 47 do
+		base -= 1
+	end
+	if base == 0 then
+		return false
+	end
+	return buf.buf_push_bytes(out, home.ptr as *const u8, base) and
+		buf.buf_push_cstr(out, rel) and buf.buf_ensure_nul(out)
+end
+
+// Open ~/.abra as a private, euid-owned directory, creating it if needed, and
+// take an exclusive lock on it for the duration of the load/create.
+// Returns the locked directory fd, or -1.
+function _lock_private_dir(dir_path: *const u8): i32
+	local mk = host.fs_mkdir(dir_path, DIR_MODE_PRIVATE)
+	if mk ~= 0 and mk ~= EEXIST then
+		return -1
+	end
+	local fd = host.fs_open_existing(AT_FDCWD, dir_path, 1)
+	if fd < 0 then
+		return -1
+	end
+	local mode = host.fs_owned_mode(fd)
+	if mode < 0 or (mode & S_IFMT) ~= S_IFDIR or (mode & DIR_GROUP_OTHER_WRITE) ~= 0 then
+		local _c = host.fs_close(fd as i64)
+		return -1
+	end
+	if host.fs_flock(fd as i64, LOCK_EX) < 0 then
+		local _c = host.fs_close(fd as i64)
+		return -1
+	end
+	return fd
+end
+
+// ============================================================================
+// Seed file: read (fail closed) and atomic private write
+// ============================================================================
+
+// Returns 1 when a valid seed was read, 0 when the file does not exist,
+// -1 for every unsafe or malformed state (never silently regenerates).
+function _read_seed_file(path: *const u8, id: *Identity): i32
+	local fd = host.fs_open_existing(AT_FDCWD, path, 0)
+	if fd == (ENOENT as i32) then
+		return 0
+	end
+	if fd < 0 then
+		return -1
+	end
+	defer do local _c = host.fs_close(fd as i64) end
+	local mode = host.fs_owned_mode(fd)
+	if mode < 0 or (mode & S_IFMT) ~= S_IFREG or (mode & FILE_GROUP_OTHER_ANY) ~= 0 then
+		return -1
+	end
+	if host.fs_handle_size(fd as i64) ~= (SEED_LEN as i64) then
+		return -1
+	end
+	local got = host.fs_pread(fd as i64, &id.seed[0], SEED_LEN, 0)
+	if got ~= (SEED_LEN as isize) then
+		return -1
+	end
+	if not _any_nonzero(&id.seed[0] as *const u8, SEED_LEN) then
+		return -1
+	end
+	return 1
+end
+
+// Write exactly one seed to path via 0600 exclusive temp + fsync + rename.
+function _write_seed_file(path: *const u8, seed: *const u8): bool
+	local data: buf.Buf
+	data.ptr = seed as *u8
+	data.len = SEED_LEN
+	data.cap = SEED_LEN
+	return store.save_private(path, &data)
+end
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+// Load (or mint, on first use) the persistent identity for HOME.
+export function load(home: *const buf.Buf, id: *Identity): bool
+	if (home as u64) == 0 or (id as u64) == 0 then
+		return false
+	end
+	host.mem_zero(id as *u8, sizeof(Identity))
+	// HOME must be an absolute path: never mint identities into whatever the
+	// working directory happens to be.
+	if home.len == 0 or (home.ptr as u64) == 0 or home.ptr[0] ~= 47 then
+		return false
+	end
+
+	local dir_path: buf.Buf
+	local path: buf.Buf
+	if not buf.buf_init(&dir_path, 0) or not buf.buf_init(&path, 0) then
+		buf.buf_free(&dir_path)
+		buf.buf_free(&path)
+		return false
+	end
+	defer buf.buf_free(&dir_path)
+	defer buf.buf_free(&path)
+	if not _home_join(home, "/.abra" as *const u8, &dir_path) then
+		return false
+	end
+	if not _home_join(home, "/.abra/identity.key" as *const u8, &path) then
+		return false
+	end
+
+	local dir_fd = _lock_private_dir(dir_path.ptr as *const u8)
+	if dir_fd < 0 then
+		return false
+	end
+	defer do local _dir = host.fs_close(dir_fd as i64) end
+
+	local state = _read_seed_file(path.ptr as *const u8, id)
+	if state == 1 then
+		if not _ensure_pub(id) then
+			host.mem_zero(id as *u8, sizeof(Identity))
+			return false
+		end
+		return true
+	end
+	if state < 0 then
+		host.mem_zero(id as *u8, sizeof(Identity))
+		return false
+	end
+
+	// First run: mint a fresh seed and commit it atomically.
+	if host.rand_fill(&id.seed[0], SEED_LEN) ~= 0 or not _any_nonzero(&id.seed[0], SEED_LEN) or not _write_seed_file(path.ptr as *const u8, &id.seed[0] as *const u8) then
+		host.mem_zero(id as *u8, sizeof(Identity))
+		return false
+	end
+	if not _ensure_pub(id) then
+		host.mem_zero(id as *u8, sizeof(Identity))
+		return false
+	end
+	return true
+end
+
+// Append the public key as 64 lowercase hex chars.
+export function public_key(id: *Identity, out: *buf.Buf): bool
+	if (out as u64) == 0 then
+		return false
+	end
+	if not _ensure_pub(id) then
+		return false
+	end
+	return buf.buf_push_hex(out, &id.pub[0] as *const u8, PUB_LEN)
+end
+
+// Append the 64-byte Ed25519 signature over message as 128 lowercase hex chars.
+export function sign(id: *Identity, message: *const buf.Buf, out: *buf.Buf): bool
+	if (message as u64) == 0 or (out as u64) == 0 then
+		return false
+	end
+	if not _ensure_pub(id) then
+		return false
+	end
+	local msg_ptr = message.ptr as *const u8
+	if message.len > 0 and (msg_ptr as u64) == 0 then
+		return false
+	end
+	local empty: [1]u8
+	empty[0] = 0
+	if message.len == 0 then
+		msg_ptr = &empty[0] as *const u8
+	end
+	local sig: [64]u8
+	host.ed25519_sign(&sig[0], msg_ptr, message.len, &id.seed[0] as *const u8, &id.pub[0] as *const u8)
+	return buf.buf_push_hex(out, &sig[0] as *const u8, SIG_LEN)
+end
+
+// Verify a 128-char hex signature over message under a 64-char hex public key.
+export function verify(key: *const u8, message: *const buf.Buf, signature: *const u8): bool
+	if (key as u64) == 0 or (signature as u64) == 0 or (message as u64) == 0 then
+		return false
+	end
+	local pub: [32]u8
+	local sig: [64]u8
+	if not _hex_decode(key, PUB_HEX_LEN, &pub[0]) then
+		return false
+	end
+	if not _hex_decode(signature, SIG_HEX_LEN, &sig[0]) then
+		return false
+	end
+	if not _any_nonzero(&pub[0] as *const u8, PUB_LEN) then
+		return false
+	end
+	local msg_ptr = message.ptr as *const u8
+	if message.len > 0 and (msg_ptr as u64) == 0 then
+		return false
+	end
+	local empty: [1]u8
+	empty[0] = 0
+	if message.len == 0 then
+		msg_ptr = &empty[0] as *const u8
+	end
+	return host.ed25519_verify(&sig[0] as *const u8, msg_ptr, message.len, &pub[0] as *const u8)
+end
+
+end

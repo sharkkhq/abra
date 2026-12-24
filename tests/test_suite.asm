@@ -13,6 +13,7 @@ import "abra/json.asm" as ajson
 import "abra/tools.asm" as atools
 import "abra/session.asm" as asess
 import "abra/journal.asm" as journal
+import "abra/identity.asm" as aidentity
 import "abra/compact.asm" as acompact
 import "abra/prompts.asm" as aprompts
 import "abra/bundled.asm" as bundled
@@ -29,6 +30,8 @@ import "abra/providers_store.asm" as apstore
 import "abra/tui.asm" as atui
 import "abra/markdown.asm" as md
 import "abra/shades.asm" as shades
+import "abra/road.asm" as aroad
+import "abra/pairing.asm" as apairing
 import "abra/server.asm" as aserver
 import "abra/client.asm" as aclient
 import "abra/acp.asm" as aacp
@@ -56,6 +59,7 @@ emit_once ajson.text
 emit_once atools.text
 emit_once asess.text
 emit_once journal.text
+emit_once aidentity.text
 emit_once acompact.text
 emit_once aprompts.text
 emit_once bundled.text
@@ -72,6 +76,8 @@ emit_once apstore.text
 emit_once atui.text
 emit_once md.text
 emit_once shades.text
+emit_once aroad.text
+emit_once apairing.text
 emit_once aserver.text
 emit_once aclient.text
 emit_once aacp.text
@@ -83,6 +89,7 @@ emit_once mcp.rodata
 emit_once atools.rodata
 emit_once asess.rodata
 emit_once journal.rodata
+emit_once aidentity.rodata
 emit_once acompact.rodata
 emit_once aprompts.rodata
 emit_once bundled.rodata
@@ -99,6 +106,8 @@ emit_once apstore.rodata
 emit_once atui.rodata
 emit_once md.rodata
 emit_once shades.rodata
+emit_once aroad.rodata
+emit_once apairing.rodata
 emit_once aserver.rodata
 emit_once aclient.rodata
 emit_once aacp.rodata

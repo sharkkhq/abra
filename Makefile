@@ -24,6 +24,9 @@ HYDRO_MODS := \
 	abra/recall.asm \
 	abra/storage.asm \
 	abra/context.asm \
+	abra/identity.asm \
+	abra/road.asm \
+	abra/pairing.asm \
 	abra/http.asm \
 	abra/fetch.asm \
 	abra/search.asm \
@@ -86,6 +89,10 @@ abra/journal.asm: src/journal.hydro src/session.hydro src/buf.hydro src/json.hyd
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/agent.asm abra/server.asm: src/journal.hydro src/session.hydro src/context.hydro
+abra/agent.asm abra/server.asm: src/identity.hydro src/road.hydro src/pairing.hydro
+abra/pairing.asm: src/identity.hydro src/providers_store.hydro
+abra/road.asm abra/pairing.asm: abra/%.asm: src/%.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 abra/agent.asm: src/recall.hydro src/storage.hydro
 abra/tools.asm: src/session.hydro
 
@@ -96,6 +103,9 @@ abra/recall.asm: src/recall.hydro src/buf.hydro src/json.hydro src/tools.hydro |
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/context.asm: src/context.hydro src/buf.hydro src/json.hydro | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/identity.asm: src/identity.hydro src/buf.hydro src/providers_store.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/fetch.asm abra/search.asm: abra/%.asm: src/%.hydro src/http.hydro src/tools.hydro src/buf.hydro src/json.hydro asm/host.asm | abra

@@ -1,0 +1,406 @@
+// src/road.hydro — Automatic Silph Road tunnel discovery and peer service detection
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "std/os/poll.asm" as poll
+
+const ROAD_PORT: u16 = 7742
+const CMD_TIMEOUT_NS: u64 = 2000000000
+const PROBE_TIMEOUT_NS: u64 = 1500000000
+
+region text
+
+export function address_ok(ip: *const u8, len: usize): bool
+	if (ip as u64) == 0 or len < 9 or len > 11 then return false end
+	if not buf.bytes_starts_with(ip, len, "10.10.0.", 8) or ip[8] == 48 then return false end
+	local octet, valid = buf.parse_u64(&ip[8], len - 8)
+	return valid and octet >= 1 and octet <= 254
+end
+
+function device_ok(dev: *const u8, len: usize): bool
+	if (dev as u64) == 0 or len == 0 or len >= 16 then return false end
+	if buf.bytes_eq(dev, len, "lo", 2) or buf.bytes_eq(dev, len, ".", 1) or buf.bytes_eq(dev, len, "..", 2) then
+		return false
+	end
+	local i: usize = 0
+	while i < len do
+		local c = dev[i]
+		if c < 33 or c > 126 or c == 47 or c == 58 then return false end
+		i += 1
+	end
+	return true
+end
+
+function is_space(c: u8): bool
+	return c == 32 or c == 9
+end
+
+function find_ip_exe(envp: *const u64, dst: *u8, cap: usize): bool
+	if host.proc_find_on_path("ip", envp as **const u8, dst, cap) > 0 then return true end
+	local p1 = "/usr/bin/ip"
+	local fd = host.fs_open_ro(p1)
+	if fd >= 0 then
+		local _c = host.fs_close(fd)
+		local n = buf.cstr_len(p1)
+		if n + 1 <= cap then
+			host.mem_copy(dst, p1, n + 1)
+			return true
+		end
+	end
+	local p2 = "/sbin/ip"
+	fd = host.fs_open_ro(p2)
+	if fd >= 0 then
+		local _c = host.fs_close(fd)
+		local n = buf.cstr_len(p2)
+		if n + 1 <= cap then
+			host.mem_copy(dst, p2, n + 1)
+			return true
+		end
+	end
+	return false
+end
+
+function run_cmd(exe: *const u8, argv: *const u64, envp: *const u64, timeout_ns: u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local args: [6]u64
+	local fds: [3]i64
+	host.mem_zero(&args[0] as *u8, 48)
+	args[0] = exe as u64
+	args[1] = argv as u64
+	args[4] = 2 | 8 | 16 | 128 // stdout pipe, merge stderr, stdin /dev/null, setsid
+	args[5] = (&fds[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	if pid <= 0 then return false end
+	local out_r = fds[1]
+	if out_r < 0 then
+		local _k1 = host.proc_kill(0 - pid, 9)
+		local _k2 = host.proc_kill(pid, 9)
+		local _w = host.proc_wait(pid, 0)
+		return false
+	end
+	local _nb = host.net_set_nonblock(out_r, 1)
+
+	local deadline = host.time_mono_ns() + timeout_ns
+	local pfds: [1]i64
+	pfds[0] = out_r
+	local ready: [1]u32
+	local chunk: [4096]u8
+	local ok = true
+	local timed_out = false
+
+	while ok do
+		local now = host.time_mono_ns()
+		if now >= deadline then
+			timed_out = true
+			break
+		end
+		local wait_ms = ((deadline - now) + 999999) / 1000000
+		local pr = host.poll_fds(&pfds[0], 1, wait_ms as i64, &ready[0])
+		if pr < 0 then
+			if pr == -4 then continue end
+			ok = false
+			break
+		end
+		if pr == 0 or ready[0] == 0 then continue end
+		local n = host.fd_read(out_r, &chunk[0], 4096)
+		if n > 0 then
+			ok = buf.buf_push_bytes(out, &chunk[0] as *const u8, n as usize)
+		elseif n == 0 then
+			break
+		elseif n == -4 or n == -11 then
+			continue
+		else
+			ok = false
+			break
+		end
+	end
+
+	local _close = host.fs_close(out_r)
+
+	local ec: i64 = -2
+	while ok and not timed_out do
+		ec = host.proc_wait(pid, 1)
+		if ec ~= -2 then break end
+		if host.time_mono_ns() >= deadline then
+			timed_out = true
+			break
+		end
+		local _s = host.sleep_ns(1000000)
+	end
+
+	if not ok or timed_out then
+		local _k1 = host.proc_kill(0 - pid, 9)
+		local _k2 = host.proc_kill(pid, 9)
+		local _w = host.proc_wait(pid, 0)
+		buf.buf_clear(out)
+		return false
+	end
+
+	if ec ~= 0 then
+		buf.buf_clear(out)
+		return false
+	end
+	return true
+end
+
+function parse_silphroad_address(raw: *const u8, raw_len: usize, out_ip: *buf.Buf): bool
+	buf.buf_clear(out_ip)
+	local found = false
+	local pos: usize = 0
+	while pos < raw_len do
+		local start = pos
+		while pos < raw_len and raw[pos] ~= 10 do pos += 1 end
+		local line = &raw[start]
+		local len = pos - start
+		pos += 1
+		while len > 0 and (line[len - 1] == 13 or is_space(line[len - 1])) do len -= 1 end
+		if not buf.bytes_starts_with(line, len, "Address:", 8) then continue end
+		if found then
+			buf.buf_clear(out_ip)
+			return false
+		end
+		local i: usize = 8
+		while i < len and is_space(line[i]) do i += 1 end
+		local ip_ptr = &line[i]
+		local ip_len = len - i
+		if not address_ok(ip_ptr, ip_len) then return false end
+		if not buf.buf_push_bytes(out_ip, ip_ptr, ip_len) or not buf.buf_ensure_nul(out_ip) then
+			buf.buf_clear(out_ip)
+			return false
+		end
+		found = true
+	end
+	return found
+end
+
+function parse_local_device(raw: *const u8, raw_len: usize, want_ip: *const u8, want_len: usize, out_dev: *buf.Buf): bool
+	buf.buf_clear(out_dev)
+	local found = false
+	local pos: usize = 0
+	while pos < raw_len do
+		local start = pos
+		while pos < raw_len and raw[pos] ~= 10 do pos += 1 end
+		local line = &raw[start]
+		local len = pos - start
+		pos += 1
+		while len > 0 and line[len - 1] == 13 do len -= 1 end
+
+		local i: usize = 0
+		while i < len and is_space(line[i]) do i += 1 end
+
+		// Interface index: one or more digits followed by ':'
+		local idx_start = i
+		while i < len and line[i] >= 48 and line[i] <= 57 do i += 1 end
+		if i == idx_start or i >= len or line[i] ~= 58 then continue end
+		i += 1
+
+		// Whitespace + interface name
+		local ws = i
+		while i < len and is_space(line[i]) do i += 1 end
+		if i == ws or i >= len then continue end
+		local dev_start = i
+		while i < len and not is_space(line[i]) do i += 1 end
+		local dev_ptr = &line[dev_start]
+		local dev_len = i - dev_start
+
+		// Whitespace + "inet"
+		ws = i
+		while i < len and is_space(line[i]) do i += 1 end
+		if i == ws or i >= len then continue end
+		local fam_start = i
+		while i < len and not is_space(line[i]) do i += 1 end
+		if not buf.bytes_eq(&line[fam_start], i - fam_start, "inet", 4) then continue end
+
+		// Whitespace + local address token (<ip>/<prefix> or <ip>)
+		ws = i
+		while i < len and is_space(line[i]) do i += 1 end
+		if i == ws or i >= len then continue end
+		local addr_start = i
+		while i < len and not is_space(line[i]) do i += 1 end
+		local addr_ptr = &line[addr_start]
+		local addr_len = i - addr_start
+
+		local ip_len = addr_len
+		local slash: usize = 0
+		local has_slash = false
+		while slash < addr_len do
+			if addr_ptr[slash] == 47 then
+				ip_len = slash
+				has_slash = true
+				break
+			end
+			slash += 1
+		end
+		if has_slash then
+			local pfx, pfx_ok = buf.parse_u64(&addr_ptr[slash + 1], addr_len - slash - 1)
+			if not pfx_ok or pfx > 32 then continue end
+		end
+
+		if not buf.bytes_eq(addr_ptr, ip_len, want_ip, want_len) then continue end
+		if not device_ok(dev_ptr, dev_len) then
+			buf.buf_clear(out_dev)
+			return false
+		end
+		if found then
+			// Ambiguous match across multiple lines: fail closed.
+			buf.buf_clear(out_dev)
+			return false
+		end
+		if not buf.buf_push_bytes(out_dev, dev_ptr, dev_len) or not buf.buf_ensure_nul(out_dev) then
+			buf.buf_clear(out_dev)
+			return false
+		end
+		found = true
+	end
+	return found
+end
+
+export function status(envp: *const u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local exe: [4096]u8
+	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
+	local argv: [3]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("status" as *const u8) as u64
+	argv[2] = 0
+	return run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out)
+end
+
+export function discover(envp: *const u64, address: *buf.Buf, device: *buf.Buf): bool
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&raw)
+	return status(envp, &raw) and tunnel(envp, &raw, address, device)
+end
+
+export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *buf.Buf, device: *buf.Buf): bool
+	buf.buf_clear(address)
+	buf.buf_clear(device)
+	local ip_tmp: buf.Buf
+	if not buf.buf_init(&ip_tmp, 16) then return false end
+	defer buf.buf_free(&ip_tmp)
+
+	if not parse_silphroad_address(status_out.ptr as *const u8, status_out.len, &ip_tmp) then return false end
+
+	local ip_exe: [4096]u8
+	if not find_ip_exe(envp, &ip_exe[0], 4096) then return false end
+
+	local ip_argv: [6]u64
+	ip_argv[0] = (&ip_exe[0]) as u64
+	ip_argv[1] = ("-o" as *const u8) as u64
+	ip_argv[2] = ("-4" as *const u8) as u64
+	ip_argv[3] = ("addr" as *const u8) as u64
+	ip_argv[4] = ("show" as *const u8) as u64
+	ip_argv[5] = 0
+
+	local ip_out: buf.Buf
+	if not buf.buf_init(&ip_out, 0) then return false end
+	defer buf.buf_free(&ip_out)
+
+	if not run_cmd(&ip_exe[0], &ip_argv[0], envp, CMD_TIMEOUT_NS, &ip_out) then return false end
+
+	local dev_tmp: buf.Buf
+	if not buf.buf_init(&dev_tmp, 16) then return false end
+	defer buf.buf_free(&dev_tmp)
+
+	if not parse_local_device(ip_out.ptr as *const u8, ip_out.len, ip_tmp.ptr as *const u8, ip_tmp.len, &dev_tmp) then
+		return false
+	end
+
+	if not buf.buf_push_bytes(address, ip_tmp.ptr as *const u8, ip_tmp.len) or not buf.buf_ensure_nul(address) or
+		not buf.buf_push_bytes(device, dev_tmp.ptr as *const u8, dev_tmp.len) or not buf.buf_ensure_nul(device) then
+		buf.buf_clear(address)
+		buf.buf_clear(device)
+		return false
+	end
+	return true
+end
+
+// Probe only listed peers concurrently. One deadline covers the whole /24.
+struct Probe
+	fd: i64
+	sent: usize
+	reply: buf.Buf
+end
+
+export function scan(device: *const u8, peers: *u8): bool
+	local name: [16]u8
+	local len = buf.cstr_len(device)
+	if not device_ok(device, len) then return false end
+	host.mem_zero(&name[0], 16)
+	host.mem_copy(&name[0], device, len)
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return false end
+	defer do local _close = poll.close(&loop) end
+	local slots: [255]Probe
+	host.mem_zero(&slots[0] as *u8, sizeof(Probe) * 255)
+	local pending: usize = 0
+	local i: usize = 1
+	local deadline = host.time_mono_ns() + PROBE_TIMEOUT_NS
+	while i <= 254 do
+		local slot = &slots[i]
+		slot.fd = -1
+		if peers[i] == 1 then
+			local fd = host.net_tcp_open()
+			if fd >= 0 then
+				local addr: [4]u32
+				addr[0] = 2 | ((ROAD_PORT as u32) << 24) | (((ROAD_PORT as u32) >> 8) << 16)
+				addr[1] = 0x000a0a | ((i as u32) << 24)
+				addr[2] = 0; addr[3] = 0
+				if host.net_bind_device(fd, &name[0]) == 0 then
+					local rc = host.net_connect4(fd, &addr[0])
+					if (rc == 0 or rc == -115 or rc == -4) and poll.add(&loop, fd, 2, i as u64) == 0 then
+						slot.fd = fd
+						pending += 1
+					end
+				end
+				if slot.fd < 0 then local _bad = host.net_close(fd as i32) end
+			end
+		end
+		i += 1
+	end
+	local req = "GET /road/info HTTP/1.0\r\nConnection: close\r\n\r\n"
+	local size = buf.cstr_len(req)
+	local chunk: [512]u8
+	while pending > 0 do
+		local now = host.time_mono_ns()
+		if now >= deadline then break end
+		local event: poll.PollEvent
+		local rc = poll.wait(&loop, &event, 1, ((deadline - now + 999999) / 1000000) as i32)
+		if rc == -4 then continue end
+		if rc <= 0 then break end
+		local idx = event.user_data as usize
+		local p = &slots[idx]
+		if p.sent < size then
+			local n = host.fd_write(p.fd, &req[p.sent], size - p.sent)
+			if n == -11 or n == -4 then continue end
+			if n > 0 then
+				p.sent += n as usize
+				if p.sent < size or poll.modify(&loop, p.fd, 1, event.user_data) == 0 then continue end
+			end
+		else
+			local n = host.fd_read(p.fd, &chunk[0], 512)
+			if n == -11 or n == -4 then continue end
+			if n > 0 and buf.buf_push_bytes(&p.reply, &chunk[0], n as usize) then
+				local endpos, found = buf.bytes_find(p.reply.ptr, p.reply.len, "\r\n\r\n", 4, 0)
+				if found and p.reply.len >= endpos + 16 then
+					if buf.bytes_starts_with(p.reply.ptr, p.reply.len, "HTTP/1.1 200 ", 13) and buf.bytes_eq(&p.reply.ptr[endpos + 4], 12, "Abra Road v1", 12) then peers[idx] = 2 end
+				elseif p.reply.len < 16384 then continue end
+			end
+		end
+		local _done = host.net_close(p.fd as i32)
+		p.fd = -1
+		pending -= 1
+	end
+	i = 1
+	while i <= 254 do
+		if slots[i].fd >= 0 then local _close = host.net_close(slots[i].fd as i32) end
+		buf.buf_free(&slots[i].reply)
+		i += 1
+	end
+	return true
+end
+
+end

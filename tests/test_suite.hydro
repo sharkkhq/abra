@@ -24,6 +24,7 @@ import "abra/shades.asm" as shades
 import "abra/server.asm" as srv
 import "abra/client.asm" as cli
 import "abra/acp.asm" as acp
+import "abra/identity.asm" as identity
 
 region text
 
@@ -3932,6 +3933,182 @@ function test_subagents_settings(envp: *const u64): i64
 end
 
 // ============================================================================
+// Identity (persistent Ed25519 seed + signed proofs)
+// ============================================================================
+
+function test_hex_digit(c: u8): i32
+	if c >= 48 and c <= 57 then
+		return (c - 48) as i32
+	end
+	if c >= 97 and c <= 102 then
+		return (c - 87) as i32
+	end
+	if c >= 65 and c <= 70 then
+		return (c - 55) as i32
+	end
+	return -1
+end
+
+function test_hex_decode(dst: *u8, src: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		local hi = test_hex_digit(src[i])
+		local lo = test_hex_digit(src[i + 1])
+		if hi < 0 or lo < 0 then
+			return false
+		end
+		dst[i >> 1] = ((hi << 4) | lo) as u8
+		i += 2
+	end
+	return true
+end
+
+// Private (0600) file write for negative fixtures: create exclusively in place.
+function test_write_private(path: *const u8, src: *const u8, len: usize): bool
+	local fd = host.fs_open_excl_temp(path)
+	if fd < 0 then
+		return false
+	end
+	local w = host.fd_write_all(fd, src, len)
+	local _c = host.fs_close(fd)
+	return w == (len as i64)
+end
+
+function test_identity(test_dir: *const u8, test_dir_len: usize): i64
+	local name = "identity"
+
+	// ---- RFC 8032 §7.1 TEST 1: seed-only derivation, empty-message signature ----
+	local rfc_seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60" as *const u8
+	local rfc_pub = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" as *const u8
+	local rfc_sig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" as *const u8
+	local rfc_bad_sig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100c" as *const u8
+
+	local v: identity.Identity
+	host.mem_zero(&v as *u8, sizeof(identity.Identity))
+	if not test_hex_decode(&v.seed[0], rfc_seed, 64) then
+		return fail(name, "rfc seed hex decode failed")
+	end
+
+	local hex: buf.Buf
+	if not buf.buf_init(&hex, 0) then return fail(name, "hex buf init failed") end
+	defer buf.buf_free(&hex)
+
+	// public_key derives the pubkey from the seed and appends exactly 64 lowercase hex chars.
+	local _pre = buf.buf_push_cstr(&hex, "key=" as *const u8)
+	if not identity.public_key(&v, &hex) then return fail(name, "public_key failed") end
+	if hex.len ~= 68 or not buf.bytes_eq(((hex.ptr as u64) + 4) as *const u8, 64, rfc_pub, 64) then
+		return fail(name, "public_key mismatch vs RFC 8032 vector 1")
+	end
+
+	// Empty message (len 0) signs to the RFC 8032 signature and verifies.
+	local empty_msg: buf.Buf
+	if not buf.buf_init(&empty_msg, 0) then return fail(name, "empty buf init failed") end
+	defer buf.buf_free(&empty_msg)
+	buf.buf_clear(&hex)
+	if not identity.sign(&v, &empty_msg, &hex) or hex.len ~= 128 then
+		return fail(name, "sign over empty message failed")
+	end
+	if not buf.bytes_eq(hex.ptr as *const u8, 128, rfc_sig, 128) then
+		return fail(name, "signature mismatch vs RFC 8032 vector 1")
+	end
+	if not identity.verify(rfc_pub, &empty_msg, hex.ptr as *const u8) then
+		return fail(name, "verify rejected RFC 8032 vector 1")
+	end
+	if identity.verify(rfc_pub, &empty_msg, rfc_bad_sig) then
+		return fail(name, "verify accepted a tampered signature")
+	end
+
+	// ---- Persistent identity under a fresh HOME ----
+	local home: buf.Buf
+	if not buf.buf_init(&home, 0) then return fail(name, "home buf init failed") end
+	defer buf.buf_free(&home)
+	if not join_path(test_dir, test_dir_len, "idhome", &home) then
+		return fail(name, "home path failed")
+	end
+	local _mk = host.fs_mkdir(home.ptr as *const u8, 448)
+	if host.fs_is_dir(home.ptr as *const u8) == 0 then
+		return fail(name, "home dir missing")
+	end
+
+	local id_a: identity.Identity
+	if not identity.load(&home, &id_a) then return fail(name, "load (first run) failed") end
+	local key_pub: buf.Buf
+	if not buf.buf_init(&key_pub, 0) then return fail(name, "key_pub buf init failed") end
+	defer buf.buf_free(&key_pub)
+	if not identity.public_key(&id_a, &key_pub) or key_pub.len ~= 64 then
+		return fail(name, "public_key on loaded identity failed")
+	end
+	if buf.bytes_eq(key_pub.ptr as *const u8, 64, rfc_pub, 64) then
+		return fail(name, "fresh identity reused the RFC test vector key")
+	end
+
+	// The seed file must be private (no group/other bits), regular, and exactly 32 bytes.
+	local key_path: buf.Buf
+	if not buf.buf_init(&key_path, 0) then return fail(name, "key_path buf init failed") end
+	defer buf.buf_free(&key_path)
+	if not join_path(home.ptr as *const u8, home.len, ".abra/identity.key", &key_path) then
+		return fail(name, "key path failed")
+	end
+	local kfd = host.fs_open_existing(-100, key_path.ptr as *const u8, 0)
+	if kfd < 0 then return fail(name, "seed file was not created") end
+	local kmode = host.fs_owned_mode(kfd)
+	local ksize = host.fs_handle_size(kfd as i64)
+	local _kc = host.fs_close(kfd as i64)
+	if kmode < 0 or (kmode & 61440) ~= 32768 then
+		return fail(name, "seed file is not a regular file owned by euid")
+	end
+	if (kmode & 63) ~= 0 then
+		return fail(name, "seed file leaked group/other permissions")
+	end
+	if ksize ~= 32 then
+		return fail(name, "seed file size is not 32 bytes")
+	end
+
+	// Reload yields the identical identity (persistence across processes).
+	local id_b: identity.Identity
+	if not identity.load(&home, &id_b) then return fail(name, "load (reload) failed") end
+	if not buf.bytes_eq(&id_a.seed[0] as *const u8, 32, &id_b.seed[0] as *const u8, 32) or
+		not buf.bytes_eq(&id_a.pub[0] as *const u8, 32, &id_b.pub[0] as *const u8, 32) then
+		return fail(name, "reload produced a different identity")
+	end
+
+	// Truncated seed files must not be replaced.
+	local home_bad: buf.Buf
+	if not buf.buf_init(&home_bad, 0) then return fail(name, "home_bad buf init failed") end
+	defer buf.buf_free(&home_bad)
+	if not join_path(test_dir, test_dir_len, "idhome_bad", &home_bad) then
+		return fail(name, "home_bad path failed")
+	end
+	local _mkb = host.fs_mkdir(home_bad.ptr as *const u8, 448)
+	buf.buf_clear(&key_path)
+	if not buf.buf_push_bytes(&key_path, home_bad.ptr as *const u8, home_bad.len) or
+		not buf.buf_push_cstr(&key_path, "/.abra" as *const u8) or not buf.buf_ensure_nul(&key_path) then
+		return fail(name, "home_bad .abra path failed")
+	end
+	local _bad_abra = host.fs_mkdir(key_path.ptr as *const u8, 448)
+	buf.buf_clear(&key_path)
+	if not buf.buf_push_bytes(&key_path, home_bad.ptr as *const u8, home_bad.len) or
+		not buf.buf_push_cstr(&key_path, "/.abra/identity.key" as *const u8) or not buf.buf_ensure_nul(&key_path) then
+		return fail(name, "home_bad key path failed")
+	end
+	local short_seed: [16]u8
+	host.mem_zero(&short_seed[0], 16)
+	if not test_write_private(key_path.ptr as *const u8, &short_seed[0] as *const u8, 16) then
+		return fail(name, "could not stage truncated seed file")
+	end
+	local id_bad: identity.Identity
+	if identity.load(&home_bad, &id_bad) then
+		return fail(name, "load accepted a truncated seed file")
+	end
+	if host.fs_file_size(key_path.ptr as *const u8) ~= 16 then
+		return fail(name, "failed load rewrote a malformed seed file")
+	end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -3965,6 +4142,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_journal_locks(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_journal_dedup(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_prompts_config(dir.ptr as *const u8, dir.len) end
+	if rc == 0 then rc = test_identity(dir.ptr as *const u8, dir.len) end
 	if rc == 0 then rc = test_codemode(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_copilot_sdk(dir.ptr as *const u8, dir.len, envp) end
 	if rc == 0 then rc = test_web() end
@@ -3981,7 +4159,7 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 20 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 21 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end

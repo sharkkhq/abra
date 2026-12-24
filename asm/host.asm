@@ -240,6 +240,13 @@ contract net_bind_device
 	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
 	stack_net 0
 end
+// hydro: function net_peer4(fd: i64, address: *u32, len: *u32): i64
+contract net_peer4
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function net_listen4(fd: i64, address: *const u32): i64
 contract net_listen4
 	inputs    abi.arg0, abi.arg1
@@ -282,6 +289,23 @@ alias blake3_hash = blake3.hash
 alias crc32c_hash = crc32c.hash
 // hydro: function crc32c_update(crc: u32, src: *const u8, len: usize): u32
 alias crc32c_update = crc32c.update
+
+// ---- Ed25519 (RFC 8032) ----
+// Derive the 32-byte public key from a 32-byte seed.
+// hydro: function ed25519_pubkey(pub32: *u8, seed32: *const u8)
+alias ed25519_pubkey = ed25519.pubkey
+// Sign msg with a 32-byte seed; sig64 and pub32 are 32/64 raw-byte buffers (no hex here).
+// hydro: function ed25519_sign(sig64: *u8, msg: *const u8, msg_len: usize, seed32: *const u8, pub32: *const u8)
+contract ed25519_sign
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   none
+	clobbers  abi.volatile_gp, flags
+	stack_max 2496
+	stack_net 0
+end
+// Verify sig64 over msg under pub32; returns 1 only for a canonical valid signature.
+// hydro: function ed25519_verify(sig64: *const u8, msg: *const u8, msg_len: usize, pub32: *const u8): bool
+alias ed25519_verify = ed25519.verify
 
 // ---- Process & Poll ----
 // hydro: function proc_fork(): i64
@@ -713,6 +737,25 @@ net_bind_device:
 		elseif_arch aarch64
 		end
 		sys_trap sys.SYS_SETSOCKOPT
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
+	end
+
+align 16
+net_peer4:
+	if_abi linux
+	do
+		if_arch x86
+			sys_trap 52 // getpeername
+		elseif_arch aarch64
+			sys_trap 205
+		end
 		ret
 	end
 	else
@@ -1493,6 +1536,25 @@ url_parse:
 	do
 		frame save abi.lr, align 16
 			invoke url.parse
+		end
+		ret
+	end
+
+// Ed25519 signing: std/crypto/ed25519.asm takes a 40-byte C-layout SignParams record,
+// so stage it in this frame and hand it to the constant-time signer.
+align 16
+ed25519_sign:
+	do
+		let sig_p @ abi.arg0, msg_p @ abi.arg1, mlen @ abi.arg2, seed_p @ abi.arg3, pub_p @ abi.arg4
+		let a0 @ abi.arg0
+		frame save abi.lr, locals(sp: ed25519.SignParams), align 16
+			mem64[stack + frame.sp + ed25519.SignParams.sig] = sig_p
+			mem64[stack + frame.sp + ed25519.SignParams.msg] = msg_p
+			mem64[stack + frame.sp + ed25519.SignParams.msg_len] = mlen
+			mem64[stack + frame.sp + ed25519.SignParams.seed] = seed_p
+			mem64[stack + frame.sp + ed25519.SignParams.pub] = pub_p
+			addr_stack @a0, frame.sp
+			invoke ed25519.sign
 		end
 		ret
 	end

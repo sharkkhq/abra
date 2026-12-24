@@ -17,6 +17,7 @@ import "abra/journal.asm" as journal
 import "abra/recall.asm" as recall
 import "abra/storage.asm" as storage
 import "abra/context.asm" as context
+import "abra/identity.asm" as identity
 import "abra/http.asm" as http
 import "abra/fetch.asm" as fetch
 import "abra/search.asm" as search
@@ -36,6 +37,8 @@ import "abra/tui.asm" as tui
 import "abra/markdown.asm" as md
 import "abra/shades.asm" as shades
 import "abra/rpc.asm" as rpc
+import "abra/road.asm" as road
+import "abra/pairing.asm" as pairing
 import "abra/server.asm" as server
 import "abra/client.asm" as client
 import "abra/agent.asm" as agent
@@ -75,6 +78,7 @@ emit_once journal.text
 emit_once recall.text
 emit_once storage.text
 emit_once context.text
+emit_once identity.text
 emit_once http.text
 emit_once fetch.text
 emit_once search.text
@@ -94,6 +98,8 @@ emit_once tui.text
 emit_once md.text
 emit_once shades.text
 emit_once rpc.text
+emit_once road.text
+emit_once pairing.text
 emit_once server.text
 emit_once client.text
 emit_once agent.text
@@ -107,6 +113,7 @@ emit_once journal.rodata
 emit_once recall.rodata
 emit_once storage.rodata
 emit_once context.rodata
+emit_once identity.rodata
 emit_once http.rodata
 emit_once fetch.rodata
 emit_once search.rodata
@@ -126,6 +133,8 @@ emit_once tui.rodata
 emit_once md.rodata
 emit_once shades.rodata
 emit_once rpc.rodata
+emit_once road.rodata
+emit_once pairing.rodata
 emit_once server.rodata
 emit_once client.rodata
 emit_once agent.rodata

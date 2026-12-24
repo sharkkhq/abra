@@ -1,0 +1,281 @@
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "identity.hydro" as identity
+import "providers_store.hydro" as store
+
+// Challenges are single-use and tied to a tunnel source. A browser gets
+// its own random lease; only public keys and display labels survive restart.
+export struct State
+	id: identity.Identity
+	address: buf.Buf
+	device: buf.Buf
+	index: buf.Buf
+	path: buf.Buf
+	trusted: buf.Buf
+	entries: buf.Buf
+	ready: bool
+end
+
+struct Entry
+	source: u32
+	stage: u32
+	expires: u64
+	key: [64]u8
+	name: [65]u8
+	hello: [32]u8
+	challenge: [32]u8
+	secret: [32]u8
+end
+
+const CHALLENGE: u32 = 1
+export const WAITING: u32 = 2
+export const ACTIVE: u32 = 3
+const IDLE: u64 = 300000000000
+
+region text
+
+export function free(s: *State)
+	s.ready = false
+	host.mem_zero(&s.id as *u8, sizeof(identity.Identity))
+	buf.buf_free(&s.address)
+	buf.buf_free(&s.device)
+	buf.buf_free(&s.index)
+	buf.buf_free(&s.path)
+	buf.buf_free(&s.trusted)
+	buf.buf_free(&s.entries)
+end
+
+function label(p: *const u8, n: usize): bool
+	if n == 0 or n > 64 then return false end
+	local i: usize = 0
+	while i < n do
+		local c = p[i]
+		if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95) then return false end
+		i += 1
+	end
+	return true
+end
+
+export function hex(p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		if not ((p[i] >= 48 and p[i] <= 57) or (p[i] >= 97 and p[i] <= 102)) then return false end
+		i += 1
+	end
+	return true
+end
+
+export function init(s: *State, home: *const buf.Buf): bool
+	if s.ready then return true end
+	defer do if not s.ready then host.mem_zero(&s.id as *u8, sizeof(identity.Identity)) end end
+	buf.buf_clear(&s.path)
+	buf.buf_clear(&s.trusted)
+	if not identity.load(home, &s.id) or not buf.buf_push_bytes(&s.path, home.ptr, home.len) or not buf.buf_push_cstr(&s.path, "/.abra/road.trusted") or not buf.buf_ensure_nul(&s.path) then return false end
+	local fd = host.fs_open_existing(-100, s.path.ptr, 0)
+	if fd >= 0 then
+		defer do local _close = host.fs_close(fd as i64) end
+		if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 or buf.read_fd_status(fd as i64, &s.trusted) ~= 0 then return false end
+		local i: usize = 0
+		while i < s.trusted.len do
+			local start = i
+			while i < s.trusted.len and s.trusted.ptr[i] ~= 10 do i += 1 end
+			if i == s.trusted.len or i - start < 66 or not hex(&s.trusted.ptr[start], 64) or s.trusted.ptr[start + 64] ~= 32 or not label(&s.trusted.ptr[start + 65], i - start - 65) then return false end
+			i += 1
+		end
+	elseif fd ~= -2 then return false end
+	s.ready = true
+	return true
+end
+
+function lookup(s: *State, key: *const u8): usize
+	local i: usize = 0
+	while i < s.trusted.len do
+		if buf.bytes_eq(&s.trusted.ptr[i], 64, key, 64) then return i end
+		while s.trusted.ptr[i] ~= 10 do i += 1 end
+		i += 1
+	end
+	return i
+end
+
+function at(s: *State, off: usize): *Entry
+	return &s.entries.ptr[off] as *Entry
+end
+
+export function sweep(s: *State)
+	local now = host.time_mono_ns()
+	local off: usize = 0
+	while off < s.entries.len do
+		local e = at(s, off)
+		if e.expires <= now then
+			s.entries.len -= sizeof(Entry)
+			if off < s.entries.len then host.mem_copy(e as *u8, &s.entries.ptr[s.entries.len], sizeof(Entry)) end
+		else off += sizeof(Entry) end
+	end
+end
+
+export function source(fd: i64): u32
+	local addr: [4]u32
+	local n: u32 = 16
+	if host.net_peer4(fd, &addr[0], &n) ~= 0 or n ~= 16 or (addr[0] & 65535) ~= 2 or (addr[1] & 0xffffff) ~= 0x000a0a then return 0 end
+	local octet = addr[1] >> 24
+	if octet == 255 then return 0 end
+	return octet
+end
+
+export function random(out: *buf.Buf): bool
+	local raw: [16]u8
+	return host.rand_fill(&raw[0], 16) == 0 and buf.buf_push_hex(out, &raw[0], 16)
+end
+
+// Bind both proofs to the two tunnel endpoints, fresh nonces and server key.
+function transcript(out: *buf.Buf, ip: *const u8, src: u32, hello: *const u8, challenge: *const u8, key: *const u8): bool
+	return buf.buf_push_cstr(out, "Abra Road v1 ") and buf.buf_push_cstr(out, ip) and buf.buf_push_byte(out, 32) and buf.buf_push_u64(out, src as u64) and buf.buf_push_byte(out, 32) and buf.buf_push_bytes(out, hello, 32) and buf.buf_push_bytes(out, challenge, 32) and buf.buf_push_bytes(out, key, 64)
+end
+
+export function answer(id: *identity.Identity, ip: *const u8, local_ip: *const buf.Buf, hello: *const buf.Buf, reply: *const buf.Buf, proof: *buf.Buf): bool
+	if reply.len ~= 224 or not hex(reply.ptr, reply.len) or local_ip.len <= 8 then return false end
+	local src, ok = buf.parse_u64(&local_ip.ptr[8], local_ip.len - 8)
+	local msg: buf.Buf
+	local name: buf.Buf
+	local _init = buf.buf_init(&msg, 0) and buf.buf_init(&name, 0)
+	defer buf.buf_free(&msg)
+	defer buf.buf_free(&name)
+	if not ok or not transcript(&msg, ip, src as u32, hello.ptr, reply.ptr, &reply.ptr[32]) or not identity.verify(&reply.ptr[32], &msg, &reply.ptr[96]) then return false end
+	if not buf.read_file_all("/proc/sys/kernel/hostname", &name) then return false end
+	if name.len > 0 and name.ptr[name.len - 1] == 10 then name.len -= 1 end
+	if not label(name.ptr, name.len) then buf.buf_clear(&name); if not buf.buf_push_cstr(&name, "device") then return false end end
+	return buf.buf_push_bytes(proof, hello.ptr, 32) and identity.public_key(id, proof) and buf.buf_push_bytes(proof, name.ptr, name.len) and buf.buf_push_bytes(&msg, &proof.ptr[32], proof.len - 32) and identity.sign(id, &msg, proof)
+end
+
+export function start(s: *State, src: u32, hello: *const buf.Buf, out: *buf.Buf): bool
+	if src == 0 or hello.len ~= 32 or not hex(hello.ptr, 32) then return false end
+	sweep(s)
+	local off: usize = 0
+	while off < s.entries.len do
+		local e = at(s, off)
+		if e.source == src and e.stage == CHALLENGE and buf.bytes_eq(&e.hello[0], 32, hello.ptr, 32) then break end
+		off += sizeof(Entry)
+	end
+	if off == s.entries.len then
+		if not buf.buf_reserve(&s.entries, sizeof(Entry)) then return false end
+		s.entries.len += sizeof(Entry)
+	end
+	local e = at(s, off)
+	host.mem_zero(e as *u8, sizeof(Entry))
+	local msg: buf.Buf
+	local _init = buf.buf_init(&msg, 0)
+	defer buf.buf_free(&msg)
+	if not random(out) or not identity.public_key(&s.id, out) or not transcript(&msg, s.address.ptr, src, hello.ptr, out.ptr, &out.ptr[32]) or not identity.sign(&s.id, &msg, out) then return false end
+	e.source = src
+	e.stage = CHALLENGE
+	e.expires = host.time_mono_ns() + 15000000000
+	host.mem_copy(&e.hello[0], hello.ptr, 32)
+	host.mem_copy(&e.challenge[0], out.ptr, 32)
+	return true
+end
+
+export function finish(s: *State, src: u32, proof: *const buf.Buf, out: *buf.Buf, resume: bool, notify: *bool): bool
+	if src == 0 or proof.len <= 224 or proof.len > 288 or not hex(proof.ptr, 96) or not label(&proof.ptr[96], proof.len - 224) then return false end
+	sweep(s)
+	local off: usize = 0
+	local candidate: *Entry = 0 as *Entry
+	while off < s.entries.len do
+		local e = at(s, off)
+		if e.source == src and e.stage == CHALLENGE and buf.bytes_eq(&e.hello[0], 32, proof.ptr, 32) then candidate = e; break end
+		off += sizeof(Entry)
+	end
+	if (candidate as u64) == 0 then return false end
+	local e = candidate
+	e.expires = 0
+	local key: buf.Buf
+	local msg: buf.Buf
+	local _init = buf.buf_init(&msg, 0) and buf.buf_init(&key, 0)
+	defer buf.buf_free(&msg)
+	defer buf.buf_free(&key)
+	if not identity.public_key(&s.id, &key) or not transcript(&msg, s.address.ptr, src, proof.ptr, &e.challenge[0], key.ptr) or not buf.buf_push_bytes(&msg, &proof.ptr[32], proof.len - 160) or not identity.verify(&proof.ptr[32], &msg, &proof.ptr[proof.len - 128]) or not random(out) then return false end
+	host.mem_copy(&e.secret[0], out.ptr, 32)
+	host.mem_copy(&e.key[0], &proof.ptr[32], 64)
+	host.mem_copy(&e.name[0], &proof.ptr[96], proof.len - 224)
+	e.stage = ACTIVE
+	e.expires = host.time_mono_ns() + IDLE
+	if lookup(s, &e.key[0]) == s.trusted.len then
+		if resume then e.expires = 0; return false end
+		e.stage = WAITING
+		e.expires = host.time_mono_ns() + 120000000000
+		notify[0] = true
+	end
+	return true
+end
+
+export function check(s: *State, src: u32, token: *const u8, close: bool): u32
+	local off: usize = 0
+	local now = host.time_mono_ns()
+	while off < s.entries.len do
+		local e = at(s, off)
+		off += sizeof(Entry)
+		if e.source ~= src or e.stage == CHALLENGE or e.expires <= now then continue end
+		local diff: u8 = 0
+		local i: usize = 0
+		while i < 32 do diff = diff | (token[i] ^ e.secret[i]); i += 1 end
+		if diff ~= 0 then continue end
+		if close then e.expires = 0
+		elseif e.stage == ACTIVE then e.expires = host.time_mono_ns() + IDLE end
+		return e.stage
+	end
+	return 0
+end
+
+export function authorized(s: *State, src: u32, token: *const u8): bool
+	return check(s, src, token, false) == ACTIVE
+end
+
+function record(out: *buf.Buf, e: *Entry): bool
+	return buf.buf_push_bytes(out, &e.key[0], 64) and buf.buf_push_byte(out, 32) and buf.buf_push_cstr(out, &e.name[0]) and buf.buf_push_byte(out, 10)
+end
+
+// Only the authenticated local control listener calls this function.
+export function manage(s: *State, cmd: *const buf.Buf, out: *buf.Buf): bool
+	sweep(s)
+	if buf.bytes_eq(cmd.ptr, cmd.len, "trusted", 7) then return buf.buf_push_bytes(out, s.trusted.ptr, s.trusted.len) end
+	local list = buf.bytes_eq(cmd.ptr, cmd.len, "pending", 7)
+	local revoke = cmd.len == 71 and buf.bytes_starts_with(cmd.ptr, cmd.len, "revoke ", 7)
+	local next: buf.Buf
+	local _init = buf.buf_init(&next, 0)
+	defer buf.buf_free(&next)
+	if revoke then
+		local pos = lookup(s, &cmd.ptr[7])
+		if pos == s.trusted.len then return false end
+		local endpos = pos
+		while s.trusted.ptr[endpos] ~= 10 do endpos += 1 end
+		endpos += 1
+		if not buf.buf_push_bytes(&next, s.trusted.ptr, pos) or not buf.buf_push_bytes(&next, &s.trusted.ptr[endpos], s.trusted.len - endpos) or not store.save_private(s.path.ptr, &next) then return false end
+		local old = s.trusted; s.trusted = next; next = old
+	end
+	local off: usize = 0
+	while off < s.entries.len do
+		local e = at(s, off)
+		off += sizeof(Entry)
+		if revoke then
+			if buf.bytes_eq(&e.key[0], 64, &cmd.ptr[7], 64) then e.expires = 0 end
+		elseif e.stage == WAITING then
+			if list then
+				if not buf.buf_push_bytes(out, &e.challenge[0], 32) or not buf.buf_push_byte(out, 32) or not record(out, e) then return false end
+			elseif cmd.len == 34 and cmd.ptr[1] == 32 and buf.bytes_eq(&e.challenge[0], 32, &cmd.ptr[2], 32) then
+				if cmd.ptr[0] == 100 then e.expires = 0; return true end
+				if cmd.ptr[0] ~= 97 and cmd.ptr[0] ~= 111 then return false end
+				if cmd.ptr[0] == 97 and lookup(s, &e.key[0]) == s.trusted.len then
+					if not buf.buf_push_bytes(&next, s.trusted.ptr, s.trusted.len) or not record(&next, e) or not store.save_private(s.path.ptr, &next) then return false end
+					local old = s.trusted; s.trusted = next; next = old
+				end
+				e.stage = ACTIVE
+				e.expires = host.time_mono_ns() + IDLE
+				return true
+			end
+		end
+	end
+	return list or revoke
+end
+
+end
