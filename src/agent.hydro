@@ -3678,7 +3678,7 @@ function print_help()
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
 	print_stdout("  abra road approve|trusted|revoke        Manage Road devices locally\n")
-	print_stdout("  abra browse                             Pick a session on this machine's shared server\n")
+	print_stdout("  abra browse                             Join or create a session on this machine's shared server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
 	print_stdout("  abra sessions export <file.abra>        Stream ABRA1 session as Pi JSONL\n")
@@ -7678,8 +7678,83 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	return 0
 end
 
-// Browse metadata only. Bind the chosen ID without submitting local launch options.
+function directory_rows(menu: *tui.TuiMenu, doc: *const json.JsonDoc, arr: i32, desc: *const u8): bool
+	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
+	local raw: buf.Buf
+	local label: buf.Buf
+	local _init = buf.buf_init(&raw, 0) and buf.buf_init(&label, 0)
+	defer buf.buf_free(&raw)
+	defer buf.buf_free(&label)
+	local item = json.json_arr_get(doc, arr, 0)
+	while item >= 0 do
+		buf.buf_clear(&raw)
+		buf.buf_clear(&label)
+		if not json.json_unescape(doc, item, &raw) or not tui.tui_sanitize_into(&label, raw.ptr, raw.len, false) or
+			not tui.tui_menu_add(menu, label.ptr, label.len, desc, buf.cstr_len(desc)) then return false end
+		item = doc.toks[item as usize].next_sib
+	end
+	return true
+end
+
+// Keep raw host paths separate from display labels. Return 2 to navigate, 1 to create.
+function directory_page(a: *AgentState, cwd: *buf.Buf): i32
+	local data: buf.Buf
+	local parent: buf.Buf
+	local label: buf.Buf
+	local _init = buf.buf_init(&data, 0) and buf.buf_init(&parent, 0) and buf.buf_init(&label, 0)
+	defer buf.buf_free(&data)
+	defer buf.buf_free(&parent)
+	defer buf.buf_free(&label)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not client.client_directories(&a.remote_cli, cwd, &data) or not json.json_parse(&doc, data.ptr, data.len) or
+		not extract_path_arg(&doc, 0, "path", 4, cwd) or not extract_str_arg(&doc, 0, "parent", 6, &parent) then return -1 end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local recent = json.json_obj_get(&doc, 0, "recent", 6)
+	local children = json.json_obj_get(&doc, 0, "children", 8)
+	if not directory_rows(&menu, &doc, recent, "recent - create here") then return -1 end
+	local here = menu.count as i32
+	if not tui.tui_sanitize_into(&label, cwd.ptr, cwd.len, false) or not tui.tui_menu_add(&menu, "Create here", 11, label.ptr, label.len) then return -1 end
+	if parent.len > 0 and not tui.tui_menu_add_cstr(&menu, "..", "parent directory") then return -1 end
+	local first_child = menu.count as i32
+	if not directory_rows(&menu, &doc, children, "open directory") then return -1 end
+	local choice = tui.tui_select(&a.tui_st, "New session / Working directory", &menu, 0, true)
+	if choice < 0 then return 0 end
+	if choice == here then return 1 end
+	if choice < here then
+		buf.buf_clear(cwd)
+		if not json.json_unescape(&doc, json.json_arr_get(&doc, recent, choice as u32), cwd) or cwd.len == 0 then return -1 end
+		return 1
+	end
+	if choice < first_child then
+		if not tab_buf_copy(cwd, parent.ptr, parent.len) then return -1 end
+	else
+		if cwd.ptr[cwd.len - 1] ~= 47 and not buf.buf_push_byte(cwd, 47) then return -1 end
+		if not json.json_unescape(&doc, json.json_arr_get(&doc, children, (choice - first_child) as u32), cwd) then return -1 end
+	end
+	return 2
+end
+
+const BROWSE_DIRECTORY_ERROR: i32 = 2
+const BROWSE_CREATE_ERROR: i32 = 3
+const BROWSE_ATTACH_CREATED_ERROR: i32 = 4
+
+// Refresh the list after an uncertain write; never repeat creation automatically.
 function browse_session(a: *AgentState): i32
+	local heading: *const u8 = "Shared sessions"
+	while true do
+		local result = browse_session_page(a, heading)
+		if result == BROWSE_DIRECTORY_ERROR then heading = "Shared sessions / Cannot list directory. Check access and server version."
+		elseif result == BROWSE_CREATE_ERROR then heading = "Shared sessions / Creation unconfirmed. Check the list before retrying."
+		elseif result == BROWSE_ATTACH_CREATED_ERROR then heading = "Shared sessions / Created but not attached. Select the session to retry."
+		else return result end
+	end
+end
+
+function browse_session_page(a: *AgentState, heading: *const u8): i32
 	local data: buf.Buf
 	local field: buf.Buf
 	local title: buf.Buf
@@ -7696,6 +7771,7 @@ function browse_session(a: *AgentState): i32
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
+	if doc.toks[0].kind ~= json.JSON_ARR or not tui.tui_menu_add_cstr(&menu, "+ New session", "choose working directory") then return -1 end
 	local item = json.json_arr_get(&doc, 0, 0)
 	while item >= 0 do
 		buf.buf_clear(&title)
@@ -7717,11 +7793,29 @@ function browse_session(a: *AgentState): i32
 		end
 		item = doc.toks[item as usize].next_sib
 	end
-	if menu.count == 0 then return -1 end
-	local choice = tui.tui_select(&a.tui_st, "Shared sessions", &menu, 0, true)
-	if choice < 0 then return 0 end
-	item = json.json_arr_get(&doc, 0, choice as u32)
-	if not extract_str_arg(&doc, item, "id", 2, &field) or field.len == 0 then return -1 end
+	local initial: i32 = 0
+	if menu.count > 1 then initial = 1 end
+	local cwd: buf.Buf
+	local _cwd = buf.buf_init(&cwd, 0)
+	defer buf.buf_free(&cwd)
+	local attach_error: i32 = -1
+	while true do
+		local choice = tui.tui_select(&a.tui_st, heading, &menu, initial, true)
+		if choice < 0 then return 0 end
+		if choice > 0 then
+			item = json.json_arr_get(&doc, 0, (choice - 1) as u32)
+			if not extract_str_arg(&doc, item, "id", 2, &field) or field.len == 0 or not extract_str_arg(&doc, item, "cwd", 3, &cwd) then return -1 end
+			break
+		end
+		buf.buf_clear(&cwd)
+		local picked = directory_page(a, &cwd)
+		while picked == 2 do picked = directory_page(a, &cwd) end
+		if picked == 0 then continue end
+		if picked < 0 then return BROWSE_DIRECTORY_ERROR end
+		if not client.client_create_in_directory(&a.remote_cli, &cwd, &field) then return BROWSE_CREATE_ERROR end
+		attach_error = BROWSE_ATTACH_CREATED_ERROR
+		break
+	end
 	local i: usize = 0
 	while i < a.tab_count do
 		local existing = tab_at(a, i)
@@ -7737,13 +7831,13 @@ function browse_session(a: *AgentState): i32
 		i += 1
 	end
 	local fd = client.link_session(&a.remote_cli, a.shared_port, &field)
-	if fd < 0 then return -1 end
+	if fd < 0 then return attach_error end
 	local idx = tab_append_empty(a, "", 0)
-	if idx < 0 then local _close = host.net_close(fd as i32); return -1 end
+	if idx < 0 then local _close = host.net_close(fd as i32); return attach_error end
 	local t = tab_at(a, idx as usize)
 	t.link_fd = fd
 	local old = t.remote_id; t.remote_id = field; field = old
-	local _cwd = extract_str_arg(&doc, item, "cwd", 3, &t.cwd)
+	local prev = t.cwd; t.cwd = cwd; cwd = prev
 	if idx > 0 then tab_switch(a, idx as usize, 0 as *buf.Buf) end
 	return 1
 end
@@ -8791,7 +8885,7 @@ function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *cons
 	if a.browse then
 		if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot enter session browser.\n"); return 1 end
 		local picked = browse_session(&a)
-		if picked < 0 then tui.tui_leave(&a.tui_st); print_stderr("No shared sessions available or cannot attach.\n"); return 1 end
+		if picked < 0 then tui.tui_leave(&a.tui_st); print_stderr("Cannot list, create or attach to shared sessions.\n"); return 1 end
 		if picked == 0 then return 0 end
 	elseif a.remote_mode ~= 0 then
 		remote_populate_tabs(&a)

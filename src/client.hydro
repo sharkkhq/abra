@@ -374,6 +374,16 @@ export function client_list_sessions(c: *const RemoteClient, out_json: *buf.Buf)
 	return _copy_resp_body(&resp, out_json)
 end
 
+export function client_directories(c: *const RemoteClient, path: *const buf.Buf, out_json: *buf.Buf): bool
+	local body: buf.Buf
+	if not buf.buf_init(&body, path.len + 16) then return false end
+	defer buf.buf_free(&body)
+	if path.len == 0 then
+		if not buf.buf_push_cstr(&body, "{}") then return false end
+	elseif not buf.buf_push_cstr(&body, "{\"path\":") or not buf.buf_push_json_str(&body, path.ptr, path.len) or not buf.buf_push_byte(&body, 125) then return false end
+	return road_request(c, "/v1/directories", &body, out_json)
+end
+
 function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, ephemeral: bool): bool
 	if title_len > 0 and (title_ptr as u64) == 0 then
 		return false
@@ -419,6 +429,14 @@ export function client_create_ephemeral_session(c: *const RemoteClient, title_pt
 		return false
 	end
 	return create_json(c, &body, out_id)
+end
+
+export function client_create_in_directory(c: *const RemoteClient, cwd: *const buf.Buf, out_id: *buf.Buf): bool
+	local body: buf.Buf
+	if cwd.len == 0 or not buf.buf_init(&body, cwd.len + 16) then return false end
+	defer buf.buf_free(&body)
+	return buf.buf_push_cstr(&body, "{\"cwd\":") and buf.buf_push_json_str(&body, cwd.ptr, cwd.len) and
+		buf.buf_push_byte(&body, 125) and create_json(c, &body, out_id)
 end
 
 export function create_json(c: *const RemoteClient, body: *const buf.Buf, out_id: *buf.Buf): bool

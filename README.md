@@ -43,7 +43,7 @@ abra server status   # print the running server's URL without starting one
 abra server stop     # stop it; durable conversations survive
 abra server restart  # replace the shared server and print its new URL
 abra --standalone    # private terminal session, no server
-abra browse          # choose a session from this account's running shared server
+abra browse          # join or create a session on this account's running shared server
 ```
 
 ### Silph Road
@@ -53,6 +53,8 @@ Run Abra on both machines with Silph Road connected. The shared server detects t
 On first connection, **compare the device key shown on both terminals**. Names are self-reported. In a local shared terminal on the host, choose **Allow once** (this browser), **Always allow** (remember this device key), or **Deny** (default). Requests expire after two minutes. Use `/road approve` to reopen a request. On a headless host, run `abra server start` and `abra road approve` in a local shell. With multiple requests, specify the full public key.
 
 Approval grants access to **all sessions and tools, including shell execution** on that account, in one direction only. `/road trusted` lists remembered devices; select one to revoke access and disconnect its browsers. Shell equivalents: `abra road trusted` and `abra road revoke PUBLIC_KEY`. Protect `~/.abra/identity.key` (private Ed25519 seed) and `~/.abra/road.trusted`. Never copy the identity between devices. Removing trust does not undo already submitted work.
+
+Select **+ New session** in `/road` or `abra browse` to start a session even on an empty server. Select a recent directory to start there immediately (newest session creation first), or open folders on the host, use `..` to go up and select **Create here**. Type to filter; Esc returns to the session list without creating anything. Use `/resume` to reopen the browser.
 
 The TUI runs locally over the encrypted tunnel. Interrupted streams resume without resending prompts. Trusted browsers can renew access after a server restart; one-time access requires approval again if the server loses the lease.
 

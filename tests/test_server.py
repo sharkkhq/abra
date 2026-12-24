@@ -215,6 +215,8 @@ def road_browser(cmd, root, provider):
         api(road, info['token'], 'sessions', status=401)
         api(road, token, 'shutdown', {}, status=404)
         api(road, token, 'sessions', {'local': {}}, status=403)
+        api(road, '', 'directories', {}, status=401)
+        (root / 'host project').mkdir()
         api(url, token, 'sessions', status=401)
         assert api(road, token, 'health')['pid'] == info['pid']
         def request(*args, **kw):
@@ -296,6 +298,19 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert request('sessions/' + other['id'])['title'] == 'Other project'
             request('sessions/' + other['id'], method='DELETE')
             assert request(path)['msg_count'] == 6
+            tty.send(b'/resume\r+ New session\r')
+            tty.expect(b'Working directory')
+            tty.send(b'host project\r')
+            tty.expect(b'/host project')
+            tty.send(b'\r')
+            tty.expect(b'What would you like')
+            project = Path(request(path)['cwd']) / 'host project'
+            created, = [s for s in request('sessions') if s['cwd'] == str(project)]
+            assert created['attached'] and created['durable']
+            tty.send(b'!printf "picked=%s" "$PWD"\r')
+            tty.expect(b'picked=' + os.fsencode(project))
+            tty.send(b'/tab close\r')
+            tty.expect(b'reply from-road')
             tty.send(b'cancel\r')
             assert provider.cancelling.wait(5)
             assert request(path)['streaming']
@@ -470,7 +485,7 @@ def shared_clients(cmd, root, provider):
         manage('stop')
 
 
-def restart_catalog(cmd, root):
+def managed_server(cmd, root):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
     def manage(action):
         return subprocess.run([*cmd, 'server', action], cwd=root, env=env, timeout=10,
@@ -481,18 +496,74 @@ def restart_catalog(cmd, root):
         token = json.loads((root / '.abra/server.json').read_text())['token']
         return lambda *a, **kw: api(url, token, *a, **kw)
 
+    return start, lambda: manage('stop')
+
+
+def empty_browser(cmd, root):
+    project = root / 'project "one"'
+    project.mkdir()
+    other = root / 'another'
+    other.mkdir()
+    (root / 'not-a-directory').touch()
+    (root / 'linked').symlink_to(project)
+    start, stop = managed_server(cmd, root)
+    req = start()
+    try:
+        page = req('directories', {})
+        assert page['path'] == str(root) and page['recent'] == []
+        assert [d for d in page['children'] if not d.startswith('.')] == [other.name, 'linked', project.name]
+        assert req('directories', {'path': '/'})['parent'] == ''
+        assert req('directories', {'path': str(project)})['parent'] == str(root)
+        for invalid in ('relative', str(root) + '\x00suffix', str(root / 'not-a-directory')):
+            req('directories', {'path': invalid}, status=400)
+        tty = Terminal([*cmd, 'browse'], root)
+        try:
+            tty.expect(b'+ New session')
+            tty.send(b'\r')
+            tty.expect(b'Working directory')
+            tty.send(b'\x1b')
+            tty.expect(b'Shared sessions')
+            assert req('sessions') == []
+            tty.send(b'\rproject\r')
+            tty.expect(os.fsencode(project))
+            tty.send(b'\r!printf "picked=%s" "$PWD"\r')
+            tty.expect(b'picked=' + os.fsencode(project))
+            first, = req('sessions')
+            assert first['cwd'] == str(project) and first['attached'] and first['durable']
+            for directory in (other, root, other):
+                req('sessions', {'cwd': str(directory)}, status=201)
+            req('sessions/' + first['id'], {'title': 'changed'}, method='PATCH')
+            assert req('directories', {})['recent'] == list(map(str, (other, root, project)))
+            assert req('directories', {'path': str(root)})['recent'] == []
+            tty.send(b'/resume\r+ New session\r')
+            tty.expect(b'Working directory')
+            tty.send(b'\r!printf "picked=%s" "$PWD"\r')
+            tty.expect(b'picked=' + os.fsencode(other))
+            sessions = req('sessions')
+            assert len(sessions) == 5 and sessions[-1]['cwd'] == str(other) and sessions[-1]['attached']
+        finally:
+            tty.close()
+        stop()
+        req = start()
+        assert req('directories', {})['recent'] == list(map(str, (other, root, project)))
+    finally:
+        stop()
+
+
+def restart_catalog(cmd, root):
+    start, stop = managed_server(cmd, root)
     req = start()
     try:
         ids = [req('sessions', {'messages': [dict(role='user', content=str(i))]}, status=201)['id']
                for i in range(128)]
-        manage('stop')
+        stop()
         req = start()
         restored = req('sessions')
         assert {s['id'] for s in restored} == set(ids) and all(s['cold'] for s in restored)
         for i in (0, 63, 127):
             assert req('sessions/' + ids[i])['messages'] == [dict(role='user', content=str(i))]
     finally:
-        manage('stop')
+        stop()
 
 
 def reconnect_remote(cmd, root, provider):
@@ -701,6 +772,8 @@ if __name__ == '__main__':
                 reconnect_remote(cmd, Path(remote), server)
         finally:
             server.shutdown()
+    with tempfile.TemporaryDirectory() as tmp:
+        empty_browser(cmd, Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         restart_catalog(cmd, Path(tmp))
     print('PASS concurrent HTTP/SSE sessions and port fallback:', *cmd)
