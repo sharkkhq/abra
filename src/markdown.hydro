@@ -131,24 +131,46 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 	local strong = false
 	local italic = false
 	local strike = false
+	local no_bt = false
+	local no_star2 = false
+	local no_under2 = false
+	local no_tilde2 = false
+	local no_star1 = false
+	local no_under1 = false
 	while i < n do
+		local span = i
+		while i < n do
+			local ch = p[i]
+			if ch == 91 or ch == 96 or ch == 124 or ch == 92 or ch == 42 or ch == 95 or ch == 126 then
+				break
+			end
+			i += 1
+		end
+		if i > span then
+			local _run = buf.buf_push_bytes(out, at(p, span), i - span)
+			if i >= n then break end
+		end
 		local c = p[i]
 		if c == 91 then
 			local used = link(out, cwd, at(p, i), n - i)
 			if used > 0 then i += used; continue end
 		elseif c == 96 then
-			local j, found = buf.bytes_find(p, n, "`", 1, i + 1)
-			if found then
-				local text = at(p, i + 1)
-				local size = j - i - 1
-				local before = out.len
-				local linked = source_path(text, size) and link_start(out, cwd, text, size)
-				if linked then sgr(out, "[4;32m") else out.len = before; sgr(out, "[32m") end
-				local _code = buf.buf_push_bytes(out, text, size)
-				if linked then local _close = link_end(out) end
-				sgr(out, "[24;39m")
-				i = j + 1
-				continue
+			if not no_bt then
+				local j, found = buf.bytes_find(p, n, "`", 1, i + 1)
+				if found then
+					local text = at(p, i + 1)
+					local size = j - i - 1
+					local before = out.len
+					local linked = source_path(text, size) and link_start(out, cwd, text, size)
+					if linked then sgr(out, "[4;32m") else out.len = before; sgr(out, "[32m") end
+					local _code = buf.buf_push_bytes(out, text, size)
+					if linked then local _close = link_end(out) end
+					sgr(out, "[24;39m")
+					i = j + 1
+					continue
+				else
+					no_bt = true
+				end
 			end
 		elseif c == 124 then
 			c = CELL_BREAK
@@ -156,21 +178,53 @@ function inline_text(out: *buf.Buf, cwd: *const buf.Buf, p: *const u8, n: usize)
 			i += 1
 			c = p[i]
 		elseif (c == 42 or c == 95 or c == 126) and i + 1 < n and p[i + 1] == c then
-			local _end, pair = buf.bytes_find(p, n, at(p, i), 2, i + 2)
-			if c == 126 and (strike or pair) then
-				if strike then sgr(out, "[29m") else sgr(out, "[9m") end
-				strike = not strike
-				i += 2
-				continue
-			elseif c ~= 126 and (strong or pair) then
-				if strong then sgr(out, "[22m") else sgr(out, "[1m") end
-				strong = not strong
-				i += 2
-				continue
+			if c == 126 then
+				local pair = false
+				if not strike and not no_tilde2 then
+					local _end, f = buf.bytes_find(p, n, at(p, i), 2, i + 2)
+					pair = f
+					if not f then no_tilde2 = true end
+				end
+				if strike or pair then
+					if strike then sgr(out, "[29m") else sgr(out, "[9m") end
+					strike = not strike
+					i += 2
+					continue
+				end
+			else
+				local pair = false
+				if not strong then
+					if c == 42 and not no_star2 then
+						local _end, f = buf.bytes_find(p, n, at(p, i), 2, i + 2)
+						pair = f
+						if not f then no_star2 = true end
+					elseif c == 95 and not no_under2 then
+						local _end, f = buf.bytes_find(p, n, at(p, i), 2, i + 2)
+						pair = f
+						if not f then no_under2 = true end
+					end
+				end
+				if strong or pair then
+					if strong then sgr(out, "[22m") else sgr(out, "[1m") end
+					strong = not strong
+					i += 2
+					continue
+				end
 			end
 		elseif c == 42 or (c == 95 and (italic or i == 0 or p[i - 1] == 32)) then
-			local _end, pair = buf.bytes_find(p, n, at(p, i), 1, i + 1)
-			if italic or (pair and p[i + 1] ~= 32) then
+			local pair = false
+			if not italic then
+				if c == 42 and not no_star1 then
+					local _end, f = buf.bytes_find(p, n, at(p, i), 1, i + 1)
+					pair = f
+					if not f then no_star1 = true end
+				elseif c == 95 and not no_under1 then
+					local _end, f = buf.bytes_find(p, n, at(p, i), 1, i + 1)
+					pair = f
+					if not f then no_under1 = true end
+				end
+			end
+			if italic or (pair and i + 1 < n and p[i + 1] ~= 32) then
 				if italic then sgr(out, "[23m") else sgr(out, "[3m") end
 				italic = not italic
 				i += 1
@@ -241,6 +295,7 @@ export function render_line(src: *const buf.Buf, cwd: *const buf.Buf, fence: u32
 	local p = src.ptr as *const u8
 	local n = src.len
 	if n == 0 and fence == 0 then return 0 end
+	local _res = buf.buf_reserve(out, n + 32)
 	local _indent = buf.buf_push_cstr(out, "  ")
 	local i: usize = 0
 	while i < n and p[i] == 32 do i += 1 end

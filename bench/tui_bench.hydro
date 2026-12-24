@@ -1,0 +1,387 @@
+// bench/tui_bench.hydro — Native benchmark & verification suite for TUI rendering,
+// Markdown, adaptive redraw, first token, idle timeout, viewport culling, scroll
+// anchoring, fuzzy matching, and Unicode @ completion.
+// Writes structured metrics to STDERR (fd 2) so STDOUT (fd 1) can be redirected
+// to /dev/null while exercising full flush_screen paths.
+
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "abra/buf.asm" as buf
+import "abra/markdown.asm" as md
+import "abra/tui.asm" as tui
+
+region text
+
+function err_write(p: *const u8, n: usize)
+	local _w = host.fd_write(host.STDERR_FD, p, n)
+end
+
+function err_cstr(s: *const u8)
+	err_write(s, buf.cstr_len(s))
+end
+
+function err_metric(name: *const u8, val: u64, unit: *const u8)
+	local b: buf.Buf
+	if not buf.buf_init(&b, 128) then return end
+	defer buf.buf_free(&b)
+	local _a = buf.buf_push_cstr(&b, "METRIC ")
+	local _b = buf.buf_push_cstr(&b, name)
+	local _c = buf.buf_push_cstr(&b, "=")
+	local _d = buf.buf_push_u64(&b, val)
+	local _e = buf.buf_push_cstr(&b, " ")
+	local _f = buf.buf_push_cstr(&b, unit)
+	local _g = buf.buf_push_byte(&b, 10)
+	err_write(b.ptr as *const u8, b.len)
+end
+
+function fail(msg: *const u8): i64
+	err_cstr("FAIL: ")
+	err_cstr(msg)
+	err_cstr("\n")
+	return 1
+end
+
+function push_n_lines(t: *tui.TuiState, count: u32)
+	local line: buf.Buf
+	local _i = buf.buf_init(&line, 128)
+	defer buf.buf_free(&line)
+	local k: u32 = 0
+	while k < count do
+		buf.buf_clear(&line)
+		local _a = buf.buf_push_cstr(&line, "  Transcript line #")
+		local _b = buf.buf_push_u64(&line, k as u64)
+		local _c = buf.buf_push_cstr(&line, " with some words for wrapping and viewport measurement.\n")
+		tui.tui_append_lines(t, line.ptr as *const u8, line.len, false)
+		k += 1
+	end
+end
+
+function bench_markdown(): i64
+	local cwd: buf.Buf
+	local src: buf.Buf
+	local out: buf.Buf
+	local _i1 = buf.buf_init(&cwd, 64)
+	local _i2 = buf.buf_init(&src, 512)
+	local _i3 = buf.buf_init(&out, 512)
+	defer buf.buf_free(&cwd)
+	defer buf.buf_free(&src)
+	defer buf.buf_free(&out)
+	local _cw = buf.buf_push_cstr(&cwd, "/home/sky/Sharkk/abra")
+
+	// 1a. Plain prose throughput
+	buf.buf_clear(&src)
+	local _p = buf.buf_push_cstr(&src, "The quick brown fox jumps over the lazy dog while rendering terminal lines quickly.")
+	local iters: u64 = 20000
+	local t0 = host.time_mono_ns()
+	local i: u64 = 0
+	while i < iters do
+		local _f = md.render_line(&src, &cwd, 0, &out)
+		i += 1
+	end
+	local t1 = host.time_mono_ns()
+	if out.len == 0 then return fail("md plain empty") end
+	err_metric("md_plain_ns_per_line", (t1 - t0) / iters, "ns")
+
+	// 1b. Rich inline formatting (bold, italic, inline code path link, web link)
+	buf.buf_clear(&src)
+	local _r = buf.buf_push_cstr(&src, "See **bold**, *italic*, ~~strike~~, `src/tui.hydro:42`, and [docs](https://example.com/tui).")
+	t0 = host.time_mono_ns()
+	i = 0
+	while i < iters do
+		local _f = md.render_line(&src, &cwd, 0, &out)
+		i += 1
+	end
+	t1 = host.time_mono_ns()
+	if out.len == 0 then return fail("md rich empty") end
+	err_metric("md_rich_ns_per_line", (t1 - t0) / iters, "ns")
+
+	// 1c. Pathological unmatched delimiters (snake_case_... x 120) — must be O(n)
+	buf.buf_clear(&src)
+	local k: u32 = 0
+	while k < 120 do
+		local _u = buf.buf_push_cstr(&src, "var_")
+		k += 1
+	end
+	local _tail = buf.buf_push_cstr(&src, "end * lone ~ tilde ` backtick")
+	local patho_iters: u64 = 5000
+	t0 = host.time_mono_ns()
+	i = 0
+	while i < patho_iters do
+		local _f = md.render_line(&src, &cwd, 0, &out)
+		i += 1
+	end
+	t1 = host.time_mono_ns()
+	err_metric("md_unmatched_ns_per_line", (t1 - t0) / patho_iters, "ns")
+	return 0
+end
+
+function bench_viewport_and_anchor(): i64
+	local t: tui.TuiState
+	tui.tui_init(&t)
+	defer tui.tui_free(&t)
+	t.cols = 100
+	t.rows = 30
+	t.raw_active = 0 // append without redrawing each line
+
+	local draft: buf.Buf
+	local _di = buf.buf_init(&draft, 128)
+	defer buf.buf_free(&draft)
+	local _dp = buf.buf_push_cstr(&draft, "draft composer text for frame rendering benchmark")
+
+	// Populate 100 lines and benchmark frame render
+	t.raw_active = 1
+	t.replaying = true
+	push_n_lines(&t, 100)
+	t.replaying = false
+	if t.tx_count < 100 then return fail("expected >= 100 transcript lines") end
+	t.force_full_redraw = 1
+	tui.tui_render_frame_bench(&t, &draft, draft.len)
+
+	local frames: u64 = 200
+	local t0 = host.time_mono_ns()
+	local i: u64 = 0
+	while i < frames do
+		t.tx_scroll = ((i % 20) as u32)
+		t.tx_anchor = 0
+		tui.tui_render_frame_bench(&t, &draft, draft.len)
+		i += 1
+	end
+	local t1 = host.time_mono_ns()
+	err_metric("viewport_100_us_per_frame", (t1 - t0) / (frames * 1000), "us")
+
+	// Populate up to 5000 lines and benchmark viewport-culled frame render (mid-scroll)
+	t.replaying = true
+	push_n_lines(&t, 4900)
+	t.replaying = false
+	if t.tx_count < 5000 then return fail("expected >= 5000 transcript lines") end
+	t.tx_scroll = 2500
+	t.tx_anchor = 0
+	tui.tui_render_frame_bench(&t, &draft, draft.len) // warm height prefix cache once
+
+	t0 = host.time_mono_ns()
+	i = 0
+	while i < frames do
+		t.tx_scroll = 2500 + ((i % 20) as u32)
+		t.tx_anchor = 0
+		tui.tui_render_frame_bench(&t, &draft, draft.len)
+		i += 1
+	end
+	t1 = host.time_mono_ns()
+	err_metric("viewport_5000_us_per_frame", (t1 - t0) / (frames * 1000), "us")
+
+	// No-op differential frame skip benchmark
+	tui.tui_render_frame_bench(&t, &draft, draft.len)
+	t0 = host.time_mono_ns()
+	i = 0
+	while i < frames do
+		tui.tui_render_frame_bench(&t, &draft, draft.len)
+		i += 1
+	end
+	t1 = host.time_mono_ns()
+	err_metric("noop_frame_us_per_frame", (t1 - t0) / (frames * 1000), "us")
+
+	// Scroll anchoring verification: anchor stays pinned as 100 new lines arrive
+	t.tx_scroll = 1000
+	t.tx_anchor = 0
+	tui.tui_render_frame_bench(&t, &draft, draft.len)
+	local anchor_before = t.tx_anchor
+	local top_before = t.tx_top
+	local scroll_before = t.tx_scroll
+	if anchor_before == 0 then return fail("scroll anchor not set when scrolled up") end
+
+	t.replaying = true
+	push_n_lines(&t, 100)
+	t.replaying = false
+	tui.tui_render_frame_bench(&t, &draft, draft.len)
+	if t.tx_anchor ~= anchor_before then return fail("scroll anchor drifted after streaming append") end
+	if t.tx_top ~= top_before then return fail("scroll sub-row drifted after streaming append") end
+	if t.tx_scroll ~= scroll_before + 100 then return fail("scroll offset did not track appended lines") end
+
+	// Scroll anchor survives terminal resize
+	t.cols = 60
+	tui.tui_render_frame_bench(&t, &draft, draft.len)
+	if t.tx_anchor ~= anchor_before then return fail("scroll anchor lost on terminal resize") end
+
+	return 0
+end
+
+function bench_adaptive_and_first_token(): i64
+	// Policy checks
+	if tui.tui_adaptive_interval_ns(0, false) ~= 16000000 then return fail("adaptive baseline != 16ms") end
+	if tui.tui_adaptive_interval_ns(10000000, false) ~= 40000000 then return fail("adaptive 4x cost scaling mismatch") end
+	if tui.tui_adaptive_interval_ns(50000000, false) ~= 100000000 then return fail("adaptive 100ms cap mismatch") end
+	if tui.tui_adaptive_interval_ns(0, true) ~= 50000000 then return fail("adaptive scrolled-up floor != 50ms") end
+
+	// Idle timeout checks
+	local t: tui.TuiState
+	tui.tui_init(&t)
+	defer tui.tui_free(&t)
+	local now: u64 = 10000000000
+	if tui.tui_idle_timeout_ms(&t, now) ~= 500 then return fail("idle timeout != 500ms") end
+	t.paste_active = 1
+	if tui.tui_idle_timeout_ms(&t, now) ~= 50 then return fail("paste timeout != 50ms") end
+	t.paste_active = 0
+	t.stream_dirty = true
+	if tui.tui_idle_timeout_ms(&t, now) ~= 16 then return fail("stream_dirty timeout != 16ms") end
+	t.stream_dirty = false
+	t.spinner_active = 1
+	if tui.tui_idle_timeout_ms(&t, now) ~= 120 then return fail("spinner timeout != 120ms") end
+	t.spinner_active = 0
+	t.copied_ns = now - 1000000000
+	local cto = tui.tui_idle_timeout_ms(&t, now)
+	if cto <= 0 or cto > 250 then return fail("copied_ns active timeout out of range") end
+	t.copied_ns = now - 4000000000
+	if tui.tui_idle_timeout_ms(&t, now) ~= 0 then return fail("copied_ns expired timeout != 0") end
+	t.copied_ns = 0
+
+	// Live burst streaming: first token immediate, burst coalesced
+	t.cols = 100
+	t.rows = 30
+	t.raw_active = 1
+	tui.tui_stream_begin(&t)
+	local t_start = host.time_mono_ns()
+	local tok = "token "
+	tui.tui_stream_delta(&t, tok, 6)
+	if t.stream_draws ~= 1 then return fail("first token did not draw immediately") end
+	if t.first_token_ns == 0 then return fail("first_token_ns not recorded") end
+	local ttft_us = (t.first_token_ns - t_start) / 1000
+	err_metric("first_token_draw_us", ttft_us, "us")
+
+	local k: u32 = 0
+	while k < 200 do
+		if (k % 10) == 9 then
+			tui.tui_stream_delta(&t, "end\n", 4)
+		else
+			tui.tui_stream_delta(&t, tok, 6)
+		end
+		k += 1
+	end
+	if t.stream_coalesced == 0 then return fail("burst deltas did not coalesce") end
+	err_metric("stream_200_draws", t.stream_draws, "frames")
+	err_metric("stream_200_coalesced", t.stream_coalesced, "deltas")
+	tui.tui_stream_end(&t)
+	if t.stream_dirty then return fail("stream_end left stream_dirty set") end
+	return 0
+end
+
+function bench_fuzzy_and_unicode(): i64
+	// Fuzzy score ordering
+	local s_exact = tui.tui_fuzzy_score("model", 5, "model", 5)
+	local s_prefix = tui.tui_fuzzy_score("models_list", 11, "model", 5)
+	local s_sub = tui.tui_fuzzy_score("get_model_id", 12, "model", 5)
+	local s_fuzzy = tui.tui_fuzzy_score("my_old_desk_lamp", 16, "mdl", 3)
+	local s_miss = tui.tui_fuzzy_score("hello", 5, "xyz", 3)
+	if not (s_exact > s_prefix and s_prefix > s_sub and s_sub > 0 and s_fuzzy >= 0 and s_miss < 0) then
+		return fail("fuzzy score ranking invariant violated")
+	end
+
+	// Unicode case-folding and codepoint safety
+	local s_cafe = tui.tui_fuzzy_score("café.md", 8, "CAFÉ", 5)
+	if s_cafe < 0 then return fail("Unicode Latin-1 case-fold failed (café vs CAFÉ)") end
+	local s_cjk = tui.tui_fuzzy_score("日本語.txt", 13, "日本", 6)
+	if s_cjk < 0 then return fail("Unicode CJK match failed") end
+	// Continuation-byte safety: U+00E9 (C3 A9 = é) must NOT match U+00A9 (C2 A9 = ©)
+	local s_cont = tui.tui_fuzzy_score("é", 2, "©", 2)
+	if s_cont >= 0 then return fail("UTF-8 continuation byte false match") end
+
+	// Menu filter benchmark (500 items x 100 queries)
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local lbl: buf.Buf
+	local _li = buf.buf_init(&lbl, 64)
+	defer buf.buf_free(&lbl)
+	local i: u32 = 0
+	while i < 500 do
+		buf.buf_clear(&lbl)
+		local _a = buf.buf_push_cstr(&lbl, "provider/model-item-")
+		local _b = buf.buf_push_u64(&lbl, i as u64)
+		local _m = tui.tui_menu_add(&menu, lbl.ptr as *const u8, lbl.len, "fast coding model", 17)
+		i += 1
+	end
+	local q: buf.Buf
+	local matches: buf.Buf
+	local _qi = buf.buf_init(&q, 32)
+	local _mi = buf.buf_init(&matches, 512)
+	defer buf.buf_free(&q)
+	defer buf.buf_free(&matches)
+	local _qp = buf.buf_push_cstr(&q, "pmi42")
+
+	local qiters: u64 = 100
+	local t0 = host.time_mono_ns()
+	local qi: u64 = 0
+	local mcount: usize = 0
+	while qi < qiters do
+		mcount = tui.tui_menu_filter(&menu, &q, &matches)
+		qi += 1
+	end
+	local t1 = host.time_mono_ns()
+	if mcount == 0 then return fail("fuzzy menu filter returned 0 matches for pmi42") end
+	err_metric("fuzzy_menu_500_us_per_query", (t1 - t0) / (qiters * 1000), "us")
+
+	// Fuzzy slash command completion: /md -> /model
+	local cl: tui.CompList
+	local _ci = buf.buf_init(&cl.items, 256)
+	local _ce = buf.buf_init(&cl.entries, 256)
+	defer buf.buf_free(&cl.items)
+	defer buf.buf_free(&cl.entries)
+	cl.plugins = 0 as *const buf.Buf
+
+	local inp: buf.Buf
+	local _ii = buf.buf_init(&inp, 128)
+	defer buf.buf_free(&inp)
+	local _s1 = buf.buf_push_cstr(&inp, "/md")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count == 0 then return fail("fuzzy slash /md returned 0 matches") end
+
+	// Unicode @ file completion (runs in fixture cwd created by bench/tui_bench.py)
+	buf.buf_clear(&inp)
+	local _s2 = buf.buf_push_cstr(&inp, "@")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count < 15 then return fail("@ completion capped or missing fixture files") end
+	err_metric("at_comp_total_entries", cl.count as u64, "entries")
+
+	// Ideographic space U+3000 before @caf
+	buf.buf_clear(&inp)
+	local _s3 = buf.buf_push_cstr(&inp, "hello　@CAFÉ")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count < 2 then return fail("Unicode ideographic-space + @CAFÉ completion failed") end
+
+	// CJK filename completion
+	buf.buf_clear(&inp)
+	local _s4 = buf.buf_push_cstr(&inp, "check @日本")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count < 1 then return fail("Unicode CJK @日本 completion failed") end
+
+	// Emoji filename completion
+	buf.buf_clear(&inp)
+	local _s5 = buf.buf_push_cstr(&inp, "@🚀")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count < 1 then return fail("Unicode emoji @🚀 completion failed") end
+
+	// Fuzzy @ filename completion (@sth -> @src_tui.hydro)
+	buf.buf_clear(&inp)
+	local _s6 = buf.buf_push_cstr(&inp, "@sth")
+	tui.tui_comp_update(&inp, inp.len, &cl, true)
+	if cl.count < 1 then return fail("Fuzzy @sth completion failed") end
+
+	return 0
+end
+
+export function main(argc: i64, argv: *const *const u8, envp: *const *const u8): i64
+	local _a = argc
+	local _b = argv
+	local _c = envp
+	local rc = bench_markdown()
+	if rc ~= 0 then return rc end
+	rc = bench_viewport_and_anchor()
+	if rc ~= 0 then return rc end
+	rc = bench_adaptive_and_first_token()
+	if rc ~= 0 then return rc end
+	rc = bench_fuzzy_and_unicode()
+	if rc ~= 0 then return rc end
+	err_cstr("PASS: all TUI benchmarks and assertions succeeded\n")
+	return 0
+end
+end
