@@ -30,6 +30,15 @@ def agy_peer():
         if method == 'initialize':
             result = dict(protocolVersion=1, agentCapabilities={})
         elif method == 'session/new':
+            if os.getenv('DBUS_SESSION_BUS_ADDRESS') == 'unix:path=/mock':
+                markers = ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY')
+                ssh = [k for k in markers if k in os.environ]
+                with (home / 'auth').open('a') as f:
+                    print(','.join(ssh) or 'keyring', file=f)
+                if ssh:
+                    print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(
+                        code=-32000, message='Authentication required'))), flush=True)
+                    continue
             if not params.get('mcpServers'):
                 (home / 'discovery').touch()
                 if (home / 'fail-new').exists():
@@ -152,6 +161,13 @@ def test_live_discovery(cmd, work):
     assert run('--model', 'acp/agy-plain-high', '--no-plugins', '-p', 'hi').strip() == 'agy-plain-high:default'
     assert (work / 'picked').read_text() == 'agy-plain-high'
     assert not (work / 'effort').exists()
+
+    ssh = dict(env, DBUS_SESSION_BUS_ADDRESS='unix:path=/mock', SSH_CONNECTION='remote',
+               SSH_CLIENT='client', SSH_TTY='/dev/pts/1')
+    assert run('acp', 'models', env_override=ssh).splitlines() == ids
+    assert run('--model', 'acp/agy-plain-high', '--no-plugins', '-p', 'hi',
+               env_override=ssh).strip() == 'agy-plain-high:default'
+    assert (work / 'auth').read_text().splitlines() == ['SSH_CONNECTION,SSH_CLIENT,SSH_TTY', 'keyring'] * 2
 
     # 3. Warm session reuse over RPC across #effort= changes for a dynamic model.
     (work / 'calls').unlink()

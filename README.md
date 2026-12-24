@@ -266,6 +266,8 @@ With subagents disabled, changing to an explicit effort on the same model can re
 
 Install and sign in to the Antigravity CLI (`agy` on `PATH`, tested with 1.6.3). Abra starts `agy acp` and registers the running Abra binary as a local stdio MCP server. Linux `/proc` must be available.
 
+Over SSH, `agy` normally uses file-based sign-in. If it requires authentication and `DBUS_SESSION_BUS_ADDRESS` is set, Abra retries session setup once without `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY` so `agy` can use the desktop keyring. This does not retry prompts or affect custom `ABRA_ACP_CMD` commands.
+
 ```bash
 ./build/abra_x64 --provider acp
 ./build/abra_x64 --readonly --model acp/gemini-4-neon-high -p 'Review src/agent.hydro'
