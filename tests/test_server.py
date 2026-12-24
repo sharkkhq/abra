@@ -5,7 +5,8 @@ import json
 import os
 from pathlib import Path
 import socket
-import shlex
+import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -44,8 +45,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def api(url, token, path, body=None, method=None, status=200, stream=False, timeout=5):
+def api(url, token, path, body=None, method=None, status=200, stream=False, timeout=5, cursor=None):
     headers = {'Content-Type': 'application/json'}
+    if cursor is not None:
+        headers['Last-Event-ID'] = cursor
     if token:
         headers['Authorization'] = 'Bearer ' + token
     if stream:
@@ -61,52 +64,156 @@ def api(url, token, path, body=None, method=None, status=200, stream=False, time
         return data.decode() if stream else json.loads(data)
 
 
-def road_browser(cmd, root, owner, request, path):
-    # Replace only discovery and transport; the remote TUI and server are real.
+class RoadProxy(socketserver.StreamRequestHandler):
+    """Cut one idle link and truncate prompt SSE after the first complete event."""
+    def handle(self):
+        request = self.rfile.readline()
+        lines = []
+        while line := self.rfile.readline():
+            if line == b'\r\n':
+                break
+            lines.append(line)
+        headers = dict(line.decode().strip().split(': ', 1) for line in lines)
+        body = self.rfile.read(int(headers.get('Content-Length', 0)))
+        with socket.create_connection(('10.10.0.3', 7742)) as peer:
+            peer.sendall(request + b''.join(lines) + b'\r\n' + body)
+            if b'/prompt ' in request:
+                self.server.prompts.append(json.loads(body))
+                data = b''
+                while b'\n\n' not in data:
+                    chunk = peer.recv(4096)
+                    assert chunk
+                    data += chunk
+                self.wfile.write(data.split(b'\n\n', 1)[0] + b'\n\nevent: delta\ndata: {')
+                return
+            if b'/events ' in request:
+                self.server.cursors.append(headers.get('Last-Event-ID'))
+            if b'/abort ' in request:
+                self.server.abort_cursor = headers.get('Last-Event-ID')
+            if b'/link ' in request and self.server.cut:
+                self.server.cut = False
+                self.wfile.write(peer.recv(4096))
+                assert self.server.disconnect.wait(10)
+                return
+            while data := peer.recv(16384):
+                self.wfile.write(data)
+
+
+def road_browser(cmd, root, provider):
+    # Isolated network namespace: no traffic to actual Road peers.
+    os.environ['no_proxy'] = '*'
+    token = os.urandom(32).hex()
+    config = root / '.abra/road.json'
+    config.parent.mkdir()
+    config.write_text(json.dumps(dict(interface='lo', listen=dict(address='10.10.0.3', token=token))))
+    config.chmod(0o600)
+    skill = root / '.abra/skills/host-only'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: host-only\ndescription: On host\n---\nexpanded $ARGUMENTS')
+    owner = Terminal([*cmd, '--no-plugins', '--provider', 'openai', '--base-url',
+                      f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only'], root)
+    try:
+        owner.expect(b'What would you like')
+        info = json.loads((root / '.abra/server.json').read_text())
+        url = f'http://127.0.0.1:{info["port"]}'
+        road = 'http://10.10.0.3:7742'
+        api(road, '', 'health', status=401)
+        api(road, info['token'], 'sessions', status=401)
+        api(road, token, 'shutdown', {}, status=404)
+        api(road, token, 'sessions', {'local': {}}, status=403)
+        api(url, token, 'sessions', status=401)
+        assert api(road, token, 'health')['pid'] == info['pid']
+        def request(*args, **kw):
+            return api(url, info['token'], *args, **kw)
+        path = 'sessions/' + request('sessions')[0]['id']
+        owner.send(b'continued\r')
+        owner.expect(b'reply continued')
+        owner.expect(b'Follow up')
+        with socketserver.ThreadingTCPServer(('10.10.0.3', 0), RoadProxy) as proxy, tempfile.TemporaryDirectory() as home:
+            proxy.daemon_threads = True
+            proxy.cut = True
+            proxy.disconnect = threading.Event()
+            proxy.prompts, proxy.cursors = [], []
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            client = Path(home, '.abra/road.json')
+            client.parent.mkdir()
+            client.write_text(json.dumps(dict(interface='lo', peers={'10.10.0.3': dict(token=token, port=proxy.server_address[1])})))
+            client.chmod(0o600)
+            try:
+                browse_peer(cmd, Path(home), owner, request, path, proxy, provider)
+                assert [p['message'] for p in proxy.prompts] == ['from-road', 'on-peer', 'cancel']
+                assert proxy.prompts[1]['skill'] == 'host-only' and not proxy.prompts[0].get('cancelOnDisconnect')
+                assert len(proxy.cursors) == 3 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
+                assert proxy.abort_cursor == proxy.cursors[-1]
+            finally:
+                proxy.shutdown()
+    finally:
+        owner.close()
+        subprocess.run([*cmd, 'server', 'stop'], env=dict(HOME=str(root), PATH=os.environ['PATH']), timeout=10, check=True)
+
+
+def browse_peer(cmd, root, owner, request, path, proxy, provider):
     with tempfile.TemporaryDirectory() as tools:
         status = Path(tools, 'silphroad')
         status.write_text("""#!/bin/sh
 [ "$1" = status ] || exit 1
-printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.10.0.2  Direct' '10.10.0.3   Relay '
+printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.10.0.2  Direct' 'studio  10.10.0.3   Relay '
 """)
-        ssh = Path(tools, 'ssh')
-        ssh.write_text(f'''#!/bin/sh
-[ "$4" = 10.10.0.3 ] && [ "$5" = 'abra browse' ] || exit 1
-export SSH_CONNECTION='10.10.0.1 10000 10.10.0.3 22'
-exec {shlex.join(cmd)} browse
-''')
         status.chmod(0o700)
-        ssh.chmod(0o700)
         tty = Terminal([*cmd, '--standalone', '--no-plugins'], root, tools + ':' + os.environ['PATH'])
         try:
             tty.expect(b'What would you like')
+            config = root / '.abra/road.json'
+            config.chmod(0o644)
+            tty.send(b'/road\r')
+            tty.expect(b'Silph Road / Machines')
+            tty.send(b'studio\r')
+            tty.expect(b'Cannot open Road sessions')
+            config.chmod(0o600)
             tty.send(b'/road\r')
             tty.expect(b'Silph Road / Machines')
             rows = tty.expect(b'Relay')
             assert b'10.10.0.2' in rows and b'10.10.0.300' not in rows and b'10.10.0.1' not in rows
-            tty.send(b'Relay\r')
+            assert b'studio' in rows
+            tty.send(b'studio\r')
             tty.expect(b'Shared sessions')
             tty.send(path.split('/')[-1].encode() + b'\r')
             tty.expect(b'10.10.0.3')
             tty.expect(b'reply continued')
-            tty.send(b'from-road\r')
+            tty.send(b'from-')
+            tty.expect(b'from-')
+            proxy.disconnect.set()
+            tty.expect(b'Reconnected to Road session.')
+            tty.send(b'road\r')
             tty.expect(b'reply from-road')
             owner.expect(b'reply from-road')
+            tty.expect(b'Follow up')
+            tty.send(b'/skill host-only on-peer\r')
+            tty.expect(b'reply expanded on-peer')
+            owner.expect(b'reply expanded on-peer')
             tty.expect(b'Follow up')
             other = request('sessions', {'title': 'Other project', 'cwd': tools}, status=201)
             tty.send(b'/resume\rOther project\r')
             tty.expect(b'What would you like')
-            tty.send(b'!pwd\r')
-            tty.expect(tools.encode())
+            tty.send(b'!printf "remote-dir=%s" "$PWD"\r')
+            tty.expect(b'remote-dir=' + tools.encode())
             tty.send(b'/tab close\r')
             tty.expect(b'reply from-road')
             assert request('sessions/' + other['id'])['title'] == 'Other project'
             request('sessions/' + other['id'], method='DELETE')
+            assert request(path)['msg_count'] == 6
+            tty.send(b'cancel\r')
+            assert provider.cancelling.wait(5)
+            assert request(path)['streaming']
+            request(path + '/abort', {}, cursor=proxy.cursors[0], status=409)
+            tty.send(b'\x1b')
+            assert provider.cancelled.wait(5)
+            tty.expect(b'[aborted]')
             tty.send(b'/tab close\r')
             tty.expect(b'/quit to disconnect')
             tty.send(b'/quit\r')
-            tty.expect(b'What would you like')
-            assert request(path)['attached'] and request(path)['readOnly']
+            tty.expect(b'New chat')
+            assert request(path)['attached'] and not request(path)['busy']
             status.write_text('#!/bin/sh\necho Disconnected\n')
             tty.send(b'/road\r')
             tty.expect(b'No active Silph Road peers')
@@ -251,7 +358,6 @@ def shared_clients(cmd, root, provider):
         finally:
             peer.close()
 
-        road_browser(cmd, root, clients[0], request, path)
         provider.cancelling.clear()
         provider.cancelled.clear()
         clients[0].send(b'cancel\r')
@@ -474,7 +580,15 @@ def exercise(cmd, root, provider):
 
 
 if __name__ == '__main__':
-    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    road_only = sys.argv[1] == '--road-only'
+    cmd = [*sys.argv[2 if road_only else 1:-1], str(Path(sys.argv[-1]).resolve())]
+    if not road_only:
+        if shutil.which('ip') and shutil.which('unshare') and subprocess.run(['unshare', '-Urn', 'true'], stderr=subprocess.DEVNULL).returncode == 0:
+            subprocess.run(['unshare', '-Urn', 'sh', '-ec',
+                            'ip link set lo up; ip addr add 10.10.0.3/32 dev lo; exec "$@"',
+                            'road', sys.executable, __file__, '--road-only', *cmd], check=True)
+        else:
+            print('SKIP Road integration: needs ip and unprivileged network namespaces')
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
         server.started = threading.Event()
         server.release = threading.Event()
@@ -482,6 +596,9 @@ if __name__ == '__main__':
         server.cancelled = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            if road_only:
+                road_browser(cmd, Path(tmp), server)
+                sys.exit(0)
             exercise(cmd, Path(tmp), server)
             shared_clients(cmd, Path(tmp), server)
             with tempfile.TemporaryDirectory() as remote:

@@ -3061,7 +3061,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 		end
 	end
 	defer do a.naming = false end
-	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, out_final) end
+	if (a.shared or a.remote_mode ~= 0) and a.mode == MODE_TUI then return remote_run_prompt(a, prompt_ptr, prompt_len, 0 as *const buf.Buf, out_final) end
 	if a.journal_failed then return -2 end
 	local rc = run_turn(a, prompt_ptr, prompt_len, out_final)
 	if a.journal_failed then return -2 end
@@ -5312,7 +5312,73 @@ function apply_agent_by_name(a: *AgentState, name_ptr: *const u8, name_len: usiz
 	return apply_agent_entry(a, &cat as *const prompts.ExtCatalog, idx as usize, allow_model_override)
 end
 
+function road_patch(a: *AgentState, field: *const u8, value: *const u8, len: usize)
+	local t = tab_at(a, a.active_tab)
+	local body: buf.Buf
+	local ok = buf.buf_init(&body, 0) and buf.buf_push_cstr(&body, field)
+	defer buf.buf_free(&body)
+	if (value as u64) ~= 0 then ok = ok and buf.buf_push_json_str(&body, value, len) end
+	if not ok or not buf.buf_push_byte(&body, 125) or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) or not refresh_transcript(a, t) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not update Road session. Check settings and working directory.")
+	end
+end
+
+function road_extension(a: *AgentState, agents: bool, requested: *const u8, len: usize, args: *const u8, size: usize, out: *buf.Buf): bool
+	local t = tab_at(a, a.active_tab)
+	local data: buf.Buf
+	local name: buf.Buf
+	local desc: buf.Buf
+	local safe: buf.Buf
+	local _init = buf.buf_init(&data, 0) and buf.buf_init(&name, 0) and buf.buf_init(&desc, 0) and buf.buf_init(&safe, 0)
+	defer buf.buf_free(&data)
+	defer buf.buf_free(&name)
+	defer buf.buf_free(&desc)
+	defer buf.buf_free(&safe)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if agents and (buf.bytes_ieq(requested, len, "off", 3) or buf.bytes_ieq(requested, len, "default", 7)) then
+		road_patch(a, "{\"agent\":", "", 0)
+		return true
+	end
+	if not client.get_session(&a.remote_cli, &t.remote_id, "/capabilities", &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
+	local key = "skills"
+	local title = "Road / Skills"
+	if agents then key = "agents"; title = "Road / Agents" end
+	local list = json.json_obj_get(&doc, 0, key, 6)
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local item = json.json_arr_get(&doc, list, 0)
+	while item >= 0 do
+		if not extract_str_arg(&doc, item, "name", 4, &name) then return false end
+		if len > 0 then
+			if buf.bytes_eq(requested, len, name.ptr, name.len) then break end
+		else
+			buf.buf_clear(&safe)
+			if not extract_str_arg(&doc, item, "description", 11, &desc) or not tui.tui_sanitize_into(&safe, name.ptr, name.len, false) then return false end
+			local split = safe.len
+			if not tui.tui_sanitize_into(&safe, desc.ptr, desc.len, false) or not tui.tui_menu_add(&menu, safe.ptr, split, &safe.ptr[split], safe.len - split) then return false end
+		end
+		item = doc.toks[item as usize].next_sib
+	end
+	if len == 0 then
+		if menu.count == 0 then return false end
+		local choice = tui.tui_select(&a.tui_st, title, &menu, 0, true)
+		if choice < 0 then return true end
+		item = json.json_arr_get(&doc, list, choice as u32)
+		if not extract_str_arg(&doc, item, "name", 4, &name) then return false end
+	elseif item < 0 then return false end
+	if agents then road_patch(a, "{\"agent\":", name.ptr, name.len)
+	else local _run = remote_run_prompt(a, args, size, &name, out) end
+	return true
+end
+
 function handle_cmd_skills(a: *AgentState, out_final: *buf.Buf)
+	if a.remote_cli.road then
+		if not road_extension(a, false, "", 0, "", 0, out_final) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No Road skills available.") end
+		return
+	end
 	local cat: prompts.ExtCatalog
 	if not prompts.ext_catalog_init(&cat) then
 		return
@@ -5396,6 +5462,10 @@ function handle_cmd_skill(a: *AgentState, arg_ptr: *const u8, arg_len: usize, ou
 	end
 	local rem_ptr = ((arg_ptr as u64) + (as_off as u64)) as *const u8
 	local rem_len = arg_len - as_off
+	if a.remote_cli.road then
+		if not road_extension(a, false, name_ptr, name_len, rem_ptr, rem_len, out_final) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Road skill unavailable.") end
+		return
+	end
 
 	local cat: prompts.ExtCatalog
 	if not prompts.ext_catalog_init(&cat) then
@@ -5469,6 +5539,10 @@ function handle_cmd_agent(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
 	end
 	local np = ((arg_ptr as u64) + (s as u64)) as *const u8
 	local nl = e_i - s
+	if a.remote_cli.road then
+		if not road_extension(a, true, np, nl, "", 0, 0 as *buf.Buf) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Road agent unavailable.") end
+		return
+	end
 
 	if nl > 0 and (buf.bytes_ieq(np, nl, "off", 3) or buf.bytes_ieq(np, nl, "default", 7)) then
 		buf.buf_clear(&a.active_agent_name)
@@ -5621,6 +5695,62 @@ function history_age(out: *buf.Buf, updated: u64)
 	local _age = buf.buf_push_u64(out, age) and buf.buf_push_cstr(out, unit)
 end
 
+function road_address(ip: *const u8, len: usize): bool
+	if len < 9 or len > 11 or not buf.bytes_starts_with(ip, len, "10.10.0.", 8) or ip[8] == 48 then return false end
+	local octet, valid = buf.parse_u64(&ip[8], len - 8)
+	return valid and octet >= 1 and octet <= 254
+end
+
+// A listener and each destination have independent credentials. Never use server.json here.
+function road_endpoint(a: *AgentState, srv: *server.AbraServer, peer: *const u8): bool
+	local listening = (srv as u64) ~= 0
+	local path: buf.Buf
+	local raw: buf.Buf
+	local token: buf.Buf
+	local _init = buf.buf_init(&path, 0) and buf.buf_init(&raw, 0) and buf.buf_init(&token, 0)
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&raw)
+	defer buf.buf_free(&token)
+	if not state_path(a, &path, "road.json") then return false end
+	local fd = host.fs_open_existing(-100, path.ptr, 0)
+	if fd < 0 then return listening and fd == -2 end
+	defer do local _close = host.fs_close(fd as i64) end
+	if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 or buf.read_fd_status(fd as i64, &raw) ~= 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+	local entry = json.json_obj_get(&doc, 0, "listen", 6)
+	if listening then
+		if entry < 0 then return true end
+		if not extract_str_arg(&doc, entry, "address", 7, &path) or not road_address(path.ptr, path.len) then return false end
+	else
+		local peers = json.json_obj_get(&doc, 0, "peers", 5)
+		if peers < 0 or not road_address(peer, buf.cstr_len(peer)) then return false end
+		entry = json.json_obj_get(&doc, peers, peer, buf.cstr_len(peer))
+	end
+	if entry < 0 or not extract_str_arg(&doc, entry, "token", 5, &token) or token.len < 32 then return false end
+	local name: buf.Buf
+	if not buf.buf_init(&name, 16) then return false end
+	defer buf.buf_free(&name)
+	if not extract_path_arg(&doc, 0, "interface", 9, &name) or name.len >= 16 then return false end
+	local port: u16 = 7742
+	local field = json.json_obj_get(&doc, entry, "port", 4)
+	if field >= 0 then
+		local n, valid = json.json_as_i64_loose(&doc, field)
+		if not valid or n <= 0 or n > 65535 then return false end
+		port = n as u16
+	end
+	if listening then return server.server_listen_road(srv, path.ptr, port, &token, name.ptr) end
+	buf.buf_clear(&path)
+	if not buf.buf_push_cstr(&path, "http://") or not buf.buf_push_cstr(&path, peer) or not buf.buf_push_byte(&path, 58) or
+		not buf.buf_push_u64(&path, port as u64) or not client.client_init(&a.remote_cli, path.ptr, path.len, token.ptr, token.len, 0) then return false end
+	a.remote_cli.road = true
+	host.mem_copy(&a.remote_cli.device[0], name.ptr, name.len)
+	a.shared_port = port
+	return true
+end
+
 function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 	local exe: [4096]u8
 	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
@@ -5650,6 +5780,9 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 	local _close = host.fs_close(fds[1])
 	if host.proc_wait(pid, 0) ~= 0 or not ok then return false end
 	// Only accept canonical peer rows from `silphroad status`, never the local address or hub label.
+	local detail: buf.Buf
+	if not buf.buf_init(&detail, 0) then return false end
+	defer buf.buf_free(&detail)
 	local pos: usize = 0
 	while pos < status.len do
 		local start = pos
@@ -5657,12 +5790,20 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 		local line = &status.ptr[start]
 		local len = pos - start
 		pos += 1
-		if not buf.bytes_starts_with(line, len, "10.10.0.", 8) then continue end
-		local sep: usize = 8
-		while sep < len and line[sep] >= 48 and line[sep] <= 57 do sep += 1 end
-		if sep == 8 or sep > 11 or line[8] == 48 then continue end
-		local octet, valid = buf.parse_u64(&line[8], sep - 8)
-		if not valid or octet > 254 then continue end
+		local name = line
+		local named: usize = 0
+		if not buf.bytes_starts_with(line, len, "10.10.0.", 8) then
+			while named < len and line[named] > 32 do named += 1 end
+			if named == 0 or named == len or line[named] ~= 32 then continue end
+			local skip = named
+			while skip < len and line[skip] == 32 do skip += 1 end
+			if skip == len then continue end
+			line = &line[skip]
+			len -= skip
+		end
+		local sep: usize = 0
+		while sep < len and line[sep] > 32 do sep += 1 end
+		if not road_address(line, sep) then continue end
 		local col = sep
 		while col < len and (line[col] == 32 or line[col] == 9) do col += 1 end
 		if col == sep or col == len then continue end
@@ -5670,7 +5811,9 @@ function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
 		local path = &line[col]
 		local n = len - col
 		if buf.bytes_eq(path, n, "Direct", 6) or buf.bytes_eq(path, n, "Relay", 5) then
-			if not tui.tui_menu_add(menu, line, sep, path, n) then return false end
+			buf.buf_clear(&detail)
+			if named > 0 and (not tui.tui_sanitize_into(&detail, name, named, false) or not buf.buf_push_cstr(&detail, "  ")) then return false end
+			if not buf.buf_push_bytes(&detail, path, n) or not tui.tui_menu_add(menu, line, sep, detail.ptr, detail.len) then return false end
 		end
 	end
 	return true
@@ -5695,28 +5838,20 @@ function road_browser(a: *AgentState): bool
 	local address: [16]u8
 	host.mem_copy(&address[0], ip, len)
 	address[len] = 0
-	local exe: [4096]u8
-	if host.proc_find_on_path("ssh", envp as **const u8, &exe[0], 4096) == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Silph Road sessions require ssh on PATH.")
-		return true
-	end
-	local argv: [7]u64
-	argv[0] = (&exe[0]) as u64
-	argv[1] = ("-t" as *const u8) as u64
-	argv[2] = ("-a" as *const u8) as u64
-	argv[3] = ("-oClearAllForwardings=yes" as *const u8) as u64
-	argv[4] = (&address[0]) as u64
-	argv[5] = ("abra browse" as *const u8) as u64
-	argv[6] = 0
-	local args: [6]u64
-	host.mem_zero(&args[0] as *u8, 48)
-	args[0] = argv[0]
-	args[1] = (&argv[0]) as u64
+	// Keep the original TUI and its tabs parked while a local browser owns the terminal.
 	tui.tui_leave(&a.tui_st)
-	local pid = host.proc_spawn_pg(&args[0], envp)
+	local pid = host.proc_fork()
+	if pid == 0 then
+		local _isolate = host.worker_isolate(0)
+		local args: [3]u64
+		args[0] = a.self_exe.ptr as u64
+		args[1] = ("browse" as *const u8) as u64
+		args[2] = 0
+		host.proc_exit(run_cli(2, &args[0], envp, &address[0]))
+	end
 	local ok = pid > 0 and host.proc_wait(pid, 0) == 0
-	if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot restore terminal after SSH.\n"); return false end
-	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote session failed. Check SSH access and abra browse on the peer.") end
+	if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot restore terminal after browsing.\n"); return false end
+	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check ~/.abra/road.json, peer connectivity and shared server.") end
 	return true
 end
 
@@ -6019,15 +6154,9 @@ function tabs_sync_tui(a: *AgentState)
 		if i > 0 then
 			local _nl = buf.buf_push_byte(&titles, 10)
 		end
-		if a.browse then
-			local conn, len = buf.env_get(a.envp, "SSH_CONNECTION", 14)
-			local last = len
-			while last > 0 and conn[last - 1] ~= 32 do last -= 1 end
-			if last > 1 then
-				local start = last - 1
-				while start > 0 and conn[start - 1] ~= 32 do start -= 1 end
-				local _peer = tui.tui_sanitize_into(&titles, &conn[start], last - 1 - start, false) and buf.buf_push_cstr(&titles, "  ")
-			end
+		if a.remote_cli.road then
+			local url = &a.remote_cli.base_url
+			local _peer = buf.buf_push_bytes(&titles, &url.ptr[7], url.len - 7) and buf.buf_push_cstr(&titles, "  ")
 		end
 		push_tab_name(&titles, t)
 		local fl: u8 = 0
@@ -6857,7 +6986,7 @@ function state_path(a: *const AgentState, out: *buf.Buf, file: *const u8): bool
 		buf.buf_push_cstr(out, "/.abra/") and buf.buf_push_cstr(out, file) and buf.buf_ensure_nul(out)
 end
 
-function publish_server(srv: *server.AbraServer, boot: *const Startup): bool
+function publish_server(srv: *server.AbraServer, boot: *const Startup, road_ok: bool): bool
 	local info: buf.Buf
 	if not buf.buf_init(&info, 0) then return false end
 	defer buf.buf_free(&info)
@@ -6869,6 +6998,7 @@ function publish_server(srv: *server.AbraServer, boot: *const Startup): bool
 	srv.managed = true
 	srv.state_path = boot.path
 	local ready: u8 = 1
+	if not road_ok then ready = 2 end
 	local ok = host.fd_write_all(boot.ready, &ready, 1) == 1
 	local _close = host.fs_close(boot.ready)
 	return ok
@@ -6959,7 +7089,8 @@ function shared_locked(a: *AgentState, gate: i64, action: u32): bool
 		local ready: u8 = 0
 		local n = host.fd_read(fds[0] as i64, &ready, 1)
 		local _reader = host.fs_close(fds[0] as i64)
-		if pid < 0 or n ~= 1 or ready ~= 1 then return false end
+		if pid < 0 or n ~= 1 or (ready ~= 1 and ready ~= 2) then return false end
+		if ready == 2 then print_stderr("Warning: loopback only. Check ~/.abra/road.json permissions (0600), interface, token, address and port.\n") end
 	elseif acquired ~= -11 then return false end
 	if not buf.read_file_all(path.ptr, &info) then return false end
 	local doc: json.JsonDoc
@@ -7216,7 +7347,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	end
 
 	if (boot as u64) ~= 0 then
-		if not publish_server(&srv, boot) then return 1 end
+		local road_ok = road_endpoint(&a, &srv, 0 as *const u8)
+		if not publish_server(&srv, boot, road_ok) then return 1 end
 		local rc = server.server_run(&srv)
 		local _delete = host.fs_unlink(boot.path)
 		if rc < 0 then return 1 end
@@ -7535,7 +7667,7 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
-	if not client.get_session(&a.remote_cli, &t.remote_id, &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
+	if not client.get_session(&a.remote_cli, &t.remote_id, "", &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
 	local arr = json.json_obj_get(&doc, 0, "messages", 8)
 	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
 	local ptr, len = json.json_raw_slice(&doc, arr)
@@ -7550,7 +7682,13 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	if a.browse and not extract_str_arg(&doc, 0, "cwd", 3, &t.cwd) then return false end
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
 	// A background turn may already be committed. Only follow live streams.
-	if (t.flags & 1) ~= 0 then
+	if a.remote_cli.road then
+		local streaming, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "streaming", 9))
+		if known and streaming then t.flags = t.flags | 1 else t.flags = t.flags & (~1 as u32) end
+		local _agent = extract_str_arg(&doc, 0, "agent", 5, &a.active_agent_name)
+		local code, has_code = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "codeMode", 8))
+		if has_code then a.p_cfg.enable_chai = 0; if code then a.p_cfg.enable_chai = 1 end end
+	elseif (t.flags & 1) ~= 0 then
 		local busy, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "busy", 4))
 		if known and not busy then t.flags = t.flags & (~1 as u32) end
 	end
@@ -7603,6 +7741,27 @@ function restart_server(a: *AgentState): bool
 		host.proc_exit(1)
 	end
 	return pid > 0 and host.proc_wait(pid, 0) == 0
+end
+
+// Reattach before fetching a snapshot, so commits during recovery cannot be lost.
+function reconnect_road(a: *AgentState, t: *SessionTab)
+	a.tui_st.update_fd = 0
+	tui.reconnect_dialog(&a.tui_st)
+	while true do
+		if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
+		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
+		if t.link_fd > 0 and refresh_transcript(a, t) then
+			a.tui_st.update_fd = t.link_fd
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
+			return
+		end
+		if not tui.reconnect_wait(&a.tui_st) then
+			if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
+			t.link_fd = -1
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Use /resume to reconnect.")
+			return
+		end
+	end
 end
 
 // Explicit URLs have no idle link or local discovery. Retry only the read,
@@ -7664,7 +7823,8 @@ function on_session_update(ctx: u64): bool
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
 	if n <= 0 or not refresh_transcript(a, t) then
-		if a.browse then
+		if a.remote_cli.road then reconnect_road(a, t)
+		elseif a.browse then
 			local _close = host.net_close(t.link_fd as i32)
 			t.link_fd = -1
 			a.tui_st.update_fd = 0
@@ -7768,6 +7928,12 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 end
 
 function info_command(a: *AgentState, line: *const buf.Buf): bool
+	if a.remote_cli.road and (buf.bytes_starts_with(line.ptr, line.len, "/provider", 9) or buf.bytes_starts_with(line.ptr, line.len, "/acp", 4) or
+		buf.bytes_eq(line.ptr, line.len, "/copilot", 8) or buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) or
+		buf.bytes_eq(line.ptr, line.len, "/plugins", 8) or buf.bytes_eq(line.ptr, line.len, "/mcp", 4)) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Manage configuration on the Road host. Use /model for this session.")
+		return true
+	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
 		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /road /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
@@ -7823,16 +7989,24 @@ end
 
 function _server_tick(ctx: u64): bool
 	local a = ctx as *AgentState
-	if a.tui_st.busy_action == 0 and tui.tui_poll_abort(&a.tui_st) then
-		if not a.shared and not a.following then return true end
-		if a.aborting then return true end
+	local pending_abort = a.remote_cli.road and a.aborting and a.stream_ready
+	if pending_abort or (a.tui_st.busy_action == 0 and tui.tui_poll_abort(&a.tui_st)) then
+		if not a.shared and not a.following and not a.remote_cli.road then return true end
+		if a.aborting and not pending_abort then return true end
 		a.aborting = true
+		if a.remote_cli.road then
+			if not a.stream_ready then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Waiting for Road acknowledgement. Esc again disconnects without cancelling.")
+				return false
+			end
+			a.stream_ready = false
+		end
 		local active = tab_at(a, a.active_tab)
 		return not client.control(&a.remote_cli, &active.remote_id, "/abort")
 	end
 	if a.tui_st.busy_action ~= 0 and a.stream_ready then
 		local active = tab_at(a, a.active_tab)
-		if a.following or client.control(&a.remote_cli, &active.remote_id, "/background") then return true end
+		if a.following or a.remote_cli.road or client.control(&a.remote_cli, &active.remote_id, "/background") then return true end
 		a.tui_st.busy_action = 0
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not background this turn.")
 	end
@@ -7850,7 +8024,7 @@ function _server_tick(ctx: u64): bool
 	return false
 end
 
-function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
+function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, skill: *const buf.Buf, out_final: *buf.Buf): i32
 	defer clear_pending_calls(a)
 	defer tui.tui_jobs_finish(&a.tui_st)
 	a.ui_progress.cancelled = false
@@ -7858,7 +8032,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if (t as u64) == 0 then
 		return -1
 	end
-	a.following = (t.flags & 1) ~= 0
+	a.following = (prompt_ptr as u64) == 0 and (t.flags & 1) ~= 0
 	defer do a.following = false end
 	if a.following then
 		replay_history(a)
@@ -7876,7 +8050,10 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	buf.buf_clear(out_final)
 	a.steering = false
 	a.aborting = false
-	a.stream_ready = a.following
+	a.stream_ready = a.following and not a.remote_cli.road
+	local cursor: u64 = 0
+	if a.remote_cli.road then a.remote_cli.cursor = &cursor end
+	defer do a.remote_cli.cursor = 0 as *u64 end
 	a.ui_progress.on_tick = _server_tick
 	a.tui_st.update_fd = 0
 	t.flags = t.flags | 1 // busy
@@ -7898,7 +8075,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.following then
 		ok = client.follow_turn(&a.remote_cli, &t.remote_id, _remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	else
-		ok = client.client_send_prompt_sse(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, a.naming,
+		ok = client.client_send_prompt_sse(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, skill, a.naming,
 			_remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	end
 	tui.tui_set_progress(&a.tui_st, false)
@@ -7919,7 +8096,12 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
 		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
 		if a.ui_progress.cancelled then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
+			if a.remote_cli.road and rctx.saw_done == 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Cancellation unconfirmed; check the Road session.")
+			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]") end
+		elseif a.remote_cli.road and disconnected then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Stream interrupted. Check the session before retrying.")
+			reconnect_road(a, t)
 		elseif not rctx.reported then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
 			if not a.shared and (disconnected or (ok and rctx.saw_done == 0)) and a.tui_st.raw_active ~= 0 then reconnect_remote(a, t) end
@@ -7931,6 +8113,10 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 end
 
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
+	return run_cli(argc, argv, envp, 0 as *const u8)
+end
+
+function run_cli(argc: i64, argv: *const u64, envp: *const u64, road_peer: *const u8): i64
 	local _sp = host.proc_sigpipe_set(1)
 	local mcp_mode = false
 	local browse = false
@@ -8197,7 +8383,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return run_tool_server(&a)
 	end
 	if a.browse then
-		if a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
+		if (road_peer as u64) ~= 0 then
+			a.no_plugins = 1
+			if not road_endpoint(&a, 0 as *server.AbraServer, road_peer) then print_stderr("Missing or invalid peer in private ~/.abra/road.json.\n"); return 1 end
+		elseif a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
 		a.shared = false
 		a.remote_mode = 1
 	elseif not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
@@ -8340,7 +8529,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local rok = client.client_send_prompt_sse(
 				&a.remote_cli as *const client.RemoteClient,
 				rid.ptr as *const u8, rid.len,
-				prompt_arg.ptr as *const u8, prompt_arg.len, false,
+				prompt_arg.ptr as *const u8, prompt_arg.len, 0 as *const buf.Buf, false,
 				_remote_sse_cb as u64,
 				(&rctx as *_RemoteSseCtx) as u64, 0 as *bool
 			)
@@ -8432,7 +8621,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				a.tui_st.busy_wrap_width = 0
 				tui.update_busy_commands(&a.tui_st)
 			end
-			local _follow = remote_run_prompt(&a, 0 as *const u8, 0, &final)
+			local _follow = remote_run_prompt(&a, 0 as *const u8, 0, 0 as *const buf.Buf, &final)
 			continue
 		end
 		if (a.shared or a.browse) and pending_action == 0 then
@@ -8489,6 +8678,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			continue
 		end
+		if a.remote_cli.road and (active.flags & 1) ~= 0 and not queued then
+			// A reconnect inside the composer discovered a live turn. Keep the submitted draft while following it.
+			a.tui_st._pad = a.tui_st._pad | 1
+			continue
+		end
 		local literal = queued or a.tui_st.literal_draft
 		a.tui_st.literal_draft = false
 		if line.len == 0 then
@@ -8505,7 +8699,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		// Direct shell: same live process view, no model round trip.
 		if line.ptr[0] == 33 and line.len > 1 then
 			local shell_cwd = a.cwd.ptr as *const u8
-			if a.browse then
+			if a.browse and not a.remote_cli.road then
 				if active.cwd.len == 0 or not buf.buf_ensure_nul(&active.cwd) then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session working directory unavailable.")
 					continue
@@ -8520,7 +8714,17 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				shout.progress = &a.ui_progress
 				tool_activity(&a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1)
 			end
-			local _sh = tools.tool_bash(((line.ptr as u64) + 1) as *const u8, line.len - 1, shell_cwd, 60, a.safe_envp.ptr as *const u64, &shout)
+			if a.remote_cli.road then
+				local failed = false
+				if not client.session_shell(&a.remote_cli, &active.remote_id, &line, &shout.text, &failed) then
+					failed = true
+					buf.buf_clear(&shout.text)
+					local _err = buf.buf_push_cstr(&shout.text, "Remote shell request failed. Check the session before retrying.")
+				end
+				if failed then shout.is_error = 1 end
+			else
+				local _sh = tools.tool_bash(&line.ptr[1], line.len - 1, shell_cwd, 60, a.safe_envp.ptr as *const u64, &shout)
+			end
 			if was_raw then
 				tui.tui_jobs_finish(&a.tui_st)
 				tui.tui_spinner_clear(&a.tui_st)
@@ -8561,6 +8765,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "/restart requires the local shared server.") end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			if a.remote_cli.road then road_patch(&a, "{\"reload\":true", 0 as *const u8, 0); continue end
 			agent_reset_acp_session(&a)
 			sync_tool_flags(&a)
 			prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
@@ -8614,6 +8819,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
 			local cmarg = ((line.ptr as u64) + 11) as *const u8
+			if a.remote_cli.road then
+				if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then road_patch(&a, "{\"codeMode\":false", 0 as *const u8, 0)
+				elseif buf.bytes_ieq(cmarg, line.len - 11, "hybrid", 6) then road_patch(&a, "{\"codeMode\":true", 0 as *const u8, 0)
+				else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Usage: /code-mode hybrid|off") end
+				continue
+			end
 			if buf.bytes_ieq(cmarg, line.len - 11, "off", 3) then
 				a.p_cfg.enable_chai = 0
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Chai Code Mode OFF.")
@@ -8633,6 +8844,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/cd ", 4) and line.len > 4 then
 			local ndir = ((line.ptr as u64) + 4) as *const u8
+			if a.remote_cli.road then road_patch(&a, "{\"cwd\":", ndir, line.len - 4); continue end
 			local prior: [8]u8
 			local known = sess.project_id(&a.cwd, &prior[0])
 			if host.fs_chdir(ndir) == 0 then

@@ -15,8 +15,11 @@ export struct RemoteClient
 	insecure: u32
 	include_messages: u32
 	progress: *progress.Progress
+	road: bool
+	device: [16]u8
+	cursor: *u64
 end
-const assert(sizeof(RemoteClient) == 64)
+const assert(sizeof(RemoteClient) == 96)
 
 struct _ReqArgs
 	c:          *const RemoteClient
@@ -29,12 +32,16 @@ struct _ReqArgs
 end
 
 struct _SseState
-	cb_fn:     u64
-	cb_ctx:    u64
-	rx:        buf.Buf
-	data:      buf.Buf
-	seen_data: u32
-	aborted:   u32
+	cb_fn:         u64
+	cb_ctx:        u64
+	rx:            buf.Buf
+	data:          buf.Buf
+	frame_id:      u64
+	cursor:        *u64
+	seen_data:     u32
+	aborted:       u32
+	frame_is_done: bool
+	saw_done:      bool
 end
 
 region text
@@ -91,6 +98,7 @@ export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize
 	host.mem_zero(c as *u8, sizeof(RemoteClient))
 	c.insecure = insecure
 	c.include_messages = 0
+	c.road = false
 	if not buf.buf_init(&c.base_url, url_len) then
 		return false
 	end
@@ -121,6 +129,7 @@ export function client_free(c: *RemoteClient)
 	buf.buf_free(&c.token)
 	c.insecure = 0
 	c.include_messages = 0
+	c.road = false
 end
 
 // ============================================================================
@@ -220,6 +229,7 @@ end
 function _req_exec(r: *const _ReqArgs, out: *http.HttpResp): i32
 	local opts: http.HttpReqOpts
 	_req_make_opts(r, &opts)
+	if r.c.road then return http.request_on_interface(&opts, out, 0, 0, &r.c.device[0]) end
 	return http.http_request(&opts, out)
 end
 
@@ -227,6 +237,7 @@ function _req_exec_stream(r: *const _ReqArgs, out: *http.HttpResp, cb_fn: u64, c
 	local opts: http.HttpReqOpts
 	_req_make_opts(r, &opts)
 	opts.progress = r.c.progress
+	if r.c.road then return http.request_on_interface(&opts, out, cb_fn, cb_ctx, &r.c.device[0]) end
 	return http.http_request_stream(&opts, out, cb_fn, cb_ctx)
 end
 
@@ -425,12 +436,36 @@ export function control(c: *const RemoteClient, id: *const buf.Buf, action: *con
 	if (id as u64) == 0 then
 		if not _req_url_root(&r, action, buf.cstr_len(action)) then return false end
 	elseif not _req_url_session(&r, id.ptr, id.len, action) then return false end
+	if c.road and ((c.cursor as u64) == 0 or c.cursor[0] == 0 or not cursor_header(&r, c.cursor[0])) then return false end
 	r.body = "{}"
 	r.body_len = 2
 	local resp: http.HttpResp
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp)
+end
+
+export function session_shell(c: *const RemoteClient, id: *const buf.Buf, line: *const buf.Buf, out: *buf.Buf, failed: *bool): bool
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST", 4, 0) then return false end
+	defer _req_free(&r)
+	local body: buf.Buf
+	if not buf.buf_init(&body, 0) then return false end
+	defer buf.buf_free(&body)
+	if not _req_url_session(&r, id.ptr, id.len, "/tool") or not buf.buf_push_cstr(&body, "{\"name\":\"bash\",\"arguments\":{\"command\":") or
+		not buf.buf_push_json_str(&body, &line.ptr[1], line.len - 1) or not buf.buf_push_cstr(&body, ",\"timeout\":60}}") then return false end
+	r.body = body.ptr; r.body_len = body.len
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	if _req_exec(&r, &resp) ~= 0 or not _resp_ok(&resp) then return false end
+	local doc: json.JsonDoc
+	local parsed = _parse_body_obj(resp.body.ptr, resp.body.len, &doc)
+	defer json.json_doc_free(&doc)
+	if not parsed then return false end
+	local error, valid = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "isError", 7))
+	failed[0] = error
+	return valid and json.json_unescape(&doc, json.json_obj_get(&doc, 0, "text", 4), out)
 end
 
 export function session_context(c: *const RemoteClient, id: *const buf.Buf, force: bool, out: *buf.Buf): bool
@@ -448,28 +483,41 @@ export function session_context(c: *const RemoteClient, id: *const buf.Buf, forc
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out)
 end
 
-export function get_session(c: *const RemoteClient, id: *const buf.Buf, out: *buf.Buf): bool
+export function get_session(c: *const RemoteClient, id: *const buf.Buf, suffix: *const u8, out: *buf.Buf): bool
 	local r: _ReqArgs
 	if not _req_init(&r, c, "GET", 3, 0) then return false end
 	defer _req_free(&r)
-	if not _req_url_session(&r, id.ptr, id.len, "") then return false end
+	if not _req_url_session(&r, id.ptr, id.len, suffix) then return false end
 	local resp: http.HttpResp
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out)
 end
 
-// Keep one local notification socket per tab. The composer waits for it in
+// Keep one notification socket per tab. The composer waits for it in
 // the same poll as stdin; quiet tabs require no HTTP requests or timers.
 export function link_session(c: *const RemoteClient, port: u16, id: *const buf.Buf): i64
+	if (c as u64) == 0 or (id as u64) == 0 then return -1 end
+	// Both managed endpoints have the form http://IPv4:port.
+	local url = &c.base_url
+	local colon, found = buf.bytes_find(url.ptr, url.len, ":", 1, 7)
+	if not found or colon <= 7 or colon - 7 >= 16 then return -1 end
+	local address: [16]u8
+	host.mem_copy(&address[0], &url.ptr[7], colon - 7)
+	address[colon - 7] = 0
+	local ip = host.net_resolve_ipv4(&address[0])
+	if ip < 0 then return -1 end
 	local r: _ReqArgs
 	if not _req_init(&r, c, "GET", 3, 1) then return -1 end
 	defer _req_free(&r)
 	buf.buf_clear(&r.url)
 	if not buf.buf_push_cstr(&r.url, "GET ") or not _req_url_session(&r, id.ptr, id.len, "/link") or
-		not buf.buf_push_cstr(&r.url, " HTTP/1.1\r\nHost: 127.0.0.1\r\n") or not buf.buf_push_bytes(&r.url, r.headers.ptr, r.headers.len) or
+		not buf.buf_push_cstr(&r.url, " HTTP/1.1\r\nHost: ") or not buf.buf_push_bytes(&r.url, &url.ptr[7], url.len - 7) or
+		not buf.buf_push_cstr(&r.url, "\r\n") or not buf.buf_push_bytes(&r.url, r.headers.ptr, r.headers.len) or
 		not buf.buf_push_cstr(&r.url, "\r\n") then return -1 end
-	local fd = host.net_tcp_connect(host.net_resolve_ipv4("127.0.0.1") as u32, port)
+	local fd: i64 = -1
+	if c.road then fd = http.interface_socket(ip as u32, port, &c.device[0], false, 0 as *progress.Progress)
+	else fd = host.net_tcp_connect(ip as u32, port) end
 	if fd < 0 then return -1 end
 	local keep = false
 	defer do if not keep then local _close = host.net_close(fd as i32) end end
@@ -573,14 +621,18 @@ end
 // SSE Streaming Client
 // ============================================================================
 
-function _sse_state_init(st: *_SseState, cb_fn: u64, cb_ctx: u64): bool
+function _sse_state_init(st: *_SseState, cb_fn: u64, cb_ctx: u64, cursor: *u64): bool
 	if (st as u64) == 0 then
 		return false
 	end
 	st.cb_fn = cb_fn
 	st.cb_ctx = cb_ctx
+	st.cursor = cursor
+	st.frame_id = 0
 	st.seen_data = 0
 	st.aborted = 0
+	st.frame_is_done = false
+	st.saw_done = false
 	if not buf.buf_init(&st.rx, 4096) then
 		return false
 	end
@@ -600,18 +652,23 @@ function _sse_state_free(st: *_SseState)
 end
 
 function _sse_dispatch(st: *_SseState): i32
-	if st.seen_data == 0 then
-		return 0
-	end
+	local id = st.frame_id
+	local done = st.frame_is_done
+	st.frame_id = 0
+	st.frame_is_done = false
+	if st.seen_data == 0 then return 0 end
+	local tracked = (st.cursor as u64) ~= 0
+	local dup = tracked and id ~= 0 and id <= st.cursor[0]
 	local rc: i32 = 0
-	if st.cb_fn ~= 0 then
-		rc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.data.ptr as *const u8, st.data.len)
+	if not dup and st.cb_fn ~= 0 then
+		rc = host.call_stream_cb(st.cb_fn, st.cb_ctx, st.data.ptr, st.data.len)
 	end
 	buf.buf_clear(&st.data)
 	st.seen_data = 0
-	if rc ~= 0 then
-		st.aborted = 1
-		return -1
+	if rc ~= 0 then st.aborted = 1; return -1 end
+	if tracked and not dup then
+		if id ~= 0 then st.cursor[0] = id end
+		if done then st.saw_done = true end
 	end
 	return 0
 end
@@ -643,12 +700,8 @@ function _sse_process(st: *_SseState): i32
 				break
 			end
 		else
-			local is_data = false
-			if llen >= 5 then
-				if st.rx.ptr[p] == 100 and st.rx.ptr[p + 1] == 97 and st.rx.ptr[p + 2] == 116 and st.rx.ptr[p + 3] == 97 and st.rx.ptr[p + 4] == 58 then
-					is_data = true
-				end
-			end
+			local is_data = llen >= 5 and
+				st.rx.ptr[p] == 100 and st.rx.ptr[p + 1] == 97 and st.rx.ptr[p + 2] == 116 and st.rx.ptr[p + 3] == 97 and st.rx.ptr[p + 4] == 58
 			if is_data then
 				local v = p + 5
 				if v < line_end and st.rx.ptr[v] == 32 then
@@ -671,6 +724,11 @@ function _sse_process(st: *_SseState): i32
 					end
 				end
 				st.seen_data = 1
+			elseif (st.cursor as u64) ~= 0 and buf.bytes_starts_with(&st.rx.ptr[p], llen, "id: ", 4) then
+				local id, valid = buf.parse_u64(&st.rx.ptr[p + 4], llen - 4)
+				if valid then st.frame_id = id end
+			elseif buf.bytes_eq(&st.rx.ptr[p], llen, "event: done", 11) then
+				st.frame_is_done = true
 			end
 			p = nl + 1
 		end
@@ -703,7 +761,7 @@ function _client_sse_chunk(ctx_u: u64, ptr: *const u8, len: usize): i32
 	return _sse_process(st)
 end
 
-export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, auto_title: bool, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
+export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, skill: *const buf.Buf, auto_title: bool, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
 	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
 		return false
 	end
@@ -717,7 +775,10 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	defer buf.buf_free(&body)
 	local ok = buf.buf_push_cstr(&body, "{\"message\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(&body, msg_ptr, msg_len)
-	if (c.progress as u64) ~= 0 then
+	if (skill as u64) ~= 0 then
+		ok = ok and buf.buf_push_cstr(&body, ",\"skill\":") and buf.buf_push_json_str(&body, skill.ptr, skill.len)
+	end
+	if (c.progress as u64) ~= 0 and not c.road then
 		ok = ok and buf.buf_push_cstr(&body, ",\"cancelOnDisconnect\":true")
 	end
 	if auto_title then ok = ok and buf.buf_push_cstr(&body, ",\"autoTitle\":true") end
@@ -737,19 +798,24 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	r.body = body.ptr as *const u8
 	r.body_len = body.len
 
-	return receive_events(&r, sse_cb_fn, sse_ctx, disconnected)
+	return receive_events(&r, id_ptr, id_len, sse_cb_fn, sse_ctx, disconnected)
 end
 
 export function follow_turn(c: *const RemoteClient, id: *const buf.Buf, cb: u64, ctx: u64, disconnected: *bool): bool
+	if (c as u64) == 0 or (id as u64) == 0 then return false end
 	local r: _ReqArgs
 	if not _req_init(&r, c, "GET", 3, 1) then return false end
 	defer _req_free(&r)
-	return _req_url_session(&r, id.ptr, id.len, "/events") and receive_events(&r, cb, ctx, disconnected)
+	return _req_url_session(&r, id.ptr, id.len, "/events") and receive_events(&r, id.ptr, id.len, cb, ctx, disconnected)
 end
 
-function receive_events(r: *const _ReqArgs, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
+function cursor_header(r: *_ReqArgs, id: u64): bool
+	return buf.buf_push_cstr(&r.headers, "Last-Event-ID: ") and buf.buf_push_u64(&r.headers, id) and buf.buf_push_cstr(&r.headers, "\r\n")
+end
+
+function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
 	local st: _SseState
-	if not _sse_state_init(&st, sse_cb_fn, sse_ctx) then
+	if not _sse_state_init(&st, sse_cb_fn, sse_ctx, r.c.cursor) then
 		return false
 	end
 	defer _sse_state_free(&st)
@@ -763,26 +829,58 @@ function receive_events(r: *const _ReqArgs, sse_cb_fn: u64, sse_ctx: u64, discon
 	if st.aborted ~= 0 then
 		return false
 	end
-	if rc ~= 0 and (disconnected as u64) ~= 0 then disconnected[0] = true end
-	if rc ~= 0 or not _resp_ok(&resp) then
+	if not r.c.road then
+		if rc ~= 0 and (disconnected as u64) ~= 0 then disconnected[0] = true end
+		if rc ~= 0 or not _resp_ok(&resp) then
+			return false
+		end
+		// Flush a final unterminated line, then any pending data block if the
+		// server omitted the terminating blank line.
+		if st.rx.len > 0 then
+			if not buf.buf_push_byte(&st.rx, 10) then
+				return false
+			end
+			if _sse_process(&st) ~= 0 then
+				return false
+			end
+		end
+		if st.seen_data ~= 0 then
+			if _sse_dispatch(&st) ~= 0 then
+				return false
+			end
+		end
+		return true
+	end
+	if rc == http.HTTP_ERR_ABORTED or ((r.c.progress as u64) ~= 0 and r.c.progress.cancelled) then
 		return false
 	end
-	// Flush a final unterminated line, then any pending data block if the
-	// server omitted the terminating blank line.
-	if st.rx.len > 0 then
-		if not buf.buf_push_byte(&st.rx, 10) then
-			return false
-		end
-		if _sse_process(&st) ~= 0 then
-			return false
-		end
+	if st.saw_done then
+		return true
 	end
-	if st.seen_data ~= 0 then
-		if _sse_dispatch(&st) ~= 0 then
-			return false
-		end
+	if rc == 0 and not _resp_ok(&resp) then
+		return false
 	end
-	return true
+	// Resume only after a complete frame. If no progress is possible, reattach and refresh the snapshot.
+	local previous: u64 = 0
+	while (st.cursor as u64) ~= 0 and st.cursor[0] > previous do
+		previous = st.cursor[0]
+		buf.buf_clear(&st.rx); buf.buf_clear(&st.data)
+		st.seen_data = 0; st.frame_id = 0; st.frame_is_done = false
+		local next: _ReqArgs
+		if not _req_init(&next, r.c, "GET", 3, 1) then break end
+		if not _req_url_session(&next, id_ptr, id_len, "/events") or not cursor_header(&next, previous) then _req_free(&next); break end
+		local reply: http.HttpResp
+		http.http_resp_init(&reply)
+		local result = _req_exec_stream(&next, &reply, _client_sse_chunk as u64, st_u)
+		local accepted = _resp_ok(&reply)
+		http.http_resp_free(&reply)
+		_req_free(&next)
+		if st.aborted ~= 0 or result == http.HTTP_ERR_ABORTED then return false end
+		if st.saw_done then return true end
+		if result == 0 and not accepted then break end
+	end
+	if (disconnected as u64) ~= 0 then disconnected[0] = true end
+	return false
 end
 
 end
