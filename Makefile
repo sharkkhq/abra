@@ -214,6 +214,12 @@ test: $(BUILD_DIR)/test_suite_x64 $(BUILD_DIR)/test_suite_a64
 
 .PHONY: test-mcp
 test-mcp: cli
+	$(HYDRO) compile $(HYDRO_FLAGS) tests/mcp_prompts_test.hydro -o abra/mcp_prompts_test.asm
+	$(SAPPHIRE) build --target sysv_x64 -o $(BUILD_DIR)/mcp_prompts_x64 tests/mcp_prompts_test.asm
+	$(SAPPHIRE) build --target aapcs64 -o $(BUILD_DIR)/mcp_prompts_a64 tests/mcp_prompts_test.asm
+	chmod +x $(BUILD_DIR)/mcp_prompts_x64 $(BUILD_DIR)/mcp_prompts_a64
+	python3 -c 'import subprocess, tempfile; d = tempfile.TemporaryDirectory(); subprocess.run(["./$(BUILD_DIR)/mcp_prompts_x64", d.name], check=True)'
+	python3 -c 'import subprocess, tempfile; d = tempfile.TemporaryDirectory(); subprocess.run(["$(QEMU_A64)", "./$(BUILD_DIR)/mcp_prompts_a64", d.name], check=True)'
 	python3 tests/test_mcp.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_mcp.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
@@ -239,6 +245,8 @@ test-mcp-parallel: cli
 	python3 tests/test_mcp_activity.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-steering: cli
+	python3 tests/test_queue.py ./$(BUILD_DIR)/abra_x64
+	python3 tests/test_queue.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 	python3 tests/test_steering.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_steering.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
@@ -253,6 +261,10 @@ test-storage: cli
 	python3 tests/test_storage.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
 test-context: cli
+	@set -e; for test in context_config_doctor recovery; do \
+		python3 tests/test_$$test.py ./$(BUILD_DIR)/abra_x64; \
+		python3 tests/test_$$test.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64; \
+	done
 	python3 tests/test_capabilities.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_capabilities.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 	$(HYDRO) compile $(HYDRO_FLAGS) tests/context_test.hydro -o abra/context_test.asm

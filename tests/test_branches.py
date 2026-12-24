@@ -311,6 +311,31 @@ def exercise(cmd, work, srv):
         quit(tty)
     finally:
         tty.close()
+    # Shared forks and edited branches never move the original client's head.
+    tty = Terminal(base, work)
+    try:
+        tty.expect(b'What would you like')
+        prompt(tty, 'shared baseline')
+        tty.send(b'/fork independent\r')
+        tty.expect(b'independent')
+        prompt(tty, 'fork followup')
+        assert srv.turns[-1][0]['content'].endswith('shared baseline'), srv.turns[-1]
+        tty.send(b'/tree 2\r')
+        tty.expect(b'Branch')
+        tty.expect(b'fork followup')
+        prompt(tty, ' edited')
+        assert srv.turns[-1][-1]['content'] == 'fork followup edited', srv.turns[-1]
+        tty.send(b'/tab close\r')
+        tty.expect(b'independent')
+        tty.send(b'\x1b[116;6u')
+        tty.expect(b'fork followup edited')
+        tty.send(b'\x1b1')
+        tty.expect(b'shared baseline')
+        prompt(tty, 'original followup')
+        assert 'fork followup' not in str(srv.turns[-1])
+        quit(tty)
+    finally:
+        tty.close()
     # Another project keeps its own workspace.
     tty = Terminal([*base, '--standalone'], other)
     try:

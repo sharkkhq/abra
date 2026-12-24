@@ -56,6 +56,14 @@ export struct SessionTab
 	tx_offs:    buf.Buf
 	draft:      buf.Buf
 	msg_count:  u64
+	queue_lock: i64
+	queue_file: buf.Buf
+	queued_text: buf.Buf
+	queued_items: buf.Buf
+	queued_selection: u64
+	queued_next: u64
+	history_offset: u64
+	history_tail: u64
 	tx_count:   u32
 	flags:      u32 // bit0=busy, bit1=unread
 	turns:      u64
@@ -164,10 +172,12 @@ export struct AgentState
 	plugins_rt:       plugins.PluginRuntime
 	active_agent_name: buf.Buf
 	active_agent_body: buf.Buf
+	skills: prompts.SkillCache
 	no_plugins:         u32
 	provider_configured: u32
 	store_load_failed:  bool
 	tabs:               buf.Buf // growable array of SessionTab
+	closed_tabs:        buf.Buf
 	tab_count:          usize
 	active_tab:         usize
 	naming:             bool
@@ -184,6 +194,7 @@ export struct AgentState
 	explicit_endpoint:  bool
 	steering:           bool
 	yield_on_steer:     bool
+	queue_dispatch_id:  u64
 	aborting:          bool
 	stream_ready:      bool
 	following:         bool
@@ -203,9 +214,14 @@ export struct AgentState
 	in_serve:           u32
 	acp_reverse:        u32
 	acp_cli:            acp.AcpClient
-	mcp_servers:        mcp.Registry
-	no_mcp:             bool
-	mcp_invalid:        bool
+	mcp_servers:           mcp.Registry
+	no_mcp:                bool
+	mcp_invalid:           bool
+	prompt_meta:           cfgmod.PromptMeta
+	prompt_static_hash:    [32]u8
+	prompt_hash_valid:     bool
+	prompt_rebuilds:       u64
+	prompt_prefix_changes: u64
 end
 
 region text
@@ -273,7 +289,14 @@ function tab_at(a: *AgentState, idx: usize): *SessionTab
 	return ((a.tabs.ptr as u64) + ((idx as u64) * (sizeof(SessionTab) as u64))) as *SessionTab
 end
 
+function release_queue(t: *SessionTab)
+	if t.queue_lock > 0 then local _close = host.fs_close(t.queue_lock) end
+	t.queue_lock = 0
+	buf.buf_free(&t.queue_file)
+end
+
 function unlink_tab(t: *SessionTab)
+	release_queue(t)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = 0
 	t.flags = t.flags & (~1 as u32)
@@ -289,6 +312,8 @@ function tab_free_fields(t: *SessionTab)
 	unlink_tab(t)
 	buf.buf_free(&t.remote_id)
 	buf.buf_free(&t.server_options)
+	buf.buf_free(&t.queued_text)
+	buf.buf_free(&t.queued_items)
 	buf.buf_free(&t.cwd)
 	buf.buf_free(&t.model_spec)
 	buf.buf_free(&t.messages)
@@ -401,8 +426,14 @@ function agent_free(a: *AgentState)
 		ti = ti + 1
 	end
 	buf.buf_free(&a.tabs)
+	while a.closed_tabs.len > 0 do
+		a.closed_tabs.len -= sizeof(SessionTab)
+		tab_free_fields(&a.closed_tabs.ptr[a.closed_tabs.len] as *SessionTab)
+	end
+	buf.buf_free(&a.closed_tabs)
 	a.tab_count = 0
 	a.active_tab = 0
+	prompts.skill_cache_free(&a.skills)
 	plugins.plugins_free(&a.plugins_rt)
 	tui.tui_leave(&a.tui_st)
 	tui.tui_free(&a.tui_st)
@@ -454,7 +485,15 @@ function load_user_settings(a: *AgentState)
 		return
 	end
 	if cfgmod.settings_default_path(a.home.ptr as *const u8, a.home.len, &spath) and spath.len > 0 then
-		local _sl = cfgmod.settings_load(&a.settings, spath.ptr as *const u8)
+		local diag: buf.Buf
+		if buf.buf_init(&diag, 0) then
+			defer buf.buf_free(&diag)
+			if not cfgmod.settings_validate_and_load(&a.settings, spath.ptr, &diag) then
+				print_stderr("abra: ")
+				local _err = host.fd_write_all(2, diag.ptr, diag.len)
+				print_stderr("; keeping prior settings.\n")
+			end
+		end
 	end
 	buf.buf_free(&spath)
 end
@@ -530,15 +569,18 @@ function sync_acp_client(a: *AgentState): bool
 	return true
 end
 
-function agent_rebuild_system_prompt(a: *AgentState): bool
-	buf.buf_clear(&a.sys_prompt)
-	a.prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
-	a.prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
-	local insist = a.settings.insist_code_mode ~= 0 and a.p_cfg.enable_chai ~= 0 and a.readonly_mode == 0
+function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSettings, mcp_names: *const buf.Buf, out: *buf.Buf, meta: *cfgmod.PromptMeta): bool
+	buf.buf_clear(out)
+	host.mem_zero(meta as *u8, sizeof(cfgmod.PromptMeta))
+	local prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
+	local prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	local insist = settings.insist_code_mode ~= 0 and a.p_cfg.enable_chai ~= 0 and a.readonly_mode == 0
 	if a.sys_override.len > 0 then
-		if not buf.buf_push_bytes(&a.sys_prompt, a.sys_override.ptr as *const u8, a.sys_override.len) then
+		if not buf.buf_push_bytes(out, a.sys_override.ptr as *const u8, a.sys_override.len) then
 			return false
 		end
+		meta.base_bytes = a.sys_override.len
+		meta.used_custom_system = 1
 	else
 		local flags: u32 = 0
 		if (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0 then
@@ -551,48 +593,179 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 			flags = flags | 4
 		end
 		if a.readonly_mode ~= 0 then flags = flags | 8 end
-		if a.prompt_single then flags = flags | 16 end
+		if prompt_single then flags = flags | 16 end
 		if a.p_cfg.enable_chai ~= 0 and not insist then flags = flags | 32 end
-		if a.prompt_acp then flags = flags | 64 end
-		if not cfgmod.build_system_prompt(
+		if prompt_acp then flags = flags | 64 end
+		if not cfgmod.build_system_prompt_ex(
 			a.home.ptr as *const u8, a.home.len,
 			a.cwd.ptr as *const u8, a.cwd.len,
-			flags, &a.sys_prompt
+			flags, out, meta, &a.skills
 		) then
 			return false
 		end
 	end
-	if insist and not buf.buf_push_cstr(&a.sys_prompt, "\nCode Mode: When tools are needed, use the chai tool first. Run searches, reads, edits and checks through tools.* inside Chai. Combine predictable steps in one Python script, check results before continuing, and print only evidence needed for the next decision. Use api('read') for signatures. Call a native tool directly only when Chai cannot perform the operation.\n") then return false end
-	if a.mcp_servers.names.len > 0 then
-		if not buf.buf_push_cstr(&a.sys_prompt, "\nAvailable MCP servers: ") or not buf.buf_push_bytes(&a.sys_prompt, a.mcp_servers.names.ptr, a.mcp_servers.names.len) or
-			not buf.buf_push_cstr(&a.sys_prompt, ". Use mcp with {server} to discover tools, then {server, tool, arguments} to call one.\n") then return false end
-		if a.p_cfg.enable_chai ~= 0 and not buf.buf_push_cstr(&a.sys_prompt, "In Chai use api(server) and tools.mcp(server, tool, json_arguments_string).\n") then return false end
+	if insist and not buf.buf_push_cstr(out, "\nCode Mode: When tools are needed, use the chai tool first. Run searches, reads, edits and checks through tools.* inside Chai. Combine predictable steps in one Python script, check results before continuing, and print only evidence needed for the next decision. Use api('read') for signatures. Call a native tool directly only when Chai cannot perform the operation.\n") then return false end
+	if mcp_names.len > 0 then
+		if not buf.buf_push_cstr(out, "\nAvailable MCP servers: ") or not buf.buf_push_bytes(out, mcp_names.ptr, mcp_names.len) or
+			not buf.buf_push_cstr(out, ". Use mcp with {server} to discover tools, then {server, tool, arguments} to call one.\n") then return false end
+		if a.p_cfg.enable_chai ~= 0 and not buf.buf_push_cstr(out, "In Chai use api(server) and tools.mcp(server, tool, json_arguments_string).\n") then return false end
 	end
 	if a.active_agent_body.len > 0 then
-		if not buf.buf_push_cstr(&a.sys_prompt, "\n\n# Active Agent: ") then
+		if not buf.buf_push_cstr(out, "\n\n# Active Agent: ") then
 			return false
 		end
 		if a.active_agent_name.len > 0 then
-			if not buf.buf_push_bytes(&a.sys_prompt, a.active_agent_name.ptr as *const u8, a.active_agent_name.len) then
+			if not buf.buf_push_bytes(out, a.active_agent_name.ptr as *const u8, a.active_agent_name.len) then
 				return false
 			end
 		end
-		if not buf.buf_push_byte(&a.sys_prompt, 10) then
+		if not buf.buf_push_byte(out, 10) then
 			return false
 		end
-		if not buf.buf_push_bytes(&a.sys_prompt, a.active_agent_body.ptr as *const u8, a.active_agent_body.len) then
+		if not buf.buf_push_bytes(out, a.active_agent_body.ptr as *const u8, a.active_agent_body.len) then
 			return false
 		end
 	end
+	return true
+end
+
+function commit_staged_prompt(a: *AgentState, next_prompt: *buf.Buf, next_meta: *const cfgmod.PromptMeta): bool
 	if a.no_plugins == 0 then
-		local _ps = plugins.plugins_run_system_prompt(&a.plugins_rt, &a.sys_prompt)
+		if not plugins.append_system_hooks(&a.plugins_rt, next_prompt, a.sys_override.len == 0 and a.readonly_mode == 0) then return false end
 	end
+	local new_hash: [32]u8
+	host.blake3_hash(next_prompt.ptr as *const u8, next_prompt.len, &new_hash[0], 32)
+	a.prompt_rebuilds += 1
+	if a.prompt_hash_valid and not buf.bytes_eq(&a.prompt_static_hash[0] as *const u8, 32, &new_hash[0] as *const u8, 32) then
+		a.prompt_prefix_changes += 1
+	end
+	host.mem_copy(&a.prompt_static_hash[0], &new_hash[0] as *const u8, 32)
+	a.prompt_hash_valid = true
+	a.prompt_meta = next_meta[0]
+	a.prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
+	a.prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	local tmp = a.sys_prompt
+	a.sys_prompt = next_prompt[0]
+	next_prompt[0] = tmp
 	a.prompt_base_len = a.sys_prompt.len
 	local ok = refresh_model_identity(a)
 	if ok then
 		ok = sync_acp_client(a)
 	end
 	return ok
+end
+
+function agent_rebuild_system_prompt(a: *AgentState): bool
+	local next_prompt: buf.Buf
+	if not buf.buf_init(&next_prompt, a.sys_prompt.len + 256) then return false end
+	defer buf.buf_free(&next_prompt)
+	local next_meta: cfgmod.PromptMeta
+	if not build_prompt_staged(a, &a.settings, &a.mcp_servers.names, &next_prompt, &next_meta) then
+		return false
+	end
+	return commit_staged_prompt(a, &next_prompt, &next_meta)
+end
+
+// Transactional configuration & context reload: validate settings.toml, providers.toml,
+// mcp.toml, and staged prompt build before mutating any live AgentState.
+function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
+	if (diag as u64) ~= 0 then buf.buf_clear(diag) end
+
+	// 1. Stage & validate settings.toml
+	local next_settings: cfgmod.AbraSettings
+	cfgmod.settings_init(&next_settings)
+	local settings_committed = false
+	defer do if not settings_committed then cfgmod.settings_free(&next_settings) end end
+	if a.home.len > 0 then
+		local spath: buf.Buf
+		if not buf.buf_init(&spath, 128) then return false end
+		defer buf.buf_free(&spath)
+		if cfgmod.settings_default_path(a.home.ptr as *const u8, a.home.len, &spath) and spath.len > 0 then
+			if not cfgmod.settings_validate_and_load(&next_settings, spath.ptr as *const u8, diag) then
+				return false
+			end
+		end
+	end
+
+	// 2. Stage & validate providers.toml (if present)
+	local next_pstore: pstore.ProviderStore
+	pstore.provider_store_init(&next_pstore)
+	local pstore_committed = false
+	defer do if not pstore_committed then pstore.provider_store_free(&next_pstore) end end
+	local has_pstore = a.prov_store_path.len > 0
+	if has_pstore then
+		local p_exists, p_valid = cfgmod.validate_toml_file(a.prov_store_path.ptr as *const u8, "providers.toml", diag)
+		if not p_valid then return false end
+		if p_exists and not pstore.provider_store_load(&next_pstore, a.prov_store_path.ptr as *const u8) then
+			if (diag as u64) ~= 0 then local _d = buf.buf_push_cstr(diag, "providers.toml: failed to load provider entries") end
+			return false
+		end
+	end
+
+	// 3. Stage & validate mcp.toml (if enabled)
+	local next_mcp: mcp.Registry
+	host.mem_zero(&next_mcp as *u8, sizeof(mcp.Registry))
+	local mcp_committed = false
+	defer do if not mcp_committed then mcp.registry_free(&next_mcp) end end
+	if a.readonly_mode == 0 and not a.no_mcp then
+		local mpath: buf.Buf
+		if not buf.buf_init(&mpath, a.home.len + 32) then return false end
+		defer buf.buf_free(&mpath)
+		if a.home.len > 0 and buf.buf_push_bytes(&mpath, a.home.ptr, a.home.len) and buf.buf_push_cstr(&mpath, "/.abra/mcp.toml") and buf.buf_ensure_nul(&mpath) then
+			local _me, m_valid = cfgmod.validate_toml_file(mpath.ptr as *const u8, "mcp.toml", diag)
+			if not m_valid then return false end
+		end
+		if not mcp.registry_load(&next_mcp, &a.home, a.safe_envp.ptr as *const u64) then
+			if (diag as u64) ~= 0 then local _d = buf.buf_push_cstr(diag, "mcp.toml: invalid or unsupported MCP configuration") end
+			return false
+		end
+	end
+
+	prompts.skill_cache_invalidate(&a.skills)
+	// 4. Stage system prompt build using staged settings & MCP names
+	local next_prompt: buf.Buf
+	if not buf.buf_init(&next_prompt, a.sys_prompt.len + 256) then return false end
+	defer buf.buf_free(&next_prompt)
+	local next_meta: cfgmod.PromptMeta
+	if not build_prompt_staged(a, &next_settings, &next_mcp.names, &next_prompt, &next_meta) then
+		if (diag as u64) ~= 0 then local _d = buf.buf_push_cstr(diag, "failed to build system prompt") end
+		return false
+	end
+
+	// 5. Commit all staged state atomically
+	agent_reset_acp_session(a)
+	cfgmod.settings_free(&a.settings)
+	a.settings = next_settings
+	settings_committed = true
+
+	if has_pstore then
+		pstore.provider_store_free(&a.prov_store)
+		a.prov_store = next_pstore
+		pstore_committed = true
+		local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
+	end
+
+	mcp.registry_free(&a.mcp_servers)
+	a.mcp_servers = next_mcp
+	mcp_committed = true
+	a.cm_ctx.mcp_servers = &a.mcp_servers
+	a.mcp_invalid = false
+	a.schema_bytes = 0
+	a.p_cfg.tool_flags = 0
+	if a.readonly_mode ~= 0 then
+		a.p_cfg.tool_flags = prov.TOOL_FLAG_READONLY
+		a.p_cfg.enable_chai = 0
+	elseif a.is_subagent == 0 and a.no_subagents == 0 then
+		if a.explicit_subagents ~= 0 or (a.settings.subagents_enabled ~= 0 and (a.mode == MODE_TUI or a.in_serve ~= 0)) then
+			a.p_cfg.tool_flags = prov.TOOL_FLAG_SUBAGENT
+		end
+	end
+	if a.mcp_servers.names.len > 0 then a.p_cfg.tool_flags = a.p_cfg.tool_flags | prov.TOOL_FLAG_MCP end
+
+	if a.no_plugins == 0 then
+		local _rp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+	end
+	return commit_staged_prompt(a, &next_prompt, &next_meta)
 end
 
 function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
@@ -603,12 +776,12 @@ end
 
 // Build the replacement history off to the side. Failed reads leave the
 // active conversation, its ACP connection and its writer untouched.
-function open_history(a: *AgentState, path: *const u8): bool
+function open_history_at(a: *AgentState, path: *const u8, any_project: bool): bool
 	local next: sess.Session
 	if not sess.session_open(&next, path) then return false end
 	local accepted = false
 	defer do if not accepted then sess.session_close(&next) end end
-	if a.automatic then
+	if a.automatic and not any_project then
 		local id: [8]u8
 		if not sess.project_id(&a.cwd, &id[0]) or not buf.bytes_eq(&next.hdr.project_id[0], 8, &id[0], 8) then return false end
 	end
@@ -646,7 +819,12 @@ function open_history(a: *AgentState, path: *const u8): bool
 	a.total_out_tok = stats.output
 	a.total_cached_tok = stats.cached
 	if stats.uncertain then print_stderr("abra: interrupted tool outcome unknown; verify effects before retrying.\n") end
+	local _pending = pending_restore(a, &a.session as *const sess.Session)
 	return true
+end
+
+function open_history(a: *AgentState, path: *const u8): bool
+	return open_history_at(a, path, false)
 end
 
 function replay_text(t: *tui.TuiState, text: *const buf.Buf, first: usize, stop: usize)
@@ -714,6 +892,8 @@ function replay_history(a: *AgentState)
 	defer buf.buf_free(&target)
 	local call: i32 = -1
 	local pos: u64 = 0
+	local active = tab_at(a, a.active_tab)
+	if a.browse and (active as u64) ~= 0 then pos = active.history_offset end
 	local saved = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 1), 0)
 	local i = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 0), 0)
 	while i >= 0 or saved >= 0 do
@@ -833,6 +1013,237 @@ function save_record(a: *AgentState, kind: u8, flags: u16, ptr: *const u8, len: 
 	if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not write session history.")
 	else print_stderr("abra: could not write session history.\n") end
 	return false
+end
+
+const PENDING_FLAG: u16 = 64
+
+function queue_dispatch_commit(a: *AgentState)
+	if a.queue_dispatch_id ~= 0 then
+		local id = a.queue_dispatch_id
+		a.queue_dispatch_id = 0
+		local _done = tui.tui_queue_finish(&a.tui_st, id)
+	end
+end
+
+function pending_sidecar_path(a: *AgentState, out: *buf.Buf): bool
+	local t = tab_at(a, a.active_tab)
+	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
+	if a.home.len == 0 or a.home.ptr[0] ~= 47 then return false end
+	if t.queue_lock > 0 then return tab_buf_copy(out, t.queue_file.ptr, t.queue_file.len) and buf.buf_ensure_nul(out) end
+	if not pstore.provider_store_ensure_dir(a.envp) then return false end
+	// A second terminal must not dispatch a live client's queue. The lock is
+	// separate from the atomically replaced snapshot and dies with its owner.
+	local scope: buf.Buf
+	if not buf.buf_init(&scope, 0) then return false end
+	defer buf.buf_free(&scope)
+	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then
+		if not buf.buf_push_bytes(&scope, a.remote_cli.base_url.ptr, a.remote_cli.base_url.len) then return false end
+	end
+	if not buf.buf_push_byte(&scope, 0) or not buf.buf_push_bytes(&scope, t.remote_id.ptr, t.remote_id.len) then return false end
+	local hash: [16]u8
+	host.blake3_hash(scope.ptr, scope.len, &hash[0], 16)
+	buf.buf_clear(out)
+	if not buf.buf_push_bytes(out, a.home.ptr, a.home.len) or not buf.buf_push_cstr(out, "/.abra/pending-") or not buf.buf_push_hex(out, &hash[0], 16) then return false end
+	local prefix = out.len
+	local slot: u64 = 0
+	while true do
+		out.len = prefix
+		if not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, slot) then return false end
+		local stem = out.len
+		if not buf.buf_push_cstr(out, ".lock") or not buf.buf_ensure_nul(out) then return false end
+		local fd = host.fs_open_existing(-100, out.ptr, 4)
+		if fd < 0 then return false end
+		local locked = host.fs_flock(fd as i64, 6)
+		if locked == 0 then
+			out.len = stem
+			if buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out) and tab_buf_copy(&t.queue_file, out.ptr, out.len) then
+				t.queue_lock = fd as i64
+				return true
+			end
+		end
+		local _close = host.fs_close(fd as i64)
+		if locked ~= -11 then return false end
+		slot += 1
+	end
+	return false
+end
+
+function pending_sidecar_save(a: *AgentState, data: *const buf.Buf): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return false end
+	defer buf.buf_free(&path)
+	if not pending_sidecar_path(a, &path) then return false end
+	if tui.tui_queue_total(&a.tui_st) == 0 then
+		local rc = host.fs_unlink(path.ptr)
+		return rc == 0 or rc == -2
+	end
+	return pstore.save_private(path.ptr as *const u8, data)
+end
+
+function pending_save(a: *AgentState): bool
+	if a.mode ~= MODE_TUI or a.no_session ~= 0 then return true end
+	if not a.shared and a.remote_mode == 0 and not a.browse and a.has_session == 0 then return true end
+	if a.journal_failed and not a.shared and a.remote_mode == 0 and not a.browse then return false end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 256) then return false end
+	defer buf.buf_free(&data)
+	local ok = buf.buf_push_cstr(&data, "{\"v\":1,\"next\":") and buf.buf_push_u64(&data, tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState)) and
+		buf.buf_push_cstr(&data, ",\"items\":[")
+	local text: buf.Buf
+	local _t = buf.buf_init(&text, 0)
+	defer buf.buf_free(&text)
+	local total = tui.tui_queue_total(&a.tui_st as *const tui.TuiState)
+	local i: usize = 0
+	while ok and i < total do
+		local id: u64 = 0
+		local kind: u32 = 0
+		local state: u32 = 0
+		if tui.tui_queue_get(&a.tui_st as *const tui.TuiState, i, &text, &id, &kind, &state) then
+			if i > 0 then ok = ok and buf.buf_push_byte(&data, 44) end
+			ok = ok and buf.buf_push_cstr(&data, "{\"id\":") and buf.buf_push_u64(&data, id) and
+				buf.buf_push_cstr(&data, ",\"kind\":") and buf.buf_push_u64(&data, kind as u64) and
+				buf.buf_push_cstr(&data, ",\"state\":") and buf.buf_push_u64(&data, state as u64) and
+				buf.buf_push_cstr(&data, ",\"text\":") and buf.buf_push_json_str(&data, text.ptr as *const u8, text.len) and buf.buf_push_byte(&data, 125)
+		end
+		i += 1
+	end
+	ok = ok and buf.buf_push_cstr(&data, "]}")
+	if not ok then return false end
+	if a.shared or a.remote_mode ~= 0 or a.browse then return pending_sidecar_save(a, &data) end
+	return save_record(a, sess.REC_CUSTOM, PENDING_FLAG, data.ptr as *const u8, data.len)
+end
+
+function queue_changed(ctx: u64): bool
+	local a = ctx as *AgentState
+	return pending_save(a)
+end
+
+function pending_field(doc: *const json.JsonDoc, item: i32, key: *const u8, klen: usize): u64
+	local idx = json.json_obj_get(doc, item, key, klen)
+	if idx < 0 then return 0 end
+	local v, ok = json.json_as_i64_loose(doc, idx)
+	if ok and v > 0 then return v as u64 end
+	return 0
+end
+
+function pending_apply_snapshot(a: *AgentState, snap: *const buf.Buf, has_user: bool, last_user: *const buf.Buf): bool
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, snap.ptr as *const u8, snap.len) or doc.count == 0 then return true end
+	local next_id = pending_field(&doc, 0, "next", 4)
+	if next_id > 0 then tui.tui_queue_set_next_id(&a.tui_st, next_id) end
+	local items = json.json_obj_get(&doc, 0, "items", 5)
+	if items < 0 or doc.toks[items as usize].kind ~= json.JSON_ARR then return true end
+	local uncertain: buf.Buf
+	if not buf.buf_init(&uncertain, 0) then return false end
+	defer buf.buf_free(&uncertain)
+	local text: buf.Buf
+	if not buf.buf_init(&text, 0) then return false end
+	defer buf.buf_free(&text)
+	local n = doc.toks[items as usize].size as u32
+	local j: u32 = 0
+	while j < n do
+		local item = json.json_arr_get(&doc, items, j)
+		if item >= 0 then
+			local id = pending_field(&doc, item, "id", 2)
+			local kind = pending_field(&doc, item, "kind", 4)
+			local state = pending_field(&doc, item, "state", 5)
+			if id > 0 and extract_str_arg(&doc, item, "text", 4, &text) and text.len > 0 then
+				if id >= tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState) then tui.tui_queue_set_next_id(&a.tui_st, id + 1) end
+				if state == 1 then
+					local delivered = has_user and buf.bytes_eq(text.ptr as *const u8, text.len, last_user.ptr as *const u8, last_user.len)
+					if not delivered then
+						if uncertain.len > 0 then local _nl = buf.buf_push_byte(&uncertain, 10) end
+						local _ut = buf.buf_push_bytes(&uncertain, text.ptr as *const u8, text.len)
+					end
+				elseif state == 0 then
+					local _added = tui.tui_queue_add_raw(&a.tui_st, id, kind as u32, state as u32, text.ptr as *const u8, text.len)
+				elseif state == 2 then
+					if uncertain.len > 0 then local _nl2 = buf.buf_push_byte(&uncertain, 10) end
+					local _ut2 = buf.buf_push_bytes(&uncertain, text.ptr as *const u8, text.len)
+				end
+			end
+		end
+		j += 1
+	end
+	if uncertain.len > 0 then
+		if a.tui_st.busy_draft.len > 0 then local _nl3 = buf.buf_push_byte(&a.tui_st.busy_draft, 10) end
+		local _bd = buf.buf_push_bytes(&a.tui_st.busy_draft, uncertain.ptr as *const u8, uncertain.len)
+		a.tui_st.busy_cursor = a.tui_st.busy_draft.len
+		a.tui_st.busy_wrap_width = 0
+		a.tui_st.literal_draft = true
+		if a.tui_st.raw_active ~= 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unconfirmed queued message restored to the composer. Verify before retrying.")
+		else
+			print_stderr("abra: unconfirmed queued message restored to the composer; verify before retrying.\n")
+		end
+	end
+	return true
+end
+
+// Restore durable pending messages from the last snapshot on the active branch.
+// An inflight entry that was never accepted by the provider is not replayed:
+// it returns to the composer for explicit confirmation.
+function pending_restore(a: *AgentState, s: *const sess.Session): bool
+	if tui.tui_queue_total(&a.tui_st as *const tui.TuiState) > 0 then tui.tui_queue_clear_all(&a.tui_st) end
+	local ids: buf.Buf
+	local snap: buf.Buf
+	if not buf.buf_init(&ids, 0) or not buf.buf_init(&snap, 0) then
+		buf.buf_free(&ids)
+		buf.buf_free(&snap)
+		return false
+	end
+	defer buf.buf_free(&ids)
+	defer buf.buf_free(&snap)
+	if not sess.session_branch_path(s, s.hdr.leaf_id, &ids) then return false end
+	local count = ids.len / 4
+	local path = ids.ptr as *const u32
+	local snap_pos = count
+	local i: usize = 0
+	while i < count do
+		local nid = path[i]
+		local node = &s.nodes[(nid - 1) as usize]
+		if node.kind == sess.REC_CUSTOM and node.flags == PENDING_FLAG then
+			buf.buf_clear(&snap)
+			if sess.session_read_payload(s, nid, &snap) then snap_pos = i end
+		end
+		i += 1
+	end
+	if snap_pos >= count then return true end
+	local last_user: buf.Buf
+	if not buf.buf_init(&last_user, 0) then return false end
+	defer buf.buf_free(&last_user)
+	local has_user = false
+	i = snap_pos + 1
+	while i < count do
+		local nid2 = path[i]
+		local node2 = &s.nodes[(nid2 - 1) as usize]
+		if node2.kind == sess.REC_USER then
+			buf.buf_clear(&last_user)
+			if sess.session_read_payload(s, nid2, &last_user) then has_user = true end
+		end
+		i += 1
+	end
+	return pending_apply_snapshot(a, &snap as *const buf.Buf, has_user, &last_user as *const buf.Buf)
+end
+
+function pending_restore_sidecar(a: *AgentState): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return false end
+	defer buf.buf_free(&path)
+	if a.no_session ~= 0 then return true end
+	if not pending_sidecar_path(a, &path) then return false end
+	if host.fs_exists(path.ptr as *const u8) == 0 then return true end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	if not buf.read_file_all(path.ptr as *const u8, &data) then return false end
+	if tui.tui_queue_total(&a.tui_st as *const tui.TuiState) > 0 then tui.tui_queue_clear_all(&a.tui_st) end
+	local empty: buf.Buf
+	if not buf.buf_init(&empty, 0) then return false end
+	defer buf.buf_free(&empty)
+	return pending_apply_snapshot(a, &data as *const buf.Buf, false, &empty as *const buf.Buf)
 end
 
 function admit_tools(a: *AgentState, through: usize): bool
@@ -2139,6 +2550,7 @@ function dispatch_tool(
 		scfg.trust_project = a.trust_project
 		scfg.default_ro = a.settings.subagents_readonly_default
 		scfg.no_mcp = a.no_mcp
+		scfg.chai = a.p_cfg.enable_chai ~= 0
 		local _sbr = tools.tool_subagent_batch(&scfg as *const tools.SubagentCfg, tasks_buf.ptr as *const tools.SubagentTask, task_count, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "chai", 4) or buf.bytes_ieq(name_ptr, name_len, "python", 6) or buf.bytes_ieq(name_ptr, name_len, "code", 4) then
@@ -2242,7 +2654,7 @@ function run_tool_server(a: *AgentState): i64
 end
 
 function yield_for_queue(a: *AgentState): bool
-	if not a.yield_on_steer or (not a.steering and tui.tui_queue_count(&a.tui_st) == 0) then return false end
+	if not a.yield_on_steer or (not a.steering and not tui.tui_queue_has_steer(&a.tui_st)) then return false end
 	// ACP cancellation covers the whole prompt, including its foreground tools.
 	if a.prompt_acp then
 		local calls = a.pending_calls.ptr as *PendingCall
@@ -2985,6 +3397,17 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 				not buf.buf_push_u64(&marker, a.view.allowance) or not buf.buf_push_byte(&marker, 44) or not buf.buf_push_u64(&marker, a.view.rate) or
 				not buf.buf_push_byte(&marker, 93) or not save_record(a, sess.REC_CONTEXT_EDIT, flags, marker.ptr, marker.len) then return false end
 		end
+		if not force and a.tui_st.raw_active ~= 0 and context.fold_count(&a.view) > 0 then
+			local notice: buf.Buf
+			if buf.buf_init(&notice, 128) then
+				local ok_n = buf.buf_push_cstr(&notice, "Folded ") and buf.buf_push_u64(&notice, context.fold_count(&a.view) as u64) and
+					buf.buf_push_cstr(&notice, " spans (~") and buf.buf_push_u64(&notice, a.view.folded) and
+					buf.buf_push_cstr(&notice, " tokens saved, boundary #") and buf.buf_push_u64(&notice, a.view.boundary) and
+					buf.buf_push_cstr(&notice, "). Use /context folds to inspect.")
+				if ok_n then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len) end
+				buf.buf_free(&notice)
+			end
+		end
 	end
 	if a.view.revision ~= revision then
 		if a.acp_cli.session_active ~= 0 then agent_reset_acp_session(a) end
@@ -2998,13 +3421,14 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 	local projected: buf.Buf
 	if not buf.buf_init(&projected, 0) then return false end
 	defer buf.buf_free(&projected)
+	local preview: context.State
+	host.mem_zero(&preview as *u8, sizeof(context.State))
+	defer context.free(&preview)
+	local active_view: *const context.State = &a.view
 	if force then
 		if not render_context(a, true, &projected) then return false end
 	else
 		// An inspection cannot mutate a provider's cached prefix or journal.
-		local preview: context.State
-		host.mem_zero(&preview as *u8, sizeof(context.State))
-		defer context.free(&preview)
 		preview.boundary = a.view.boundary; preview.rate = a.view.rate; preview.cached = a.view.cached; preview.coarse = a.view.coarse
 		preview.allowance = a.view.allowance
 		preview.inputs = a.view.inputs; preview.extra = a.view.extra
@@ -3012,13 +3436,26 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		local _fits = context.render(&preview, &a.messages, fixed_context(a), window_size(a), false, &projected)
 		a.view.original = preview.original; a.view.used = preview.used; a.view.window = preview.window; a.view.folded = preview.folded
 		if not _fits then a.view.used = preview.original end
+		active_view = &preview
 	end
 	if a.acp_cli.session_active ~= 0 and a.acp_cli.context_used > 0 then a.view.used = a.acp_cli.context_used end
 	local parallel: *const u8 = "null"
 	if a.p_cfg.calls_mode == prov.CALLS_SINGLE then parallel = "false"
 	elseif a.p_cfg.calls_mode == prov.CALLS_MULTI then parallel = "true" end
-	return buf.buf_push_cstr(report, "{\"contextUsed\":") and buf.buf_push_u64(report, a.view.used) and
+	local fmode: *const u8 = "none"
+	if context.fold_count(active_view) > 0 then
+		if active_view.coarse then fmode = "coarse" else fmode = "excerpt" end
+	end
+	local phash: buf.Buf
+	if not buf.buf_init(&phash, 16) then return false end
+	defer buf.buf_free(&phash)
+	if a.prompt_hash_valid then
+		local _fh = cfgmod.format_hash_short(&a.prompt_static_hash[0] as *const u8, &phash)
+	end
+	local _fc = fixed_context(a)
+	local ok = buf.buf_push_cstr(report, "{\"contextUsed\":") and buf.buf_push_u64(report, a.view.used) and
 		buf.buf_push_cstr(report, ",\"advertisedWindow\":") and buf.buf_push_u64(report, a.p_cfg.model_window) and
+		buf.buf_push_cstr(report, ",\"pricing\":") and buf.buf_push_json_str(report, a.p_cfg.pricing.ptr, a.p_cfg.pricing.len) and
 		buf.buf_push_cstr(report, ",\"parallelToolCalls\":") and buf.buf_push_cstr(report, parallel) and
 		buf.buf_push_cstr(report, ",\"contextWindow\":") and buf.buf_push_u64(report, a.view.window) and
 		buf.buf_push_cstr(report, ",\"original\":") and buf.buf_push_u64(report, a.view.original) and
@@ -3030,7 +3467,27 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		buf.buf_push_cstr(report, ",\"messages\":") and buf.buf_push_u64(report, a.msg_count) and
 		buf.buf_push_cstr(report, ",\"nodes\":") and buf.buf_push_u64(report, a.session.node_count as u64) and
 		buf.buf_push_cstr(report, ",\"leaf\":") and buf.buf_push_u64(report, a.session.hdr.leaf_id as u64) and
-		buf.buf_push_cstr(report, ",\"journalBytes\":") and buf.buf_push_u64(report, a.session.write_off) and buf.buf_push_byte(report, 125)
+		buf.buf_push_cstr(report, ",\"journalBytes\":") and buf.buf_push_u64(report, a.session.write_off) and
+		buf.buf_push_cstr(report, ",\"systemBytes\":") and buf.buf_push_u64(report, a.sys_prompt.len as u64) and
+		buf.buf_push_cstr(report, ",\"staticPrefixBytes\":") and buf.buf_push_u64(report, a.prompt_base_len as u64) and
+		buf.buf_push_cstr(report, ",\"schemaBytes\":") and buf.buf_push_u64(report, a.schema_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"messagesBytes\":") and buf.buf_push_u64(report, a.messages.len as u64) and
+		buf.buf_push_cstr(report, ",\"promptHash\":") and buf.buf_push_json_str(report, phash.ptr as *const u8, phash.len) and
+		buf.buf_push_cstr(report, ",\"promptRebuilds\":") and buf.buf_push_u64(report, a.prompt_rebuilds) and
+		buf.buf_push_cstr(report, ",\"promptPrefixChanges\":") and buf.buf_push_u64(report, a.prompt_prefix_changes) and
+		buf.buf_push_cstr(report, ",\"baseBytes\":") and buf.buf_push_u64(report, a.prompt_meta.base_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"instructionsBytes\":") and buf.buf_push_u64(report, a.prompt_meta.instructions_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"instructionsLoaded\":") and buf.buf_push_u64(report, a.prompt_meta.instructions_loaded as u64) and
+		buf.buf_push_cstr(report, ",\"instructionsDeduped\":") and buf.buf_push_u64(report, a.prompt_meta.instructions_deduped as u64) and
+		buf.buf_push_cstr(report, ",\"memoryBytes\":") and buf.buf_push_u64(report, a.prompt_meta.memory_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"notesBytes\":") and buf.buf_push_u64(report, a.prompt_meta.notes_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"notesFiltered\":") and buf.buf_push_u64(report, a.prompt_meta.notes_filtered as u64) and
+		buf.buf_push_cstr(report, ",\"skillsBytes\":") and buf.buf_push_u64(report, a.prompt_meta.skills_bytes as u64) and
+		buf.buf_push_cstr(report, ",\"foldMode\":") and buf.buf_push_json_str(report, fmode, buf.cstr_len(fmode)) and
+		buf.buf_push_cstr(report, ",\"foldCount\":") and buf.buf_push_u64(report, context.fold_count(active_view) as u64) and
+		buf.buf_push_cstr(report, ",\"folds\":") and context.format_folds_json(active_view, report) and
+		buf.buf_push_byte(report, 125)
+	return ok
 end
 
 function read_metrics(a: *AgentState, doc: *const json.JsonDoc)
@@ -3042,7 +3499,79 @@ function read_metrics(a: *AgentState, doc: *const json.JsonDoc)
 	a.total_cached_tok = session_counter(doc, "cached_tokens")
 end
 
-function show_context(a: *AgentState, force: bool, tree: bool)
+function append_json_folds_text(doc: *const json.JsonDoc, limit: usize, out: *buf.Buf): bool
+	local fcount = session_counter(doc, "foldCount")
+	if fcount == 0 then
+		return buf.buf_push_cstr(out, "Folds: none active")
+	end
+	local fmode: buf.Buf
+	if not buf.buf_init(&fmode, 16) then return false end
+	defer buf.buf_free(&fmode)
+	if not extract_str_arg(doc, 0, "foldMode", 8, &fmode) then
+		local _d = buf.buf_push_cstr(&fmode, "excerpt")
+	end
+	local ok = buf.buf_push_cstr(out, "Folds (") and buf.buf_push_u64(out, fcount) and
+		buf.buf_push_cstr(out, " active, boundary #") and buf.buf_push_u64(out, session_counter(doc, "boundary")) and
+		buf.buf_push_cstr(out, ", mode: ") and buf.buf_push_bytes(out, fmode.ptr as *const u8, fmode.len) and
+		buf.buf_push_cstr(out, "):")
+	if not ok then return false end
+	local arr = json.json_obj_get(doc, 0, "folds", 5)
+	if arr >= 0 and doc.toks[arr as usize].kind == json.JSON_ARR then
+		local ref_b: buf.Buf
+		local kind_b: buf.Buf
+		local _i1 = buf.buf_init(&ref_b, 32)
+		local _i2 = buf.buf_init(&kind_b, 16)
+		defer buf.buf_free(&ref_b)
+		defer buf.buf_free(&kind_b)
+		local item = json.json_arr_get(doc, arr, 0)
+		local shown: usize = 0
+		while item >= 0 do
+			if limit > 0 and shown >= limit then break end
+			buf.buf_clear(&ref_b); buf.buf_clear(&kind_b)
+			local _r = extract_str_arg(doc, item, "ref", 3, &ref_b)
+			local _k = extract_str_arg(doc, item, "kind", 4, &kind_b)
+			local orig_i, _o1 = json.json_as_i64_loose(doc, json.json_obj_get(doc, item, "origBytes", 9))
+			local kept_i, _o2 = json.json_as_i64_loose(doc, json.json_obj_get(doc, item, "keptBytes", 9))
+			local orig_b: u64 = 0
+			local kept_b: u64 = 0
+			if orig_i > 0 then orig_b = orig_i as u64 end
+			if kept_i > 0 then kept_b = kept_i as u64 end
+			ok = buf.buf_push_cstr(out, "\n  - ") and buf.buf_push_bytes(out, ref_b.ptr as *const u8, ref_b.len) and
+				buf.buf_push_cstr(out, " (") and buf.buf_push_bytes(out, kind_b.ptr as *const u8, kind_b.len) and
+				buf.buf_push_cstr(out, ") ") and buf.buf_push_u64(out, orig_b) and
+				buf.buf_push_cstr(out, "B -> ") and buf.buf_push_u64(out, kept_b) and buf.buf_push_byte(out, 66)
+			if not ok then return false end
+			shown += 1
+			item = doc.toks[item as usize].next_sib
+		end
+		if fcount > (shown as u64) then
+			ok = buf.buf_push_cstr(out, "\n  ... and ") and buf.buf_push_u64(out, fcount - (shown as u64)) and
+				buf.buf_push_cstr(out, " more (use /context folds)")
+			if not ok then return false end
+		end
+	end
+	return buf.buf_push_cstr(out, "\nInspect: /context fold <ordinal> or read(path=\"session:<ordinal>\")")
+end
+
+function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *const u8, sub_len: usize)
+	if sub_len > 5 and buf.bytes_starts_with(sub_ptr, sub_len, "fold ", 5) then
+		local ord, valid = buf.parse_u64(((sub_ptr as u64) + 5) as *const u8, sub_len - 5)
+		if not valid or ord == 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Usage: /context fold <1-based ordinal>")
+			return
+		end
+		local inspected: buf.Buf
+		if not buf.buf_init(&inspected, 0) then return end
+		defer buf.buf_free(&inspected)
+		local tab = tab_at(a, a.active_tab)
+		if a.browse and not load_full_history(a, tab) then return end
+		if context.inspect_message(&a.messages, ord, &inspected) then
+			tui.tui_append_lines(&a.tui_st, inspected.ptr as *const u8, inspected.len, true)
+		else
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Message ordinal not found in local session view.")
+		end
+		return
+	end
 	local data: buf.Buf
 	local text: buf.Buf
 	local _d = buf.buf_init(&data, 0)
@@ -3061,15 +3590,62 @@ function show_context(a: *AgentState, force: bool, tree: bool)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Context unavailable. Check the session and window size."); return
 	end
 	read_metrics(a, &doc)
+	if sub_len == 5 and buf.bytes_eq(sub_ptr, sub_len, "folds", 5) then
+		if append_json_folds_text(&doc, 0, &text) then
+			tui.tui_append_lines(&a.tui_st, text.ptr as *const u8, text.len, true)
+		end
+		return
+	end
 	if tree then
 		ok = buf.buf_push_cstr(&text, "Session nodes: ") and buf.buf_push_u64(&text, session_counter(&doc, "nodes")) and
 			buf.buf_push_cstr(&text, " | active leaf: #") and buf.buf_push_u64(&text, session_counter(&doc, "leaf"))
-	else
-		ok = buf.buf_push_cstr(&text, "Context ~") and buf.buf_push_u64(&text, a.view.used) and buf.buf_push_byte(&text, 47) and
-			buf.buf_push_u64(&text, a.view.window) and buf.buf_push_cstr(&text, " tokens · ") and buf.buf_push_u64(&text, a.view.folded) and
-			buf.buf_push_cstr(&text, " folded · ") and buf.buf_push_u64(&text, session_counter(&doc, "journalBytes")) and buf.buf_push_cstr(&text, " journal bytes")
+		if ok then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, text.ptr, text.len) end
+		return
 	end
-	if ok then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, text.ptr, text.len) end
+	local pct: u64 = 0
+	if a.view.window > 0 then pct = (a.view.used * 100) / a.view.window end
+	ok = buf.buf_push_cstr(&text, "Context ~") and buf.buf_push_u64(&text, a.view.used) and buf.buf_push_byte(&text, 47) and
+		buf.buf_push_u64(&text, a.view.window) and buf.buf_push_cstr(&text, " tokens (") and buf.buf_push_u64(&text, pct) and
+		buf.buf_push_cstr(&text, "%) · ") and buf.buf_push_u64(&text, a.view.folded) and
+		buf.buf_push_cstr(&text, " folded · ") and buf.buf_push_u64(&text, session_counter(&doc, "journalBytes")) and buf.buf_push_cstr(&text, " journal bytes")
+	local sys_b = session_counter(&doc, "systemBytes")
+	local sch_b = session_counter(&doc, "schemaBytes")
+	local msg_b = session_counter(&doc, "messagesBytes")
+	local msg_n = session_counter(&doc, "messages")
+	local inst_n = session_counter(&doc, "instructionsLoaded")
+	local inst_d = session_counter(&doc, "instructionsDeduped")
+	if ok and (sys_b > 0 or sch_b > 0 or msg_b > 0) then
+		ok = ok and buf.buf_push_cstr(&text, "\nBreakdown: system ") and buf.buf_push_u64(&text, sys_b) and
+			buf.buf_push_cstr(&text, "B (base ") and buf.buf_push_u64(&text, session_counter(&doc, "baseBytes")) and
+			buf.buf_push_cstr(&text, "B, instructions ") and buf.buf_push_u64(&text, session_counter(&doc, "instructionsBytes")) and
+			buf.buf_push_cstr(&text, "B [") and buf.buf_push_u64(&text, inst_n) and buf.buf_push_cstr(&text, " files, ") and
+			buf.buf_push_u64(&text, inst_d) and buf.buf_push_cstr(&text, " deduped], skills ") and
+			buf.buf_push_u64(&text, session_counter(&doc, "skillsBytes")) and buf.buf_push_cstr(&text, "B) · tools ") and
+			buf.buf_push_u64(&text, sch_b) and buf.buf_push_cstr(&text, "B · messages ") and
+			buf.buf_push_u64(&text, msg_b) and buf.buf_push_cstr(&text, "B (") and buf.buf_push_u64(&text, msg_n) and buf.buf_push_cstr(&text, " msgs)")
+	end
+	local phash: buf.Buf
+	if buf.buf_init(&phash, 16) then
+		defer buf.buf_free(&phash)
+		local _ph = extract_str_arg(&doc, 0, "promptHash", 10, &phash)
+		local hit_pct: u64 = 0
+		if a.total_in_tok > 0 then hit_pct = (a.total_cached_tok * 100) / a.total_in_tok end
+		ok = ok and buf.buf_push_cstr(&text, "\nPrompt cache: prefix ") and
+			(phash.len > 0 and buf.buf_push_bytes(&text, phash.ptr as *const u8, phash.len) or buf.buf_push_cstr(&text, "none")) and
+			buf.buf_push_cstr(&text, " (") and buf.buf_push_u64(&text, session_counter(&doc, "staticPrefixBytes")) and
+			buf.buf_push_cstr(&text, "B static, ") and buf.buf_push_u64(&text, session_counter(&doc, "promptPrefixChanges")) and
+			buf.buf_push_cstr(&text, " changes) · cached ") and buf.buf_push_u64(&text, a.total_cached_tok) and
+			buf.buf_push_byte(&text, 47) and buf.buf_push_u64(&text, a.total_in_tok) and
+			buf.buf_push_cstr(&text, " tok (") and buf.buf_push_u64(&text, hit_pct) and buf.buf_push_cstr(&text, "%)")
+	end
+	if ok and session_counter(&doc, "foldCount") > 0 then
+		ok = ok and buf.buf_push_byte(&text, 10) and append_json_folds_text(&doc, 8, &text)
+	end
+	if ok then tui.tui_append_lines(&a.tui_st, text.ptr as *const u8, text.len, true) end
+end
+
+function show_context(a: *AgentState, force: bool, tree: bool)
+	show_context_ex(a, force, tree, "" as *const u8, 0)
 end
 
 // Run one complete user prompt through the agent loop until the model finishes.
@@ -3184,6 +3760,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
 		return -1
 	end
+	queue_dispatch_commit(a)
 	if not prepare_model(a) then return -1 end
 	a.repeat_count = 0
 
@@ -3270,6 +3847,17 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			msg_arr.ptr as *const u8, msg_arr.len,
 			&reply
 		)
+		// Recover only from an explicit rejection before output. Use the same
+		// journal-backed projection as /compact; never discard a user turn.
+		if not ok and not peer and a.p_cfg.aborted == 0 and prov.can_reduce(&reply) and not progress.tick(a.p_cfg.progress) then
+			local before = msg_arr.len
+			local retries = reply.timing.retries + 1
+			if render_context(a, true, &msg_arr) and msg_arr.len < before then
+				ok = prov.provider_complete(&a.p_cfg, a.sys_prompt.ptr, a.sys_prompt.len, msg_arr.ptr, msg_arr.len, &reply)
+				reply.timing.retries += retries
+				reply.attempts += retries as u32
+			end
+		end
 		a.yield_on_steer = false
 		a.peer_text = 0 as *const buf.Buf
 		if (a.title_text as u64) ~= 0 then
@@ -3383,7 +3971,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			// Finish a running batch, but don't start stale work after a correction.
 			// Every advertised tool ID still needs a result before another user turn.
 			local single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
-			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_count(&a.tui_st) > 0 or (single and i > 0) then
+			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_has_steer(&a.tui_st) or (single and i > 0) then
 				local skipped: *const u8 = "Skipped: user supplied new instructions."
 				if single and i > 0 then skipped = "Skipped: one tool per response. Check the first result before continuing." end
 				if not a.ui_progress.steered and (a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled) then skipped = "Skipped: user interrupted." end
@@ -3665,7 +4253,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 			return 0
 		end
-		if a.steering or tui.tui_queue_count(&a.tui_st) > 0 then
+		if a.steering or tui.tui_queue_has_steer(&a.tui_st) then
 			settled = true
 			return 0
 		end
@@ -3690,6 +4278,7 @@ function print_help()
 	print_stdout("  abra update [--check]                   Install or check for a newer stable release\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
+	print_stdout("  abra doctor [--json]                    Validate configuration, prompt and environment\n")
 	print_stdout("  abra road approve|trusted|revoke        Manage Road devices locally\n")
 	print_stdout("  abra browse                             Join or create a session on this machine's shared server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
@@ -4591,7 +5180,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf): bool
 	defer buf.buf_free(&mjson)
 	local got = false
 	if a.remote_mode ~= 0 then
-		got = client.client_list_models(&a.remote_cli as *const client.RemoteClient, &mjson) and mjson.len > 0
+		got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
@@ -4750,7 +5339,20 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		if (requested as u64) == 0 then
 			buf.buf_clear(&pretty)
 			buf.buf_clear(&detail)
-			if opt.window > 0 and (not buf.buf_push_u64(&detail, opt.window) or not buf.buf_push_cstr(&detail, " context")) then return 0 end
+			local window = opt.window
+			local active = mode == PICK_SESSION and matches > 0 and init_sel == (menu_base + i) as i32
+			if active and a.p_cfg.model_window > 0 then window = a.p_cfg.model_window end
+			if window > 0 and (not buf.buf_push_u64(&detail, window) or not buf.buf_push_cstr(&detail, " context")) then return 0 end
+			if active and a.p_cfg.calls_mode ~= prov.CALLS_AUTO then
+				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
+				local mode_label = "single call"
+				if a.p_cfg.calls_mode == prov.CALLS_MULTI then mode_label = "parallel calls" end
+				if not buf.buf_push_cstr(&detail, mode_label) then return 0 end
+			end
+			if active and a.p_cfg.pricing.len > 0 then
+				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
+				if not buf.buf_push_bytes(&detail, a.p_cfg.pricing.ptr, a.p_cfg.pricing.len) then return 0 end
+			end
 			if opt.levels ~= 0 then
 				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
 				local bits = opt.levels
@@ -5415,12 +6017,10 @@ function handle_cmd_skills(a: *AgentState, out_final: *buf.Buf)
 		if not road_extension(a, false, "", 0, "", 0, out_final) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "No Road skills available.") end
 		return
 	end
-	local cat: prompts.ExtCatalog
-	if not prompts.ext_catalog_init(&cat) then
-		return
-	end
-	defer prompts.ext_catalog_free(&cat)
-	local cnt = prompts.discover_skills(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
+	local skills = prompts.skill_cache_get(&a.skills, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len)
+	if (skills as u64) == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot load skills."); return end
+	local cat = skills[0]
+	local cnt = prompts.ext_catalog_count(skills)
 	if cnt == 0 then
 		if a.tui_st.raw_active ~= 0 then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No skills found (.abra/.agents/.claude/skills)")
@@ -5503,13 +6103,10 @@ function handle_cmd_skill(a: *AgentState, arg_ptr: *const u8, arg_len: usize, ou
 		return
 	end
 
-	local cat: prompts.ExtCatalog
-	if not prompts.ext_catalog_init(&cat) then
-		return
-	end
-	defer prompts.ext_catalog_free(&cat)
-	local _ns = prompts.discover_skills(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, &cat)
-	local idx = prompts.ext_catalog_find(&cat as *const prompts.ExtCatalog, name_ptr, name_len)
+	local skills = prompts.skill_cache_get(&a.skills, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len)
+	if (skills as u64) == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot load skills."); return end
+	local cat = skills[0]
+	local idx = prompts.ext_catalog_find(skills, name_ptr, name_len)
 	if idx < 0 then
 		if a.tui_st.raw_active ~= 0 then
 			local nf: buf.Buf
@@ -6000,6 +6597,17 @@ end
 
 function road_admin(a: *AgentState, trusted: bool, interactive: bool, target: *const u8): bool
 	if not a.shared or a.remote_cli.road then return false end
+	local more = true
+	while more do
+		more = false
+		if not road_decision(a, trusted, interactive, target, &more) then return false end
+	end
+	return true
+end
+
+// One notification may cover several approvals. Refresh between decisions so
+// a second terminal can resolve or revoke a request while this menu is open.
+function road_decision(a: *AgentState, trusted: bool, interactive: bool, target: *const u8, more: *bool): bool
 	local cmd: buf.Buf
 	local rows: buf.Buf
 	local title: buf.Buf
@@ -6090,6 +6698,7 @@ function road_admin(a: *AgentState, trusted: bool, interactive: bool, target: *c
 		if not buf.buf_push_byte(&cmd, decision) or not buf.buf_push_byte(&cmd, 32) or not buf.buf_push_bytes(&cmd, &rows.ptr[selected], 32) then return false end
 	end
 	if not client.road_request(&a.remote_cli, "/v1/road", &cmd, &rows) then return false end
+	more[0] = interactive and not trusted and menu.count > 1
 	if interactive then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Road access updated.") else print_stdout("Road access updated.\n") end
 	return true
 end
@@ -6167,7 +6776,10 @@ function road_browser(a: *AgentState): bool
 	local _init_remote = buf.buf_init(&prompt, 0) and buf.buf_init(&final, 0)
 	defer buf.buf_free(&prompt)
 	defer buf.buf_free(&final)
-	if interactive(&remote, &prompt, &final) ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check the host connection and session access.") end
+	if interactive(&remote, &prompt, &final) ~= 0 then
+		if remote.remote_cli.incompatible then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Incompatible Abra protocol. Update both machines.")
+		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open Road sessions. Check the host connection and session access.") end
+	end
 	return true
 end
 
@@ -6357,13 +6969,18 @@ function run_rpc_loop(a: *AgentState): i64
 			local _mn = buf.buf_ensure_nul(&a.p_cfg.model)
 			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "get_state", 9, true, a.p_cfg.model.ptr as *const u8)
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "reload", 6) then
-			agent_reset_acp_session(a)
-			sync_tool_flags(a)
-			if a.no_plugins == 0 then
-				local _rp = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+			local diag: buf.Buf
+			local _di = buf.buf_init(&diag, 128)
+			local _rb = agent_reload_transactional(a, &diag)
+			local _dn = buf.buf_ensure_nul(&diag)
+			if _rb then
+				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, true, "reloaded")
+			elseif diag.len > 0 then
+				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, false, diag.ptr as *const u8)
+			else
+				local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, false, "reload failed")
 			end
-			local _rb = agent_rebuild_system_prompt(a)
-			local _ok = rpc.rpc_emit_response(id_b.ptr as *const u8, id_b.len, "reload", 6, _rb, "reloaded")
+			buf.buf_free(&diag)
 		elseif buf.bytes_eq(ty_b.ptr as *const u8, ty_b.len, "set_model", 9) then
 			if extract_str_arg(&doc, 0, "model", 5, &msg_b) then
 				if pstore.provider_store_resolve_model(&a.prov_store, msg_b.ptr as *const u8, msg_b.len, a.envp, &a.p_cfg) and sync_acp_client(a) then
@@ -6584,6 +7201,15 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	t.cached_tokens = a.total_cached_tok
 end
 
+function swap_tab_queue(a: *AgentState, t: *SessionTab)
+	local ui = &a.tui_st
+	local data = t.queued_text; t.queued_text = ui.queue_pool; ui.queue_pool = data
+	data = t.queued_items; t.queued_items = ui.queue_offs; ui.queue_offs = data
+	local id = t.queued_selection; t.queued_selection = ui.queue_sel; ui.queue_sel = id
+	id = t.queued_next; t.queued_next = ui.queue_next_id; ui.queue_next_id = id
+	ui.queue_rev += 1
+end
+
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	agent_reset_acp_session(a)
 	mcp.disconnect(&a.mcp_servers)
@@ -6595,6 +7221,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	if (t as u64) == 0 then
 		return
 	end
+	swap_tab_queue(a, t)
 	local _lm = tab_buf_copy(&a.messages, t.messages.ptr as *const u8, t.messages.len)
 	local _cards = tab_buf_copy(&a.cards, t.cards.ptr, t.cards.len)
 	if a.automatic then swap_tab_history(a, t) end
@@ -6648,6 +7275,17 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 		buf.buf_clear(&a.p_cfg.model)
 	end
 
+	// A tab restored from the saved workspace reopens its journal on first use.
+	if a.automatic and not a.shared and a.has_session == 0 and a.sess_path.len > 0 then
+		if not buf.buf_ensure_nul(&a.sess_path) or not open_history_at(a, a.sess_path.ptr as *const u8, false) then
+			if host.fs_exists(a.sess_path.ptr as *const u8) ~= 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot reopen the saved tab session.")
+			end
+		end
+	end
+	// Restored local tabs have no cached transcript, so replay their history.
+	if a.remote_mode == 0 and a.msg_count > 0 and t.tx_count == 0 then replay_history(a) end
+
 	if a.remote_mode ~= 0 or (t.flags & 1) ~= 0 then
 		if not refresh_transcript(a, t) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.") end
 	end
@@ -6659,13 +7297,19 @@ function tab_switch(a: *AgentState, target_idx: usize, draft: *buf.Buf)
 	if target_idx >= a.tab_count or target_idx == a.active_tab then
 		return
 	end
-	if not select_branch(a, tab_at(a, target_idx).leaf_id) then return end
 	tab_save_active(a, draft as *const buf.Buf)
+	if not select_branch(a, tab_at(a, target_idx).leaf_id) then return end
+	swap_tab_queue(a, tab_at(a, a.active_tab))
 	if a.automatic then swap_tab_history(a, tab_at(a, a.active_tab)) end
 	tab_load_active(a, target_idx, draft)
+	save_tab_state(a)
 end
 
 function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draft: *buf.Buf): bool
+	return tab_create_seeded(a, title_ptr, title_len, draft, 0 as *buf.Buf)
+end
+
+function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usize, draft: *buf.Buf, seed: *buf.Buf): bool
 	if a.tab_count > 0 then
 		tab_save_active(a, draft as *const buf.Buf)
 	end
@@ -6674,13 +7318,19 @@ function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draf
 		return false
 	end
 	local t = tab_at(a, idx as usize)
-	if not select_branch(a, 0) or (a.remote_mode ~= 0 and not remote_tab_create(a, t.title.ptr, t.title.len, t.model_spec.ptr, t.model_spec.len, &t.remote_id)) then
+	local created = select_branch(a, 0)
+	if created and a.remote_mode ~= 0 then
+		if (seed as u64) ~= 0 then created = client.create_json(&a.remote_cli, seed, &t.remote_id)
+		else created = remote_tab_create(a, t.title.ptr, t.title.len, t.model_spec.ptr, t.model_spec.len, &t.remote_id) end
+	end
+	if not created then
 		tab_free_fields(t)
 		a.tab_count -= 1
 		a.tabs.len = a.tab_count * sizeof(SessionTab)
 		if a.remote_mode ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to create remote session.") end
 		return false
 	end
+	swap_tab_queue(a, tab_at(a, a.active_tab))
 	if a.automatic then swap_tab_history(a, tab_at(a, a.active_tab)) end
 	a.active_tab = idx as usize
 	context.free(&a.view)
@@ -6701,7 +7351,28 @@ function tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, draf
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 	append_tui_banner(a)
+	save_tab_state(a)
 	return true
+end
+
+function tab_reopen(a: *AgentState, draft: *buf.Buf)
+	if a.closed_tabs.len == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No closed tabs to reopen.")
+		return
+	end
+	local top = a.closed_tabs.len - sizeof(SessionTab)
+	local saved = &a.closed_tabs.ptr[top] as *SessionTab
+	if not buf.buf_reserve(&a.tabs, sizeof(SessionTab)) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot allocate a tab.")
+		return
+	end
+	local idx = a.tab_count
+	local slot = &a.tabs.ptr[a.tabs.len] as *SessionTab
+	slot[0] = saved[0]
+	a.closed_tabs.len = top
+	a.tab_count += 1
+	a.tabs.len += sizeof(SessionTab)
+	tab_switch(a, idx, draft)
 end
 
 function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
@@ -6716,14 +7387,38 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Return to the background tab before closing it.")
 		return false
 	end
+	local remember = a.remote_mode == 0 or a.browse
+	if remember and not buf.buf_reserve(&a.closed_tabs, sizeof(SessionTab)) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot save the closed tab.")
+		return false
+	end
 	if idx == a.active_tab then
+		if remember then tab_save_active(a, draft) end
 		local leaf: u32 = 0
 		if idx + 1 < a.tab_count then leaf = tab_at(a, idx + 1).leaf_id
 		elseif idx > 0 then leaf = tab_at(a, idx - 1).leaf_id end
 		if not select_branch(a, leaf) then return false end
-		if a.automatic then detach_history(a) end
+		if a.automatic then swap_tab_history(a, tab_at(a, idx)) end
 	end
-	if a.shared and a.tab_count == 1 then unlink_tab(tab_at(a, idx)) end
+	if remember then
+		// Move ownership, but don't hold journal locks or notification sockets
+		// for closed tabs. Durable tabs load fresh data when reopened.
+		local source = tab_at(a, idx)
+		local saved = &a.closed_tabs.ptr[a.closed_tabs.len] as *SessionTab
+		saved[0] = source[0]
+		a.closed_tabs.len += sizeof(SessionTab)
+		host.mem_zero(source as *u8, sizeof(SessionTab))
+		source.parked.fd = -1
+		release_queue(saved)
+		if saved.parked.fd >= 0 then sess.session_close(&saved.parked) end
+		if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
+		saved.link_fd = 0
+		if a.shared then buf.buf_clear(&saved.remote_id) end
+		if saved.saved_path.len > 0 or a.browse then
+			buf.buf_free(&saved.tx_pool); buf.buf_free(&saved.tx_offs); saved.tx_count = 0
+			buf.buf_free(&saved.messages); buf.buf_free(&saved.cards); saved.msg_count = 0
+		end
+	end
 	if a.tab_count <= 1 then
 		context.free(&a.view)
 		a.tui_st.literal_draft = false
@@ -6763,6 +7458,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		sync_tui_status(a)
 		tabs_sync_tui(a)
 		append_tui_banner(a)
+		save_tab_state(a)
 		return true
 	end
 
@@ -6791,6 +7487,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		end
 		tabs_sync_tui(a)
 	end
+	save_tab_state(a)
 	return true
 end
 
@@ -6828,6 +7525,7 @@ function tab_rename_active(a: *AgentState, name_ptr: *const u8, name_len: usize)
 		return
 	end
 	tabs_sync_tui(a)
+	save_tab_state(a)
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Renamed active tab.")
 end
 
@@ -6910,6 +7608,9 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 		end
 		local _tc2 = tab_create(a, np, nl, draft)
 		return
+	elseif buf.bytes_ieq(ap, al, "reopen", 6) then
+		tab_reopen(a, draft)
+		return
 	elseif buf.bytes_ieq(ap, al, "close", 5) then
 		local _cl = tab_close(a, a.active_tab, draft)
 		return
@@ -6948,6 +7649,642 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 		i = i + 1
 	end
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Tab not found.")
+end
+
+// ============================================================================
+// Branches (`/tree`), forks (`/fork`), Markdown export and tab workspace state
+// ============================================================================
+
+// Re-read the provider history at the journal's current leaf without reopening
+// the file. The display and the model prefix both follow the selected branch.
+function reload_active_branch(a: *AgentState): bool
+	if a.has_session == 0 then return false end
+	local messages: buf.Buf
+	local cards: buf.Buf
+	if not buf.buf_init(&messages, 0) then return false end
+	if not buf.buf_init(&cards, 0) then
+		buf.buf_free(&messages)
+		return false
+	end
+	local count: u64 = 0
+	local stats: journal.Stats
+	if not journal.restore_chat(&a.session, &messages, &count, &stats, &cards) then
+		buf.buf_free(&messages)
+		buf.buf_free(&cards)
+		return false
+	end
+	agent_reset_acp_session(a)
+	local old = a.messages
+	a.messages = messages
+	messages = old
+	old = a.cards
+	a.cards = cards
+	cards = old
+	buf.buf_free(&messages)
+	buf.buf_free(&cards)
+	a.msg_count = count
+	context.free(&a.view)
+	a.view.boundary = stats.boundary
+	a.view.coarse = stats.coarse
+	a.view.allowance = stats.allowance
+	a.view.rate = stats.rate
+	a.view.cached = stats.cache_read
+	a.journal_failed = false
+	a.uncertain = stats.uncertain
+	a.turn_count = stats.turns
+	a.total_in_tok = stats.input
+	a.total_out_tok = stats.output
+	a.total_cached_tok = stats.cached
+	a.saved_title = stats.title_id
+	if a.tab_count > 0 then reset_tab_title(a, stats.title_id) end
+	return true
+end
+
+// Adopt another project's working directory before resuming its journal.
+function switch_project_root(a: *AgentState, dir_ptr: *const u8, dir_len: usize): bool
+	local dir: buf.Buf
+	if not buf.buf_init(&dir, dir_len + 1) then return false end
+	defer buf.buf_free(&dir)
+	if not buf.buf_push_bytes(&dir, dir_ptr, dir_len) or not buf.buf_ensure_nul(&dir) then return false end
+	if host.fs_chdir(dir.ptr as *const u8) ~= 0 then return false end
+	mcp.disconnect(&a.mcp_servers)
+	buf.buf_clear(&a.cwd)
+	local tmp_c: [4096]u8
+	if host.fs_getcwd(&tmp_c[0], 4096) > 0 then
+		local _c1 = buf.buf_push_cstr(&a.cwd, &tmp_c[0] as *const u8)
+		local _c2 = buf.buf_ensure_nul(&a.cwd)
+		a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
+	end
+	if a.no_plugins == 0 then
+		local _pl = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+	end
+	local _rb = agent_rebuild_system_prompt(a)
+	return true
+end
+
+function tree_notice(a: *AgentState, target: u64)
+	local text: buf.Buf
+	if not buf.buf_init(&text, 64) then return end
+	defer buf.buf_free(&text)
+	if buf.buf_push_cstr(&text, "Switched to node #") and buf.buf_push_u64(&text, target) then
+		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, text.ptr as *const u8, text.len)
+	end
+end
+
+// Move the journal leaf and replay the branch it selects.
+function tree_apply(a: *AgentState, target: u32): bool
+	if target == 0 or target > a.session.node_count then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown session node.")
+		return false
+	end
+	local previous = a.session.hdr.leaf_id
+	if not sess.session_set_leaf(&a.session, target) then
+		log_failure(a, "journal_branch", 0, 0 as *const prov.LlmReply)
+		a.journal_failed = true
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch saved branch. Reopen the session.")
+		return false
+	end
+	if not reload_active_branch(a) then
+		if not sess.session_set_leaf(&a.session, previous) then a.journal_failed = true end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read the selected branch.")
+		return false
+	end
+	replay_history(a)
+	sync_tui_status(a)
+	tabs_sync_tui(a)
+	save_tab_state(a)
+	tree_notice(a, target as u64)
+	return true
+end
+
+// Shared journals belong to the server. Fork a committed prefix into a new
+// tab without moving the head seen by other terminals or including a partial turn.
+function fork_snapshot(a: *AgentState, tree: bool, arg: *const u8, n: usize): bool
+	local source = tab_at(a, a.active_tab)
+	local raw: buf.Buf
+	local body: buf.Buf
+	local text: buf.Buf
+	local _init = buf.buf_init(&raw, 0) and buf.buf_init(&body, 0) and buf.buf_init(&text, 0)
+	defer buf.buf_free(&raw)
+	defer buf.buf_free(&body)
+	defer buf.buf_free(&text)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not client.get_session(&a.remote_cli, &source.remote_id, "", &raw) or not json.json_parse(&doc, raw.ptr, raw.len) then return false end
+	local arr = json.json_obj_get(&doc, 0, "messages", 8)
+	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
+	local p, size = json.json_raw_slice(&doc, arr)
+	if size <= 2 then return false end
+	p = &p[1]; size -= 2
+	if tree then
+		local menu: tui.TuiMenu
+		tui.tui_menu_init(&menu)
+		defer tui.tui_menu_free(&menu)
+		local ids: buf.Buf
+		if not buf.buf_init(&ids, 0) then return false end
+		defer buf.buf_free(&ids)
+		local item = json.json_arr_get(&doc, arr, 0)
+		local prefix: usize = 0
+		while item >= 0 do
+			local role, len = json.json_raw_slice(&doc, json.json_obj_get(&doc, item, "role", 4))
+			if buf.bytes_eq(role, len, "user", 4) and extract_str_arg(&doc, item, "content", 7, &text) then
+				if not tui.tui_menu_add(&menu, text.ptr, text.len, "branch here", 11) or not buf.buf_push_bytes(&ids, &item as *const u8, 4) or not buf.buf_push_bytes(&ids, &prefix as *const u8, 8) then return false end
+			end
+			local obj, len_obj = json.json_raw_slice(&doc, item)
+			prefix = ((obj as u64) - (p as u64)) as usize + len_obj
+			item = doc.toks[item as usize].next_sib
+		end
+		if menu.count == 0 then return false end
+		local pick: i32 = -1
+		if n == 0 then pick = tui.tui_select(&a.tui_st, "Session tree / edit in new tab", &menu, (menu.count - 1) as i32, true)
+		else
+			local number, valid = buf.parse_u64(arg, n)
+			if not valid or number == 0 or number > (menu.count as u64) then return false end
+			pick = (number - 1) as i32
+		end
+		if pick < 0 then return true end
+		local off = (pick as usize) * 12
+		host.mem_copy(&item as *u8, &ids.ptr[off], 4)
+		host.mem_copy(&size as *u8, &ids.ptr[off + 4], 8)
+		if not extract_str_arg(&doc, item, "content", 7, &text) then return false end
+		arg = "Branch"; n = 6
+	end
+	if n == 0 then arg = "Fork"; n = 4 end
+	if a.remote_mode ~= 0 then
+		if not buf.buf_push_cstr(&body, "{\"title\":") or not buf.buf_push_json_str(&body, arg, n) then return false end
+		local fields: [6]*const u8
+		fields[0] = "cwd"; fields[1] = "model"; fields[2] = "readOnly"; fields[3] = "codeMode"; fields[4] = "subagents"; fields[5] = "agent"
+		local i: usize = 0
+		while i < 6 do
+			local field = fields[i]
+			local id = json.json_obj_get(&doc, 0, field, buf.cstr_len(field))
+			if id >= 0 then
+				local value, len = json.json_raw_slice(&doc, id)
+				if not buf.buf_push_cstr(&body, ",\"") or not buf.buf_push_cstr(&body, field) or not buf.buf_push_cstr(&body, "\":") then return false end
+				if doc.toks[id as usize].kind == json.JSON_STR then value = ((value as u64) - 1) as *const u8; len += 2 end
+				if not buf.buf_push_bytes(&body, value, len) then return false end
+			end
+			i += 1
+		end
+		if a.no_session ~= 0 and not buf.buf_push_cstr(&body, ",\"ephemeral\":true") then return false end
+		if not buf.buf_push_cstr(&body, ",\"messages\":[") or not buf.buf_push_bytes(&body, p, size) or not buf.buf_push_cstr(&body, "]}") then return false end
+	end
+	if not tab_create_seeded(a, arg, n, 0 as *buf.Buf, &body) then return false end
+	local dest = tab_at(a, a.active_tab)
+	if a.shared and (not tab_buf_copy(&a.messages, p, size) or not shared_session(a, dest)) then return false end
+	if not refresh_transcript(a, dest) then return false end
+	if tree then
+		if not tab_buf_copy(&a.tui_st.busy_draft, text.ptr, text.len) then return false end
+		a.tui_st.busy_cursor = text.len
+		a.tui_st.literal_draft = true
+	end
+	return true
+end
+
+function command_tree(a: *AgentState, arg_ptr: *const u8, arg_len: usize): bool
+	if a.shared or a.remote_mode ~= 0 then
+		if fork_snapshot(a, true, arg_ptr, arg_len) then return true end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot branch here. Choose an existing user message.")
+		return false
+	end
+	if a.has_session == 0 then
+		show_context(a, false, true)
+		return false
+	end
+	local s: usize = 0
+	local e: usize = arg_len
+	while s < e and (arg_ptr[s] == 32 or arg_ptr[s] == 9) do s = s + 1 end
+	while e > s and (arg_ptr[e - 1] == 32 or arg_ptr[e - 1] == 9) do e = e - 1 end
+	if e > s then
+		local num, ok = buf.parse_u64(((arg_ptr as u64) + (s as u64)) as *const u8, e - s)
+		if ok and num <= 4294967295 then return tree_apply(a, num as u32) end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Usage: /tree [node]")
+		return false
+	end
+	local nodes: buf.Buf
+	local label: buf.Buf
+	local note: buf.Buf
+	local kind: buf.Buf
+	if not buf.buf_init(&nodes, 0) then return false end
+	defer buf.buf_free(&nodes)
+	if not buf.buf_init(&label, 128) then return false end
+	defer buf.buf_free(&label)
+	if not buf.buf_init(&note, 64) then return false end
+	defer buf.buf_free(&note)
+	if not buf.buf_init(&kind, 16) then return false end
+	defer buf.buf_free(&kind)
+	if not journal.tree_nodes(&a.session as *const sess.Session, &nodes) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read the saved session tree.")
+		return false
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, nodes.ptr as *const u8, nodes.len) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read the saved session tree.")
+		return false
+	end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local ids: buf.Buf
+	if not buf.buf_init(&ids, 0) then return false end
+	defer buf.buf_free(&ids)
+	local initial: i32 = 0
+	local item = json.json_arr_get(&doc, 0, 0)
+	while item >= 0 do
+		buf.buf_clear(&label)
+		buf.buf_clear(&note)
+		buf.buf_clear(&kind)
+		local _k = extract_str_arg(&doc, item, "kind", 4, &kind)
+		local id = positive_field(&doc, item, "id", 0)
+		local okp = buf.buf_push_cstr(&label, "#") and buf.buf_push_u64(&label, id) and buf.buf_push_byte(&label, 32)
+		if okp and kind.len > 0 then okp = buf.buf_push_bytes(&label, kind.ptr as *const u8, kind.len) end
+		local _n = extract_str_arg(&doc, item, "note", 4, &note)
+		okp = okp and extract_str_arg(&doc, item, "label", 5, &kind)
+		if okp and kind.len > 0 then
+			okp = buf.buf_push_cstr(&label, "  ") and tui.tui_sanitize_into(&label, kind.ptr as *const u8, kind.len, false) ~= false
+		end
+		if not okp then break end
+		local row: [1]u64
+		row[0] = id
+		if not buf.buf_push_bytes(&ids, &row[0] as *const u8, 8) then break end
+		if buf.bytes_starts_with(note.ptr as *const u8, note.len, "current", 7) then initial = menu.count as i32 end
+		if not tui.tui_menu_add(&menu, label.ptr as *const u8, label.len, note.ptr as *const u8, note.len) then break end
+		item = doc.toks[item as usize].next_sib
+	end
+	if menu.count == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No saved messages to branch from.")
+		return false
+	end
+	local choice = tui.tui_select(&a.tui_st, "Session tree", &menu as *const tui.TuiMenu, initial, true)
+	if choice < 0 or (choice as usize) >= menu.count then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Branch unchanged.")
+		return false
+	end
+	local row = ids.ptr as *const u64
+	return tree_apply(a, row[choice as usize] as u32)
+end
+
+// Fork the active branch into its own session file and open it in a new tab.
+function command_fork(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
+	if a.shared or a.remote_mode ~= 0 then
+		if not fork_snapshot(a, false, arg_ptr, arg_len) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot fork this session. Check the connection and message history.") end
+		return
+	end
+	if not a.automatic then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Fork needs project history (not --no-session or --session).")
+		return
+	end
+	if a.has_session == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Nothing to fork yet. Send a prompt first.")
+		return
+	end
+	local s: usize = 0
+	local e: usize = arg_len
+	while s < e and (arg_ptr[s] == 32 or arg_ptr[s] == 9) do s = s + 1 end
+	while e > s and (arg_ptr[e - 1] == 32 or arg_ptr[e - 1] == 9) do e = e - 1 end
+	local title_ptr = ((arg_ptr as u64) + (s as u64)) as *const u8
+	local title_len = e - s
+	local forked: sess.Session
+	local fpath: buf.Buf
+	if not buf.buf_init(&fpath, 0) then return end
+	defer buf.buf_free(&fpath)
+	if not sess.history_fork(&a.session as *const sess.Session, &a.home, &forked, &fpath, title_ptr, title_len) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot fork this conversation.")
+		return
+	end
+	if not tab_create(a, title_ptr, title_len, 0 as *buf.Buf) then
+		sess.session_close(&forked)
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open a tab for the fork.")
+		return
+	end
+	a.session = forked
+	a.has_session = 1
+	a.journal_failed = false
+	local _sp = tab_buf_copy(&a.sess_path, fpath.ptr as *const u8, fpath.len) and buf.buf_ensure_nul(&a.sess_path)
+	if not reload_active_branch(a) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Forked conversation cannot be read.")
+		return
+	end
+	replay_history(a)
+	sync_tui_status(a)
+	tabs_sync_tui(a)
+	save_tab_state(a)
+	local text: buf.Buf
+	if not buf.buf_init(&text, 160) then return end
+	defer buf.buf_free(&text)
+	if buf.buf_push_cstr(&text, "Forked into tab ") and buf.buf_push_u64(&text, (a.active_tab + 1) as u64) and
+		buf.buf_push_cstr(&text, " · ") and buf.buf_push_bytes(&text, fpath.ptr as *const u8, fpath.len) then
+		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, text.ptr as *const u8, text.len)
+	end
+end
+
+// Write the active conversation as Markdown. Tool bodies are opt-in.
+function command_export(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
+	local with_tools = false
+	local path: buf.Buf
+	if not buf.buf_init(&path, 0) then return end
+	defer buf.buf_free(&path)
+	local i: usize = 0
+	while i < arg_len do
+		while i < arg_len and (arg_ptr[i] == 32 or arg_ptr[i] == 9) do i = i + 1 end
+		local start = i
+		while i < arg_len and arg_ptr[i] ~= 32 and arg_ptr[i] ~= 9 do i = i + 1 end
+		if i == start then break end
+		local tok = ((arg_ptr as u64) + (start as u64)) as *const u8
+		local tlen = i - start
+		if buf.bytes_eq(tok, tlen, "--tools", 7) or buf.bytes_eq(tok, tlen, "-t", 2) then
+			with_tools = true
+		elseif buf.bytes_eq(tok, tlen, "--no-tools", 10) then
+			with_tools = false
+		elseif tlen > 0 then
+			buf.buf_clear(&path)
+			if not buf.buf_push_bytes(&path, tok, tlen) then return end
+		end
+	end
+	local md: buf.Buf
+	if not buf.buf_init(&md, 1024) then return end
+	defer buf.buf_free(&md)
+	local t = tab_at(a, a.active_tab)
+	local title: *const buf.Buf = 0 as *const buf.Buf
+	if (t as u64) ~= 0 then title = &t.title end
+	if a.browse and not load_full_history(a, t) then return end
+	if not journal.markdown(&a.messages as *const buf.Buf, title, with_tools, &md) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot export this conversation.")
+		return
+	end
+	local dest: buf.Buf
+	if not buf.buf_init(&dest, 0) then return end
+	defer buf.buf_free(&dest)
+	if path.len == 0 then
+		local okp = buf.buf_push_bytes(&dest, a.cwd.ptr as *const u8, a.cwd.len) and buf.buf_push_byte(&dest, 47)
+		local stem_ptr: *const u8 = 0 as *const u8
+		local stem_len: usize = 0
+		if a.has_session ~= 0 and a.sess_path.len > 5 then
+			local j = a.sess_path.len - 5
+			while j > 0 and a.sess_path.ptr[j - 1] ~= 47 do j = j - 1 end
+			stem_ptr = ((a.sess_path.ptr as u64) + (j as u64)) as *const u8
+			stem_len = a.sess_path.len - 5 - j
+		end
+		if stem_len > 0 then
+			okp = okp and buf.buf_push_bytes(&dest, stem_ptr, stem_len)
+		else
+			okp = okp and buf.buf_push_cstr(&dest, "abra-export")
+		end
+		if not okp or not buf.buf_push_cstr(&dest, ".md") or not buf.buf_ensure_nul(&dest) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot resolve the export path.")
+			return
+		end
+	else
+		if path.ptr[0] == 47 then
+			if not buf.buf_push_bytes(&dest, path.ptr as *const u8, path.len) then return end
+		else
+			if not buf.buf_push_bytes(&dest, a.cwd.ptr as *const u8, a.cwd.len) or not buf.buf_push_byte(&dest, 47) or
+				not buf.buf_push_bytes(&dest, path.ptr as *const u8, path.len) then return end
+		end
+		if not buf.buf_ensure_nul(&dest) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot resolve the export path.")
+			return
+		end
+	end
+	if not pstore.save_private(dest.ptr as *const u8, &md) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot write the Markdown export.")
+		return
+	end
+	local text: buf.Buf
+	if not buf.buf_init(&text, 192) then return end
+	defer buf.buf_free(&text)
+	if buf.buf_push_cstr(&text, "Exported Markdown to ") and buf.buf_push_bytes(&text, dest.ptr as *const u8, dest.len) and
+		buf.buf_push_cstr(&text, " (") and buf.buf_push_u64(&text, md.len as u64) and buf.buf_push_cstr(&text, " bytes)") then
+		tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_OK, text.ptr as *const u8, text.len)
+	end
+end
+
+// Resume a conversation from any project. The recorded working directory of
+// the chosen journal becomes the active project directory.
+function resume_all(a: *AgentState): bool
+	if not a.automatic then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Project history is disabled by --session or --no-session.")
+		return false
+	end
+	local pool: buf.Buf
+	local entries: buf.Buf
+	if not buf.buf_init(&pool, 0) then return false end
+	defer buf.buf_free(&pool)
+	if not buf.buf_init(&entries, 0) then return false end
+	defer buf.buf_free(&entries)
+	local ok = sess.history_list_all(&a.home, &pool, &entries)
+	local count = entries.len / sizeof(sess.Recent)
+	if not ok or count == 0 then
+		local msg: *const u8 = "No saved conversations."
+		if not ok then msg = "Could not read project history." end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, msg)
+		return false
+	end
+	local list = entries.ptr as *const sess.Recent
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local title: buf.Buf
+	local desc: buf.Buf
+	if not buf.buf_init(&title, 0) then return false end
+	defer buf.buf_free(&title)
+	if not buf.buf_init(&desc, 0) then return false end
+	defer buf.buf_free(&desc)
+	local i: usize = 0
+	while i < count do
+		local e = &list[i]
+		local tp = ((pool.ptr as u64) + (e.title_off as u64)) as *const u8
+		buf.buf_clear(&title)
+		buf.buf_clear(&desc)
+		local _safe = tui.tui_sanitize_into(&title, tp, e.title_len, false)
+		if title.len == 0 then local _empty = buf.buf_push_cstr(&title, "Untitled") end
+		history_age(&desc, e.updated)
+		if e.cwd_len > 0 and e.cwd_off + e.cwd_len <= pool.len then
+			local cp = ((pool.ptr as u64) + (e.cwd_off as u64)) as *const u8
+			local _sep = buf.buf_push_cstr(&desc, " · ")
+			local _cwd_txt = tui.tui_sanitize_into(&desc, cp, e.cwd_len, false)
+		end
+		local path = ((pool.ptr as u64) + (e.path_off as u64)) as *const u8
+		if buf.bytes_eq(path, e.path_len, a.sess_path.ptr as *const u8, a.sess_path.len) then
+			local _cur = buf.buf_push_cstr(&desc, " · current")
+		end
+		if not tui.tui_menu_add(&menu, title.ptr as *const u8, title.len, desc.ptr as *const u8, desc.len) then return false end
+		i = i + 1
+	end
+	local choice = tui.tui_select(&a.tui_st, "Resume conversation (all projects)", &menu as *const tui.TuiMenu, 0, true)
+	if choice < 0 then return false end
+	local e = &list[choice as usize]
+	local path = ((pool.ptr as u64) + (e.path_off as u64)) as *const u8
+	if buf.bytes_eq(path, e.path_len, a.sess_path.ptr as *const u8, a.sess_path.len) then
+		replay_history(a)
+		return true
+	end
+	i = 0
+	while i < a.tab_count do
+		local tab = tab_at(a, i)
+		if buf.bytes_eq(tab.saved_path.ptr as *const u8, tab.saved_path.len, path, e.path_len) then
+			tab_switch(a, i, 0 as *buf.Buf)
+			return true
+		end
+		i = i + 1
+	end
+	local moved = false
+	local previous: buf.Buf
+	if not buf.buf_init(&previous, a.cwd.len + 1) then return false end
+	defer buf.buf_free(&previous)
+	if not tab_buf_copy(&previous, a.cwd.ptr, a.cwd.len) then return false end
+	if e.cwd_len > 0 and e.cwd_off + e.cwd_len <= pool.len then
+		local cp = ((pool.ptr as u64) + (e.cwd_off as u64)) as *const u8
+		if not buf.bytes_eq(cp, e.cwd_len, a.cwd.ptr as *const u8, a.cwd.len) then
+			if not switch_project_root(a, cp, e.cwd_len) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot enter the saved project directory.")
+				return false
+			end
+			moved = true
+		end
+	end
+	local resumed = false
+	if a.shared then resumed = resume_shared(a, path, e.path_len)
+	else resumed = open_history_at(a, path, true) end
+	if not resumed then
+		if moved and not switch_project_root(a, previous.ptr, previous.len) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not restore the prior directory.") end
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot resume: session is in use or unreadable.")
+		return false
+	end
+	replay_history(a)
+	sync_tui_status(a)
+	tabs_sync_tui(a)
+	save_tab_state(a)
+	if not moved and e.cwd_len == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Resumed without a recorded project directory; the working directory is unchanged.")
+	end
+	return true
+end
+
+// ---- Tab workspace state and draft stashing ----
+
+function tabs_state_file(a: *AgentState, out: *buf.Buf, create: bool): bool
+	buf.buf_clear(out)
+	local id: [8]u8
+	if not sess.project_id(&a.cwd, &id[0]) then return false end
+	if a.home.len == 0 or a.home.ptr[0] ~= 47 then return false end
+	local dir: buf.Buf
+	if not buf.buf_init(&dir, 0) then return false end
+	defer buf.buf_free(&dir)
+	local okp = buf.buf_push_bytes(&dir, a.home.ptr, a.home.len) and buf.buf_push_cstr(&dir, "/.abra") and buf.buf_ensure_nul(&dir)
+	if not okp then return false end
+	if create then
+		local rc0 = host.fs_mkdir(dir.ptr as *const u8, 448)
+		if rc0 ~= 0 and rc0 ~= -17 then return false end
+		if not buf.buf_push_cstr(&dir, "/tabs") or not buf.buf_ensure_nul(&dir) then return false end
+		local rc = host.fs_mkdir(dir.ptr as *const u8, 448)
+		if rc ~= 0 and rc ~= -17 then return false end
+	end
+	return buf.buf_push_bytes(out, a.home.ptr, a.home.len) and buf.buf_push_cstr(out, "/.abra/tabs/") and
+		buf.buf_push_hex(out, &id[0], 8) and buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out)
+end
+
+function tab_draft_len(t: *const SessionTab): usize
+	return buf.utf8_safe_len(t.draft.ptr as *const u8, t.draft.len, 4096)
+end
+
+// Remember this project's open tabs, their drafts and the active index.
+function save_tab_state(a: *AgentState)
+	if not a.automatic or a.shared or a.remote_mode ~= 0 or a.browse or a.no_session ~= 0 or a.mode ~= MODE_TUI then return end
+	if a.tab_count == 0 then return end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return end
+	defer buf.buf_free(&path)
+	if not tabs_state_file(a, &path, true) then return end
+	local body: buf.Buf
+	if not buf.buf_init(&body, 256) then return end
+	defer buf.buf_free(&body)
+	local okp = buf.buf_push_cstr(&body, "{\"active\":") and buf.buf_push_u64(&body, a.active_tab as u64) and
+		buf.buf_push_cstr(&body, ",\"tabs\":[")
+	local i: usize = 0
+	while okp and i < a.tab_count do
+		local t = tab_at(a, i)
+		if (t as u64) ~= 0 then
+			if i > 0 then okp = buf.buf_push_byte(&body, 44) end
+			local pptr: *const u8 = 0 as *const u8
+			local plen: usize = 0
+			if i == a.active_tab then
+				if a.has_session ~= 0 then
+					pptr = a.sess_path.ptr as *const u8
+					plen = a.sess_path.len
+				end
+			else
+				pptr = t.saved_path.ptr as *const u8
+				plen = t.saved_path.len
+			end
+			okp = okp and buf.buf_push_cstr(&body, "{\"path\":") and buf.buf_push_json_str(&body, pptr, plen) and
+				buf.buf_push_cstr(&body, ",\"title\":") and buf.buf_push_json_str(&body, t.title.ptr as *const u8, t.title.len) and
+				buf.buf_push_cstr(&body, ",\"preview\":") and buf.buf_push_json_str(&body, t.preview.ptr as *const u8, t.preview.len) and
+				buf.buf_push_cstr(&body, ",\"draft\":") and buf.buf_push_json_str(&body, t.draft.ptr as *const u8, tab_draft_len(t)) and
+				buf.buf_push_cstr(&body, ",\"cwd\":") and buf.buf_push_json_str(&body, t.cwd.ptr as *const u8, t.cwd.len) and
+				buf.buf_push_byte(&body, 125)
+		end
+		i = i + 1
+	end
+	if not okp or not buf.buf_push_cstr(&body, "]}\n") then return end
+	local _w = pstore.save_private(path.ptr as *const u8, &body)
+end
+
+// Reopen the tabs saved by the last run in this project. Tabs load their
+// journals on demand, so an unrelated process can still open them first.
+function restore_tab_state(a: *AgentState): bool
+	if not a.automatic or a.shared or a.remote_mode ~= 0 or a.browse or a.no_session ~= 0 then return false end
+	if a.has_session ~= 0 or a.msg_count ~= 0 then return false end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return false end
+	defer buf.buf_free(&path)
+	if not tabs_state_file(a, &path, false) then return false end
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&raw)
+	if not buf.read_file_all(path.ptr as *const u8, &raw) or raw.len == 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw.ptr as *const u8, raw.len) then return false end
+	local tabs = json.json_obj_get(&doc, 0, "tabs", 4)
+	if tabs < 0 or doc.toks[tabs as usize].kind ~= json.JSON_ARR or doc.toks[tabs as usize].size == 0 then return false end
+	local field: buf.Buf
+	if not buf.buf_init(&field, 0) then return false end
+	defer buf.buf_free(&field)
+	local item = json.json_arr_get(&doc, tabs, 0)
+	while item >= 0 do
+		buf.buf_clear(&field)
+		local _t = extract_str_arg(&doc, item, "title", 5, &field)
+		local idx = tab_append_empty(a, field.ptr as *const u8, field.len)
+		if idx < 0 then break end
+		local t = tab_at(a, idx as usize)
+		buf.buf_clear(&field)
+		if extract_str_arg(&doc, item, "preview", 7, &field) and field.len > 0 then
+			local _pv = tab_buf_copy(&t.preview, field.ptr as *const u8, field.len)
+		end
+		buf.buf_clear(&field)
+		if extract_str_arg(&doc, item, "path", 4, &field) and field.len > 0 then
+			local _sp = tab_buf_copy(&t.saved_path, field.ptr as *const u8, field.len)
+		end
+		buf.buf_clear(&field)
+		if extract_str_arg(&doc, item, "draft", 5, &field) and field.len > 0 then
+			local _dr = tab_buf_copy(&t.draft, field.ptr as *const u8, field.len)
+		end
+		buf.buf_clear(&field)
+		if extract_str_arg(&doc, item, "cwd", 3, &field) and field.len > 0 then
+			local _cw = tab_buf_copy(&t.cwd, field.ptr as *const u8, field.len)
+		end
+		item = doc.toks[item as usize].next_sib
+	end
+	if a.tab_count == 0 then return false end
+	local active = positive_field(&doc, 0, "active", 0) as usize
+	if active >= a.tab_count then active = 0 end
+	tab_load_active(a, active, 0 as *buf.Buf)
+	return true
 end
 
 // ============================================================================
@@ -7159,6 +8496,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if a.no_plugins == 0 then
 			local _load = plugins.plugins_load(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0)
 		end
+		prompts.skill_cache_invalidate(&a.skills)
 		if s.agent.len > 0 and not apply_agent_by_name(a, s.agent.ptr, s.agent.len, false) then return -1 end
 		sync_tool_flags(a)
 		if not agent_rebuild_system_prompt(a) then return -1 end
@@ -7239,14 +8577,15 @@ function describe_catalog(a: *AgentState, out: *buf.Buf, agents: bool): bool
 	local cat: prompts.ExtCatalog
 	if not prompts.ext_catalog_init(&cat) then return false end
 	defer prompts.ext_catalog_free(&cat)
+	local catalog = &cat as *const prompts.ExtCatalog
 	if agents then local _agents = prompts.discover_agents(a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, &cat)
-	else local _skills = prompts.discover_skills(a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, &cat) end
-	if not buf.buf_push_byte(out, 91) then return false end
+	else catalog = prompts.skill_cache_get(&a.skills, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len) end
+	if (catalog as u64) == 0 or not buf.buf_push_byte(out, 91) then return false end
 	local i: usize = 0
-	while i < prompts.ext_catalog_count(&cat) do
-		local e = prompts.ext_catalog_at(&cat, i)
-		local name = ((cat.pool.ptr as u64) + (e.name_off as u64)) as *const u8
-		local desc = ((cat.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
+	while i < prompts.ext_catalog_count(catalog) do
+		local e = prompts.ext_catalog_at(catalog, i)
+		local name = ((catalog.pool.ptr as u64) + (e.name_off as u64)) as *const u8
+		local desc = ((catalog.pool.ptr as u64) + (e.desc_off as u64)) as *const u8
 		if i > 0 and not buf.buf_push_byte(out, 44) then return false end
 		if not buf.buf_push_cstr(out, "{\"name\":") or not buf.buf_push_json_str(out, name, e.name_len) or
 			not buf.buf_push_cstr(out, ",\"description\":") or not buf.buf_push_json_str(out, desc, e.desc_len) or not buf.buf_push_byte(out, 125) then return false end
@@ -7271,7 +8610,7 @@ end
 
 function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 	local caps = &srv.capabilities
-	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
+	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
 	ok = ok and json_switch(caps, ",\"readOnly\":", srv.readonly) and json_switch(caps, ",\"codeMode\":", srv.code_mode) and json_switch(caps, ",\"subagents\":", srv.subagents)
 	ok = ok and buf.buf_push_cstr(caps, ",\"defaultModel\":") and buf.buf_push_json_str(caps, srv.default_model.ptr, srv.default_model.len) and describe_extensions(a, caps)
 	// Public provider metadata is an allowlist. Never serialize SavedProvider.
@@ -7381,6 +8720,7 @@ function shared_locked(a: *AgentState, gate: i64, action: u32): bool
 			while j < a.tab_count do
 				local tab = tab_at(a, j)
 				if tab.parked.fd >= 0 then local _park = host.fs_close(tab.parked.fd) end
+				if tab.queue_lock > 0 then local _queue = host.fs_close(tab.queue_lock) end
 				if tab.link_fd > 0 then local _link = host.fs_close(tab.link_fd) end
 				j += 1
 			end
@@ -7726,6 +9066,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 
 	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "message", 7, &tmp) then
 		ctx.a.stream_ready = true
+		queue_dispatch_commit(ctx.a)
 		if ctx.a.following then tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp) end
 		return 0
 	end
@@ -7748,6 +9089,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		// Final "done" event
 		read_metrics(ctx.a, &doc)
 		ctx.saw_done = 1
+		queue_dispatch_commit(ctx.a)
 		local ok_val, ok_b = json.json_as_bool_loose(&doc as *const json.JsonDoc, ok_idx)
 		if ok_b and not ok_val then
 			ctx.saw_error = 1
@@ -7984,7 +9326,7 @@ function remote_populate_tabs(a: *AgentState)
 	defer buf.buf_free(&sjson)
 
 	// An explicit remote model starts its own chat, never changes another tab.
-	if a.no_session == 0 and a.p_cfg.model.len == 0 and client.client_list_sessions(&a.remote_cli as *const client.RemoteClient, &sjson) and sjson.len > 0 then
+	if a.no_session == 0 and a.p_cfg.model.len == 0 and client.client_list_sessions(&a.remote_cli, &sjson) and sjson.len > 0 then
 		local doc: json.JsonDoc
 		json.json_doc_init(&doc)
 		if json.json_parse(&doc, sjson.ptr as *const u8, sjson.len) and doc.count > 0 then
@@ -8077,7 +9419,14 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
-	if not client.get_session(&a.remote_cli, &t.remote_id, "", &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
+	local query: buf.Buf
+	if not buf.buf_init(&query, 0) then return false end
+	defer buf.buf_free(&query)
+	if a.browse and a.remote_cli.history_tail and (t.history_tail > 0 or t.history_offset == 0) then
+		if t.history_tail == 0 then t.history_tail = (a.tui_st.rows as u64) + 1 end
+		if not buf.buf_push_cstr(&query, "?tail=") or not buf.buf_push_u64(&query, t.history_tail) or not buf.buf_ensure_nul(&query) then return false end
+	end
+	if not client.get_session(&a.remote_cli, &t.remote_id, query.ptr, &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
 	local arr = json.json_obj_get(&doc, 0, "messages", 8)
 	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
 	local ptr, len = json.json_raw_slice(&doc, arr)
@@ -8102,8 +9451,10 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 		local busy, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "busy", 4))
 		if known and not busy then t.flags = t.flags & (~1 as u32) end
 	end
-	local changed = not buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, len)
+	local offset = session_counter(&doc, "messageOffset")
+	local changed = offset ~= t.history_offset or not buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, len)
 	if changed or count ~= a.msg_count then
+		t.history_offset = offset
 		buf.buf_clear(&a.cards)
 		if not mirror_cards(a, &doc) or not tab_buf_copy(&a.messages, ptr, len) then return false end
 		a.msg_count = count
@@ -8114,6 +9465,31 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	tabs_sync_tui(a)
 	sync_tui_status(a)
 	return true
+end
+
+function load_full_history(a: *AgentState, t: *SessionTab): bool
+	if (t as u64) == 0 then return false end
+	if t.history_offset == 0 then return true end
+	local previous = t.history_tail
+	t.history_tail = 0
+	if refresh_transcript(a, t) and t.history_offset == 0 then return true end
+	t.history_tail = previous
+	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot load complete history.")
+	return false
+end
+
+function load_older(ctx: u64)
+	local a = ctx as *AgentState
+	local t = tab_at(a, a.active_tab)
+	if (t as u64) == 0 or t.history_offset == 0 or a.tui_st.spinner_active ~= 0 then return end
+	local previous = t.history_tail
+	local scroll = a.tui_st.tx_scroll
+	t.history_tail += previous
+	if not refresh_transcript(a, t) then
+		t.history_tail = previous
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Could not load earlier messages. Scroll up to retry.")
+	end
+	a.tui_st.tx_scroll = scroll
 end
 
 function executable_path(path: *buf.Buf): bool
@@ -8347,6 +9723,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 		old = a.sess_path; a.sess_path = next; next = old
 		return false
 	end
+	release_queue(t)
 	old = t.remote_id; t.remote_id = pending.remote_id; pending.remote_id = old
 	old = t.server_options; t.server_options = pending.server_options; pending.server_options = old
 	old = t.title; t.title = pending.title; pending.title = old
@@ -8424,7 +9801,7 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 		return true
 	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /road /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allons-y /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allons-y /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
 		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
@@ -8463,8 +9840,8 @@ function busy_command(ctx: u64, action: u32): bool
 			return false
 		end
 	end
-	if not server_turn or tui.tui_queue_count(ui) > 0 or a.aborting then
-		tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Wait for this turn and queued messages before switching tabs.")
+	if not server_turn or ui.queue_edit_id ~= 0 or a.aborting then
+		tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Finish the active edit or turn before switching tabs.")
 		return false
 	end
 	if action >= tui.TUI_ACT_TAB_GOTO_BASE then
@@ -8500,7 +9877,7 @@ function _server_tick(ctx: u64): bool
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not background this turn.")
 	end
 	if not a.stream_ready then return false end
-	local pending = tui.tui_queue_count(&a.tui_st) > 0
+	local pending = tui.tui_queue_has_steer(&a.tui_st)
 	if a.steering ~= pending then
 		local t = tab_at(a, a.active_tab)
 		a.steering = pending
@@ -8601,6 +9978,239 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	return 0
 end
 
+function doctor_emit(json_out: bool, out: *buf.Buf, first: *bool, status: *const u8, name: *const u8, detail: *const u8, detail_len: usize)
+	if json_out then
+		if not first[0] then local _c = buf.buf_push_byte(out, 44) end
+		first[0] = false
+		local _a = buf.buf_push_cstr(out, "{\"status\":") and buf.buf_push_json_str(out, status, buf.cstr_len(status)) and
+			buf.buf_push_cstr(out, ",\"check\":") and buf.buf_push_json_str(out, name, buf.cstr_len(name)) and
+			buf.buf_push_cstr(out, ",\"detail\":") and buf.buf_push_json_str(out, detail, detail_len) and
+			buf.buf_push_byte(out, 125)
+	else
+		local _a = buf.buf_push_byte(out, 91) and buf.buf_push_cstr(out, status) and buf.buf_push_cstr(out, "] ") and
+			buf.buf_push_cstr(out, name) and buf.buf_push_cstr(out, ": ") and
+			buf.buf_push_bytes(out, detail, detail_len) and buf.buf_push_byte(out, 10)
+	end
+end
+
+function run_subcmd_doctor(a: *AgentState, argc: i64, argv: *const u64): i64
+	local json_out = false
+	local i: i64 = 2
+	while i < argc do
+		local arg = argv[i as usize] as *const u8
+		local alen = buf.cstr_len(arg)
+		if buf.bytes_eq(arg, alen, "--json", 6) then
+			json_out = true
+		elseif buf.bytes_eq(arg, alen, "--trust", 7) then
+			a.trust_project = 1
+		elseif buf.bytes_eq(arg, alen, "--help", 6) or buf.bytes_eq(arg, alen, "-h", 2) then
+			print_stdout("Usage: abra doctor [--json] [--trust]\n")
+			return 0
+		else
+			print_stderr("Usage: abra doctor [--json] [--trust]\n")
+			return 2
+		end
+		i += 1
+	end
+
+	local out: buf.Buf
+	local detail: buf.Buf
+	local diag: buf.Buf
+	if not buf.buf_init(&out, 1024) or not buf.buf_init(&detail, 256) or not buf.buf_init(&diag, 256) then return 1 end
+	defer buf.buf_free(&out)
+	defer buf.buf_free(&detail)
+	defer buf.buf_free(&diag)
+
+	local n_ok: u64 = 0
+	local n_warn: u64 = 0
+	local n_fail: u64 = 0
+	local first = true
+
+	if json_out then
+		local _h = buf.buf_push_cstr(&out, "{\"version\":") and
+			buf.buf_push_json_str(&out, version.version(), buf.cstr_len(version.version())) and
+			buf.buf_push_cstr(&out, ",\"checks\":[")
+	end
+
+	// 1. Runtime & workspace
+	buf.buf_clear(&detail)
+	local _r1 = buf.buf_push_cstr(&detail, "abra ") and buf.buf_push_cstr(&detail, version.version()) and
+		buf.buf_push_cstr(&detail, " cwd=") and buf.buf_push_bytes(&detail, a.cwd.ptr as *const u8, a.cwd.len)
+	doctor_emit(json_out, &out, &first, "OK", "runtime", detail.ptr as *const u8, detail.len)
+	n_ok += 1
+
+	// 2. settings.toml validation
+	buf.buf_clear(&diag)
+	buf.buf_clear(&detail)
+	if a.home.len == 0 then
+		local _d = buf.buf_push_cstr(&detail, "HOME not set")
+		doctor_emit(json_out, &out, &first, "WARN", "settings", detail.ptr as *const u8, detail.len)
+		n_warn += 1
+	else
+		local spath: buf.Buf
+		if buf.buf_init(&spath, 128) then
+			defer buf.buf_free(&spath)
+			if cfgmod.settings_default_path(a.home.ptr as *const u8, a.home.len, &spath) then
+				local s_tmp: cfgmod.AbraSettings
+				cfgmod.settings_init(&s_tmp)
+				defer cfgmod.settings_free(&s_tmp)
+				local s_exists = host.fs_exists(spath.ptr as *const u8) ~= 0
+				if cfgmod.settings_validate_and_load(&s_tmp, spath.ptr as *const u8, &diag) then
+					if s_exists then
+						local _d = buf.buf_push_cstr(&detail, "valid (") and buf.buf_push_bytes(&detail, spath.ptr as *const u8, spath.len) and buf.buf_push_byte(&detail, 41)
+					else
+						local _d = buf.buf_push_cstr(&detail, "not present (using defaults)")
+					end
+					doctor_emit(json_out, &out, &first, "OK", "settings", detail.ptr as *const u8, detail.len)
+					n_ok += 1
+				else
+					doctor_emit(json_out, &out, &first, "FAIL", "settings", diag.ptr as *const u8, diag.len)
+					n_fail += 1
+				end
+			end
+		end
+	end
+
+	// 3. providers.toml validation & provider readiness
+	buf.buf_clear(&diag)
+	buf.buf_clear(&detail)
+	local p_count: usize = 0
+	if pstore.provider_store_default_path(a.envp, &a.prov_store_path) and a.prov_store_path.len > 0 then
+		local p_exists, p_valid = cfgmod.validate_toml_file(a.prov_store_path.ptr as *const u8, "providers.toml", &diag)
+		if not p_valid then
+			doctor_emit(json_out, &out, &first, "FAIL", "providers", diag.ptr as *const u8, diag.len)
+			n_fail += 1
+		elseif p_exists then
+			if pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr as *const u8) then
+				p_count = a.prov_store.count
+				local _d = buf.buf_push_u64(&detail, p_count as u64) and buf.buf_push_cstr(&detail, " configured in ") and
+					buf.buf_push_bytes(&detail, a.prov_store_path.ptr as *const u8, a.prov_store_path.len)
+				doctor_emit(json_out, &out, &first, "OK", "providers", detail.ptr as *const u8, detail.len)
+				n_ok += 1
+			else
+				local _d = buf.buf_push_cstr(&detail, "failed to parse provider entries")
+				doctor_emit(json_out, &out, &first, "FAIL", "providers", detail.ptr as *const u8, detail.len)
+				n_fail += 1
+			end
+		else
+			local _d = buf.buf_push_cstr(&detail, "no providers.toml (using environment if set)")
+			doctor_emit(json_out, &out, &first, "WARN", "providers", detail.ptr as *const u8, detail.len)
+			n_warn += 1
+		end
+	end
+
+	// 4. mcp.toml validation
+	buf.buf_clear(&diag)
+	buf.buf_clear(&detail)
+	if a.home.len > 0 then
+		local mpath: buf.Buf
+		if buf.buf_init(&mpath, a.home.len + 32) then
+			defer buf.buf_free(&mpath)
+			if buf.buf_push_bytes(&mpath, a.home.ptr, a.home.len) and buf.buf_push_cstr(&mpath, "/.abra/mcp.toml") and buf.buf_ensure_nul(&mpath) then
+				local m_exists, m_valid = cfgmod.validate_toml_file(mpath.ptr as *const u8, "mcp.toml", &diag)
+				if not m_valid then
+					doctor_emit(json_out, &out, &first, "FAIL", "mcp", diag.ptr as *const u8, diag.len)
+					n_fail += 1
+				elseif not m_exists then
+					local _d = buf.buf_push_cstr(&detail, "none configured")
+					doctor_emit(json_out, &out, &first, "OK", "mcp", detail.ptr as *const u8, detail.len)
+					n_ok += 1
+				else
+					local mreg: mcp.Registry
+					host.mem_zero(&mreg as *u8, sizeof(mcp.Registry))
+					defer mcp.registry_free(&mreg)
+					if mcp.registry_load(&mreg, &a.home, a.safe_envp.ptr as *const u64) then
+						if mreg.names.len > 0 then
+							local _d = buf.buf_push_cstr(&detail, "servers: ") and buf.buf_push_bytes(&detail, mreg.names.ptr as *const u8, mreg.names.len)
+						else
+							local _d = buf.buf_push_cstr(&detail, "valid (0 enabled servers)")
+						end
+						doctor_emit(json_out, &out, &first, "OK", "mcp", detail.ptr as *const u8, detail.len)
+						n_ok += 1
+					else
+						local _d = buf.buf_push_cstr(&detail, "invalid or unsupported mcp.toml schema")
+						doctor_emit(json_out, &out, &first, "FAIL", "mcp", detail.ptr as *const u8, detail.len)
+						n_fail += 1
+					end
+				end
+			end
+		end
+	end
+
+	local discovery: buf.Buf
+	local health: buf.Buf
+	local _init_health = buf.buf_init(&discovery, 0) and buf.buf_init(&health, 0)
+	defer buf.buf_free(&discovery)
+	defer buf.buf_free(&health)
+	local status: json.JsonDoc
+	json.json_doc_init(&status)
+	defer json.json_doc_free(&status)
+	if not state_path(a, &discovery, "server.json") or host.fs_exists(discovery.ptr) == 0 then
+		doctor_emit(json_out, &out, &first, "WARN", "server", "not running", 11)
+		n_warn += 1
+	elseif not shared_connect(a, SERVER_STATUS) or not client.client_health(&a.remote_cli, &health) or not json.json_parse(&status, health.ptr, health.len) then
+		doctor_emit(json_out, &out, &first, "FAIL", "server", "stale or unreachable", 20)
+		n_fail += 1
+	else
+		local compatible = session_counter(&status, "protocol") == 1
+		if compatible then
+			doctor_emit(json_out, &out, &first, "OK", "server", "protocol 1", 10); n_ok += 1
+		else
+			doctor_emit(json_out, &out, &first, "WARN", "server", "check version and restart", 25); n_warn += 1
+		end
+		local listening, known = json.json_as_bool_loose(&status, json.json_obj_get(&status, 0, "road", 4))
+		if known and listening then
+			doctor_emit(json_out, &out, &first, "OK", "road", "listening", 9); n_ok += 1
+		else
+			doctor_emit(json_out, &out, &first, "WARN", "road", "no reported listener", 20); n_warn += 1
+		end
+	end
+
+	// 5. Prompt, canonical instruction deduplication & notes check
+	buf.buf_clear(&detail)
+	local pbuf: buf.Buf
+	local pmeta: cfgmod.PromptMeta
+	if buf.buf_init(&pbuf, 4096) then
+		defer buf.buf_free(&pbuf)
+		local pflags: u32 = 0
+		if a.trust_project ~= 0 then pflags = pflags | 2 end
+		if cfgmod.build_system_prompt_ex(a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, pflags, &pbuf, &pmeta, &a.skills) then
+			local phash: buf.Buf
+			if buf.buf_init(&phash, 16) then
+				defer buf.buf_free(&phash)
+				local _fh = cfgmod.format_hash_short(&pmeta.prefix_hash[0] as *const u8, &phash)
+				local _d = buf.buf_push_cstr(&detail, "prefix=") and buf.buf_push_bytes(&detail, phash.ptr as *const u8, phash.len) and
+					buf.buf_push_cstr(&detail, " bytes=") and buf.buf_push_u64(&detail, pbuf.len as u64) and
+					buf.buf_push_cstr(&detail, " instructions=") and buf.buf_push_u64(&detail, pmeta.instructions_loaded as u64) and
+					buf.buf_push_cstr(&detail, " deduped=") and buf.buf_push_u64(&detail, pmeta.instructions_deduped as u64) and
+					buf.buf_push_cstr(&detail, " stale_notes_filtered=") and buf.buf_push_u64(&detail, pmeta.notes_filtered as u64) and
+					buf.buf_push_cstr(&detail, " skills=") and buf.buf_push_u64(&detail, pmeta.skills_count as u64)
+				doctor_emit(json_out, &out, &first, "OK", "prompt", detail.ptr as *const u8, detail.len)
+				n_ok += 1
+			end
+		else
+			local _d = buf.buf_push_cstr(&detail, "failed to construct system prompt")
+			doctor_emit(json_out, &out, &first, "FAIL", "prompt", detail.ptr as *const u8, detail.len)
+			n_fail += 1
+		end
+	end
+
+	if json_out then
+		local _s = buf.buf_push_cstr(&out, "],\"ok\":") and buf.buf_push_u64(&out, n_ok) and
+			buf.buf_push_cstr(&out, ",\"warnings\":") and buf.buf_push_u64(&out, n_warn) and
+			buf.buf_push_cstr(&out, ",\"errors\":") and buf.buf_push_u64(&out, n_fail) and
+			buf.buf_push_cstr(&out, "}\n")
+	else
+		local _s = buf.buf_push_cstr(&out, "Doctor: ") and buf.buf_push_u64(&out, n_ok) and
+			buf.buf_push_cstr(&out, " ok, ") and buf.buf_push_u64(&out, n_warn) and
+			buf.buf_push_cstr(&out, " warnings, ") and buf.buf_push_u64(&out, n_fail) and
+			buf.buf_push_cstr(&out, " errors\n")
+	end
+	local _w = host.fd_write_all(host.STDOUT_FD, out.ptr as *const u8, out.len)
+	if n_fail > 0 then return 1 end
+	return 0
+end
+
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local _sp = host.proc_sigpipe_set(1)
 	local mcp_mode = false
@@ -8649,6 +10259,9 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	resolve_self_exe(&a, argv)
 	a.browse = browse
 
+	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "doctor", 6) then
+		return run_subcmd_doctor(&a, argc, argv)
+	end
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "storage", 7) then
 		local rc = storage.run(&a.home, argc, argv)
 		if rc == 64 then print_stderr("Usage: abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n       abra storage pin|unpin <log-basename>\n") end
@@ -9071,11 +10684,14 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	elseif a.remote_mode ~= 0 then
 		remote_populate_tabs(a)
 	else
-		local _t0 = tab_append_empty(a, "", 0)
-		if _t0 < 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
-		a.active_tab = 0
+		local restored = prompt_arg.len == 0 and restore_tab_state(a)
+		if not restored then
+			local _t0 = tab_append_empty(a, "", 0)
+			if _t0 < 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
+			a.active_tab = 0
+		end
 		if a.saved_title ~= 0 then reset_tab_title(a, a.saved_title) end
-		if a.shared and not shared_session(a, tab_at(a, 0)) then
+		if a.shared and not restored and not shared_session(a, tab_at(a, 0)) then
 			print_stderr("Failed to register shared Abra session.\n")
 			return 1
 		end
@@ -9083,7 +10699,9 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	if not a.browse then local _te = tui.tui_enter(&a.tui_st) end
 	if a.tui_st.raw_active ~= 0 then
 		a.tui_st.update_ctx = a as u64
+		if a.browse then a.tui_st.on_older = load_older end
 		a.tui_st.on_command = busy_command
+		a.tui_st.on_queue = queue_changed
 		a.tui_st.busy_commands.plugins = &a.plugins_rt.cmd_pool
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.on_activity = job_event
@@ -9135,7 +10753,13 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			a.tui_st.update_fd = active.link_fd
 			a.tui_st.on_update = on_session_update
 		end
+		if active.remote_id.len > 0 and active.queue_lock == 0 and a.no_session == 0 and not pending_restore_sidecar(a) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot restore this terminal's pending messages.")
+		end
 		// Steering is prompt text, never an implicit slash command or !shell.
+		// A turn can finish while the user is still editing a queued message.
+		// Hand that draft back to the composer instead of sending stale text.
+		tui.finish_busy_edit(&a.tui_st)
 		local queued = tui.tui_queue_count(&a.tui_st) > 0
 		local act = tui.TUI_ACT_SUBMIT
 		if pending_action ~= 0 then
@@ -9147,15 +10771,25 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			a.tui_st.busy_wrap_width = 0
 			tui.update_busy_commands(&a.tui_st)
 		elseif queued then
-			if not tui.tui_queue_pop(&a.tui_st, &line) then
+			local qid: u64 = 0
+			local qkind: u32 = 0
+			local prefer_steer = a.ui_progress.steered or a.steering
+			if not tui.tui_queue_begin(&a.tui_st, &line, prefer_steer, &qid, &qkind) then
 				tui.tui_queue_restore(&a.tui_st)
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not dequeue message.")
 				continue
 			end
+			a.queue_dispatch_id = qid
 		else
 			act = tui.tui_read_composer(&a.tui_st, &line, &a.plugins_rt.cmd_pool)
 		end
 		if act == tui.TUI_ACT_QUIT then
+			// Quitting keeps an unsent draft for the next run in this project.
+			local quit_tab = tab_at(a, a.active_tab)
+			if (quit_tab as u64) ~= 0 then
+				local _qd = tab_buf_copy(&quit_tab.draft, line.ptr as *const u8, line.len)
+			end
+			save_tab_state(a)
 			break
 		elseif act == tui.TUI_ACT_TAB_NEW then
 			local _tn = tab_create(a, "" as *const u8, 0, &line)
@@ -9169,6 +10803,9 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			if a.tab_count > 1 then
 				tab_switch(a, (a.active_tab + a.tab_count - 1) % a.tab_count, &line)
 			end
+			continue
+		elseif act == tui.TUI_ACT_TAB_REOPEN then
+			tab_reopen(a, &line)
 			continue
 		elseif act == tui.TUI_ACT_TAB_CLOSE then
 			local _closed = tab_close(a, a.tui_st.tab_close as usize, &line)
@@ -9190,12 +10827,24 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		if line.len == 0 then
 			continue
 		end
-		if (tui.slash_input(&line) and (literal or line.ptr[0] ~= 47)) or (line.len == 1 and line.ptr[0] == 33) then
+		if not literal and ((tui.slash_input(&line) and line.ptr[0] ~= 47) or (line.len == 1 and line.ptr[0] == 33)) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Malformed command. Use /help for commands.")
 			continue
 		end
 		if literal then
+			local lit_tab = tab_at(a, a.active_tab)
+			if (lit_tab as u64) ~= 0 then buf.buf_clear(&lit_tab.draft) end
 			local _queued = agent_run_prompt(a, line.ptr, line.len, final)
+			if a.queue_dispatch_id ~= 0 then
+				local inflight = a.queue_dispatch_id
+				a.queue_dispatch_id = 0
+				if tui.tui_queue_release(&a.tui_st, inflight) then tui.tui_queue_restore(&a.tui_st)
+				elseif buf.buf_push_bytes(&a.tui_st.busy_draft, line.ptr, line.len) then
+					a.tui_st.busy_cursor = a.tui_st.busy_draft.len
+					a.tui_st.literal_draft = true
+				end
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Queued message unconfirmed. Check the session before retrying.")
+			end
 			continue
 		end
 		// Direct shell: same live process view, no model round trip.
@@ -9256,10 +10905,18 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		elseif buf.bytes_eq(line.ptr, line.len, "/road", 5) then
 			if not road_browser(a) then return 1 end
 			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/resume all", 11) or buf.bytes_eq(line.ptr, line.len, "/resume --all", 13) then
+			if a.browse then
+				if browse_session(a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
+			else local _resumed_all = resume_all(a) end
+			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
 			if a.browse then
 				if browse_session(a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
-			else local _resumed = resume_project(a, false) end
+			else
+				local _resumed = resume_project(a, false)
+				save_tab_state(a)
+			end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			tui.tui_clear_transcript(&a.tui_st)
@@ -9271,21 +10928,32 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
 			if a.remote_cli.road then road_patch(a, "{\"reload\":true", 0 as *const u8, 0); continue end
-			agent_reset_acp_session(a)
-			sync_tool_flags(a)
-			prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
-			if a.shared then buf.buf_clear(&tab_at(a, a.active_tab).server_options) end
-			buf.buf_clear(&a.model_options)
-			buf.buf_clear(&a.prov_store.seat_models)
-			buf.buf_clear(&a.prov_store.acp_models)
-			if a.no_plugins == 0 then
-				local _np_r = plugins.plugins_load(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0)
+			local diag: buf.Buf
+			local _di = buf.buf_init(&diag, 128)
+			if agent_reload_transactional(a, &diag) then
+				prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
+				if a.shared then buf.buf_clear(&tab_at(a, a.active_tab).server_options) end
+				buf.buf_clear(&a.model_options)
+				buf.buf_clear(&a.prov_store.seat_models)
+				buf.buf_clear(&a.prov_store.acp_models)
+				sync_tui_status(a)
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt, configuration & project context.")
+			else
+				local err_msg: buf.Buf
+				if buf.buf_init(&err_msg, diag.len + 64) then
+					local _em = buf.buf_push_cstr(&err_msg, "Reload aborted (previous config kept): ") and
+						(diag.len > 0 and buf.buf_push_bytes(&err_msg, diag.ptr as *const u8, diag.len) or buf.buf_push_cstr(&err_msg, "validation failed"))
+					tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_ERR, err_msg.ptr as *const u8, err_msg.len)
+					buf.buf_free(&err_msg)
+				end
 			end
-			local _rb = agent_rebuild_system_prompt(a)
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt & project context.")
+			buf.buf_free(&diag)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/context", 8) or buf.bytes_eq(line.ptr, line.len, "/compact", 8) then
 			show_context(a, line.ptr[3] == 109, false)
+			continue
+		elseif buf.bytes_starts_with(line.ptr, line.len, "/context ", 9) and line.len > 9 then
+			show_context_ex(a, false, false, ((line.ptr as u64) + 9) as *const u8, line.len - 9)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/pivot", 6) then
 			if a.remote_mode ~= 0 then
@@ -9320,7 +10988,22 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Pivoted cleanly: fresh conversation context.")
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/tree", 5) then
-			show_context(a, false, true)
+			local _tree0 = command_tree(a, "" as *const u8, 0)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/tree ", 6) then
+			local _tree1 = command_tree(a, ((line.ptr as u64) + 6) as *const u8, line.len - 6)
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/fork", 5) then
+			command_fork(a, "" as *const u8, 0)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/fork ", 6) then
+			command_fork(a, ((line.ptr as u64) + 6) as *const u8, line.len - 6)
+			continue
+		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/export", 7) then
+			command_export(a, "" as *const u8, 0)
+			continue
+		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/export ", 8) then
+			command_export(a, ((line.ptr as u64) + 8) as *const u8, line.len - 8)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
 			local cmarg = ((line.ptr as u64) + 11) as *const u8
@@ -9512,8 +11195,11 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unknown or malformed command. Use /help for commands.")
 			continue
 		end
+		local sent_tab = tab_at(a, a.active_tab)
+		if (sent_tab as u64) ~= 0 then buf.buf_clear(&sent_tab.draft) end
 		local _rp = agent_run_prompt(a, line.ptr, line.len, final)
 	end
+	save_tab_state(a)
 	return 0
 end
 
