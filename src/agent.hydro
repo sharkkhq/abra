@@ -56,6 +56,7 @@ export struct SessionTab
 	tx_offs:    buf.Buf
 	draft:      buf.Buf
 	msg_count:  u64
+	queue_checked: bool
 	queue_lock: i64
 	queue_file: buf.Buf
 	queued_text: buf.Buf
@@ -292,6 +293,7 @@ end
 function release_queue(t: *SessionTab)
 	if t.queue_lock > 0 then local _close = host.fs_close(t.queue_lock) end
 	t.queue_lock = 0
+	t.queue_checked = false
 	buf.buf_free(&t.queue_file)
 end
 
@@ -1025,12 +1027,12 @@ function queue_dispatch_commit(a: *AgentState)
 	end
 end
 
-function pending_sidecar_path(a: *AgentState, out: *buf.Buf): bool
+function pending_sidecar_path(a: *AgentState, out: *buf.Buf, restoring: bool): bool
 	local t = tab_at(a, a.active_tab)
 	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
 	if a.home.len == 0 or a.home.ptr[0] ~= 47 then return false end
 	if t.queue_lock > 0 then return tab_buf_copy(out, t.queue_file.ptr, t.queue_file.len) and buf.buf_ensure_nul(out) end
-	if not pstore.provider_store_ensure_dir(a.envp) then return false end
+	if not restoring and not pstore.provider_store_ensure_dir(a.envp) then return false end
 	// A second terminal must not dispatch a live client's queue. The lock is
 	// separate from the atomically replaced snapshot and dies with its owner.
 	local scope: buf.Buf
@@ -1051,14 +1053,22 @@ function pending_sidecar_path(a: *AgentState, out: *buf.Buf): bool
 		if not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, slot) then return false end
 		local stem = out.len
 		if not buf.buf_push_cstr(out, ".lock") or not buf.buf_ensure_nul(out) then return false end
+		if restoring and host.fs_exists(out.ptr) == 0 then buf.buf_clear(out); return true end
 		local fd = host.fs_open_existing(-100, out.ptr, 4)
 		if fd < 0 then return false end
 		local locked = host.fs_flock(fd as i64, 6)
 		if locked == 0 then
 			out.len = stem
-			if buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out) and tab_buf_copy(&t.queue_file, out.ptr, out.len) then
-				t.queue_lock = fd as i64
-				return true
+			if buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out) then
+				if (host.fs_exists(out.ptr) ~= 0) ~= restoring then
+					local _skip = host.fs_close(fd as i64)
+					slot += 1
+					continue
+				end
+				if tab_buf_copy(&t.queue_file, out.ptr, out.len) then
+					t.queue_lock = fd as i64
+					return true
+				end
 			end
 		end
 		local _close = host.fs_close(fd as i64)
@@ -1072,7 +1082,7 @@ function pending_sidecar_save(a: *AgentState, data: *const buf.Buf): bool
 	local path: buf.Buf
 	if not buf.buf_init(&path, 128) then return false end
 	defer buf.buf_free(&path)
-	if not pending_sidecar_path(a, &path) then return false end
+	if not pending_sidecar_path(a, &path, false) then return false end
 	if tui.tui_queue_total(&a.tui_st) == 0 then
 		local rc = host.fs_unlink(path.ptr)
 		return rc == 0 or rc == -2
@@ -1233,8 +1243,8 @@ function pending_restore_sidecar(a: *AgentState): bool
 	if not buf.buf_init(&path, 128) then return false end
 	defer buf.buf_free(&path)
 	if a.no_session ~= 0 then return true end
-	if not pending_sidecar_path(a, &path) then return false end
-	if host.fs_exists(path.ptr as *const u8) == 0 then return true end
+	if not pending_sidecar_path(a, &path, true) then return false end
+	if path.len == 0 then return true end
 	local data: buf.Buf
 	if not buf.buf_init(&data, 0) then return false end
 	defer buf.buf_free(&data)
@@ -7207,7 +7217,6 @@ function swap_tab_queue(a: *AgentState, t: *SessionTab)
 	data = t.queued_items; t.queued_items = ui.queue_offs; ui.queue_offs = data
 	local id = t.queued_selection; t.queued_selection = ui.queue_sel; ui.queue_sel = id
 	id = t.queued_next; t.queued_next = ui.queue_next_id; ui.queue_next_id = id
-	ui.queue_rev += 1
 end
 
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
@@ -7732,10 +7741,21 @@ function tree_notice(a: *AgentState, target: u64)
 end
 
 // Move the journal leaf and replay the branch it selects.
-function tree_apply(a: *AgentState, target: u32): bool
-	if target == 0 or target > a.session.node_count then
+function tree_apply(a: *AgentState, target: u32, edit: bool): bool
+	if target == 0 or target > a.session.node_count or (a.session.nodes[(target - 1) as usize].kind ~= sess.REC_USER and a.session.nodes[(target - 1) as usize].kind ~= sess.REC_ASSISTANT) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown session node.")
 		return false
+	end
+	local draft: buf.Buf
+	if not buf.buf_init(&draft, 0) then return false end
+	defer buf.buf_free(&draft)
+	local node = &a.session.nodes[(target - 1) as usize]
+	if edit and node.kind == sess.REC_USER then
+		if not sess.session_read_payload(&a.session, target, &draft) then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read the saved prompt.")
+			return false
+		end
+		target = node.parent_id
 	end
 	local previous = a.session.hdr.leaf_id
 	if not sess.session_set_leaf(&a.session, target) then
@@ -7753,6 +7773,11 @@ function tree_apply(a: *AgentState, target: u32): bool
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 	save_tab_state(a)
+	if draft.len > 0 then
+		local old = a.tui_st.busy_draft; a.tui_st.busy_draft = draft; draft = old
+		a.tui_st.busy_cursor = a.tui_st.busy_draft.len
+		a.tui_st.literal_draft = true
+	end
 	tree_notice(a, target as u64)
 	return true
 end
@@ -7858,7 +7883,7 @@ function command_tree(a: *AgentState, arg_ptr: *const u8, arg_len: usize): bool
 	while e > s and (arg_ptr[e - 1] == 32 or arg_ptr[e - 1] == 9) do e = e - 1 end
 	if e > s then
 		local num, ok = buf.parse_u64(((arg_ptr as u64) + (s as u64)) as *const u8, e - s)
-		if ok and num <= 4294967295 then return tree_apply(a, num as u32) end
+		if ok and num <= 4294967295 then return tree_apply(a, num as u32, false) end
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Usage: /tree [node]")
 		return false
 	end
@@ -7924,7 +7949,7 @@ function command_tree(a: *AgentState, arg_ptr: *const u8, arg_len: usize): bool
 		return false
 	end
 	local row = ids.ptr as *const u64
-	return tree_apply(a, row[choice as usize] as u32)
+	return tree_apply(a, row[choice as usize] as u32, true)
 end
 
 // Fork the active branch into its own session file and open it in a new tab.
@@ -8000,8 +8025,9 @@ function command_export(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
 		elseif buf.bytes_eq(tok, tlen, "--no-tools", 10) then
 			with_tools = false
 		elseif tlen > 0 then
-			buf.buf_clear(&path)
-			if not buf.buf_push_bytes(&path, tok, tlen) then return end
+			if tok[0] == 45 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Usage: /export [--tools] [file.md]"); return end
+			if not buf.buf_push_bytes(&path, tok, arg_len - start) then return end
+			break
 		end
 	end
 	local md: buf.Buf
@@ -8049,6 +8075,7 @@ function command_export(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
 			return
 		end
 	end
+	if host.fs_exists(dest.ptr) ~= 0 and not tui.tui_confirm(&a.tui_st, "Replace the existing export file?", false) then return end
 	if not pstore.save_private(dest.ptr as *const u8, &md) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot write the Markdown export.")
 		return
@@ -9928,6 +9955,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	local started_ns = host.time_mono_ns()
 	tui.tui_stream_begin(&a.tui_st)
 	tui.tui_thinking(&a.tui_st)
+	local prior_folded = a.view.folded
 	local rctx: _RemoteSseCtx
 	rctx.a = a
 	rctx.to_tui = 1
@@ -9975,6 +10003,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return -1
 	end
 	if rctx.saw_delta ~= 0 then tui.tui_response_meta(&a.tui_st, started_ns) end
+	if a.view.folded > prior_folded then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Earlier context folded. Use /context folds to inspect.") end
 	return 0
 end
 
@@ -10753,8 +10782,11 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			a.tui_st.update_fd = active.link_fd
 			a.tui_st.on_update = on_session_update
 		end
-		if active.remote_id.len > 0 and active.queue_lock == 0 and a.no_session == 0 and not pending_restore_sidecar(a) then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot restore this terminal's pending messages.")
+		if active.remote_id.len > 0 and not active.queue_checked and a.no_session == 0 then
+			active.queue_checked = true
+			if active.queue_lock == 0 and not pending_restore_sidecar(a) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot restore this terminal's pending messages.")
+			end
 		end
 		// Steering is prompt text, never an implicit slash command or !shell.
 		// A turn can finish while the user is still editing a queued message.

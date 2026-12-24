@@ -36,7 +36,6 @@ export const TUI_QUEUE_STEER: u32 = 0
 export const TUI_QUEUE_FOLLOW_UP: u32 = 1
 export const TUI_QUEUE_PENDING: u32 = 0
 export const TUI_QUEUE_INFLIGHT: u32 = 1
-export const TUI_QUEUE_UNCERTAIN: u32 = 2
 
 const KEY_NONE: u32 = 0
 const KEY_EOF: u32 = 1
@@ -145,11 +144,9 @@ export struct TuiState
 	busy_wrap_width: u32
 	queue_pool: buf.Buf
 	queue_offs: buf.Buf
-	queue_head: usize
 	queue_sel: u64
 	queue_edit_id: u64
 	queue_next_id: u64
-	queue_rev: u64
 	on_queue: function(u64): bool
 	spinner_started_ns: u64
 	jobs: buf.Buf
@@ -2035,7 +2032,6 @@ const QUEUE_REC_WORDS: usize = 5
 const QUEUE_KEEP_KIND: u32 = 4294967295
 
 function queue_notify(t: *TuiState)
-	t.queue_rev = t.queue_rev + 1
 	t.force_full_redraw = 1
 	if t.on_queue ~= nil and not t.on_queue(t.update_ctx) then
 		tui_append_notice_cstr(t, TUI_NOTIFY_ERR, "Cannot save pending messages. Check session storage.")
@@ -2070,7 +2066,8 @@ function queue_remove_at(t: *TuiState, idx: usize)
 		end
 		pos += 1
 	end
-	if count > 0 then t.queue_offs.len = (count - 1) * QUEUE_REC_BYTES end
+	t.queue_offs.len = (count - 1) * QUEUE_REC_BYTES
+	if count == 1 then buf.buf_clear(&t.queue_pool) end
 end
 
 function queue_swap_at(t: *TuiState, a_idx: usize, b_idx: usize)
@@ -2115,12 +2112,15 @@ end
 function queue_latest_pending(t: *const TuiState): usize
 	local n = queue_count_all(t)
 	local recs = t.queue_offs.ptr as *const u64
-	local i = n
-	while i > 0 do
-		i -= 1
-		if recs[i * QUEUE_REC_WORDS + 4] == (TUI_QUEUE_PENDING as u64) then return i end
+	local latest = n
+	local newest: u64 = 0
+	for i in 0 ..< n do
+		local base = i * QUEUE_REC_WORDS
+		if recs[base + 4] == (TUI_QUEUE_PENDING as u64) and recs[base + 2] > newest then
+			latest = i; newest = recs[base + 2]
+		end
 	end
-	return n
+	return latest
 end
 
 function queue_target_index(t: *const TuiState): usize
@@ -2176,10 +2176,6 @@ function queue_push_kind(t: *TuiState, ptr: *const u8, len: usize, kind: u32): b
 	return true
 end
 
-export function tui_queue_push_kind(t: *TuiState, ptr: *const u8, len: usize, kind: u32): bool
-	return queue_push_kind(t, ptr, len, kind)
-end
-
 export function tui_queue_count(t: *TuiState): usize
 	local n = queue_count_all(t)
 	local recs = t.queue_offs.ptr as *const u64
@@ -2209,17 +2205,8 @@ export function tui_queue_has_steer(t: *const TuiState): bool
 end
 
 export function tui_queue_next_id(t: *const TuiState): u64
-	local next_id = t.queue_next_id
-	local n = queue_count_all(t)
-	local recs = t.queue_offs.ptr as *const u64
-	local i: usize = 0
-	while i < n do
-		local id = recs[i * QUEUE_REC_WORDS + 2]
-		if id >= next_id then next_id = id + 1 end
-		i += 1
-	end
-	if next_id == 0 then next_id = 1 end
-	return next_id
+	if t.queue_next_id == 0 then return 1 end
+	return t.queue_next_id
 end
 
 export function tui_queue_set_next_id(t: *TuiState, id: u64)
@@ -2254,7 +2241,6 @@ end
 function queue_clear(t: *TuiState)
 	buf.buf_clear(&t.queue_pool)
 	buf.buf_clear(&t.queue_offs)
-	t.queue_head = 0
 	t.queue_sel = 0
 	t.queue_edit_id = 0
 end
@@ -2272,33 +2258,6 @@ function queue_cancel_latest(t: *TuiState)
 	if t.queue_edit_id == id then t.queue_edit_id = 0 end
 	queue_fix_sel(t)
 	queue_notify(t)
-end
-
-export function tui_queue_pop(t: *TuiState, out: *buf.Buf): bool
-	buf.buf_clear(out)
-	local idx = queue_count_all(t)
-	local qn = queue_count_all(t)
-	local qrecs = t.queue_offs.ptr as *const u64
-	local qi: usize = 0
-	while qi < qn do
-		if qrecs[qi * QUEUE_REC_WORDS + 4] == (TUI_QUEUE_PENDING as u64) then idx = qi; break end
-		qi += 1
-	end
-	if idx >= queue_count_all(t) then return false end
-	local recs = t.queue_offs.ptr as *const u64
-	if not queue_record_valid(t, idx) then return false end
-	local base = idx * QUEUE_REC_WORDS
-	local off = recs[base] as usize
-	local len = recs[base + 1] as usize
-	local p = ((t.queue_pool.ptr as u64) + (off as u64)) as *const u8
-	if not buf.buf_push_bytes(out, p, len) then return false end
-	if not buf.buf_ensure_nul(out) then return false end
-	commit_prompt_to_transcript(t, out as *const buf.Buf)
-	hist_push(t, out.ptr as *const u8, out.len)
-	queue_remove_at(t, idx)
-	queue_fix_sel(t)
-	queue_notify(t)
-	return true
 end
 
 // Begin dispatch: mark the entry inflight durably, show it as sent, and
@@ -2343,7 +2302,6 @@ export function tui_queue_begin(t: *TuiState, out: *buf.Buf, prefer_steer: bool,
 	kind_out[0] = kind
 	commit_prompt_to_transcript(t, out as *const buf.Buf)
 	hist_push(t, out.ptr as *const u8, out.len)
-	t.queue_rev += 1
 	t.force_full_redraw = 1
 	return true
 end

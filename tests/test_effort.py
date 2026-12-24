@@ -97,7 +97,7 @@ def exercise(cmd, root, copilot):
             return calls()[-1]
         hot = turn('high')['pid']
         patch(model=spec('low'))
-        patch(model=spec('medium'), cwd=str(root), agent='', readOnly=False, codeMode=False, subagents=False)
+        patch(model=spec('medium'), cwd=str(root), agent='', readOnly=False, codeMode=True, subagents=False)
         warm = turn('medium')
         assert warm['pid'] == hot and warm['changes'] == 1 and warm['text'] == 'next', warm
         patch(model=spec(''))

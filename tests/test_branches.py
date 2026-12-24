@@ -116,10 +116,12 @@ def exercise(cmd, work, srv):
         # Filter to the user node and branch from there.
         tty.send(b'first question\r')
         tty.expect(b'Switched to node #')
-        tty.expect(b'Follow up')
+        tty.expect(b'first question')
         rows = '\n'.join(tty.redraw(120, 32))
         assert 'first question' in rows and 'ANSWER_1' not in rows, rows
+        tty.send(b'\x15')
         prompt(tty, 'second branch')
+        assert len(srv.turns[-1]) == 1 and srv.turns[-1][0]['content'].endswith('second branch')
         # The abandoned assistant node is still reachable from the picker.
         tty.send(b'/tree\r')
         tty.expect(b'Session tree')
