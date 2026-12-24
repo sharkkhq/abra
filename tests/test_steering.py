@@ -157,6 +157,14 @@ def palette(cmd, work):
             for bg in backgrounds:
                 assert contrast(bytes.fromhex(ink), bg) >= 4.5, bg
                 assert contrast(accent, bg) >= 4.5, (accent, bg)
+            tty.send(b'\x15\x14')
+            tty.expect(b'New chat')
+            tty.send(b'\x1b[<35;5;1M')
+            hovered = tty.expect('×'.encode())
+            tint = re.findall(rb'48;2;(\d+);(\d+);(\d+)m\x1b\[1m   New chat', hovered)
+            assert tint, hovered[-600:]
+            color = tuple(map(int, tint[-1]))
+            assert color not in backgrounds and contrast(bytes.fromhex(ink), color) >= 4.5, color
         finally:
             tty.close()
     tty = Terminal(args, work)
@@ -1021,6 +1029,20 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b]52;c;')
             copied = base64.b64decode(tty.expect(b'\x07')).decode()
             assert len(copied.splitlines()) == 4 and '│' not in copied and 'a|b and x|y' in copied, copied
+        elif scenario == 'titles':
+            for i, candidate in enumerate(['Original...', 'You are Abra', 'Unreasonably long session name']):
+                if i:
+                    tty.send(b'\x14')
+                    tty.expect(b'What would you like')
+                    tty.send(b'original\r')
+                    requests.get(timeout=5)
+                replies.put(['Abra-Title: ' + candidate + '\nVISIBLE_REPLY'])
+                output = tty.expect(b'VISIBLE_REPLY')
+                assert b'Abra-Title:' not in output and candidate.encode() not in output, output[-600:]
+                tty.expect(b'Follow up')
+                assert candidate not in tty.redraw(108)[0]
+            tty.send(b'/rename Project notes\r')
+            tty.expect(b'\x1b]0;Project notes - Abra\x07')
         elif scenario == 'stream':
             replies.put(dict(content='padding ' * 2300 + '\nSTREAM_DONE'))
             tty.expect(b'STREAM_DONE')
@@ -1031,7 +1053,7 @@ def provider(cmd, work, version=None, scenario='abort'):
                 if key:
                     tty.send(key)
                 rows = tty.redraw(108)
-                assert rows[0].strip().startswith('original'), rows
+                assert rows[0].strip().startswith('New chat') and 'original' not in rows[0], rows
                 assert not rows[1] and 'padding' in rows[2], rows
                 assert rows[25].strip() == ('Return to bottom' if key else ''), rows
                 if key:
@@ -1040,7 +1062,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'/context\r')
             tty.expect(b'Last reported context:')
             tty.send(b'/quit\r' if remote else b'/exit\r')
-            tty.expect(b'\x1b[?1049l')
+            tty.expect(b'\x1b[?1049l\x1b[23;0t')
             assert tty.proc.wait(timeout=5) == 0
             replies.put(dict(tool_calls=[dict(index=0, id='detached', type='function', function=dict(
                 name='bash', arguments=json.dumps({'command': 'echo detached-tool-result'})))]))
@@ -1111,14 +1133,19 @@ def provider(cmd, work, version=None, scenario='abort'):
             turn = requests.get(timeout=5)
             assert turn[-1]['content'] == 'ordinary follow up' and 'mdoel' not in str(turn), turn
         elif scenario in ('layout', 'remote-layout'):
-            tty.expect(b'\x1b[0;32mthinking')
+            pending = tty.expect(b'\x1b[0;32mthinking')
             assert 'Abra-Title:' in first[-1]['content'], first
-            name = 'Fix 東京 terminal layout regressions'
-            replies.put(['Ab', 'ra-Title:', '  ' + name, '  \r', '\nA short response.'])
-            assert b'Abra-Title:' not in tty.expect(b'A short response.')
+            assert b'New chat' in pending and b'\x1b]0;original' not in pending, pending[-600:]
+            tty.send(b'\x1b[<35;5;1M')
+            tty.expect(b'\x1b[1;4m   New chat')
+            tty.send(b'\x1b[<35;5;3M')
+            name = 'Fix 東京 terminal layout'
+            replies.put(['\n  Ab', 'ra-Title:', '  ' + name, '  \r', '\nA short response.'])
+            assert b'Abra-Title:' not in tty.expect(f'\x1b]0;{name} - Abra\x07'.encode())
+            tty.expect(b'A short response.')
             tty.expect(' · GPT-5 · '.encode())
             chat = tty.redraw(108)
-            short_name = 'Fix 東京 terminal layou...'
+            short_name = name
             assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
             assert chat[6] == '     A short response.' and 'Abra · GPT-5 · ' in chat[8], chat
@@ -1137,7 +1164,13 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert ' '.join(tabs[0].split()) == short_name + ' New chat', tabs
             assert chat[0][:30] == tabs[0][:30] and tabs[0].index('New chat') + 2 == 36, tabs
             assert not any('keep draft' in row for row in tabs), tabs
-            tty.send(b'/tab rename Manual name\r')
+            tty.send(b'/tab rename Manual\r')
+            tty.expect(b'\x1b]0;Manual - Abra\x07')
+            tty.expect(b'Renamed active tab.')
+            tty.send(b'/rename\r')
+            tty.expect(b'Rename session')
+            tty.send(b' name\r')
+            tty.expect(b'\x1b]0;Manual name - Abra\x07')
             tty.expect(b'Renamed active tab.')
             prompt = '**named prompt**\n*東京*\n' + 'x' * 84
             tty.send(b'\x1b[200~' + prompt.encode() + b'\x1b[201~\r')
@@ -1156,6 +1189,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'\x1b[<0;5;1M\x1b[<0;5;1m')
             tty.expect(b'keep draft')
             tty.send(b'\x1b2')  # Number shortcuts still address tabs by position.
+            tty.expect(b'\x1b]0;Manual name - Abra\x07')
             tty.expect(b'Abra is ready.')
             tty.send(b'\x1b1')
             tty.expect(b'keep draft')
@@ -1169,11 +1203,13 @@ def provider(cmd, work, version=None, scenario='abort'):
             col = bar.index('Manual name') + 3
             tty.send(f'\x1b[<35;{col};1M'.encode())
             tty.expect('×'.encode())
+            hover_style = tty.redraw(108, raw=True)[0]
+            assert '\x1b[0;7m\x1b[1m   Manual name' in hover_style and '\x1b[1;24;27m ×' in hover_style, hover_style
             hovered = tty.redraw(108)[0]
             assert hovered.index('×') + 3 == 64 and hovered.replace('×', ' ') == bar, hovered
             tty.send(b'\x1b[<35;5;3M')
             assert tty.redraw(108)[0] == bar
-            close = hovered.index('×') + 3
+            close = hovered.index('×') + 2  # The padding next to the glyph is clickable too.
             tty.send(f'\x1b[<35;{close};1M'.encode())
             tty.expect('×'.encode())
             tty.send(f'\x1b[<0;{close};1M\x1b[<0;{close};1m'.encode())
@@ -1219,7 +1255,7 @@ if __name__ == '__main__':
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
-        for scenario in ('config', 'detach', 'remote-detach'):
+        for scenario in ('config', 'detach', 'remote-detach', 'titles'):
             with tempfile.TemporaryDirectory() as isolated:
                 provider(cmd, Path(isolated), scenario=scenario)
             print('PASS', scenario, flush=True)

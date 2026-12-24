@@ -10,6 +10,7 @@ export const SECONDARY: u32 = 3
 export const BACKDROP: u32 = 4
 export const ACCENT: u32 = 5
 export const LEAF: u32 = 6
+export const HOVER: u32 = 7
 
 // Contrast ratios scaled by 1000, with a small margin for fixed-point rounding.
 const LEGIBLE: u32 = 4520
@@ -19,7 +20,7 @@ export struct Palette
 	truecolor: bool
 	rgb: bool
 	has_bg: bool
-	colors: [7]u32
+	colors: [8]u32
 	base: u32
 	fg: u32
 	normal: u32
@@ -131,6 +132,9 @@ function derive(p: *Palette)
 	end
 	p.colors[SURFACE] = surface
 	p.colors[FOCUS] = focus
+	w = 12
+	while w > 0 and ratio(ink, mix(focus, ink, w)) < goal do w -= 1 end
+	p.colors[HOVER] = mix(focus, ink, w)
 
 	// Prefer an unmodified palette slot. Bright is not always lighter.
 	if p.has_normal and weakest(p.normal, base, surface, focus) >= goal then green = p.normal end
@@ -245,11 +249,11 @@ end
 
 export function paint(p: *const Palette, line: *buf.Buf, level: u32)
 	local _esc = buf.buf_push_byte(line, 27)
-	if level == FOCUS and not tinted_focus(p) then
+	if (level == FOCUS or level == HOVER) and not tinted_focus(p) then
 		local _reverse = buf.buf_push_cstr(line, "[0;7m")
 		return
 	end
-	local text = level >= SECONDARY
+	local text = level >= SECONDARY and level ~= HOVER
 	if (level == ACCENT or level == LEAF) and not p.rgb then
 		local code = "[22;32m"
 		if p.ansi_green == 39 then code = "[22;39m"

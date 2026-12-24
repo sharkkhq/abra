@@ -362,7 +362,7 @@ def test(cmd, work):
             tty.send(b'hello\r')
             tty.expect(b'OK')
             assert (work / 'effort').read_text() == 'low'
-            for prompt, title in [('fix stale tabs', 'Refresh stale tabs'), ('repair composer', 'repair composer')]:
+            for prompt, title in [('fix stale tabs', 'Refresh stale tabs'), ('repair composer', 'New chat')]:
                 tty.send(b'\x14')
                 tty.expect(b'What would you like')
                 tty.send(prompt.encode() + b'\r')
@@ -370,7 +370,7 @@ def test(cmd, work):
                 assert b'Abra-Title:' not in output and b'You are Abra' not in output, output[-400:]
                 tty.expect(b'95% cached')
                 rows = tty.redraw(112)
-                assert title in rows[0] and 'Initial placeholder' not in rows[0], rows
+                assert title in rows[0] and 'Initial placeholder' not in rows[0] and prompt not in rows[0], rows
         finally:
             tty.close()
     finally:

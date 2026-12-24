@@ -130,6 +130,7 @@ export struct TuiState
 	bottom_width: u32
 	last_stream_had_bytes: u32
 	alt_active: u32
+	window_title: buf.Buf
 	tab_titles: buf.Buf
 	tab_flags: buf.Buf
 	tab_hits: buf.Buf
@@ -1097,6 +1098,7 @@ export function tui_init(t: *TuiState)
 	local _k = buf.buf_init(&t.tx_offs, 0)
 	local _l = buf.buf_init(&t.tx_cur_line, 0)
 	local _m = buf.buf_init(&t.spinner_label, 0)
+	local _window = buf.buf_init(&t.window_title, 0)
 	local _n = buf.buf_init(&t.tab_titles, 0)
 	local _o = buf.buf_init(&t.tab_flags, 0)
 	local _hits = buf.buf_init(&t.tab_hits, 0)
@@ -1180,7 +1182,7 @@ export function tui_leave(t: *TuiState)
 			// 6. Full SGR + default fg/bg + leave alternate screen + visible cursor
 			local _d = push_esc(&b, "[0m")
 			local _d2 = push_esc(&b, "[39;49m")
-			local _alt = push_esc(&b, "[?1049l")
+			local _alt = push_esc(&b, "[?1049l") and push_esc(&b, "[23;0t")
 			local _e = push_esc(&b, "[?25h")
 			local _f = tui_flush(&b)
 			buf.buf_free(&b)
@@ -1227,6 +1229,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.tab_titles)
 	buf.buf_free(&t.tab_flags)
 	buf.buf_free(&t.tab_hits)
+	buf.buf_free(&t.window_title)
 	buf.buf_free(&t.busy_draft)
 	buf.buf_free(&t.busy_commands.items)
 	buf.buf_free(&t.busy_commands.entries)
@@ -1244,6 +1247,26 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.scratch_wrap)
 	buf.buf_free(&t.scratch_stream)
 	buf.buf_free(&t.tx_vis_prefix)
+end
+
+export function tui_restore_title(t: *TuiState)
+	if t.raw_active ~= 0 and t.window_title.len > 0 then
+		local _sent = host.fd_write_all(host.STDOUT_FD, t.window_title.ptr, t.window_title.len)
+	end
+end
+
+// OSC 0 sets both the icon and window title. Never send a raw prompt preview.
+export function tui_window_title(t: *TuiState, name: *const buf.Buf)
+	if t.raw_active == 0 then return end
+	local next: buf.Buf
+	if not buf.buf_init(&next, name.len + 16) then return end
+	defer buf.buf_free(&next)
+	if not push_esc(&next, "]0;") or not tui_sanitize_into(&next, name.ptr, name.len, false) then return end
+	if next.len > 4 and not buf.buf_push_cstr(&next, " - ") then return end
+	if not buf.buf_push_cstr(&next, "Abra") or not buf.buf_push_byte(&next, 7) then return end
+	if buf.bytes_eq(next.ptr, next.len, t.window_title.ptr, t.window_title.len) then return end
+	local old = t.window_title; t.window_title = next; next = old
+	tui_restore_title(t)
 end
 
 export function tui_tabs_set(
@@ -1434,7 +1457,7 @@ export function tui_enter(t: *TuiState): bool
 	local b: buf.Buf
 	if buf.buf_init(&b, 96) then
 		// Single atomic write: alt-screen + clear + home + bracketed paste + Kitty flags=5 + query + DA1
-		local _a1 = push_esc(&b, "[?1049h")
+		local _a1 = push_esc(&b, "[22;0t") and push_esc(&b, "[?1049h")
 		local _a2 = push_esc(&b, "[2J")
 		local _a3 = push_esc(&b, "[H")
 		local _p1 = push_esc(&b, "[?2004h")
@@ -1449,6 +1472,7 @@ export function tui_enter(t: *TuiState): bool
 		local _p4 = push_esc(&b, "[c")
 		if tui_flush(&b) then
 			t.alt_active = 1
+			tui_restore_title(t)
 			t.kitty_pushed = 1
 			host.term_set_kitty_pushed(1)
 		end
@@ -1656,6 +1680,7 @@ function slash_cmd_at(idx: usize): *const u8
 	if idx == 36 then return "/tab reopen" end
 	if idx == 37 then return "/resume all" end
 	if idx == 38 then return "/allonsy" end
+	if idx == 39 then return "/rename" end
 	return ""
 end
 
@@ -1698,6 +1723,7 @@ function slash_desc_at(idx: u32): *const u8
 	if idx == 36 then return "restore a closed tab" end
 	if idx == 37 then return "search across projects" end
 	if idx == 38 then return "configure delegation roles and prompts" end
+	if idx == 39 then return "edit session name or supply a new one" end
 	return "plugin command"
 end
 
@@ -3576,9 +3602,11 @@ function finish_tab(t: *TuiState, line: *buf.Buf, idx: u32, first: u32, used: u3
 	hit.first = first
 	hit.last = used + pad
 	hit.close_col = 0
-	if pad >= 2 and t.tab_hover == idx + 1 then
+	if pad >= 2 and t.tab_hover == idx + 1 and (tab_flag_at(t, idx) & 1) == 0 then
 		hit.close_col = used + 2
-		local _close = buf.buf_push_cstr(line, " ×")
+		local style = "[1;7m"
+		if not shade.tinted_focus(&t.palette) then style = "[1;24;27m" end
+		local _close = push_esc(line, style) and buf.buf_push_cstr(line, " ×")
 		pad -= 2
 	end
 	push_spaces(line, pad)
@@ -4363,6 +4391,11 @@ function tab_flag_at(t: *const TuiState, idx: u32): u8
 	return 0
 end
 
+export function fits_tab_name(p: *const u8, n: usize): bool
+	local width = str_display_width(p, n)
+	return width > 0 and width <= TAB_WIDTH - 6
+end
+
 function tab_format_plain(t: *const TuiState, idx: u32, out: *buf.Buf, width: u32): u32
 	buf.buf_clear(out)
 	local fl = tab_flag_at(t, idx)
@@ -4400,7 +4433,7 @@ function tab_at_pointer(t: *const TuiState, ev: *const KeyEvent): (u32, bool)
 		while i < t.tab_hits.len / sizeof(TabHit) do
 			local hit = &hits[i]
 			if ev.mouse_col >= hit.first and ev.mouse_col <= hit.last then
-				return hit.index + 1, ev.mouse_col == hit.close_col
+				return hit.index + 1, hit.close_col > 0 and ev.mouse_col >= hit.close_col - 1
 			end
 			i += 1
 		end
@@ -4475,7 +4508,12 @@ function build_tab_bar(t: *TuiState, line: *buf.Buf, max_w: u32)
 		end
 		if avail > TAB_WIDTH then avail = TAB_WIDTH end
 		local pad = tab_format_plain(t, idx, &pill, avail)
-		if idx == active then
+		if t.tab_hover == idx + 1 then
+			shade.paint(&t.palette, line, shade.HOVER)
+			if not shade.tinted_focus(&t.palette) and idx == active then
+				local _bright = push_esc(line, "[1;4m")
+			else local _bright = push_esc(line, "[1m") end
+		elseif idx == active then
 			shade.paint(&t.palette, line, shade.FOCUS)
 			local _a1 = push_esc(line, "[1m")
 		else
@@ -6620,7 +6658,7 @@ function complete_command(out: *buf.Buf, cursor: *usize, cl: *const CompList, su
 	if not buf.buf_reserve(out, item.len + 2) then return false end
 	buf.buf_clear(out)
 	local _cmd = buf.buf_push_bytes(out, &cl.items.ptr[item.off], item.len)
-	if submit and (idx == 3 or idx == 7 or idx == 12 or idx == 15 or idx == 27) then
+	if submit and (idx == 3 or idx == 7 or idx == 12 or idx == 15) then
 		local _space = buf.buf_push_byte(out, 32)
 		submit = false
 	end
@@ -6633,7 +6671,8 @@ function busy_tab_key(t: *TuiState, ev: *const KeyEvent): u32
 	if ev.kind == KEY_ALT_CHAR and ev.cp >= 49 and ev.cp <= 57 then return TUI_ACT_TAB_GOTO_BASE + ev.cp - 49 end
 	if ev.kind == KEY_HOVER and ev.mod_mask == 0 then
 		local tab, close = tab_at_pointer(t, ev)
-		if tab > 0 and not close then return TUI_ACT_TAB_GOTO_BASE + tab - 1 end
+		if close then t.tab_close = tab - 1; return TUI_ACT_TAB_CLOSE end
+		if tab > 0 then return TUI_ACT_TAB_GOTO_BASE + tab - 1 end
 	end
 	if (ev.kind == KEY_LEFT and ev.mod_mask == MOD_ALT) or (ev.kind == KEY_PGUP and ev.mod_mask == MOD_CTRL) then return TUI_ACT_TAB_PREV end
 	if (ev.kind == KEY_RIGHT and ev.mod_mask == MOD_ALT) or (ev.kind == KEY_PGDN and ev.mod_mask == MOD_CTRL) then return TUI_ACT_TAB_NEXT end
@@ -7638,15 +7677,17 @@ export function tui_spinner_clear(t: *TuiState)
 	end
 end
 
+export function track_busy_tabs(t: *TuiState, enabled: bool)
+	if t.raw_active == 0 then return end
+	t.tab_hover = 0
+	if enabled then send_esc_now("[?1003h") else send_esc_now("[?1003l"); send_esc_now("[?1002h") end
+end
+
 export function update_busy_commands(t: *TuiState)
-	local shown = t.busy_commands.count > 0
 	if t.busy_cursor < t.paste_end then t.paste_end = 0 end
 	if t.literal_draft or t.paste_end > 0 then comp_clear(&t.busy_commands)
 	else comp_update(&t.busy_draft, t.busy_cursor, &t.busy_commands, false) end
 	if t.busy_commands.count == 0 then t.busy_first = 0 end
-	if shown ~= (t.busy_commands.count > 0) then
-		if shown then send_esc_now("[?1003l"); send_esc_now("[?1002h") else send_esc_now("[?1003h") end
-	end
 end
 
 export function tui_poll_abort(t: *TuiState): bool
@@ -7665,6 +7706,11 @@ export function tui_poll_abort(t: *TuiState): bool
 		read_key(t, &ev, false)
 		if ev.kind == KEY_NONE then break end
 		if ev.kind == KEY_EOF then return true end
+		if ev.kind == KEY_HOVER and ev.mod_mask ~= 0 then
+			local tab, close = tab_at_pointer(t, &ev)
+			if t.job_open or (tab == t.tab_hover and t.busy_commands.count == 0) then continue end
+			t.tab_hover = tab
+		end
 		if ev.kind == KEY_RESIZE then
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
