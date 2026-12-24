@@ -141,6 +141,7 @@ export struct TuiState
 	spinner_started_ns: u64
 	jobs: buf.Buf
 	job_open: bool
+	job_detail: bool
 	job_dirty: bool
 	job_frame: u64
 	job_row: u32
@@ -991,6 +992,7 @@ end
 
 export function tui_free(t: *TuiState)
 	t.job_open = false
+	t.job_detail = false
 	tui_jobs_finish(t)
 	buf.buf_free(&t.jobs)
 	buf.buf_free(&t.job_wrap)
@@ -4237,7 +4239,10 @@ function compose_and_flush_screen(
 		show_cursor = rc.dialog_cursor
 	end
 	if t.sel_state == 2 then overlay_selection(t, &screen) end
+	flush_screen(t, &screen, rows, cols, abs_row, abs_col, show_cursor, (rc.dialog as u64) ~= 0)
+end
 
+function flush_screen(t: *TuiState, screen: *const FrameLines, rows: u32, cols: u32, abs_row: u32, abs_col: u32, show_cursor: bool, reset_style: bool)
 	local b: buf.Buf
 	if not buf.buf_init(&b, screen.pool.len + 512) then
 		return
@@ -4273,7 +4278,7 @@ function compose_and_flush_screen(
 				local _lb = buf.buf_push_bytes(&b, np, nl)
 			end
 			local _el = push_esc(&b, "[K")
-			if (rc.dialog as u64) ~= 0 then local _reset = push_esc(&b, "[0m") end
+			if reset_style then local _reset = push_esc(&b, "[0m") end
 		end
 		r = r + 1
 	end
@@ -4685,6 +4690,12 @@ function render_composer_frame(
 	end
 	defer buf.buf_free(&line)
 
+	if t.job_open and t.job_detail and t.jobs.len > 0 and (rc.dialog as u64) == 0 then
+		activity_output_panel(t, &frame, &line, rows, cols)
+		flush_screen(t, &frame, rows, cols, 0, 0, false, true)
+		return
+	end
+
 	local nlines = wlines.len / 24
 	if (cl as u64) ~= 0 or t.busy_wrap_width ~= text_w or nlines == 0 then
 		nlines = compute_wrap_lines(out, text_w, wlines)
@@ -4865,6 +4876,7 @@ function release_jobs(t: *TuiState)
 	end
 	t.jobs.len = keep * sizeof(Job)
 	select_job(t, 0)
+	t.job_detail = false
 	t.job_first = 0
 	buf.buf_free(&t.job_wrap)
 end
@@ -4898,6 +4910,11 @@ export function tui_job(t: *TuiState, id: u64, parent: u64, event: u32, data: *c
 		elseif j.id == id then
 			if event == progress.OUTPUT then
 				local _out = tui_sanitize_into(&j.output, data, n, true)
+			elseif event == progress.SUBAGENT and j.kind == event and n > 0 then
+				// ACP can send the task metadata after the start event.
+				buf.buf_clear(&j.label)
+				local _label = tui_sanitize_into(&j.label, data, n, false)
+				t.job_dirty = true
 			end
 			return
 		end
@@ -4911,7 +4928,12 @@ export function tui_job(t: *TuiState, id: u64, parent: u64, event: u32, data: *c
 	host.mem_zero(&item as *u8, sizeof(Job))
 	item.id = id; item.parent = parent; item.kind = event
 	item.started = host.time_mono_ns()
-	if not tui_sanitize_into(&item.label, data, n, false) or not buf.buf_push_bytes(&t.jobs, &item as *const u8, sizeof(Job)) then
+	if not tui_sanitize_into(&item.label, data, n, false) then
+		buf.buf_free(&item.label)
+		return
+	end
+	if event == progress.SHELL then trim_shell_label(&item.label) end
+	if not buf.buf_push_bytes(&t.jobs, &item as *const u8, sizeof(Job)) then
 		buf.buf_free(&item.label)
 		return
 	end
@@ -4984,27 +5006,62 @@ function job_lines(t: *TuiState, text: *const buf.Buf, width: u32): usize
 	return lines.len / 24
 end
 
+function trim_shell_label(b: *buf.Buf)
+	local used: usize = 0
+	local i: usize = 0
+	while i < b.len do
+		local c = b.ptr[i]
+		if c ~= 32 or (used > 0 and b.ptr[used - 1] ~= 32) then
+			b.ptr[used] = c
+			used += 1
+		end
+		i += 1
+	end
+	if used > 0 and b.ptr[used - 1] == 32 then used -= 1 end
+	b.len = used
+end
+
+// Reserve room for the model when clipping a long session name.
+function push_job_label(out: *buf.Buf, j: *const Job, width: u32): u32
+	local p = j.label.ptr
+	local n = j.label.len
+	if j.kind == progress.SUBAGENT then
+		local i = n
+		while i > 4 do
+			i -= 1
+			if not buf.bytes_eq(&p[i - 3], 4, " · ", 4) then continue end
+			local suffix = i - 3
+			local w = str_display_width(&p[suffix], n - suffix)
+			if w >= width then return push_tail_str(out, &p[i + 1], n - i - 1, width) end
+			local used = push_trunc_str(out, p, suffix, width - w)
+			return used + push_trunc_str(out, &p[suffix], n - suffix, width - used)
+		end
+	end
+	return push_trunc_str(out, p, n, width)
+end
+
+function close_jobs(t: *TuiState)
+	t.job_open = false
+	t.job_detail = false
+	release_jobs(t)
+end
+
+// Compact job list. The selected process opens in its own full-window view.
 function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: u32, width: u32)
 	local jobs = t.jobs.ptr as *Job
 	local count = t.jobs.len / sizeof(Job)
-	local height = rows
-	if rows >= 10 then height = rows - rows / 4 end
+	if count == 0 then return end
 	local pad: u32 = 0
 	if width >= 10 then pad = 2 end
 	frame.indent = pad
 	local w = width - pad * 2
-	local log = &jobs[t.job_index].output
-	local total = job_lines(t, log, w)
-	local visible = (height / 3) as usize
+	if w == 0 then w = 1 end
+	t.job_visible = 0; t.job_back_row = 0
+	local visible: usize = 1
+	if rows > 2 then visible = (rows - 2) as usize end
 	if visible > count then visible = count end
-	// Leave room for short bursts without making a quiet process fill the screen.
-	local padded = height >= 12
-	if padded then
-		local room = total
-		if room < 4 then room = 4 end
-		if room + visible + 7 < (height as usize) then height = (room + visible + 7) as u32 end
-		frame_push_line(frame, "", 0)
-	end
+	local height = (visible as u32) + 2
+	if height > rows then height = rows end
 	buf.buf_clear(line)
 	local _bold = push_esc(line, "[1m")
 	local used = push_trunc_str(line, "Live activity", 13, w)
@@ -5017,15 +5074,17 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 		end
 	end
 	frame_push_line(frame, line.ptr, line.len)
-	if height < 3 then return end
-	if padded then frame_push_line(frame, "", 0) end
+	if rows < 2 then return end
+	if t.job_index >= count then t.job_index = count - 1 end
+	if t.job_index < t.job_first then t.job_first = t.job_index end
 	if t.job_index >= t.job_first + visible then t.job_first = t.job_index + 1 - visible end
+	if t.job_first + visible > count then t.job_first = count - visible end
 	if t.job_first > t.job_index then t.job_first = t.job_index end
 	t.job_visible = visible as u32
 	t.job_list_row = (rows - height) / 2 + frame.count + 1
 	local i = t.job_first
 	local now = host.time_mono_ns()
-	while i < t.job_first + visible do
+	while i < t.job_first + visible and i < count do
 		local j = &jobs[i]
 		buf.buf_clear(line)
 		if t.job_index == i then shade.paint(&t.palette, line, shade.FOCUS) end
@@ -5055,32 +5114,74 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 		if col + 5 + (clock.len as u32) < w then right = w - (clock.len as u32) - 1 end
 		if col + 2 < right then
 			push_spaces(line, 2); col += 2
-			col += push_trunc_str(line, j.label.ptr, j.label.len, right - col)
+			col += push_job_label(line, j, right - col)
 		end
-		push_spaces(line, right - col)
+		if col < right then push_spaces(line, right - col) end
 		if right < w then
 			shade.paint(&t.palette, line, shade.SECONDARY)
 			local _time = buf.buf_push_byte(line, 32) and buf.buf_push_bytes(line, clock.ptr, clock.len)
 		end
 		buf.buf_free(&clock)
+		shade.paint(&t.palette, line, shade.SURFACE)
 		frame_push_line(frame, line.ptr, line.len)
 		i += 1
 	end
-	if height >= 8 then frame_push_line(frame, "", 0) end
-	local footer: u32 = 1
-	if padded then footer = 3 end
-	t.job_height = (height - frame.count - footer) as usize
+	if frame.count >= rows then return end
+	buf.buf_clear(line)
+	shade.paint(&t.palette, line, shade.SECONDARY)
+	local hint: *const u8 = "↑↓ switch   Enter open   Esc back"
+	local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
+	t.job_back_row = (rows - height) / 2 + frame.count + 1
+	frame_push_line(frame, line.ptr, line.len)
+end
+
+// Full-window live output for the selected process.
+function activity_output_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: u32, cols: u32)
+	local jobs = t.jobs.ptr as *Job
+	local count = t.jobs.len / sizeof(Job)
+	if count == 0 then return end
+	if t.job_index >= count then t.job_index = count - 1 end
+	local pad: u32 = 0
+	if cols >= 10 then pad = 2
+	elseif cols >= 4 then pad = 1 end
+	frame.indent = pad
+	local w = cols - pad * 2
+	if w < 1 then w = 1 end
+	local footer: u32 = 0
+	if rows > 0 then footer = 1 end
+	local visible = rows - footer
+	if rows >= 3 then
+		local job = &jobs[t.job_index]
+		buf.buf_clear(line)
+		local status: *const u8 = "Running"
+		if job.status == progress.FAILED then status = "Finished: failed"
+		elseif job.status ~= 0 then status = "Finished" end
+		shade.paint(&t.palette, line, shade.SECONDARY)
+		local used = push_trunc_str(line, status, buf.cstr_len(status), w)
+		if used + 2 < w then
+			push_spaces(line, 2)
+			local _fg = push_esc(line, "[22;39m")
+			local _label = push_job_label(line, job, w - used - 2)
+		end
+		frame_push_line(frame, line.ptr, line.len)
+		visible -= 1
+	end
+	t.job_height = visible as usize
+	local log = &jobs[t.job_index].output
+	local total = job_lines(t, log, w)
 	local top: usize = 0
 	if total > t.job_height then top = total - t.job_height end
 	if t.job_top > 0 then
 		if t.job_top - 1 < top then top = t.job_top - 1 else t.job_top = 0 end
 	end
-	i = top
-	while frame.count + footer < height do
+	local i = top
+	local r: u32 = 0
+	while r < visible do
 		buf.buf_clear(line)
 		if i < total then
 			local start, stop = wrap_line_get(&t.job_wrap, i)
-			local _body = push_trunc_str(line, ((log.ptr as u64) + (start as u64)) as *const u8, stop - start, w)
+			local ptr = ((log.ptr as u64) + (start as u64)) as *const u8
+			local _body = push_trunc_str(line, ptr, stop - start, w)
 		elseif i == 0 then
 			shade.paint(&t.palette, line, shade.SECONDARY)
 			local empty: *const u8 = "Waiting for output…"
@@ -5089,17 +5190,17 @@ function activity_panel(t: *TuiState, frame: *FrameLines, line: *buf.Buf, rows: 
 		end
 		frame_push_line(frame, line.ptr, line.len)
 		i += 1
+		r += 1
 	end
-	if padded then frame_push_line(frame, "", 0) end
-	buf.buf_clear(line)
-	shade.paint(&t.palette, line, shade.SECONDARY)
-	local hint: *const u8 = "Esc back   ↑↓ switch"
-	if total > t.job_height then hint = "Esc back   ↑↓ switch   PgUp/PgDn scroll   End follow" end
-	if t.job_top > 0 then hint = "Esc back   End follow   ↑↓ switch   PgUp/PgDn scroll" end
-	local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
-	t.job_back_row = (rows - height) / 2 + frame.count + 1
-	frame_push_line(frame, line.ptr, line.len)
-	if padded then frame_push_line(frame, "", 0) end
+	if footer ~= 0 then
+		buf.buf_clear(line)
+		shade.paint(&t.palette, line, shade.SECONDARY)
+		local hint: *const u8 = "Esc chat   PgUp/PgDn scroll   End follow"
+		if t.job_top > 0 then hint = "Esc chat   End follow   PgUp/PgDn scroll" end
+		local _hint = push_trunc_str(line, hint, buf.cstr_len(hint), w)
+		t.job_back_row = rows
+		frame_push_line(frame, line.ptr, line.len)
+	end
 end
 
 function activity_key(t: *TuiState, ev: *const KeyEvent): bool
@@ -5109,6 +5210,7 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 	if not t.job_open then
 		if count == 0 or not (toggle or (click and ev.cp == t.job_row)) then return false end
 		t.job_open = true
+		t.job_detail = false
 		local idx: usize = 0
 		if click then
 			local jobs = t.jobs.ptr as *Job
@@ -5120,32 +5222,50 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 		return true
 	end
 	if ev.kind == KEY_RESIZE or ev.kind == KEY_EOF then return false end
-	if ev.kind == KEY_CTRL and ev.cp == 99 then
+	if ev.kind == KEY_PASTE then
+		buf.buf_clear(&t.paste_pending)
+		return true
+	end
+	if count == 0 then
 		t.job_open = false
-		release_jobs(t)
+		t.job_detail = false
+		return true
+	end
+	if ev.kind == KEY_CTRL and ev.cp == 99 then
+		close_jobs(t)
 		return false
 	end
-	if toggle or (click and ev.cp == t.job_back_row) or ev.kind == KEY_ESC or ev.kind == KEY_ENTER or (ev.kind == KEY_CHAR and ev.cp == 113) then
-		t.job_open = false
-		release_jobs(t)
-	elseif click and ev.cp >= t.job_list_row and ev.cp < t.job_list_row + t.job_visible then
-		select_job(t, t.job_first + ((ev.cp - t.job_list_row) as usize))
+	if click and not t.job_detail then
+		local width = dialog_width(t.cols)
+		local left = (t.cols - width) / 2
+		if ev.mouse_col <= left or ev.mouse_col > left + width then return true end
+	end
+	if toggle or (click and ev.cp == t.job_back_row) or ev.kind == KEY_ESC or (ev.kind == KEY_CHAR and ev.cp == 113) then
+		close_jobs(t)
+	elseif not t.job_detail and ev.kind == KEY_ENTER then
+		t.job_detail = true
+	elseif not t.job_detail and click and ev.cp >= t.job_list_row and ev.cp < t.job_list_row + t.job_visible then
+		local pick = t.job_first + ((ev.cp - t.job_list_row) as usize)
+		if pick < count then select_job(t, pick); t.job_detail = true end
 	elseif ev.kind == KEY_UP or ev.kind == KEY_LEFT or (ev.kind == KEY_TAB and (ev.mod_mask & MOD_SHIFT) ~= 0) then
 		select_job(t, (t.job_index + count - 1) % count)
 	elseif ev.kind == KEY_DOWN or ev.kind == KEY_RIGHT or ev.kind == KEY_TAB then
 		select_job(t, (t.job_index + 1) % count)
+	elseif not t.job_detail then return true
 	elseif ev.kind == KEY_HOME then t.job_top = 1
 	elseif ev.kind == KEY_END then t.job_top = 0
 	elseif ev.kind == KEY_PGUP or ev.kind == KEY_WHEEL_UP then
 		local step = t.job_height
 		if ev.kind == KEY_WHEEL_UP then step = 3 end
+		if step == 0 then step = 1 end
 		if t.job_top == 0 and t.job_wrap.len / 24 > t.job_height then t.job_top = t.job_wrap.len / 24 - t.job_height + 1 end
 		if t.job_top > step then t.job_top -= step else t.job_top = 1 end
 	elseif ev.kind == KEY_PGDN or ev.kind == KEY_WHEEL_DOWN then
 		local step = t.job_height
 		if ev.kind == KEY_WHEEL_DOWN then step = 3 end
+		if step == 0 then step = 1 end
 		if t.job_top > 0 then t.job_top += step end
-	elseif ev.kind == KEY_PASTE then buf.buf_clear(&t.paste_pending) end
+	end
 	return true
 end
 

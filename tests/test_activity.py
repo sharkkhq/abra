@@ -46,7 +46,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.server.release.wait(30)
             emit({'content': 'Parser ready.'}, 'stop')
         else:
-            emit(dict(tool_calls=[call(0, 'bash', command='sh build.sh'),
+            emit(dict(tool_calls=[call(0, 'bash', command='  sh  \t build.sh\n  '),
                                   call(1, 'bash', command='sh lint.sh')]), 'tool_calls')
         self.wfile.write(b'data: [DONE]\n\n')
 
@@ -80,11 +80,15 @@ def direct_shell(cmd, work):
         row = int(re.findall(rb'\x1b\[(\d+);1H', frames[-1])[-1])
         tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m'.encode())
         tty.expect(b'Live activity')
+        menu = tty.expect(b'Esc back')
+        assert b'sh output.sh' in menu and b'line-100' not in menu, menu
+        tty.send(b'\r')
         tty.expect(b'line-100')
         tty.send(b'\x1b[H')
-        tty.expect(b'line-1 ')
+        tty.expect(b'line-1\x1b[K')
         termios.tcsetwinsize(tty.fd, (12, 32))
         os.kill(tty.proc.pid, signal.SIGWINCH)
+        tty.expect(b'\x1b[12;1H')
         tty.send(b'\x1b[F')
         tty.expect(b'line-100')
         os.write(gate, b'go\n')
@@ -112,6 +116,12 @@ def exercise(cmd, work, server, nested):
         tty.expect(b'^G view')
         tty.send(b'pending draft\x07')
         tty.expect(b'Live activity')
+        menu = tty.expect(b'Esc back')
+        assert b'sh build.sh' in menu and b'sh lint.sh' in menu, menu
+        assert b'Compiling modules' not in menu and b'Reviewing parser' not in menu, menu
+        if nested:
+            assert 'Review parser · fixture/example'.encode() in menu, menu
+        tty.send(b'\r')
         if nested:
             tty.expect(b'Reviewing parser constraints.')
             tty.send(b'\x1b[B')
@@ -121,8 +131,8 @@ def exercise(cmd, work, server, nested):
         tty.send(b'\t')
         tty.expect(b'Checking formatting')
         os.write(gates[1], b'go\n')
-        tty.expect(b'Lint passed')
-        tty.expect(b'1 shell')
+        if b'Finished' not in tty.expect(b'Lint passed'):
+            tty.expect(b'Finished')
         tty.send(b'\x1b')
         tty.expect(b'^G view')
         tty.expect(b'pending draft')
@@ -130,6 +140,7 @@ def exercise(cmd, work, server, nested):
         row = int(re.findall(rb'\x1b\[(\d+);1H', frame)[-1])
         tty.send(f'\x1b[<0;{18 if nested else 6};{row}M\x1b[<0;{18 if nested else 6};{row}m'.encode())
         tty.expect(b'Live activity')
+        tty.send(b'\r')
         tty.expect(b'Compiling modules')
         os.write(gates[0], b'go\n')
         server.release.set()

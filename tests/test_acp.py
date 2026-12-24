@@ -174,10 +174,17 @@ def peer():
                     sessionUpdate='tool_call', toolCallId='sh', name='bash', status='in_progress', rawInput=dict(command='run tests'))))
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call_update', toolCallId='sh', status='in_progress', rawOutput='live ACP output')))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', toolCallId='agent', name='invoke_subagent', status='in_progress')))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call_update', toolCallId='agent', status='in_progress',
+                    rawInput=dict(Role='Reviewer', Model='Gemini Neon', Prompt='Private assignment'))))
                 with open('resume', 'rb') as fifo:
                     assert fifo.read(1) == b'1'
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call_update', toolCallId='sh', status='completed', rawOutput='ok')))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call_update', toolCallId='agent', status='completed', rawOutput='Reviewed')))
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
@@ -442,7 +449,10 @@ def interactive(cmd, work, env):
         os.write(master, b'hold-turn\r')
         expect(b'waiting-for-queue')
         expect(b'1 shell')
+        expect(b'1 subagent')
         os.write(master, b'\x07')
+        expect('Reviewer · Gemini Neon'.encode())
+        os.write(master, b'\r')
         expect(b'live ACP output')
         os.write(master, b'\x1b[27u')
         expect(b'^G view')

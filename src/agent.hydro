@@ -2498,7 +2498,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	defer buf.buf_free(&target)
 	local input = json.json_obj_get(doc, idx, "rawInput", 8)
 	// Copilot uses the task description as the ACP title, not the tool name.
-	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH and json.json_obj_get(doc, input, "agent_type", 10) >= 0 then
+	if (a.shared or a.remote_mode ~= 0 or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH) and json.json_obj_get(doc, input, "agent_type", 10) >= 0 then
 		local _task = buf.buf_push_cstr(&name, "task")
 		if not extract_str_arg(doc, input, "description", 11, &target) then local _title = extract_str_arg(doc, idx, "title", 5, &target) end
 	elseif extract_str_arg(doc, input, "ToolName", 8, &name) then
@@ -2507,7 +2507,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	elseif not extract_str_arg(doc, idx, "name", 4, &name) then
 		local _title = extract_str_arg(doc, idx, "title", 5, &name)
 	end
-	if a.p_cfg.kind == prov.PROV_ACP and buf.bytes_eq(name.ptr, name.len, "invoke_subagent", 15) then
+	if (a.shared or a.remote_mode ~= 0 or a.p_cfg.kind == prov.PROV_ACP) and buf.bytes_eq(name.ptr, name.len, "invoke_subagent", 15) then
 		buf.buf_clear(&name)
 		local _native = buf.buf_push_cstr(&name, "subagent")
 		local _role = extract_str_arg(doc, input, "Role", 4, &target)
@@ -2545,7 +2545,28 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if buf.bytes_ieq(name.ptr, name.len, "subagent", 8) or buf.bytes_ieq(name.ptr, name.len, "task", 4) then activity = progress.SUBAGENT
 		elseif buf.bytes_ieq(name.ptr, name.len, "bash", 4) or buf.bytes_ieq(name.ptr, name.len, "shell", 5) or buf.bytes_eq(op, size, "execute", 7) then activity = progress.SHELL end
 		if not done and activity ~= 0 then
-			if target.len > 0 then tui.tui_job(&a.tui_st, job, 0, activity, target.ptr, target.len)
+			if activity == progress.SUBAGENT and input >= 0 then
+				local label: buf.Buf
+				local _init = buf.buf_init(&label, 0)
+				defer buf.buf_free(&label)
+				local args = input
+				local nested = json.json_obj_get(doc, input, "Arguments", 9)
+				if nested >= 0 then args = nested end
+				local task = json.json_arr_get(doc, json.json_obj_get(doc, args, "tasks", 5), 0)
+				if task >= 0 then args = task end
+				if not extract_str_arg(doc, args, "name", 4, &label) and not extract_str_arg(doc, args, "Role", 4, &label) and
+					not extract_str_arg(doc, args, "description", 11, &label) then local _agent = extract_str_arg(doc, args, "agent", 5, &label) end
+				if label.len == 0 then local _default = buf.buf_push_cstr(&label, "Subagent") end
+				if not extract_str_arg(doc, args, "model", 5, &kind) then local _model = extract_str_arg(doc, args, "Model", 5, &kind) end
+				if kind.len == 0 or buf.bytes_ieq(kind.ptr, kind.len, "inherit", 7) then
+					buf.buf_clear(&kind)
+					if task < 0 then local _parent = buf.buf_push_bytes(&kind, a.p_cfg.model.ptr, a.p_cfg.model.len) end
+				end
+				if kind.len > 0 then local _suffix = buf.buf_push_cstr(&label, " · ") and buf.buf_push_bytes(&label, kind.ptr, kind.len) end
+				tui.tui_job(&a.tui_st, job, 0, activity, label.ptr, label.len)
+			elseif activity == progress.SUBAGENT then
+				if start then tui.tui_job(&a.tui_st, job, 0, activity, name.ptr, name.len) end
+			elseif target.len > 0 then tui.tui_job(&a.tui_st, job, 0, activity, target.ptr, target.len)
 			else tui.tui_job(&a.tui_st, job, 0, activity, name.ptr, name.len) end
 		end
 	end

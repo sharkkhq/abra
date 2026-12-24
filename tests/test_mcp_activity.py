@@ -236,7 +236,7 @@ def delegation(cmd, work, server):
             start([dict(task, description='Disconnect test')])
             while True:
                 event = next_reply(activity, events, deadline)
-                if event.get('activity') == 'subagent' and event.get('data') == 'Disconnect test':
+                if event.get('activity') == 'subagent' and event.get('data') == 'Disconnect test · fixture/example':
                     child = Path(f"/proc/{event['id']}")
                     break
             proc.stdin.close()
