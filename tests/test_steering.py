@@ -717,10 +717,10 @@ def provider(cmd, work, version=None, scenario='abort'):
                 return dict(index=i, id=f'probe-{i}', type='function', function=dict(name='bash', arguments=args))
 
             replies.put(dict(tool_calls=[probe(0, 'test -f absent'), probe(1, 'exit 7', expected_exit_codes=[7]),
-                                         probe(2, 'exit 7'), probe(3, 'true')]))
+                                         probe(2, 'exit 2'), probe(3, 'true')]))
             results = requests.get(timeout=6)[-4:]
             assert [m['tool_call_id'] for m in results] == [f'probe-{i}' for i in range(4)]
-            for result, status in zip(results, [1, 7, 7, 0]):
+            for result, status in zip(results, [1, 7, 2, 0]):
                 assert f'[exit {status} |' in result['content'] and 'negative' not in result and 'failed' not in result
             replies.put(dict(content='Next group.', tool_calls=[
                 dict(index=0, id='script', type='function', function=dict(name='chai', arguments=json.dumps(dict(code='1/0')))),
@@ -743,7 +743,7 @@ def provider(cmd, work, version=None, scenario='abort'):
                 tty.send(f'\x1b[<0;6;{y}M\x1b[<0;6;{y}m'.encode())
                 tty.expect(b'test -f absent')
                 details = tty.redraw(108)
-                for label in ('○ bash  test -f absent', '○ bash  exit 7', '× bash  exit 7', '✓ bash  true'):
+                for label in ('○ bash  test -f absent', '○ bash  exit 7', '○ bash  exit 2', '✓ bash  true'):
                     assert any(label in row for row in details), details
                 y = next(i for i, row in enumerate(details, 1) if '○ bash  exit 7' in row)
                 tty.send(f'\x1b[<0;8;{y}M\x1b[<0;8;{y}m'.encode())
@@ -772,7 +772,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'\x1b[?25h')
             closed = tty.redraw(108)
             h1 = next(i for i, row in enumerate(closed) if '+ 2 bash · 1 read' in row)
-            h2 = next(i for i, row in enumerate(closed) if '+ 1 read · 1 failed' in row)
+            h2 = next(i for i, row in enumerate(closed) if '+ 1 read' in row)
+            assert 'failed' not in closed[h2], closed
             assert 'example.txt' not in closed[h1] and 'lines' not in closed[h1], closed
             assert 'missing.txt' not in closed[h2], closed
             assert 'Between groups.' in '\n'.join(closed[h1:h2]) and 'REPORT_BODY' not in '\n'.join(closed)
@@ -803,6 +804,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'Copied to clipboard')
             tty.send(b'keep draft\x0f')
             tty.expect(b'- 1 read')
+            assert any('○ read  missing.txt' in row for row in tty.redraw(108))
             assert any('keep draft' in row for row in tty.redraw(40))
             tty.send(b'\x0f')
             tty.expect(b'+ 1 read')

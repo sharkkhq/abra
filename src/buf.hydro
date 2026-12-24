@@ -464,27 +464,21 @@ end
 
 // Read entire file dynamically into `out` (zero cap). Returns true on success.
 export function read_file_all(path_cstr: *const u8, out: *Buf): bool
+	return read_file_status(path_cstr, out) == 0
+end
+
+export function read_file_status(path_cstr: *const u8, out: *Buf): i64
 	local fd = host.fs_open_ro(path_cstr)
-	if fd < 0 then
-		return false
-	end
+	if fd < 0 then return fd end
+	defer host.fs_close(fd)
 	local chunk: [8192]u8
 	while true do
 		local n = host.fd_read(fd, &chunk[0], 8192)
-		if n < 0 then
-			local _ = host.fs_close(fd)
-			return false
-		end
-		if n == 0 then
-			break
-		end
-		if not buf_push_bytes(out, &chunk[0] as *const u8, n as usize) then
-			local _ = host.fs_close(fd)
-			return false
-		end
+		if n < 0 then return n as i64 end
+		if n == 0 then break end
+		if not buf_push_bytes(out, &chunk[0] as *const u8, n as usize) then return -12 end
 	end
-	local _ = host.fs_close(fd)
-	return true
+	return 0
 end
 
 // Lookup environment variable from envp (**const u8); returns (val_ptr, val_len) with ptr==0 if absent

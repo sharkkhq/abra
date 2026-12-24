@@ -640,14 +640,18 @@ export function tool_read_model(path_cstr: *const u8, offset_1based: u64, limit_
 		// A zero-capacity view lets the regular line slicer borrow static data.
 		fb.ptr = page as *u8
 		fb.len = n
-	elseif not buf.read_file_all(path_cstr, &fb) then
-		buf.buf_free(&fb)
-		out.is_error = 1
-		_p_str(&out.text, "Error: cannot read " as *const u8)
-		_p_str(&out.text, path_cstr)
-		if host.fs_exists(path_cstr) == 0 then _append_read_sibling_hint(path_cstr, &out.text) end
-		_finish_wall(out, start_ns)
-		return false
+	else
+		local rc = buf.read_file_status(path_cstr, &fb)
+		if rc < 0 then
+			buf.buf_free(&fb)
+			out.is_error = 1
+			out.detail_only = rc == -2 or rc == -20 // ENOENT or ENOTDIR
+			_p_str(&out.text, "Error: cannot read " as *const u8)
+			_p_str(&out.text, path_cstr)
+			if out.detail_only then _append_read_sibling_hint(path_cstr, &out.text) end
+			_finish_wall(out, start_ns)
+			return false
+		end
 	end
 
 	// Binary detection: scan first min(len, 8192) bytes for NUL.
@@ -3796,6 +3800,7 @@ export function tool_read_outline(path_cstr: *const u8, out: *ToolOut): bool
 	local fsz = host.fs_file_size(path_cstr)
 	if fsz < 0 then
 		out.is_error = 1
+		out.detail_only = fsz == -2 or fsz == -20
 		_p_str(&out.text, "Error: could not read " as *const u8)
 		_p_str(&out.text, path_cstr)
 		_finish_wall(out, start_ns)
