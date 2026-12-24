@@ -1,0 +1,79 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: abra
+          persist-credentials: false
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(cat abra/VERSION)"
+      - uses: actions/checkout@v4
+        with:
+          repository: sharkkhq/chai
+          ref: aecbe4d1b4e9897f96ca42c86213541172c9f560
+          path: chai
+          persist-credentials: false
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y qemu-user
+      - name: Fetch pinned Sapphire toolchain
+        env:
+          GH_TOKEN: ${{ secrets.SAPPHIRE_READ_TOKEN }}
+        run: |
+          : "${GH_TOKEN:?Set SAPPHIRE_READ_TOKEN with contents read access to sharkkhq/sapphire}"
+          gh release download v0.28.0 -R sharkkhq/sapphire -p sapphire-v0.28.0-linux-x86_64.tar.gz -O sapphire.tar.gz
+          echo '6d019d40d9e41cd5a1b2793cb58e6f617069adbf5fe5296f8bfd969cac45426e  sapphire.tar.gz' | sha256sum -c -
+          mkdir sapphire
+          tar xzf sapphire.tar.gz -C sapphire --strip-components=1
+      - name: Build and test Linux x86-64 and ARM64
+        working-directory: abra
+        run: |
+          export SAPPHIRE="$GITHUB_WORKSPACE/sapphire/bin/sapphire" HYDRO="$GITHUB_WORKSPACE/sapphire/bin/hydro"
+          export SAPPHIRE_STD="$GITHUB_WORKSPACE/sapphire/std" CHAI_DIR="$GITHUB_WORKSPACE/chai"
+          make all test-update
+          version="abra $(cat VERSION) "
+          [[ $(build/abra_x64 --version) == "$version"* ]]
+          [[ $(qemu-aarch64 build/abra_a64 --version) == "$version"* ]]
+          cd build
+          sha256sum abra_x64 abra_a64 > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: release
+          path: |
+            abra/build/abra_x64
+            abra/build/abra_a64
+            abra/build/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Publish complete GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            --title "Abra $GITHUB_REF_NAME" abra_x64 abra_a64 SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --draft=false

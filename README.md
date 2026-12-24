@@ -21,6 +21,20 @@ The updater uses Bash, curl, GNU coreutils, awk and flock. It follows symlinks t
 
 Running clients and servers keep their existing code. After active turns finish, run `abra server restart` if using the shared server, then reopen clients. Update each Road host separately. Abra never checks for updates during normal startup.
 
+### Publishing a release
+
+The [release workflow](.github/workflows/release.yml) runs on pushes to `main` and `v*` tags, and can be run manually without publishing. Configure the Actions secret `SAPPHIRE_READ_TOKEN` with **Contents: read** on the private `sharkkhq/sapphire` repository. Protect `main` and `v*` tags; do not run the private toolchain on untrusted pull requests. Only the publish job has write access to Abra.
+
+`VERSION` is the application version, independent of the journal and wire formats. Use stable `MAJOR.MINOR.PATCH` numbers: increment patch for fixes, minor for features, and major for breaking changes. Commit the bump on `main`, run `make all test-update`, then push the commit and its matching annotated tag:
+
+```bash
+tag="v$(cat VERSION)"
+git tag -a "$tag" -m "Abra $tag"
+git push origin main "$tag"
+```
+
+GitHub Actions checks the tag against `VERSION`, builds and tests both binaries, then publishes `abra_x64`, `abra_a64` and `SHA256SUMS` together. Never move a published tag; ship a new patch instead.
+
 ## Build & Quick Start
 
 The build uses Python 3.9+ (standard library) to embed Markdown and extract plugin signatures. The installed binary needs neither a Python installation nor a skills directory.
