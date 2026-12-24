@@ -60,7 +60,7 @@ abra:
 
 hydro: abra $(HYDRO_MODS)
 
-abra/bundled.hydro: tools/embed_skills.py tools/update.sh src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
+abra/bundled.hydro: tools/embed_skills.py install.sh src/plugins.hydro skills $(wildcard skills/* skills/*/SKILL.md skills/*/references/*.md skills/*/references) | abra
 	python3 tools/embed_skills.py $@
 
 $(HYDRO_MODS): | abra/bundled.hydro abra/version.hydro

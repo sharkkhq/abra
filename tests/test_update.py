@@ -65,6 +65,17 @@ esac
     manifest.write_text(entry * 2)
     assert 'invalid checksum manifest' in run('update', status=1)
     manifest.write_text(other_entry + entry)
+    if asset.name == 'abra_x64':
+        env = dict(os.environ, HOME=tmp, PATH=tmp + ':' + os.environ['PATH'], TAG='v' + version, ASSET=asset.name)
+        installer = Path('install.sh').read_bytes()
+        installed = root / '.local/bin/abra'
+        subprocess.run(['bash'], input=installer, env=env, check=True, capture_output=True)
+        assert installed.read_bytes() == asset.read_bytes() and os.access(installed, os.X_OK)
+        installed.write_bytes(b'existing')
+        retry = subprocess.run(['bash'], input=installer, env=env, capture_output=True)
+        assert retry.returncode == 1 and installed.read_bytes() == b'existing'
+        assert not list(installed.parent.glob('.abra-update.*'))
+
     future = f'v{int(version.split(".")[0]) + 1}.0.0'
     assert 'version mismatch' in run('update', tag=future, status=1)
     assert exe.read_bytes() == old
