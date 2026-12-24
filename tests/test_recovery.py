@@ -29,6 +29,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.server.requests.append((self.path, body, self.headers.get('Retry-After')))
         mode = self.server.mode
         count = len(self.server.requests)
+        if mode == 'quota':
+            self.reply(429, b'{"error":{"code":"insufficient_quota","message":"Monthly quota exhausted. Resets Friday."}}', {'Retry-After': '0'})
+            return
         if mode == 'retry-after':
             if count == 1:
                 self.reply(429, b'{"error":{"message":"slow down"}}', {'Retry-After': '1'})
@@ -74,13 +77,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
             last = body['messages'][-1].get('content', '')
             if str(last).endswith('second') and self.server.overflowed == 0:
                 self.server.overflowed = 1
-                self.server.overflow_size = len(body['messages'])
+                self.server.overflow_size = len(raw)
                 self.reply(400, json.dumps({'error': {
                     'message': 'prompt is too long for this model',
                     'code': 'context_length_exceeded'}}).encode())
                 return
             if str(last).endswith('first'):
-                self.sse_text('one')
+                self.sse_text('one' * 4096)
             elif str(last).endswith('second'):
                 self.server.retry_body = body
                 self.sse_text('two')
@@ -128,6 +131,10 @@ def test_provider_recovery(cmd, root, mock):
         mock.overflow_size = 0
         mock.retry_body = None
 
+    set_mode('quota')
+    result = run(cmd, root, mock, '-p', 'hello')
+    assert result.returncode != 0 and 'Resets Friday' in result.stderr and len(mock.requests) == 1
+
     set_mode('retry-after')
     started = time.monotonic()
     result = run(cmd, root, mock, '--mode', 'json', 'hello')
@@ -172,7 +179,7 @@ def test_provider_recovery(cmd, root, mock):
     assert result.returncode != 0 and 'maximum context length' in result.stderr, result.stderr
     assert len(mock.requests) == 1, len(mock.requests)
 
-    # One guarded overflow retry drops only older user turns and preserves the current one.
+    # Overflow recovery folds earlier output but never drops user instructions.
     set_mode('overflow-session')
     env = dict(HOME=str(root), PATH=os.environ['PATH'])
     proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local', '--no-plugins',
@@ -180,15 +187,16 @@ def test_provider_recovery(cmd, root, mock):
     try:
         url = proc.stderr.readline().split()[-1]
         session = 'sessions/' + api(url, 'local', 'sessions', {'ephemeral': True}, status=201)['id']
-        assert api(url, 'local', session + '/prompt', {'message': 'first'})['text'] == 'one'
+        assert api(url, 'local', session + '/prompt', {'message': 'first'})['text'] == 'one' * 4096
         reply = api(url, 'local', session + '/prompt', {'message': 'second'})
         assert reply['text'] == 'two', reply
         assert len(mock.requests) == 3, len(mock.requests)
         assert mock.overflow_size > 1, mock.overflow_size
         retried = mock.retry_body['messages']
-        assert len(retried) < mock.overflow_size, (mock.overflow_size, retried)
+        assert len(json.dumps(mock.retry_body)) < mock.overflow_size
         assert retried[-1]['content'].endswith('second')
-        assert all('first' not in str(m.get('content', '')) for m in retried), retried
+        assert retried[-2]['content'].startswith('[read session:2]')
+        assert retried[-3]['content'].endswith('first')
     finally:
         proc.terminate()
         proc.wait(timeout=5)

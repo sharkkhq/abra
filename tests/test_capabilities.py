@@ -91,7 +91,7 @@ def run(cmd, root, mock):
                 f'base_url = "{base}"\napi_key = "test"\ndefault_model = "family/large"\n')
     config.write_text(settings)
     mock.catalog = {'data': [dict(id='family/large-other',context_length=999),
-                             dict(id='family/large',context_length=1000000,supported_parameters=['tools','parallel_tool_calls']),
+                             dict(id='family/large',context_length=1000000,pricing={'prompt':'0.000001','completion':'0.000003'},supported_parameters=['tools','parallel_tool_calls']),
                              dict(id='small',max_model_len=4096,context_length=32768,supports_parallel_tool_calls=False),
                              dict(id='local',meta=dict(n_ctx=8192,n_ctx_train=40960)),
                              dict(id='opaque',context_window=-3,max_tokens=17,capabilities=dict(tools=True)),
@@ -108,6 +108,7 @@ def run(cmd, root, mock):
         assert not mock.lookups
         info = req(path+'/context')
         assert info['contextWindow']==info['advertisedWindow']==1000000 and info['parallelToolCalls'] is True, info
+        assert info['pricing'] == '$0.000001/$0.000003 in/out per token'
         reply = req(path+'/prompt',{'message':'batch please'})
         assert reply['text']=='done' and reply['contextWindow']==1000000
         assert mock.lookups==['/v1/models'] and len(mock.requests)==2, mock.lookups

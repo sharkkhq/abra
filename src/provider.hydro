@@ -106,11 +106,12 @@ export struct ProviderCfg
 	acp_cli: *u8
 	progress: *progress.Progress
 	model_window: u64
+	pricing: buf.Buf
 	calls_setting: u16
 	calls_mode: u16
 	model_checked: bool
 end
-const assert(sizeof(ProviderCfg) == 360)
+const assert(sizeof(ProviderCfg) == 384)
 
 struct Lookup
 	parent: *progress.Progress
@@ -183,6 +184,7 @@ region text
 
 export function reset_model(cfg: *ProviderCfg, calls: u16)
 	cfg.model_window = 0
+	buf.buf_clear(&cfg.pricing)
 	cfg.calls_setting = calls
 	cfg.calls_mode = calls
 	cfg.model_checked = false
@@ -231,6 +233,7 @@ export function provider_cfg_free(cfg: *ProviderCfg)
 	buf.buf_free(&cfg.copilot_api_url)
 	buf.buf_free(&cfg.ca_pem)
 	buf.buf_free(&cfg.cache_key)
+	buf.buf_free(&cfg.pricing)
 	cfg.kind = 0
 	cfg.enable_chai = 0
 	cfg.is_agent_turn = 0
@@ -351,29 +354,38 @@ export function provider_error_is_overflow(msg: *const u8, msg_len: usize): bool
 	return false
 end
 
+function exhausted(msg: *const u8, n: usize): bool
+	return _contains_ci(msg, n, "insufficient_quota") or _contains_ci(msg, n, "billing_hard_limit") or
+		_contains_ci(msg, n, "quota exhausted") or _contains_ci(msg, n, "insufficient credits") or
+		_contains_ci(msg, n, "subscription limit") or _contains_ci(msg, n, "monthly quota")
+end
+
+function retry_response(resp: *const http.HttpResp): bool
+	if not http.http_status_retryable(resp.status_code) or exhausted(resp.body.ptr, resp.body.len) then return false end
+	local delay, known = http.http_retry_after_ms(resp)
+	// Never retry sooner than the host permits. Surface long resets instead.
+	return not known or delay <= MAX_RETRY_AFTER_MS
+end
+
 export function provider_classify_status(status: u32, msg: *const u8, msg_len: usize): u32
 	if status == 0 then return FAILURE_TRANSPORT end
 	if status >= 200 and status < 300 then
 		if provider_error_is_overflow(msg, msg_len) then return FAILURE_OVERFLOW end
 		return FAILURE_INVALID_RESPONSE
 	end
-	if provider_error_is_overflow(msg, msg_len) or status == 413 then return FAILURE_OVERFLOW end
-	if status == 429 or status == 425 then return FAILURE_RATE_LIMIT end
 	if status == 401 or status == 403 then return FAILURE_AUTH end
+	if exhausted(msg, msg_len) then return FAILURE_REQUEST end
+	if status == 429 or status == 425 then return FAILURE_RATE_LIMIT end
+	if provider_error_is_overflow(msg, msg_len) or status == 413 then return FAILURE_OVERFLOW end
 	if status == 408 or status >= 500 then return FAILURE_SERVER end
 	return FAILURE_REQUEST
 end
 
 function _classify_reply_error(out: *LlmReply, status: u32)
 	if out.failure_class ~= FAILURE_NONE then return end
-	if provider_error_is_overflow(out.error_msg.ptr as *const u8, out.error_msg.len) then
-		out.failure_class = FAILURE_OVERFLOW
-		return
-	end
-	if status == 0 then
-		out.failure_class = FAILURE_TRANSPORT
-	else
-		out.failure_class = provider_classify_status(status, out.error_msg.ptr as *const u8, out.error_msg.len)
+	out.failure_class = provider_classify_status(status, out.error_msg.ptr, out.error_msg.len)
+	if out.failure_class == FAILURE_AUTH then
+		local _hint = buf.buf_push_cstr(&out.error_msg, " Check provider credentials and permissions in /provider.")
 	end
 end
 
@@ -416,58 +428,6 @@ function _retry_wait(cfg: *ProviderCfg, delay_ns: u64): bool
 	return false
 end
 
-// Guarded overflow recovery: retain the latest user turn and its complete
-// tool exchanges, dropping only earlier turns at a valid user boundary.
-// Returns false when no safe reduction exists.
-function _compact_messages_for_overflow(src: *const u8, src_len: usize, out: *buf.Buf): bool
-	if (src as u64) == 0 or src_len == 0 then return false end
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, src, src_len) then return false end
-	local root = json.json_tok_get(&doc, 0)
-	if (root as u64) == 0 or root.kind ~= json.JSON_ARR or root.size < 2 then return false end
-	local n = root.size
-	local role_buf: buf.Buf
-	if not buf.buf_init(&role_buf, 32) then return false end
-	defer buf.buf_free(&role_buf)
-	local cut: i32 = -1
-	local k: u32 = 0
-	while k < n do
-		local item = json.json_arr_get(&doc, 0, k)
-		if item >= 0 then
-			buf.buf_clear(&role_buf)
-			local ridx = json.json_obj_get(&doc, item, "role" as *const u8, 4)
-			if ridx >= 0 then
-				local tok = json.json_tok_get(&doc, ridx)
-				if (tok as u64) ~= 0 and tok.kind == json.JSON_STR and json.json_unescape(&doc, ridx, &role_buf) then
-					if buf.bytes_eq(role_buf.ptr as *const u8, role_buf.len, "user" as *const u8, 4) then
-						cut = k as i32
-					end
-				end
-			end
-		end
-		k += 1
-	end
-	if cut <= 0 then return false end
-	buf.buf_clear(out)
-	if not buf.buf_push_byte(out, 91) then return false end
-	local first = true
-	local ki = cut as u32
-	while ki < n do
-		local item = json.json_arr_get(&doc, 0, ki)
-		if item < 0 then return false end
-		local ptr, slen = json.json_raw_slice(&doc, item)
-		if (ptr as u64) == 0 or slen == 0 then return false end
-		if not first then
-			if not buf.buf_push_byte(out, 44) then return false end
-		end
-		if not buf.buf_push_bytes(out, ptr, slen) then return false end
-		first = false
-		ki += 1
-	end
-	return buf.buf_push_byte(out, 93)
-end
 
 export function llm_reply_tc_count(r: *const LlmReply): usize
 	if (r as u64) == 0 then
@@ -1127,6 +1087,19 @@ end
 
 // Only the selected model may set scheduling policy. In particular, neither
 // max_tokens (output) nor a generic 'tools' capability implies either limit.
+// OpenRouter-style prices are decimal USD per token. Keep the advertised
+// precision and never turn arbitrary catalog text into terminal output.
+function price_value(doc: *const json.JsonDoc, pricing: i32, key: *const u8, out: *buf.Buf): bool
+	local p, n = json.json_raw_slice(doc, _json_get(doc, pricing, key))
+	if n == 0 then return false end
+	local dot = false
+	for i in 0 ..< n do
+		if p[i] == 46 and not dot and i > 0 and i + 1 < n then dot = true
+		elseif p[i] < 48 or p[i] > 57 then return false end
+	end
+	return buf.buf_push_byte(out, 36) and buf.buf_push_bytes(out, p, n)
+end
+
 function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
 	local caps = _json_get(doc, item, "capabilities")
 	local limits = _json_get(doc, caps, "limits")
@@ -1144,6 +1117,10 @@ function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
 	if served == 0 then served = _json_field_u64(doc, _json_get(doc, item, "top_provider"), "context_length") end
 	if served > 0 and (window == 0 or served < window) then window = served end
 	cfg.model_window = window
+	local pricing = _json_get(doc, item, "pricing")
+	buf.buf_clear(&cfg.pricing)
+	if pricing >= 0 and not (price_value(doc, pricing, "prompt", &cfg.pricing) and buf.buf_push_byte(&cfg.pricing, 47) and
+		price_value(doc, pricing, "completion", &cfg.pricing) and buf.buf_push_cstr(&cfg.pricing, " in/out per token")) then buf.buf_clear(&cfg.pricing) end
 	if cfg.calls_setting ~= CALLS_AUTO then return end
 	local idx = _json_get(doc, item, "parallel_tool_calls")
 	if idx < 0 then idx = _json_get(doc, item, "supports_parallel_tool_calls") end
@@ -3661,8 +3638,12 @@ function _reply_can_retry(out: *const LlmReply): bool
 	return true
 end
 
+export function can_reduce(out: *const LlmReply): bool
+	return out.failure_class == FAILURE_OVERFLOW and _reply_can_retry(out)
+end
+
 export function provider_error_is_transient(msg: *const u8, msg_len: usize, status: u32): bool
-	if provider_error_is_overflow(msg, msg_len) then return false end
+	if exhausted(msg, msg_len) or provider_error_is_overflow(msg, msg_len) then return false end
 	if status ~= 0 and http.http_status_retryable(status) then return true end
 	if (msg as u64) == 0 or msg_len == 0 then return false end
 	if _contains_ci(msg, msg_len, "overloaded" as *const u8) then return true end
@@ -3794,7 +3775,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		local stc = resp.status_code
 		out.http_status = stc
 		// Retry only a response that has not started streaming to the caller.
-		if state.raw_bytes == 0 and http.http_status_retryable(stc) and retry < MAX_RETRIES then
+		if state.raw_bytes == 0 and retry_response(&resp) and retry < MAX_RETRIES then
 			local ra_ms, has_ra = http.http_retry_after_ms(&resp)
 			retry += 1
 			out.timing.retries = retry as u64
@@ -3976,7 +3957,7 @@ function _complete_nonstream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, o
 		end
 		local st = resp.status_code
 		out.http_status = st
-		if http.http_status_retryable(st) and retry < MAX_RETRIES then
+		if retry_response(&resp) and retry < MAX_RETRIES then
 			local ra_ms, has_ra = http.http_retry_after_ms(&resp)
 			retry += 1
 			if _retry_wait(cfg, _retry_delay_ns(retry, ra_ms, has_ra)) then
@@ -4312,18 +4293,11 @@ export function provider_complete(
 		opts.ca_pem_len = 0
 	end
 
-	local active_msg_ptr = msg_ptr
-	local active_msg_len = msg_len
 	local recovered_empty = false
-	local recovered_overflow = false
 	local recovery_retries: u64 = 0
-	local compacted: buf.Buf
-	local compact_ok = buf.buf_init(&compacted, 0)
-	defer buf.buf_free(&compacted)
-
 	while true do
 		buf.buf_clear(&body)
-		if not compact_ok or not _build_body_for_cfg(cfg, sys_ptr, sys_len, active_msg_ptr, active_msg_len, &body) then
+		if not _build_body_for_cfg(cfg, sys_ptr, sys_len, msg_ptr, msg_len, &body) then
 			buf.buf_clear(&out.error_msg)
 			local _eb = buf.buf_push_cstr(&out.error_msg, "failed to build request body" as *const u8)
 			out.is_error = 1
@@ -4374,22 +4348,6 @@ export function provider_complete(
 			continue
 		end
 
-		// Guarded overflow recovery: one retry after dropping only complete
-		// older user turns. Never retry when no safe cut exists or after output.
-		if out.failure_class == FAILURE_OVERFLOW and not recovered_overflow and _reply_can_retry(out) then
-			recovered_overflow = true
-			if compact_ok and _compact_messages_for_overflow(active_msg_ptr, active_msg_len, &compacted) and compacted.len > 0 then
-				active_msg_ptr = compacted.ptr as *const u8
-				active_msg_len = compacted.len
-				recovery_retries += out.timing.retries + 1
-				_reply_clear_result(out)
-				if _retry_wait(cfg, 0) then
-					_mark_reply_aborted(out)
-					return true
-				end
-				continue
-			end
-		end
 
 		if recovery_retries > 0 then
 			out.timing.retries = out.timing.retries + recovery_retries
