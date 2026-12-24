@@ -3903,7 +3903,6 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 		local p, n = frame_line_get(&wrapped.pool, &wrapped.offs, j)
 		local w, end_text = prompt_width(p, n)
 		local used = message_start(t, &row, box, color)
-		if editor_width(box) > w then push_spaces(&row, editor_width(box) - w) end
 		if (pending as u64) == 0 then shade.paint(&t.palette, &row, color) end
 		local _text = buf.buf_push_bytes(&row, p, end_text)
 		while end_text < n do
@@ -3912,7 +3911,7 @@ function render_prompt(t: *const TuiState, start: u32, width: u32, vis: *FrameLi
 			local _style = buf.buf_push_bytes(&row, &p[end_text], stop - end_text)
 			end_text = stop
 		end
-		message_end(t, vis, &row, box, used + editor_width(box), color)
+		message_end(t, vis, &row, box, used + w, color)
 		j += 1
 	end
 	message_border(t, vis, &row, box, color, false)
@@ -4500,6 +4499,7 @@ function build_tab_bar(t: *TuiState, line: *buf.Buf, max_w: u32)
 end
 
 function dialog_width(cols: u32): u32
+	if cols >= 6 and cols < 32 then return cols - 3 end
 	if cols <= 76 then return panel_width(cols, false) end
 	return 72 + ((cols - 76) * 3) / 4
 end
@@ -4515,7 +4515,7 @@ function dialog_top(rows: u32, height: u32): u32
 end
 
 function dialog_max_height(rows: u32): u32
-	if rows < 12 then return rows end
+	if rows < 6 then return rows end
 	if rows < 20 then return rows - 2 end
 	local margin = rows / 8
 	if margin < 4 then margin = 4 end
@@ -4545,12 +4545,29 @@ function dialog_hit(cols: u32, rows: u32, height: u32, ev: *const KeyEvent, rel_
 	return false
 end
 
-function dialog_row(t: *const TuiState, line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32)
-	local dp, dl = frame_line_get(&dialog.pool, &dialog.offs, idx)
-	shade.paint(&t.palette, line, shade.SURFACE)
-	local _row = buf.buf_push_bytes(line, dp, dl)
-	local used, _longest = measure_ansi(dp, dl, false)
-	if used < width then push_spaces(line, width - used) end
+function dialog_row(t: *const TuiState, line: *buf.Buf, dialog: *const FrameLines, idx: u32, width: u32, border: bool)
+	// Keep the scrim under the rounded corners, not the dialog surface.
+	if border then shade.paint(&t.palette, line, shade.ACCENT) end
+	if border and (idx == 0 or idx == dialog.count + 1) then
+		local left = "╭"
+		local right = "╮"
+		if idx ~= 0 then left = "╰"; right = "╯" end
+		local _left = buf.buf_push_cstr(line, left)
+		push_dashes(line, width)
+		local _right = buf.buf_push_cstr(line, right)
+	else
+		if border then local _left = buf.buf_push_cstr(line, "│"); idx -= 1 end
+		local dp, dl = frame_line_get(&dialog.pool, &dialog.offs, idx)
+		shade.paint(&t.palette, line, shade.SURFACE)
+		local _row = buf.buf_push_bytes(line, dp, dl)
+		local used, _longest = measure_ansi(dp, dl, false)
+		if used < width then push_spaces(line, width - used) end
+		if border then
+			shade.paint(&t.palette, line, shade.SCRIM)
+			shade.paint(&t.palette, line, shade.ACCENT)
+			local _right = buf.buf_push_cstr(line, "│")
+		end
+	end
 	shade.paint(&t.palette, line, shade.SCRIM)
 	shade.paint(&t.palette, line, shade.BACKDROP)
 end
@@ -4561,6 +4578,9 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 	local width = dialog_width(cols)
 	local left = dialog_left(cols, width)
 	local right = left + width
+	local height = dialog.count
+	local border = top > 0 and left > 0 and right + 1 < cols and top + height < screen.count
+	if border then left -= 1; right += 1; top -= 1; height += 2 end
 	local result: FrameLines
 	if not frame_init(&result) then return end
 	defer frame_free(&result)
@@ -4571,7 +4591,7 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 	while r < screen.count do
 		local p, n = frame_line_get(&screen.pool, &screen.offs, r)
 		if home_screen(t) and t.tab_count <= 1 then n = 0 end
-		local covered = r >= top and r - top < dialog.count
+		local covered = r >= top and r - top < height
 		local drawn = false
 		buf.buf_clear(&line)
 		shade.paint(&t.palette, &line, shade.SCRIM)
@@ -4585,7 +4605,7 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 			local w = cp_display_width(cp)
 			if covered and not drawn and col + w > left then
 				push_spaces(&line, left - col)
-				dialog_row(t, &line, dialog, r - top, width)
+				dialog_row(t, &line, dialog, r - top, width, border)
 				drawn = true
 			end
 			if not drawn or col > right or (col == right and w > 0) then
@@ -4599,7 +4619,7 @@ function overlay_dialog(t: *const TuiState, screen: *FrameLines, dialog: *const 
 		end
 		if covered and not drawn then
 			push_spaces(&line, left - col)
-			dialog_row(t, &line, dialog, r - top, width)
+			dialog_row(t, &line, dialog, r - top, width, border)
 		end
 		if covered and col < right then col = right end
 		if col + 1 < cols then push_spaces(&line, cols - 1 - col) end

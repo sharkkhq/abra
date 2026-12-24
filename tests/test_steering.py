@@ -385,8 +385,12 @@ def model_picker(cmd, work, remote=False):
     try:
         tty.expect('Gemini 4 Hydrogen · medium'.encode())
         tty.send(b'/model\r')
-        tty.expect(b'Select Model')
+        header = tty.expect(b'Select Model')
         models = tty.expect(b'Esc cancel')
+        footer = tty.expect(b'\x1b[?25h')
+        assert ('╭' + '─' * 96 + '╮').encode() in header
+        assert ('╰' + '─' * 96 + '╯').encode() in footer
+        assert models.count('│'.encode()) >= 2
         assert b'\x1b[1m  custom' in models and b'custom/gemini' not in models, models
         assert models.count(b'Gemini 4 Neon') == 1 and b'xhigh' not in models, models
         tty.send(b'\r')
@@ -1093,7 +1097,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             rendered = tty.redraw(108)
             top = rendered.index(' ' * 20 + '╭' + '─' * 84 + '╮')
             for row, text, cells in zip(rendered[top + 1:top + 5], ['named prompt', '東京', 'x' * 81, 'xxx'], [12, 4, 81, 3]):
-                assert row == ' ' * 20 + '│' + ' ' * (83 - cells) + text + ' │', rendered
+                assert row == ' ' * 20 + '│  ' + text + ' ' * (82 - cells) + '│', rendered
             raw = tty.redraw(108, raw=True)
             assert '\x1b[1mnamed prompt' in raw[top + 1] and '\x1b[3m東京' in raw[top + 2], raw
             bar = rendered[0]
