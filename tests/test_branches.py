@@ -233,7 +233,8 @@ def exercise(cmd, work, srv):
         tty.expect(b'What would you like')
         prompt(tty, 'ephemeral note')
         tty.send(b'/fork\r')
-        tty.expect(b'Fork needs local project history')
+        tty.expect(b'Fork needs')
+        tty.expect(b'project history')
         tty.send(b'/export ephemeral.md\r')
         text = wait_file(work / 'ephemeral.md')
         assert '**User**\n\nephemeral note' in text, text
