@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,59 @@ def api(url, token, path, body=None, method=None, status=200, stream=False, time
         data = res.read()
         assert res.status == status, (path, res.status, data[:160])
         return data.decode() if stream else json.loads(data)
+
+
+def road_browser(cmd, root, owner, request, path):
+    # Replace only discovery and transport; the remote TUI and server are real.
+    with tempfile.TemporaryDirectory() as tools:
+        status = Path(tools, 'silphroad')
+        status.write_text("""#!/bin/sh
+[ "$1" = status ] || exit 1
+printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.10.0.2  Direct' '10.10.0.3   Relay '
+""")
+        ssh = Path(tools, 'ssh')
+        ssh.write_text(f'''#!/bin/sh
+[ "$4" = 10.10.0.3 ] && [ "$5" = 'abra browse' ] || exit 1
+export SSH_CONNECTION='10.10.0.1 10000 10.10.0.3 22'
+exec {shlex.join(cmd)} browse
+''')
+        status.chmod(0o700)
+        ssh.chmod(0o700)
+        tty = Terminal([*cmd, '--standalone', '--no-plugins'], root, tools + ':' + os.environ['PATH'])
+        try:
+            tty.expect(b'What would you like')
+            tty.send(b'/road\r')
+            tty.expect(b'Silph Road / Machines')
+            rows = tty.expect(b'Relay')
+            assert b'10.10.0.2' in rows and b'10.10.0.300' not in rows and b'10.10.0.1' not in rows
+            tty.send(b'Relay\r')
+            tty.expect(b'Shared sessions')
+            tty.send(path.split('/')[-1].encode() + b'\r')
+            tty.expect(b'10.10.0.3')
+            tty.expect(b'reply continued')
+            tty.send(b'from-road\r')
+            tty.expect(b'reply from-road')
+            owner.expect(b'reply from-road')
+            tty.expect(b'Follow up')
+            other = request('sessions', {'title': 'Other project', 'cwd': tools}, status=201)
+            tty.send(b'/resume\rOther project\r')
+            tty.expect(b'What would you like')
+            tty.send(b'!pwd\r')
+            tty.expect(tools.encode())
+            tty.send(b'/tab close\r')
+            tty.expect(b'reply from-road')
+            assert request('sessions/' + other['id'])['title'] == 'Other project'
+            request('sessions/' + other['id'], method='DELETE')
+            tty.send(b'/tab close\r')
+            tty.expect(b'/quit to disconnect')
+            tty.send(b'/quit\r')
+            tty.expect(b'What would you like')
+            assert request(path)['attached'] and request(path)['readOnly']
+            status.write_text('#!/bin/sh\necho Disconnected\n')
+            tty.send(b'/road\r')
+            tty.expect(b'No active Silph Road peers')
+        finally:
+            tty.close()
 
 
 def shared_clients(cmd, root, provider):
@@ -197,6 +251,7 @@ def shared_clients(cmd, root, provider):
         finally:
             peer.close()
 
+        road_browser(cmd, root, clients[0], request, path)
         provider.cancelling.clear()
         provider.cancelled.clear()
         clients[0].send(b'cancel\r')

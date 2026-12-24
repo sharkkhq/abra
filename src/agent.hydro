@@ -173,6 +173,7 @@ export struct AgentState
 	activity:           tool_server.Output
 	activity_seq:       u64
 	remote_mode:        u32
+	browse:             bool
 	shared:             bool
 	shared_port:        u16
 	explicit_endpoint:  bool
@@ -2825,7 +2826,10 @@ function sync_tui_status(a: *AgentState)
 	else
 		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 	end
-	tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len)
+	if a.browse and a.active_tab < a.tab_count then
+		local tab = tab_at(a, a.active_tab)
+		tui.tui_set_cwd(&a.tui_st, tab.cwd.ptr, tab.cwd.len)
+	else tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len) end
 	tui.tui_set_agent(&a.tui_st, &a.active_agent_name)
 	a.tui_st.context_window = a.view.window
 	tui.tui_set_status(&a.tui_st, 0 as *const u8, a.p_cfg.enable_chai ~= 0, a.view.used, a.total_in_tok, a.total_cached_tok)
@@ -3666,6 +3670,7 @@ function print_help()
 	print_stdout("  abra server start|status|stop|restart  Manage the shared per-user server\n")
 	print_stdout("  abra storage [gc [--dry-run] [--older-than seconds] [--max-bytes N]]\n")
 	print_stdout("  abra storage pin|unpin <log-basename>   Protect or release a spill log\n")
+	print_stdout("  abra browse                             Pick a session on this machine's shared server\n")
 	print_stdout("  abra --connect <url> [--token <secret>] Connect TUI or -p to remote Abra server\n")
 	print_stdout("  abra chai -c \"<python>\"                 Run embedded Chai Python 3.12 directly\n")
 	print_stdout("  abra sessions export <file.abra>        Stream ABRA1 session as Pi JSONL\n")
@@ -5616,6 +5621,105 @@ function history_age(out: *buf.Buf, updated: u64)
 	local _age = buf.buf_push_u64(out, age) and buf.buf_push_cstr(out, unit)
 end
 
+function road_peers(envp: *const u64, menu: *tui.TuiMenu): bool
+	local exe: [4096]u8
+	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
+	local argv: [3]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("status" as *const u8) as u64
+	argv[2] = 0
+	local args: [6]u64
+	local fds: [3]i64
+	host.mem_zero(&args[0] as *u8, 48)
+	args[0] = argv[0]
+	args[1] = (&argv[0]) as u64
+	args[4] = 2 | 8 | 16
+	args[5] = (&fds[0]) as u64
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	if pid <= 0 then return false end
+	local status: buf.Buf
+	local ok = buf.buf_init(&status, 0)
+	defer buf.buf_free(&status)
+	local chunk: [4096]u8
+	while ok do
+		local n = host.fd_read(fds[1], &chunk[0], 4096)
+		if n == -4 then continue end
+		if n == 0 then break end
+		ok = n > 0 and buf.buf_push_bytes(&status, &chunk[0], n as usize)
+	end
+	local _close = host.fs_close(fds[1])
+	if host.proc_wait(pid, 0) ~= 0 or not ok then return false end
+	// Only accept canonical peer rows from `silphroad status`, never the local address or hub label.
+	local pos: usize = 0
+	while pos < status.len do
+		local start = pos
+		while pos < status.len and status.ptr[pos] ~= 10 do pos += 1 end
+		local line = &status.ptr[start]
+		local len = pos - start
+		pos += 1
+		if not buf.bytes_starts_with(line, len, "10.10.0.", 8) then continue end
+		local sep: usize = 8
+		while sep < len and line[sep] >= 48 and line[sep] <= 57 do sep += 1 end
+		if sep == 8 or sep > 11 or line[8] == 48 then continue end
+		local octet, valid = buf.parse_u64(&line[8], sep - 8)
+		if not valid or octet > 254 then continue end
+		local col = sep
+		while col < len and (line[col] == 32 or line[col] == 9) do col += 1 end
+		if col == sep or col == len then continue end
+		while len > col and (line[len - 1] == 32 or line[len - 1] == 9 or line[len - 1] == 13) do len -= 1 end
+		local path = &line[col]
+		local n = len - col
+		if buf.bytes_eq(path, n, "Direct", 6) or buf.bytes_eq(path, n, "Relay", 5) then
+			if not tui.tui_menu_add(menu, line, sep, path, n) then return false end
+		end
+	end
+	return true
+end
+
+function road_browser(a: *AgentState): bool
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local envp = a.safe_envp.ptr as *const u64
+	if not road_peers(envp, &menu) then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot read Silph Road peers. Check silphroad status.")
+		return true
+	end
+	if menu.count == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No active Silph Road peers. Check silphroad status.")
+		return true
+	end
+	local choice = tui.tui_select(&a.tui_st, "Silph Road / Machines", &menu, 0, true)
+	if choice < 0 then return true end
+	local ip, len = tui.menu_get_label(&menu, choice as usize)
+	local address: [16]u8
+	host.mem_copy(&address[0], ip, len)
+	address[len] = 0
+	local exe: [4096]u8
+	if host.proc_find_on_path("ssh", envp as **const u8, &exe[0], 4096) == 0 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Silph Road sessions require ssh on PATH.")
+		return true
+	end
+	local argv: [7]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("-t" as *const u8) as u64
+	argv[2] = ("-a" as *const u8) as u64
+	argv[3] = ("-oClearAllForwardings=yes" as *const u8) as u64
+	argv[4] = (&address[0]) as u64
+	argv[5] = ("abra browse" as *const u8) as u64
+	argv[6] = 0
+	local args: [6]u64
+	host.mem_zero(&args[0] as *u8, 48)
+	args[0] = argv[0]
+	args[1] = (&argv[0]) as u64
+	tui.tui_leave(&a.tui_st)
+	local pid = host.proc_spawn_pg(&args[0], envp)
+	local ok = pid > 0 and host.proc_wait(pid, 0) == 0
+	if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot restore terminal after SSH.\n"); return false end
+	if not ok then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote session failed. Check SSH access and abra browse on the peer.") end
+	return true
+end
+
 function resume_project(a: *AgentState, latest: bool): bool
 	if not a.automatic then
 		if a.remote_mode ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Use /tabs to switch server sessions.")
@@ -5915,6 +6019,16 @@ function tabs_sync_tui(a: *AgentState)
 		if i > 0 then
 			local _nl = buf.buf_push_byte(&titles, 10)
 		end
+		if a.browse then
+			local conn, len = buf.env_get(a.envp, "SSH_CONNECTION", 14)
+			local last = len
+			while last > 0 and conn[last - 1] ~= 32 do last -= 1 end
+			if last > 1 then
+				local start = last - 1
+				while start > 0 and conn[start - 1] ~= 32 do start -= 1 end
+				local _peer = tui.tui_sanitize_into(&titles, &conn[start], last - 1 - start, false) and buf.buf_push_cstr(&titles, "  ")
+			end
+		end
 		push_tab_name(&titles, t)
 		local fl: u8 = 0
 		if (t as u64) ~= 0 then
@@ -6013,7 +6127,7 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	else
 		buf.buf_clear(&t.model_spec)
 	end
-	local _sc = tab_buf_copy(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len)
+	if not a.browse then local _sc = tab_buf_copy(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len) end
 	if (draft as u64) ~= 0 then
 		local _sd = tab_buf_copy(&t.draft, draft.ptr as *const u8, draft.len)
 	else
@@ -6149,6 +6263,10 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	if a.tab_count == 0 or idx >= a.tab_count then
 		return false
 	end
+	if a.browse and a.tab_count == 1 then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Use /resume to choose another session or /quit to disconnect.")
+		return false
+	end
 	if (tab_at(a, idx).flags & 1) ~= 0 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Return to the background tab before closing it.")
 		return false
@@ -6204,7 +6322,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	end
 
 	local t = tab_at(a, idx)
-	if a.remote_mode ~= 0 and t.remote_id.len > 0 then
+	if a.remote_mode ~= 0 and not a.browse and t.remote_id.len > 0 then
 		local _dc = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, t.remote_id.ptr as *const u8, t.remote_id.len)
 	end
 	tab_free_fields(t)
@@ -7246,6 +7364,76 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	return 0
 end
 
+// Browse metadata only. Bind the chosen ID without submitting local launch options.
+function browse_session(a: *AgentState): i32
+	local data: buf.Buf
+	local field: buf.Buf
+	local title: buf.Buf
+	local desc: buf.Buf
+	local _init = buf.buf_init(&data, 0) and buf.buf_init(&field, 0) and buf.buf_init(&title, 0) and buf.buf_init(&desc, 0)
+	defer buf.buf_free(&data)
+	defer buf.buf_free(&field)
+	defer buf.buf_free(&title)
+	defer buf.buf_free(&desc)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not client.client_list_sessions(&a.remote_cli, &data) or not json.json_parse(&doc, data.ptr, data.len) then return -1 end
+	local menu: tui.TuiMenu
+	tui.tui_menu_init(&menu)
+	defer tui.tui_menu_free(&menu)
+	local item = json.json_arr_get(&doc, 0, 0)
+	while item >= 0 do
+		buf.buf_clear(&title)
+		buf.buf_clear(&desc)
+		if not extract_str_arg(&doc, item, "title", 5, &field) or field.len == 0 then
+			if not extract_str_arg(&doc, item, "id", 2, &field) then return -1 end
+		end
+		if not tui.tui_sanitize_into(&title, field.ptr, field.len, false) then return -1 end
+		local busy, _known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, item, "busy", 4))
+		if busy then local _busy = buf.buf_push_cstr(&desc, "busy  ") end
+		history_age(&desc, positive_field(&doc, item, "updatedMs", 0))
+		if not extract_str_arg(&doc, item, "cwd", 3, &field) or not buf.buf_push_cstr(&desc, "  ") or not tui.tui_sanitize_into(&desc, field.ptr, field.len, false) then return -1 end
+		if not tui.tui_menu_add(&menu, title.ptr, title.len, desc.ptr, desc.len) then return -1 end
+		if not extract_str_arg(&doc, item, "id", 2, &field) then return -1 end
+		tui.tui_menu_alias(&menu, field.ptr, field.len)
+		if extract_str_arg(&doc, item, "model", 5, &field) then
+			tui.tui_menu_alias(&menu, " ", 1)
+			tui.tui_menu_alias(&menu, field.ptr, field.len)
+		end
+		item = doc.toks[item as usize].next_sib
+	end
+	if menu.count == 0 then return -1 end
+	local choice = tui.tui_select(&a.tui_st, "Shared sessions", &menu, 0, true)
+	if choice < 0 then return 0 end
+	item = json.json_arr_get(&doc, 0, choice as u32)
+	if not extract_str_arg(&doc, item, "id", 2, &field) or field.len == 0 then return -1 end
+	local i: usize = 0
+	while i < a.tab_count do
+		local existing = tab_at(a, i)
+		if buf.bytes_eq(existing.remote_id.ptr, existing.remote_id.len, field.ptr, field.len) then
+			if existing.link_fd <= 0 then
+				existing.link_fd = client.link_session(&a.remote_cli, a.shared_port, &field)
+				if existing.link_fd < 0 then return -1 end
+			end
+			if i == a.active_tab and not refresh_transcript(a, existing) then return -1 end
+			tab_switch(a, i, 0 as *buf.Buf)
+			return 1
+		end
+		i += 1
+	end
+	local fd = client.link_session(&a.remote_cli, a.shared_port, &field)
+	if fd < 0 then return -1 end
+	local idx = tab_append_empty(a, "", 0)
+	if idx < 0 then local _close = host.net_close(fd as i32); return -1 end
+	local t = tab_at(a, idx as usize)
+	t.link_fd = fd
+	local old = t.remote_id; t.remote_id = field; field = old
+	local _cwd = extract_str_arg(&doc, item, "cwd", 3, &t.cwd)
+	if idx > 0 then tab_switch(a, idx as usize, 0 as *buf.Buf) end
+	return 1
+end
+
 function remote_populate_tabs(a: *AgentState)
 	local sjson: buf.Buf
 	if not buf.buf_init(&sjson, 1024) then
@@ -7359,6 +7547,7 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	a.total_out_tok = session_counter(&doc, "out_tokens")
 	read_metrics(a, &doc)
 	local _title = extract_str_arg(&doc, 0, "title", 5, &t.title)
+	if a.browse and not extract_str_arg(&doc, 0, "cwd", 3, &t.cwd) then return false end
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
 	// A background turn may already be committed. Only follow live streams.
 	if (t.flags & 1) ~= 0 then
@@ -7475,7 +7664,12 @@ function on_session_update(ctx: u64): bool
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
 	if n <= 0 or not refresh_transcript(a, t) then
-		reconnect_shared(a, false)
+		if a.browse then
+			local _close = host.net_close(t.link_fd as i32)
+			t.link_fd = -1
+			a.tui_st.update_fd = 0
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session disconnected. Reopen the browser to reconnect.")
+		else reconnect_shared(a, false) end
 	end
 	return true
 end
@@ -7575,7 +7769,7 @@ end
 
 function info_command(a: *AgentState, line: *const buf.Buf): bool
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume /road /cd <dir> /tree /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
 		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
@@ -7739,6 +7933,7 @@ end
 export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local _sp = host.proc_sigpipe_set(1)
 	local mcp_mode = false
+	local browse = false
 	local first_arg: i64 = 1
 
 	if argc >= 2 then
@@ -7750,6 +7945,10 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif buf.bytes_eq(a1, l1, "--version", 9) or buf.bytes_eq(a1, l1, "-V", 2) then
 			print_stdout("abra 0.1.0 (Sapphire + Hydro + Chai Python 3.12)\n")
 			return 0
+		elseif buf.bytes_eq(a1, l1, "browse", 6) then
+			if argc ~= 2 or host.fd_isatty(0) == 0 or host.fd_isatty(1) == 0 then print_stderr("Usage: abra browse (interactive terminal only)\n"); return 2 end
+			browse = true
+			first_arg = 2
 		elseif buf.bytes_eq(a1, l1, "chai", 4) then
 			return run_subcmd_chai(argc, argv)
 		elseif buf.bytes_eq(a1, l1, "sessions", 8) then
@@ -7773,6 +7972,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 	defer agent_free(&a)
 	resolve_self_exe(&a, argv)
+	a.browse = browse
 
 	if argc >= 2 and buf.bytes_eq(argv[1] as *const u8, buf.cstr_len(argv[1] as *const u8), "storage", 7) then
 		local rc = storage.run(&a.home, argc, argv)
@@ -7996,7 +8196,11 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 		return run_tool_server(&a)
 	end
-	if not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
+	if a.browse then
+		if a.is_subagent ~= 0 or not shared_connect(&a, SERVER_STATUS) then print_stderr("No shared Abra server available.\n"); return 1 end
+		a.shared = false
+		a.remote_mode = 1
+	elseif not standalone and a.sess_path.len == 0 and connect_url_len == 0 and a.mode == MODE_TUI and a.is_subagent == 0 and host.fd_isatty(0) ~= 0 and host.fd_isatty(1) ~= 0 then
 		if not shared_connect(&a, SERVER_START) then
 			print_stderr("Could not start or discover shared Abra server. Use --standalone for a private session.\n")
 			return 1
@@ -8010,7 +8214,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	local _env_n = pstore.provider_store_populate_env(&a.prov_store, a.envp)
 
 	if explicit_model and cli_model.len == 0 then print_stderr("Empty model ID.\n"); return 2 end
-	if connect_url_len > 0 then
+	if connect_url_len > 0 or a.browse then
 		// The server owns its default and provider catalog. Preserve qualification.
 		if prov_len > 0 and not explicit_model then print_stderr("With --connect, specify --model provider/model.\n"); return 2 end
 		buf.buf_clear(&a.p_cfg.model)
@@ -8021,7 +8225,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 	elseif not configure_launch(&a, prov_name, prov_len, &cli_model, cli_base_url_forced or cli_api_key_forced) then return 2 end
 	if not explicit_model and prov_len == 0 and not cli_base_url_forced and not cli_api_key_forced and
-		a.mode == MODE_TUI and a.is_subagent == 0 and connect_url_len == 0 then
+		a.mode == MODE_TUI and a.is_subagent == 0 and connect_url_len == 0 and not a.browse then
 		local path: buf.Buf
 		local _path = buf.buf_init(&path, 0)
 		defer buf.buf_free(&path)
@@ -8062,7 +8266,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		return 1
 	end
 
-	a.automatic = a.no_session == 0 and a.sess_path.len == 0 and connect_url_len == 0 and a.is_subagent == 0 and a.mode ~= MODE_RPC
+	a.automatic = not a.browse and a.no_session == 0 and a.sess_path.len == 0 and connect_url_len == 0 and a.is_subagent == 0 and a.mode ~= MODE_RPC
 	if resume_latest and not a.automatic then
 		print_stderr("abra: --continue requires local project history; cannot combine with --session, --no-session, --connect or RPC.\n")
 		return 2
@@ -8166,7 +8370,13 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	end
 
 	// Interactive native-scrollback reactive TUI loop
-	if a.remote_mode ~= 0 then
+	shade.init(&a.tui_st.palette, envp)
+	if a.browse then
+		if not tui.tui_enter(&a.tui_st) then print_stderr("Cannot enter session browser.\n"); return 1 end
+		local picked = browse_session(&a)
+		if picked < 0 then tui.tui_leave(&a.tui_st); print_stderr("No shared sessions available or cannot attach.\n"); return 1 end
+		if picked == 0 then return 0 end
+	elseif a.remote_mode ~= 0 then
 		remote_populate_tabs(&a)
 	else
 		local _t0 = tab_append_empty(&a, "", 0)
@@ -8178,8 +8388,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			return 1
 		end
 	end
-	shade.init(&a.tui_st.palette, envp)
-	local _te = tui.tui_enter(&a.tui_st)
+	if not a.browse then local _te = tui.tui_enter(&a.tui_st) end
 	if a.tui_st.raw_active ~= 0 then
 		a.tui_st.update_ctx = (&a) as u64
 		a.tui_st.on_command = busy_command
@@ -8193,7 +8402,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	sync_tui_status(&a)
 	tabs_sync_tui(&a)
 	append_tui_banner(&a)
-	if a.remote_mode ~= 0 and a.tab_count > 0 then local _remote = refresh_transcript(&a, tab_at(&a, 0))
+	if a.remote_mode ~= 0 and a.tab_count > 0 then
+		if not refresh_transcript(&a, tab_at(&a, 0)) and a.browse then
+			tui.tui_leave(&a.tui_st)
+			print_stderr("Cannot load the selected shared session.\n")
+			return 1
+		end
 	elseif a.msg_count > 0 then replay_history(&a) end
 	if prompt_arg.len > 0 then
 		if a.tui_st.raw_active ~= 0 then tui.commit_prompt_to_transcript(&a.tui_st, &prompt_arg) end
@@ -8221,8 +8435,12 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local _follow = remote_run_prompt(&a, 0 as *const u8, 0, &final)
 			continue
 		end
-		if a.shared and pending_action == 0 then
-			local _sync = shared_session(&a, active)
+		if (a.shared or a.browse) and pending_action == 0 then
+			if a.shared then local _sync = shared_session(&a, active)
+			elseif active.link_fd == 0 and active.remote_id.len > 0 then
+				active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
+				if active.link_fd < 0 or not refresh_transcript(&a, active) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+			end
 			a.tui_st.update_fd = active.link_fd
 			a.tui_st.on_update = on_session_update
 		end
@@ -8286,6 +8504,14 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 		// Direct shell: same live process view, no model round trip.
 		if line.ptr[0] == 33 and line.len > 1 then
+			local shell_cwd = a.cwd.ptr as *const u8
+			if a.browse then
+				if active.cwd.len == 0 or not buf.buf_ensure_nul(&active.cwd) then
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session working directory unavailable.")
+					continue
+				end
+				shell_cwd = active.cwd.ptr
+			end
 			local was_raw = a.tui_st.raw_active ~= 0
 			local shout: tools.ToolOut
 			tools.tool_out_init(&shout)
@@ -8294,7 +8520,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 				shout.progress = &a.ui_progress
 				tool_activity(&a, "bash", 4, ((line.ptr as u64) + 1) as *const u8, line.len - 1)
 			end
-			local _sh = tools.tool_bash(((line.ptr as u64) + 1) as *const u8, line.len - 1, a.cwd.ptr as *const u8, 60, a.safe_envp.ptr as *const u64, &shout)
+			local _sh = tools.tool_bash(((line.ptr as u64) + 1) as *const u8, line.len - 1, shell_cwd, 60, a.safe_envp.ptr as *const u64, &shout)
 			if was_raw then
 				tui.tui_jobs_finish(&a.tui_st)
 				tui.tui_spinner_clear(&a.tui_st)
@@ -8318,8 +8544,13 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			break
 		elseif info_command(&a, &line) then
 			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/road", 5) then
+			if not road_browser(&a) then return 1 end
+			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/resume", 7) then
-			local _resumed = resume_project(&a, false)
+			if a.browse then
+				if browse_session(&a) < 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot attach to session.") end
+			else local _resumed = resume_project(&a, false) end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
 			tui.tui_clear_transcript(&a.tui_st)
