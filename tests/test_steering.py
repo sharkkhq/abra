@@ -1037,7 +1037,34 @@ def provider(cmd, work, version=None, scenario='abort'):
                 assert rows[25].strip() == ('Return to bottom' if key else ''), rows
                 if key:
                     assert 'padding' in rows[24], rows
+        elif scenario in ('detach', 'remote-detach'):
+            tty.send(b'/context\r')
+            tty.expect(b'Last reported context:')
+            tty.send(b'/quit\r' if remote else b'/exit\r')
+            tty.expect(b'\x1b[?1049l')
+            assert tty.proc.wait(timeout=5) == 0
+            replies.put(dict(tool_calls=[dict(index=0, id='detached', type='function', function=dict(
+                name='bash', arguments=json.dumps({'command': 'echo detached-tool-result'})))]))
+            turn = requests.get(timeout=5)
+            assert turn[-1]['role'] == 'tool' and 'detached-tool-result' in turn[-1]['content'], turn
+            replies.put(dict(content='FINISHED_AFTER_EXIT'))
+            resume = flags[:-1] if remote else [*flags[:-1], '--continue']
+            resumed = Terminal([*cmd, *resume], work)
+            try:
+                resumed.expect(b'FINISHED_AFTER_EXIT')
+                assert requests.empty()
+            finally:
+                resumed.close()
         elif scenario in ('busy-tabs', 'remote-busy-tabs'):
+            tty.send(b'pending follow-up\x1b[13;5u')
+            tty.expect(b'queued 1')
+            tty.send(b'/tabs\r')
+            tty.expect(b'Switch Tab')
+            tty.send(b'\r/context\r')
+            tty.expect(b'Last reported context:')
+            tty.expect(b'queued 1')
+            tty.send(b'\x03')
+            tty.expect(b'enter to queue')
             tty.send(b'/new Second\r')
             tty.expect(b'Second')
             tty.send(b'separate prompt\r')
@@ -1067,7 +1094,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'/mcp\r')
             tty.expect(b'No local MCP servers enabled.')
             tty.send(b'/mdoel\r')
-            tty.expect(b'submit commands after this turn')
+            tty.expect(b'Command unavailable during this turn')
             replies.put(dict(content='COMMAND_READY'))
             tty.expect(b'COMMAND_READY')
             # Streaming frames also show the draft cursor. Wait for the idle footer.
@@ -1193,7 +1220,7 @@ if __name__ == '__main__':
         print('PASS model and effort selection', flush=True)
         stalled_handshake(cmd, work)
         print('PASS stalled TLS handshake and partial paste', flush=True)
-        for scenario in ('config', 'standalone-config'):
+        for scenario in ('config', 'standalone-config', 'detach', 'remote-detach'):
             with tempfile.TemporaryDirectory() as isolated:
                 provider(cmd, Path(isolated), scenario=scenario)
             print('PASS', scenario, flush=True)

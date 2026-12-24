@@ -411,7 +411,7 @@ function agent_free(a: *AgentState)
 		local ci: usize = 0
 		while ci < a.tab_count do
 			local ct = tab_at(a, ci)
-			if (ct as u64) ~= 0 and ct.remote_id.len > 0 then
+			if (ct as u64) ~= 0 and ct.remote_id.len > 0 and (ct.flags & 1) == 0 then
 				local _del = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, ct.remote_id.ptr as *const u8, ct.remote_id.len)
 			end
 			ci = ci + 1
@@ -9848,6 +9848,10 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 	return tab_buf_copy(&t.server_options, body.ptr, public_len)
 end
 
+function exit_command(line: *const buf.Buf): bool
+	return buf.bytes_eq(line.ptr, line.len, "/quit", 5) or buf.bytes_eq(line.ptr, line.len, "/exit", 5)
+end
+
 function info_command(a: *AgentState, line: *const buf.Buf): bool
 	if a.remote_cli.road and (buf.bytes_starts_with(line.ptr, line.len, "/provider", 9) or buf.bytes_starts_with(line.ptr, line.len, "/acp", 4) or
 		buf.bytes_eq(line.ptr, line.len, "/copilot", 8) or buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) or
@@ -9858,6 +9862,13 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
 		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
+	elseif buf.bytes_eq(line.ptr, line.len, "/clear", 6) then
+		tui.tui_clear_transcript(&a.tui_st)
+		append_tui_banner(a)
+	elseif buf.bytes_eq(line.ptr, line.len, "/export", 7) then
+		command_export(a, "", 0)
+	elseif buf.bytes_starts_with(line.ptr, line.len, "/export ", 8) then
+		command_export(a, &line.ptr[8], line.len - 8)
 	elseif buf.bytes_eq(line.ptr, line.len, "/mcp", 4) then
 		if a.mcp_invalid then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid or unsupported ~/.abra/mcp.toml")
 		elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
@@ -9890,6 +9901,29 @@ function busy_command(ctx: u64, action: u32): bool
 	local tab = tab_at(a, a.active_tab)
 	local server_turn = (tab as u64) ~= 0 and (tab.flags & 1) ~= 0
 	if action == tui.TUI_ACT_SUBMIT then
+		if exit_command(line) then
+			if not server_turn then
+				tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_WARN, "This turn runs locally and cannot detach. Esc interrupts it.")
+				return false
+			end
+			ui.busy_action = tui.TUI_ACT_QUIT
+			return true
+		end
+		if server_turn and buf.bytes_eq(line.ptr, line.len, "/context", 8) then
+			// The worker cannot run a context report in the middle of a prompt.
+			if a.view.window == 0 then
+				tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Last reported context: no usage available yet.")
+				return true
+			end
+			local text: buf.Buf
+			if not buf.buf_init(&text, 128) then return false end
+			defer buf.buf_free(&text)
+			local _snapshot = buf.buf_push_cstr(&text, "Last reported context: ~") and buf.buf_push_u64(&text, a.view.used) and
+				buf.buf_push_byte(&text, 47) and buf.buf_push_u64(&text, a.view.window) and buf.buf_push_cstr(&text, " tokens, ") and
+				buf.buf_push_u64(&text, a.view.folded) and buf.buf_push_cstr(&text, " folded.")
+			tui.tui_append_notice(ui, tui.TUI_NOTIFY_INFO, text.ptr, text.len)
+			return true
+		end
 		if info_command(a, line) then return true end
 		if server_turn and (buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9)) then
 			local spinner = ui.spinner_active
@@ -9898,15 +9932,13 @@ function busy_command(ctx: u64, action: u32): bool
 			ui.spinner_active = spinner
 			return true
 		end
-		if buf.bytes_starts_with(line.ptr, line.len, "/tab ", 5) and line.len > 5 then
-			local number, valid = buf.parse_u64(&line.ptr[5], line.len - 5)
-			if valid and number > 0 and number <= (a.tab_count as u64) then action = tui.TUI_ACT_TAB_GOTO_BASE + (number as u32) - 1 end
-		end
-		if action == tui.TUI_ACT_SUBMIT and not (buf.bytes_eq(line.ptr, line.len, "/new", 4) or buf.bytes_starts_with(line.ptr, line.len, "/new ", 5) or
-			buf.bytes_eq(line.ptr, line.len, "/tab new", 8) or buf.bytes_starts_with(line.ptr, line.len, "/tab new ", 9) or
-			buf.bytes_eq(line.ptr, line.len, "/tab next", 9) or buf.bytes_eq(line.ptr, line.len, "/tab prev", 9) or
-			buf.bytes_eq(line.ptr, line.len, "/tabs", 5)) then
-			tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Please submit commands after this turn.")
+		if not (buf.bytes_eq(line.ptr, line.len, "/new", 4) or buf.bytes_starts_with(line.ptr, line.len, "/new ", 5) or
+			buf.bytes_eq(line.ptr, line.len, "/tab", 4) or buf.bytes_starts_with(line.ptr, line.len, "/tab ", 5) or buf.bytes_eq(line.ptr, line.len, "/tabs", 5) or
+			buf.bytes_eq(line.ptr, line.len, "/resume", 7) or buf.bytes_eq(line.ptr, line.len, "/resume all", 11) or buf.bytes_eq(line.ptr, line.len, "/resume --all", 13) or
+			buf.bytes_eq(line.ptr, line.len, "/road", 5) or buf.bytes_eq(line.ptr, line.len, "/road trusted", 13) or buf.bytes_eq(line.ptr, line.len, "/road approve", 13) or
+			buf.bytes_eq(line.ptr, line.len, "/tree", 5) or buf.bytes_starts_with(line.ptr, line.len, "/tree ", 6) or
+			buf.bytes_eq(line.ptr, line.len, "/fork", 5) or buf.bytes_starts_with(line.ptr, line.len, "/fork ", 6)) then
+			tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "Command unavailable during this turn. Use /help for commands.")
 			return false
 		end
 	end
@@ -10833,7 +10865,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		// A turn can finish while the user is still editing a queued message.
 		// Hand that draft back to the composer instead of sending stale text.
 		tui.finish_busy_edit(&a.tui_st)
-		local queued = tui.tui_queue_count(&a.tui_st) > 0
+		local queued = pending_action == 0 and tui.tui_queue_count(&a.tui_st) > 0
 		local act = tui.TUI_ACT_SUBMIT
 		if pending_action ~= 0 then
 			act = pending_action
@@ -10890,7 +10922,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			end
 			continue
 		end
-		if a.remote_cli.road and (active.flags & 1) ~= 0 and not queued then
+		if pending_action == 0 and a.remote_cli.road and (active.flags & 1) ~= 0 and not queued and (a.tui_st.literal_draft or not exit_command(&line)) then
 			// A reconnect inside the composer discovered a live turn. Keep the submitted draft while following it.
 			a.tui_st._pad = a.tui_st._pad | 1
 			continue
@@ -10968,7 +11000,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			tools.tool_out_free(&shout)
 			continue
 		end
-		if buf.bytes_eq(line.ptr as *const u8, line.len, "/quit", 5) or buf.bytes_eq(line.ptr as *const u8, line.len, "/exit", 5) then
+		if exit_command(&line) then
 			break
 		elseif info_command(a, &line) then
 			continue
@@ -10990,10 +11022,6 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 				local _resumed = resume_project(a, false)
 				save_tab_state(a)
 			end
-			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/clear", 6) then
-			tui.tui_clear_transcript(&a.tui_st)
-			append_tui_banner(a)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/restart", 8) then
 			if a.shared then reconnect_shared(a, true)
@@ -11068,12 +11096,6 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/fork ", 6) then
 			command_fork(a, ((line.ptr as u64) + 6) as *const u8, line.len - 6)
-			continue
-		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/export", 7) then
-			command_export(a, "" as *const u8, 0)
-			continue
-		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/export ", 8) then
-			command_export(a, ((line.ptr as u64) + 8) as *const u8, line.len - 8)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/code-mode ", 11) and line.len > 11 then
 			local cmarg = ((line.ptr as u64) + 11) as *const u8
