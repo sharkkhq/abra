@@ -233,6 +233,20 @@ contract net_tcp_open
 	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
 	stack_net 0
 end
+// hydro: function net_bind_device(fd: i64, name: *const u8): i64
+contract net_bind_device
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
+// hydro: function net_listen4(fd: i64, address: *const u32): i64
+contract net_listen4
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
 // hydro: function net_connect4(fd: i64, address: *const u32): i64
 contract net_connect4
 	inputs    abi.arg0, abi.arg1
@@ -675,6 +689,55 @@ net_tcp_open:
 		movi @kind, sys.SOCK_STREAM | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC
 		proto = 0
 		sys_trap sys.SYS_SOCKET
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
+	end
+
+align 16
+net_bind_device:
+	if_abi linux
+	do
+		let level @ abi.arg1, option @ abi.arg2, name @ abi.arg3, len @ abi.arg4
+		name := level
+		level = 1
+		option = 25 // SO_BINDTODEVICE
+		len = 16 // IFNAMSIZ
+		if_arch x86
+			mov r10, @name
+		elseif_arch aarch64
+		end
+		sys_trap sys.SYS_SETSOCKOPT
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
+	end
+
+align 16
+net_listen4:
+	if_abi linux
+	do
+		let fd @ abi.arg0, backlog @ abi.arg1, len @ abi.arg2, rv @ abi.ret0, saved @ abi.s0
+		frame save abi.s0, align 16
+			saved := fd
+			len = sys.SockAddrIn.SIZE
+			sys_trap sys.SYS_BIND
+			if rv == 0 then
+				fd := saved
+				backlog = 128
+				sys_trap sys.SYS_LISTEN
+			end
+		end
 		ret
 	end
 	else

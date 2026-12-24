@@ -6,6 +6,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "http.hydro" as http
+import "progress.hydro" as progress
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
@@ -66,6 +67,7 @@ export struct ServerSession
 	updated_ms: u64
 	events: buf.Buf
 	event_serial: u64
+	first_event: u64
 	agent: buf.Buf
 	// Private local-client launch overrides are never part of session JSON.
 	endpoint: buf.Buf
@@ -621,13 +623,19 @@ export function server_listen(srv: *AbraServer, host_cstr: *const u8, port: u16)
 end
 
 // Add to the existing loop without changing the local listener or its discovery port.
-export function server_listen_road(srv: *AbraServer, address: *const u8, port: u16, token: *const buf.Buf, index: i32): bool
-	if srv.listen_fd < 0 or srv.road_fd >= 0 or not _token_bytes_ok(token.ptr, token.len) then return false end
+export function server_listen_road(srv: *AbraServer, address: *const u8, port: u16, token: *const buf.Buf, device: *const u8): bool
+	if (srv as u64) == 0 or (address as u64) == 0 or (token as u64) == 0 then return false end
+	if srv.listen_fd < 0 or srv.road_fd >= 0 or not _token_bytes_ok(token.ptr as *const u8, token.len) then return false end
 	local ip = host.net_resolve_ipv4(address)
 	if ip < 0 then return false end
-	local fd = host.net_tcp_listen(ip as u32, port, 128)
+	local fd = http.interface_socket(ip as u32, port, device, true, 0 as *progress.Progress)
 	if fd < 0 then return false end
-	if not http.bind_interface(fd, index) or not _buf_assign(&srv.road_token, token.ptr, token.len) or poll.add(&srv.loop, fd, 1, LISTEN_ROAD) < 0 then
+	if poll.add(&srv.loop, fd, 1, LISTEN_ROAD) < 0 then
+		local _close = host.net_close(fd as i32)
+		return false
+	end
+	if not _buf_assign(&srv.road_token, token.ptr as *const u8, token.len) then
+		local _rm = poll.remove(&srv.loop, fd)
 		local _close = host.net_close(fd as i32)
 		return false
 	end
@@ -744,6 +752,7 @@ function _session_json_append(s: *const ServerSession, out: *buf.Buf, with_messa
 		ok = ok and buf.buf_push_cstr(out, "false" as *const u8)
 	end
 	if with_messages then
+		ok = ok and buf.buf_push_cstr(out, ",\"streaming\":") and _bool(out, s.busy ~= 0 and s.operation <= SKILL)
 		ok = ok and buf.buf_push_cstr(out, ",\"messages\":[" as *const u8)
 		if s.messages.len > 0 then
 			ok = ok and buf.buf_push_bytes(out, s.messages.ptr as *const u8, s.messages.len)
@@ -1950,6 +1959,16 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			if s.links == 1 then _notify(srv, s, "attached", false) end
 			return
 		end
+		// Scope controls to the acknowledged turn, never a later client's request.
+		if post and meta.cursor_len > 0 then
+			local idx = _find_session(srv, id_ptr, slash)
+			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
+			local s = server_session_at(srv, idx as usize)
+			local cursor, valid = buf.parse_u64(&reqbuf.ptr[meta.cursor_off], meta.cursor_len)
+			if not valid or s.busy == 0 or s.operation > SKILL or cursor < s.first_event or cursor > s.event_serial then
+				local _gone = _send_error(fd, 409, "turn expired"); return
+			end
+		end
 		if post and buf.bytes_eq(suffix_ptr, suffix_len, "background", 10) then
 			local idx = _find_session(srv, id_ptr, slash)
 			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
@@ -2317,6 +2336,7 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 	if s.operation <= SKILL then
 		s.updated_ms = host.time_real_ns() / 1000000
 		s.event_serial = host.time_real_ns()
+		s.first_event = s.event_serial + 1
 		buf.buf_clear(&s.events)
 	end
 	w.deadline = 0
