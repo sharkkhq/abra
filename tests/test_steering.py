@@ -309,11 +309,17 @@ def allonsy(cmd, work):
     # Only the installed CLI has a usable catalog. No provider is executed.
     config = work / '.abra'
     config.mkdir(exist_ok=True)
-    settings = config / 'allonsy.json'
+    settings = config / 'allonsy.toml'
     legacy = config / 'plugin-data' / 'allonsy.json'
     legacy.parent.mkdir()
     legacy.write_text(json.dumps({'roles': {'implementer': ['ghost', 'github-copilot/mai-code-2#effort=medium',
                                                             'acp/gemini-4-neon-medium']}}))
+    prior = config / 'allonsy.json'
+    guidance = 'Keep "quotes", paths C:\\src and Unicode 🛠\nSecond line'
+    old = json.loads(legacy.read_text())
+    old['git_guidance'] = guidance
+    old['triggers'] = {'say "hi"!': guidance}
+    prior.write_text(json.dumps(old))
     (config / 'agy-models').write_text('gemini-4-neon-medium\t0\n')
     (work / 'copilot').symlink_to('/bin/false')
     providers = config / 'providers.toml'
@@ -348,8 +354,10 @@ def allonsy(cmd, work):
         assert b'max' in levels and b'medium' not in levels, levels
         tty.send(b'max\r')
         tty.expect('MAI Code 2 · max'.encode())
-        assigned = json.loads(settings.read_text())['roles']['implementer']
-        assert len(assigned) == 1 and assigned[0]['id'] == 'github-copilot/mai-code-2#effort=max', assigned
+        assigned = tomllib.loads(settings.read_text())['roles']['implementer']
+        assert assigned == ['github-copilot/mai-code-2#effort=max'], assigned
+        assert json.loads(prior.read_text()) == old
+        assert tomllib.loads(settings.read_text())['git_guidance'] == guidance
         tty.send(b'mai code\r\r\r')
         tty.expect('Select effort · MAI Code 2'.encode())
         tty.send(b'low\r')
@@ -357,8 +365,8 @@ def allonsy(cmd, work):
         tty.send(b'\rother-model\r')
         tty.expect(b'Implementer models')
         tty.expect(b'other-model')
-        assigned = json.loads(settings.read_text())['roles']['implementer']
-        assert [m['id'] for m in assigned] == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
+        assigned = tomllib.loads(settings.read_text())['roles']['implementer']
+        assert assigned == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
         tty.send(b'\x03\x03')
         tty.expect(b'\x1b[28;6H\x1b[?25h')
         assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
@@ -371,13 +379,13 @@ def allonsy(cmd, work):
         tty.expect(b'Prompt: allons-y!')
         tty.send(b'\x15Use my team\r')
         tty.expect(b'Edit prompts')
-        assert json.loads(settings.read_text())['triggers']['allons-y!'] == 'Use my team'
+        assert tomllib.loads(settings.read_text())['triggers'] == {'allons-y!': 'Use my team', 'say "hi"!': guidance}
         tty.send(b'\x03\r')
         tty.expect('MAI Code 2 · low'.encode())
         tty.send(b'mai code\rremove\r')
         tty.expect(b'Remove from role')
         tty.expect(b'Implementer models')
-        assert len(json.loads(settings.read_text())['roles']['implementer']) == 1
+        assert len(tomllib.loads(settings.read_text())['roles']['implementer']) == 1
     finally:
         tty.close()
 

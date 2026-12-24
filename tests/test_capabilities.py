@@ -250,6 +250,17 @@ def run(cmd, root, mock):
     assert 'When delegating:' not in body['messages'][0]['content']
     assert body['messages'][0]['content'].count(git) == 1
     assert body['messages'][-1]['content'].endswith('custom instruction laconic!')
+    toml = root/'.abra/allonsy.toml'
+    toml.write_text('git_guidance = "TOML guidance"\n[roles]\nproblem_solver = ["demo/different"]\n'
+                    '[triggers]\n"veritas!" = "TOML shortcut"\n')
+    subprocess.run([*cmd,'--no-session','--no-plugins','--subagents','-p','veritas!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    body = mock.requests[-1]
+    assert 'TOML guidance' in body['messages'][0]['content'] and 'Reserve different' in body['messages'][0]['content']
+    assert body['messages'][-1]['content'].endswith('TOML shortcut')
+    toml.write_text('[roles]\nimplementer = false\n')
+    invalid = subprocess.run([*cmd,'--no-session','-p','veritas!'],cwd=root,env=env,check=True,capture_output=True,timeout=8)
+    assert b'allonsy.toml' in invalid.stderr and mock.requests[-1]['messages'][-1]['content'].endswith('veritas!')
+    toml.unlink()
     (root/'made').unlink()
     config.write_text(settings)
     for prompt in ('duplicate ids','truncated batch'):

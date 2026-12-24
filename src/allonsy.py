@@ -1,6 +1,7 @@
 # Core delegation settings and prompt expansion in Abra's embedded Chai VM.
 
 import json
+import tomllib
 
 ROLE_KEYS = ["implementer", "reviewer", "problemSolver"]
 
@@ -220,19 +221,33 @@ def default_config():
     }
 
 
+_config_error = ""
+
+
 def load_config():
+    global _config_error
     cfg = default_config()
     raw = _abra_allonsy_get()
-    if not isinstance(raw, str) or len(raw.strip()) == 0:
-        return cfg
     try:
-        data = json.loads(raw)
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        abra.ui.notify("error", "Invalid Allonsy settings: expected a JSON object.")
-        return cfg
+        if raw is None:
+            legacy = _abra_allonsy_get(True)
+            if not legacy:
+                return cfg
+            data = json.loads(legacy)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
+        else:
+            data = tomllib.loads(raw)
+            validate_settings(data)
+    except ValueError as err:
+        name = "legacy Allonsy settings" if raw is None else "~/.abra/allonsy.toml"
+        message = name + ": " + str(err)
+        if message != _config_error:
+            abra.ui.notify("error", message)
+            _config_error = message
+        return None
 
+    _config_error = ""
     if isinstance(data.get("git_guidance"), str):
         cfg["git_guidance"] = data["git_guidance"]
 
@@ -266,8 +281,49 @@ def load_config():
     return cfg
 
 
+def validate_settings(data):
+    for key in data:
+        value = data[key]
+        if key in ("git_guidance", "invariants_custom") and isinstance(value, str):
+            continue
+        if key == "invariants_enabled" and isinstance(value, bool):
+            continue
+        if key == "roles" and isinstance(value, dict):
+            for role in value:
+                if role not in ("implementer", "reviewer", "problem_solver") or not isinstance(value[role], list):
+                    raise ValueError("invalid role: " + role)
+                for model in value[role]:
+                    if not isinstance(model, str) or not model.strip():
+                        raise ValueError("expected model IDs in roles." + role)
+            continue
+        if key == "triggers" and isinstance(value, dict):
+            for trigger in value:
+                if not trigger or not isinstance(value[trigger], str):
+                    raise ValueError("invalid shortcut: " + trigger)
+            continue
+        raise ValueError("unknown or invalid setting: " + key)
+
+
+def toml_string(value):
+    # JSON string escapes are valid in TOML basic strings except raw DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def save_config(cfg):
-    if not _abra_allonsy_set(json.dumps(cfg)):
+    lines = [
+        "git_guidance = " + toml_string(cfg["git_guidance"]),
+        "invariants_enabled = " + ("true" if cfg["invariants_enabled"] else "false"),
+        "invariants_custom = " + toml_string(cfg["invariants_custom"]),
+        "", "[roles]",
+    ]
+    for role in ROLE_KEYS:
+        key = "problem_solver" if role == "problemSolver" else role
+        ids = [toml_string(model["id"]) for model in cfg["roles"][role]]
+        lines.append(key + " = [" + ", ".join(ids) + "]")
+    lines.extend(["", "[triggers]"])
+    for key in cfg["triggers"]:
+        lines.append(toml_string(key) + " = " + toml_string(cfg["triggers"][key]))
+    if not _abra_allonsy_set("\n".join(lines) + "\n"):
         raise RuntimeError("Could not save Allonsy settings")
 
 
@@ -455,7 +511,11 @@ def edit_prompts(cfg):
 
 
 def open_allonsy():
+    global _config_error
+    _config_error = ""
     cfg = load_config()
+    if cfg is None:
+        return
     while True:
         roles = cfg["roles"]
         opts = []
@@ -526,9 +586,13 @@ def open_allonsy():
 
 def allonsy_guidance():
     cfg = load_config()
+    if cfg is None:
+        return ""
     return (cfg["git_guidance"] + "\n" + active_guidance(cfg)).strip()
 
 
 def allonsy_expand(text):
     cfg = load_config()
+    if cfg is None:
+        return text
     return expand_text(text, role_triggers(cfg))

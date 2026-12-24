@@ -654,14 +654,14 @@ function _nat_ui_notify(vm: *u8, rt: *PluginRuntime, args: *const u64, argc: u64
 			buf.buf_push_cstr(out, ",\"message\":") and buf.buf_push_json_str(out, mp, ml) and buf.buf_push_byte(out, 125)
 		return cb.VAL_NONE
 	end
-	if (rt.tui_st as u64) ~= 0 then
+	if (rt.tui_st as u64) ~= 0 and (rt.is_tty ~= 0 or level ~= tui.TUI_NOTIFY_ERR) then
 		tui.tui_append_notice(rt.tui_st, level, mp, ml)
 		return cb.VAL_NONE
 	end
 	if (mp as u64) ~= 0 and ml > 0 then
 		local sb: buf.Buf
 		if buf.buf_init(&sb, ml + 16) then
-			local _p0 = buf.buf_push_cstr(&sb, "plugin: " as *const u8)
+			local _p0 = buf.buf_push_cstr(&sb, "abra: " as *const u8)
 			local _p1 = buf.buf_push_bytes(&sb, mp, ml)
 			local _p2 = buf.buf_push_byte(&sb, 10)
 			tui.tui_write_sanitized(host.STDERR_FD, sb.ptr as *const u8, sb.len, true)
@@ -691,7 +691,7 @@ function _settings_path(rt: *const PluginRuntime, id_ptr: *const u8, id_len: usi
 	if not buf.buf_push_bytes(out, id_ptr, id_len) then
 		return false
 	end
-	if not buf.buf_push_cstr(out, ".json" as *const u8) then
+	if not core and not buf.buf_push_cstr(out, ".json" as *const u8) then
 		return false
 	end
 	return buf.buf_ensure_nul(out)
@@ -716,16 +716,14 @@ function _settings_read(vm: *u8, rt: *PluginRuntime, idp: *const u8, idl: usize,
 	end
 	defer buf.buf_free(&path)
 	if not _settings_path(rt, idp, idl, core, &path) then return _empty_str(vm) end
-	if core and host.fs_exists(path.ptr) == 0 then
-		// Read the legacy file until the first save in the core settings location.
-		if not _settings_path(rt, idp, idl, false, &path) then return _empty_str(vm) end
-	end
+	if core and host.fs_exists(path.ptr) == 0 then return cb.VAL_NONE end
 	local data: buf.Buf
 	if not buf.buf_init(&data, 0) then
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "out of memory" as *const u8)
 	end
 	defer buf.buf_free(&data)
 	if not buf.read_file_all(path.ptr as *const u8, &data) then
+		if core then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "Cannot read Allonsy settings") end
 		return _empty_str(vm)
 	end
 	if data.len == 0 or (data.ptr as u64) == 0 then
@@ -969,12 +967,15 @@ function _plug_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u6
 	elseif native_id == (NAT_UI_NOTIFY as u64) then
 		return _nat_ui_notify(vm, rt, args, argc)
 	elseif native_id == (NAT_ALLONSY_GET as u64) then
-		return _settings_read(vm, rt, "allonsy", 7, true)
+		if argc == 0 then return _settings_read(vm, rt, "allonsy.toml", 12, true) end
+		local legacy = _settings_read(vm, rt, "allonsy.json", 12, true)
+		if legacy ~= cb.VAL_NONE then return legacy end
+		return _settings_read(vm, rt, "allonsy", 7, false)
 	elseif native_id == (NAT_ALLONSY_SET as u64) then
 		if argc ~= 1 then return cb.VAL_FALSE end
 		local data, n = cb.cb_val_as_str(args[0])
 		if (data as u64) == 0 then return cb.VAL_FALSE end
-		local saved = _settings_write(vm, rt, "allonsy", 7, true, data, n)
+		local saved = _settings_write(vm, rt, "allonsy.toml", 12, true, data, n)
 		if saved == cb.VAL_TRUE then rt.needs_prompt_rebuild = 1 end
 		return saved
 	elseif native_id == (NAT_STORE_GET as u64) then
