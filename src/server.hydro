@@ -5,6 +5,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "http.hydro" as http
 import "json.hydro" as json
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
@@ -95,10 +96,12 @@ end
 
 export struct AbraServer
 	listen_fd:    i64
+	road_fd:      i64 // optional Silph Road listener, never loopback
 	port:         u16
 	require_auth: u16
 	stop_flag:    u32
 	token:        buf.Buf
+	road_token:   buf.Buf // Road credentials only; never authorizes the local listener
 	sessions:     buf.Buf
 	session_count: usize
 	prov_store:   *pstore.ProviderStore
@@ -126,6 +129,10 @@ export struct AbraServer
 	last_sweep: u64
 end
 
+// Poller user data for listening sockets; peer pointers are never this small.
+const LISTEN_LOCAL: u64 = 0
+const LISTEN_ROAD: u64 = 1
+
 const READING: u32 = 0
 const REPLY: u32 = 1
 const PROMPT: u32 = 2
@@ -144,6 +151,7 @@ struct Peer
 	include_messages: bool
 	closing: bool
 	eof: bool
+	road: bool // accepted on the Road listener: separate auth, no shutdown
 	sid: buf.Buf
 	input: buf.Buf
 	output: buf.Buf
@@ -481,6 +489,7 @@ export function server_init(srv: *AbraServer, prov_store: *pstore.ProviderStore,
 	end
 	host.mem_zero(srv as *u8, sizeof(AbraServer))
 	srv.listen_fd = -1
+	srv.road_fd = -1
 	srv.lock_fd = -1
 	srv.manifest_lock = -1
 	srv.loop.handle = -1
@@ -492,6 +501,7 @@ export function server_init(srv: *AbraServer, prov_store: *pstore.ProviderStore,
 	srv.host_ctx = host_ctx
 	srv.session_count = 0
 	local _ti = buf.buf_init(&srv.token, 0)
+	local _ri = buf.buf_init(&srv.road_token, 0)
 	local _si = buf.buf_init(&srv.sessions, 0)
 end
 
@@ -520,6 +530,10 @@ export function server_free(srv: *AbraServer)
 		local _lc = host.net_close(srv.listen_fd as i32)
 		srv.listen_fd = -1
 	end
+	if srv.road_fd >= 0 then
+		local _rc = host.net_close(srv.road_fd as i32)
+		srv.road_fd = -1
+	end
 	local i: usize = 0
 	while i < srv.session_count do
 		local s = server_session_at(srv, i)
@@ -528,6 +542,7 @@ export function server_free(srv: *AbraServer)
 	end
 	buf.buf_free(&srv.sessions)
 	buf.buf_free(&srv.token)
+	buf.buf_free(&srv.road_token)
 	srv.session_count = 0
 	srv.port = 0 as u16
 	srv.require_auth = 0 as u16
@@ -537,11 +552,8 @@ export function server_free(srv: *AbraServer)
 	srv.host_ctx = 0
 end
 
-export function server_set_token(srv: *AbraServer, tok_ptr: *const u8, tok_len: usize): bool
-	if (srv as u64) == 0 then
-		return false
-	end
-	if tok_len > 0 and (tok_ptr as u64) == 0 then
+function _token_bytes_ok(tok_ptr: *const u8, tok_len: usize): bool
+	if tok_len == 0 or (tok_ptr as u64) == 0 then
 		return false
 	end
 	local i: usize = 0
@@ -551,6 +563,16 @@ export function server_set_token(srv: *AbraServer, tok_ptr: *const u8, tok_len: 
 			return false
 		end
 		i = i + 1
+	end
+	return true
+end
+
+export function server_set_token(srv: *AbraServer, tok_ptr: *const u8, tok_len: usize): bool
+	if (srv as u64) == 0 then
+		return false
+	end
+	if tok_len > 0 and not _token_bytes_ok(tok_ptr, tok_len) then
+		return false
 	end
 	buf.buf_clear(&srv.token)
 	if tok_len > 0 then
@@ -589,12 +611,27 @@ export function server_listen(srv: *AbraServer, host_cstr: *const u8, port: u16)
 		return false
 	end
 	local actual = osnet.local_port(fd)
-	if actual <= 0 or actual > 65535 or poll.open(&srv.loop) < 0 or poll.add(&srv.loop, fd, 1, 0) < 0 then
+	if actual <= 0 or actual > 65535 or poll.open(&srv.loop) < 0 or poll.add(&srv.loop, fd, 1, LISTEN_LOCAL) < 0 then
 		local _close = host.net_close(fd as i32)
 		return false
 	end
 	srv.listen_fd = fd
 	srv.port = actual as u16
+	return true
+end
+
+// Add to the existing loop without changing the local listener or its discovery port.
+export function server_listen_road(srv: *AbraServer, address: *const u8, port: u16, token: *const buf.Buf, index: i32): bool
+	if srv.listen_fd < 0 or srv.road_fd >= 0 or not _token_bytes_ok(token.ptr, token.len) then return false end
+	local ip = host.net_resolve_ipv4(address)
+	if ip < 0 then return false end
+	local fd = host.net_tcp_listen(ip as u32, port, 128)
+	if fd < 0 then return false end
+	if not http.bind_interface(fd, index) or not _buf_assign(&srv.road_token, token.ptr, token.len) or poll.add(&srv.loop, fd, 1, LISTEN_ROAD) < 0 then
+		local _close = host.net_close(fd as i32)
+		return false
+	end
+	srv.road_fd = fd
 	return true
 end
 
@@ -1162,9 +1199,14 @@ function _parse_req_head(raw: *const u8, hlen: usize, meta: *_ReqMeta): bool
 	return true
 end
 
-function _auth_ok(srv: *const AbraServer, head: *const u8, meta: *const _ReqMeta): bool
-	if srv.require_auth == 0 and srv.token.len == 0 then
+function _auth_ok(srv: *const AbraServer, head: *const u8, meta: *const _ReqMeta, road: bool): bool
+	local tok = &srv.token
+	if road then tok = &srv.road_token end
+	if not road and srv.require_auth == 0 and srv.token.len == 0 then
 		return true
+	end
+	if tok.len == 0 then
+		return false
 	end
 	if meta.has_auth == 0 or meta.auth_len < 7 then
 		return false
@@ -1180,7 +1222,7 @@ function _auth_ok(srv: *const AbraServer, head: *const u8, meta: *const _ReqMeta
 		len = len - 1
 	end
 	local tp = ((head as u64) + (off as u64)) as *const u8
-	return _ct_eq(tp, len, srv.token.ptr as *const u8, srv.token.len)
+	return _ct_eq(tp, len, tok.ptr as *const u8, tok.len)
 end
 
 // ============================================================================
@@ -1300,6 +1342,9 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 		return
 	end
 	defer json.json_doc_free(&doc)
+	if fd.road and json.json_obj_get(&doc, 0, "local", 5) >= 0 then
+		local _denied = _send_error(fd, 403, "local launch settings require loopback"); return
+	end
 	if body_len > 0 then
 		local pt: u32 = 0
 		local pc: u32 = 0
@@ -1750,7 +1795,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		return
 	end
 
-	// ---- Auth (all endpoints except GET /v1/health) ----
+	// ---- Auth (all endpoints except local GET /v1/health) ----
 	local method_ptr = ((reqbuf.ptr as u64) + (meta.method_off as u64)) as *const u8
 	local method_len = meta.method_len
 	local target_ptr = ((reqbuf.ptr as u64) + (meta.target_off as u64)) as *const u8
@@ -1766,7 +1811,8 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	if buf.bytes_eq(method_ptr, method_len, "GET" as *const u8, 3) and buf.bytes_eq(path_ptr, path_len, "/v1/health" as *const u8, 10) then
 		is_health = true
 	end
-	if not is_health and not _auth_ok(srv, reqbuf.ptr as *const u8, &meta) then
+	// Road peers authenticate every request, including health, against the Road token.
+	if not (is_health and not fd.road) and not _auth_ok(srv, reqbuf.ptr as *const u8, &meta, fd.road) then
 		local _s401 = _send_error(fd, 401, "unauthorized" as *const u8)
 		return
 	end
@@ -1791,7 +1837,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		local _feed = _send_sse_headers(fd) and buf.buf_push_cstr(&fd.output, ": ready\n\n")
 		return
 	end
-	if srv.managed and post and buf.bytes_eq(path_ptr, path_len, "/v1/shutdown", 12) then
+	if srv.managed and not fd.road and post and buf.bytes_eq(path_ptr, path_len, "/v1/shutdown", 12) then
 		local _bye = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
 		srv.stop_flag = 1
 		return
@@ -2178,6 +2224,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		i += 1
 	end
 	local _ls = host.fs_close(srv.listen_fd)
+	if srv.road_fd >= 0 then local _lrs = host.fs_close(srv.road_fd) end
 	local _poll = poll.close(&srv.loop)
 	if srv.lock_fd >= 0 then local _lock = host.fs_close(srv.lock_fd) end
 	if srv.manifest_lock >= 0 then local _index = host.fs_close(srv.manifest_lock) end
@@ -2572,9 +2619,15 @@ export function server_serve_one(srv: *AbraServer, timeout_ms: i64): i32
 		local rc = poll.wait(&srv.loop, &event, 1, timeout_ms as i32)
 		if rc == -4 or rc == 0 then return 0 end
 		if rc < 0 then return -1 end
-		if event.user_data == 0 then
-			local fd = host.net_tcp_accept(srv.listen_fd, 1)
-			if fd >= 0 then local _client = _peer(srv, fd, READING) end
+		if event.user_data == LISTEN_LOCAL or event.user_data == LISTEN_ROAD then
+			local road = event.user_data == LISTEN_ROAD
+			local listen_fd = srv.listen_fd
+			if road then listen_fd = srv.road_fd end
+			local fd = host.net_tcp_accept(listen_fd, 1)
+			if fd >= 0 then
+				local client = _peer(srv, fd, READING)
+				if (client as u64) ~= 0 and road then client.road = true end
+			end
 		else
 			local p = event.user_data as *Peer
 			if not _service(srv, p, event.events) then
