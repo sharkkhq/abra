@@ -123,6 +123,10 @@ abra storage pin bash-1234-0123456789abcdef.log    # basename from a spill path
 abra storage unpin bash-1234-0123456789abcdef.log
 ```
 
+Abra appends provider request failures, internal tool errors, tool timeouts and journal write failures to `~/.abra/failures.jsonl` (owner-only), including in `--no-session` runs and child agents. Use `tail -f ~/.abra/failures.jsonl` to follow it. Records include Unix time in milliseconds, PID, provider and model IDs, duration and message count. Provider errors can include HTTP status and numeric JSON error locations, never raw error bodies, prompts or tool output. Rotate or remove the file as needed. Ordinary shell exits and user cancellations aren't logged as failures.
+
+Shell and grep previews and Chai output preserve complete UTF-8 characters at truncation boundaries. Malformed bytes are replaced with `�` in text sent to models; shell spill files retain the original bytes.
+
 Shell and grep output can spill to private `~/.abra/artifacts/` logs, including during ephemeral runs. Abra requires an account-owned artifacts directory with no group or other access and a parent `.abra` directory writable only by its owner. Plain `gc` cleans orphan manifests. Only an explicit age or byte policy authorizes deletion of completed, unpinned temporary logs. The byte target includes protected logs; a live worker or pin can keep usage above it. Pin evidence you need to retain. Session journals and independent user files are never GC targets. A historical spill path can outlive its temporary file.
 
 `make test-vapor` runs the [deterministic VAPOR campaigns](tests/vapor.md), real crash recovery, context/recall, storage and ACP tests. It requires the sibling `../vapor` checkout, QEMU ARM64 and Linux `libseccomp.so.2` for the sync fault test. `make test-context` includes a measured repeated-read replay; set `ABRA_REPLAY_TURNS=256` to extend it. These tests use isolated fixtures and local mock providers.

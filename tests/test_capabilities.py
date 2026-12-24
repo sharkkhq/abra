@@ -28,9 +28,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        obj = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        obj = json.loads(raw.decode('utf-8'))
         self.server.requests.append(obj)
         last = obj['messages'][-1]
+        if last['content'].endswith('private failure fixture'):
+            data = json.dumps({'error': {'message': 'Failed to parse the request body as JSON: messages[32].content: invalid unicode code point at line 1 column 176546 private-error-body'}}).encode()
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         reason = 'tool_calls'
         if last['role']=='user' and last['content'].endswith(('batch please','duplicate ids','truncated batch')):
             def call(index, name, **args):
@@ -47,6 +56,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
         elif last['role']=='user' and last['content'].endswith('two shells'):
             delta = dict(tool_calls=[dict(index=i,id=f'sh-{i}',type='function',
                          function=dict(name='bash',arguments=json.dumps({'command':f'touch effect-{i}'}))) for i in (0,1)])
+        elif last['role']=='user' and last['content'].endswith('utf8 binary tools'):
+            utf8_sh = ('s="€€€€€€€€€€"; s=$s$s$s$s$s$s$s$s$s$s; s=$s$s$s$s$s$s$s$s$s$s; '
+                       'printf "%s%s%s%s%s%s" "$s" "$s" "$s" "$s" "$s" "$s"')
+            delta = dict(tool_calls=[
+                dict(index=0,id='utf-sh-trunc',type='function',
+                     function=dict(name='bash',arguments=json.dumps({'command':utf8_sh}))),
+                dict(index=1,id='utf-ch-trunc',type='function',
+                     function=dict(name='chai',arguments=json.dumps({'code':'print("€" * 12000)'}))),
+                dict(index=2,id='utf-sh-bin',type='function',
+                     function=dict(name='bash',arguments=json.dumps({'command':r"printf 'pre\200mid\377post\n'"}))),
+                dict(index=3,id='utf-ch-bin',type='function',
+                     function=dict(name='chai',arguments=json.dumps({'code':'print(tools.bash("printf \'pre\\\\200mid\\\\377post\\\\n\'"))'}))),
+            ])
         else:
             delta = dict(content='done')
         chunk = dict(choices=[dict(delta=delta,finish_reason=reason if 'tool_calls' in delta else 'stop')])
@@ -222,6 +244,64 @@ def run(cmd, root, mock):
     for prompt in ('duplicate ids','truncated batch'):
         failed = subprocess.run([*cmd,'--no-session','--no-plugins','-p',prompt],cwd=root,env=env,capture_output=True,timeout=8)
         assert failed.returncode and not (root/'made').exists(), (prompt,failed.stderr)
+
+    # Native shell/Chai UTF-8 truncation and invalid binary byte U+FFFD repair
+    # must preserve valid provider JSON and persisted session history.
+    mock.catalog = {'data': [dict(id='family/large',context_length=1000000,supported_parameters=['tools','parallel_tool_calls'])]}
+    p = subprocess.Popen([*cmd,'serve','--port','0','--token','fixture','--no-plugins','--code-mode','hybrid'],
+                         env=env,cwd=root,stderr=subprocess.PIPE,text=True)
+    try:
+        url = p.stderr.readline().split()[-1]
+        utf_path = 'sessions/' + api(url,'fixture','sessions',{},status=201)['id']
+        before = len(mock.requests)
+        reply = api(url,'fixture',utf_path + '/prompt',{'message': 'utf8 binary tools'})
+        assert reply['text'] == 'done' and len(mock.requests) == before + 2
+        tool_msgs = mock.requests[-1]['messages'][-4:]
+        assert [m['tool_call_id'] for m in tool_msgs] == ['utf-sh-trunc', 'utf-ch-trunc', 'utf-sh-bin', 'utf-ch-bin']
+        sh_trunc, ch_trunc, sh_bin, ch_bin = [m['content'] for m in tool_msgs]
+        assert sh_trunc.startswith('€') and '[truncated ' in sh_trunc and '\ufffd' not in sh_trunc, repr(sh_trunc[:120])
+        assert sh_trunc.split('\n[exit 0', 1)[0].rstrip('\n').endswith('€'), repr(sh_trunc[-80:])
+        assert ch_trunc.startswith('€') and '[truncated ' in ch_trunc and '\ufffd' not in ch_trunc, repr(ch_trunc[:120])
+        assert 'pre\ufffdmid\ufffdpost\n' in sh_bin and 'not valid UTF-8' not in sh_bin, repr(sh_bin)
+        ch_parsed = json.loads(ch_bin)
+        assert ch_parsed['exit_code'] == 0 and 'pre\ufffdmid\ufffdpost\n' in ch_parsed['output'], repr(ch_parsed)
+
+        saved = api(url,'fixture',utf_path + '/save',{})['id']
+        hist = api(url,'fixture',utf_path + '/history/' + saved)['messages']
+        assert hist == api(url,'fixture',utf_path)['messages']
+        hist_tools = [m['content'] for m in hist if m.get('role') == 'tool']
+        assert hist_tools == [sh_trunc, ch_trunc, sh_bin, ch_bin]
+        assert api(url,'fixture',utf_path + '/prompt',{'message': 'history replay'})['text'] == 'done'
+        replay_tools = [m['content'] for m in mock.requests[-1]['messages'] if m.get('role') == 'tool']
+        assert replay_tools == [sh_trunc, ch_trunc, sh_bin, ch_bin]
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+
+    log = root/'.abra/failures.jsonl'
+    # The duplicate-ID and truncated batches above already failed at the provider boundary.
+    prior = log.read_text()
+    assert [json.loads(s)['reason'] for s in prior.splitlines()] == ['invalid_response', 'truncated_tools']
+    def reject():
+        result = subprocess.run([*cmd,'--no-session','--no-plugins','-p','private failure fixture'],
+                                cwd=root,env=env,capture_output=True,timeout=8)
+        assert result.returncode and b'private-error-body' in result.stderr, result
+        return result.stderr
+    reject()
+    reject()
+    assert log.stat().st_mode & 0o777 == 0o600
+    text = log.read_text()
+    assert 'private' not in text and 'test' not in text
+    assert text.startswith(prior)
+    records = [json.loads(line) for line in text[len(prior):].splitlines()]
+    assert len(records) == 2 and records[0]['pid'] != records[1]['pid']
+    for entry in records:
+        assert entry['failure'] == 'provider' and entry['http_status'] == 400
+        assert entry['model'] == 'family/large' and entry['reason'] == 'invalid_unicode'
+        assert (entry['message_index'],entry['line'],entry['column']) == (32,1,176546)
+    log.unlink()
+    log.symlink_to(root/'a.txt')
+    assert b'could not append' in reject() and (root/'a.txt').read_text() == 'alfa'
 
     # Input and output fields have different meanings. Match only the selected
     # model and keep provider overrides and discovery results separate.

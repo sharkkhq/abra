@@ -7,14 +7,14 @@ import sys
 import tempfile
 
 
-def call(cmd, work, arguments):
+def call(cmd, work, arguments, name='read', extra=()):
     requests = [
         {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
         {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
-         'params': {'name': 'read', 'arguments': arguments}},
+         'params': {'name': name, 'arguments': arguments}},
     ]
     env = dict(os.environ, HOME=str(work / 'home'))
-    proc = subprocess.run([*cmd, 'mcp'], cwd=work, env=env,
+    proc = subprocess.run([*cmd, 'mcp', *extra], cwd=work, env=env,
                           input=''.join(json.dumps(x) + '\n' for x in requests).encode(),
                           capture_output=True, timeout=10)
     assert proc.returncode == 0, proc.stderr.decode(errors='replace')
@@ -85,14 +85,47 @@ def main(cmd):
         wide, _ = call(cmd, work, {'path': 'wide.txt', 'limit': 1})
         assert wide.startswith('wide.txt\n[lines 1-1 of 1]\n')
         payload = wide.split('\n', 2)[2]
-        payload.encode('utf-8')
+        assert '\ufffd' not in payload
         assert payload.endswith('\n[truncated]\n') and len(wide.encode()) <= 65536
         wide, _ = call(cmd, work, {'path': 'wide.txt', 'numbered': True})
         assert wide.startswith('1: µ') and wide.endswith('\n[truncated]\n') and len(wide.encode()) <= 65536
         batch, _ = call(cmd, work, {'paths': ['wide.txt'] * 4})
         assert batch.endswith('\n[truncated]\n') and len(batch.encode()) <= 196608
 
-        print('[PASS] model read regressions')
+        # Shell and Chai truncation must stay on UTF-8 boundaries, and invalid
+        # binary bytes must be repaired as U+FFFD rather than failing UTF-8 checks.
+        utf8_sh = ('s="€€€€€€€€€€"; s=$s$s$s$s$s$s$s$s$s$s; s=$s$s$s$s$s$s$s$s$s$s; '
+                   'printf "%s%s%s%s%s%s" "$s" "$s" "$s" "$s" "$s" "$s"')
+        sh_trunc, error = call(cmd, work, {'command': utf8_sh}, name='bash')
+        assert not error and sh_trunc.startswith('€') and '[truncated ' in sh_trunc, repr(sh_trunc[:120])
+        assert '\ufffd' not in sh_trunc and sh_trunc.split('\n[exit 0', 1)[0].rstrip('\n').endswith('€'), repr(sh_trunc[-80:])
+
+        sh_bin, error = call(cmd, work, {'command': r"printf 'pre\200mid\377post\n'"}, name='bash')
+        assert not error and 'pre\ufffdmid\ufffdpost\n' in sh_bin, repr(sh_bin)
+
+        chai_trunc, error = call(cmd, work, {'code': 'print("a" + "😀" * 9000)'},
+                                 name='chai', extra=('--code-mode', 'hybrid'))
+        assert not error and chai_trunc.startswith('a😀') and '[truncated ' in chai_trunc, repr(chai_trunc[:120])
+        assert chai_trunc.split('\n... [truncated ', 1)[0] == 'a' + '😀' * 8191, repr(chai_trunc[-80:])
+
+        chai_bin, error = call(
+            cmd, work,
+            {'code': 'print(tools.bash("printf \'pre\\\\200mid\\\\377post\\\\n\'"))'},
+            name='chai', extra=('--code-mode', 'hybrid'),
+        )
+        assert not error, repr(chai_bin)
+        parsed = json.loads(chai_bin)
+        assert parsed['exit_code'] == 0 and 'pre\ufffdmid\ufffdpost\n' in parsed['output'], repr(parsed)
+
+        log = work / 'home/.abra/failures.jsonl'
+        call(cmd, work, {'command': 'exit 1'}, name='bash')
+        assert not log.exists()
+        _, error = call(cmd, work, {'command': 'sleep 10', 'timeout': 1}, name='bash')
+        entry = json.loads(log.read_text())
+        assert error and entry['failure'] == 'timed_out' and entry['tool'] == 'bash'
+        assert 'sleep' not in log.read_text()
+
+        print('[PASS] model tool regressions')
 
 
 if __name__ == '__main__':

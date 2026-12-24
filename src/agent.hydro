@@ -749,9 +749,77 @@ function replay_history(a: *AgentState)
 	end
 end
 
+// Provider diagnostics can echo arbitrary request data. Extract only numeric locations.
+function failure_number(msg: *const buf.Buf, pos: *usize, marker: *const u8): (u64, bool)
+	local n = buf.cstr_len(marker)
+	if pos[0] >= msg.len or not buf.bytes_starts_with(&msg.ptr[pos[0]], msg.len - pos[0], marker, n) then return 0, false end
+	local start = pos[0] + n
+	local stop = start
+	while stop < msg.len and msg.ptr[stop] >= 48 and msg.ptr[stop] <= 57 do stop += 1 end
+	pos[0] = stop
+	if stop == start then return 0, false end
+	local value, valid = buf.parse_u64(&msg.ptr[start], stop - start)
+	return value, valid
+end
+
+function append_failure(a: *AgentState, kind: *const u8, ms: u64, reply: *const prov.LlmReply, tool: *const u8, size: usize): bool
+	local b: buf.Buf
+	if not buf.buf_init(&b, 256) then return false end
+	defer buf.buf_free(&b)
+	if a.home.len == 0 or a.home.ptr[0] ~= 47 or not buf.buf_push_bytes(&b, a.home.ptr, a.home.len) or
+		not buf.buf_push_cstr(&b, "/.abra") or not buf.buf_ensure_nul(&b) then return false end
+	local rc = host.fs_mkdir(b.ptr, 448)
+	if rc ~= 0 and rc ~= -17 then return false end
+	local dir = host.fs_open_existing(-100, b.ptr, 1)
+	if dir < 0 then return false end
+	defer do local _dir = host.fs_close(dir as i64) end
+	if (host.fs_owned_mode(dir) & 18) ~= 0 then return false end
+	local fd = host.fs_open_existing(dir, "failures.jsonl", 4)
+	if fd < 0 then return false end
+	defer do local _fd = host.fs_close(fd as i64) end
+	if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 then return false end
+	buf.buf_clear(&b)
+	local ok = buf.buf_push_cstr(&b, "{\"unix_ms\":") and buf.buf_push_u64(&b, host.time_real_ns() / 1000000) and
+		buf.buf_push_cstr(&b, ",\"pid\":") and buf.buf_push_i64(&b, host.proc_getpid()) and
+		buf.buf_push_cstr(&b, ",\"failure\":") and buf.buf_push_json_str(&b, kind, buf.cstr_len(kind)) and
+		buf.buf_push_cstr(&b, ",\"duration_ms\":") and buf.buf_push_u64(&b, ms) and
+		buf.buf_push_cstr(&b, ",\"provider\":") and buf.buf_push_json_str(&b, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) and
+		buf.buf_push_cstr(&b, ",\"model\":") and buf.buf_push_json_str(&b, a.p_cfg.model.ptr, a.p_cfg.model.len) and
+		buf.buf_push_cstr(&b, ",\"messages\":") and buf.buf_push_u64(&b, a.msg_count as u64)
+	if size > 0 then ok = ok and buf.buf_push_cstr(&b, ",\"tool\":") and buf.buf_push_json_str(&b, tool, size) end
+	if (reply as u64) ~= 0 then
+		ok = ok and buf.buf_push_cstr(&b, ",\"http_status\":") and buf.buf_push_u64(&b, reply.http_status as u64)
+		local msg = &reply.error_msg
+		local pos, found = buf.bytes_find(msg.ptr, msg.len, "messages[", 9, 0)
+		local index, indexed = failure_number(msg, &pos, "messages[")
+		local line, located = failure_number(msg, &pos, "].content: invalid unicode code point at line ")
+		local column, precise = failure_number(msg, &pos, " column ")
+		if found and indexed and located and precise then
+			ok = ok and buf.buf_push_cstr(&b, ",\"reason\":\"invalid_unicode\",\"message_index\":") and buf.buf_push_u64(&b, index) and
+				buf.buf_push_cstr(&b, ",\"line\":") and buf.buf_push_u64(&b, line) and
+				buf.buf_push_cstr(&b, ",\"column\":") and buf.buf_push_u64(&b, column)
+		elseif buf.bytes_starts_with(msg.ptr, msg.len, "Truncated tool response", 23) then
+			ok = ok and buf.buf_push_cstr(&b, ",\"reason\":\"truncated_tools\"")
+		elseif msg.len > 21 and buf.bytes_starts_with(msg.ptr, msg.len, "HTTP request failed: ", 21) then
+			local code, valid = buf.parse_i64(&msg.ptr[21], msg.len - 21)
+			ok = ok and buf.buf_push_cstr(&b, ",\"reason\":\"transport\"")
+			if valid and code < 0 then ok = ok and buf.buf_push_cstr(&b, ",\"transport_code\":") and buf.buf_push_i64(&b, code) end
+		elseif reply.http_status == 200 then
+			ok = ok and buf.buf_push_cstr(&b, ",\"reason\":\"invalid_response\"")
+		end
+	end
+	// One O_APPEND write keeps simultaneous workers' records separate.
+	return ok and buf.buf_push_cstr(&b, "}\n") and host.fd_write(fd as i64, b.ptr, b.len) == b.len as isize
+end
+
+function log_failure(a: *AgentState, kind: *const u8, ms: u64, reply: *const prov.LlmReply)
+	if not append_failure(a, kind, ms, reply, 0 as *const u8, 0) then print_stderr("abra: could not append ~/.abra/failures.jsonl\n") end
+end
+
 function save_record(a: *AgentState, kind: u8, flags: u16, ptr: *const u8, len: usize): bool
 	if a.has_session == 0 then return true end
 	if sess.session_append(&a.session, kind, flags, a.session.hdr.leaf_id, ptr, len) ~= 0 then return true end
+	log_failure(a, "journal_append", 0, 0 as *const prov.LlmReply)
 	a.journal_failed = true
 	if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not write session history.")
 	else print_stderr("abra: could not write session history.\n") end
@@ -950,7 +1018,8 @@ end
 
 // Native results already carry their output in provider history. Save only
 // non-success display state, keyed by the result's position, not its text.
-function append_native_result(a: *AgentState, id: *const u8, n: usize, out: *const tools.ToolOut): bool
+function append_native_result(a: *AgentState, id: *const u8, n: usize, name: *const u8, size: usize, out: *const tools.ToolOut): bool
+	log_tool_failure(a, name, size, out)
 	if not agent_append_tool_result(a, id, n, out.text.ptr, out.text.len) then return false end
 	if out.is_error == 0 and not out.negative then return true end
 	local card: buf.Buf
@@ -1849,7 +1918,7 @@ function dispatch_tool(
 								local rem_e = max_total_bytes - out.text.len
 								local take_e = sub_out.text.len
 								if take_e > rem_e then
-									take_e = rem_e
+									take_e = buf.utf8_safe_len(sub_out.text.ptr, sub_out.text.len, rem_e)
 									out.truncated = 1
 								end
 								local _fb = buf.buf_push_bytes(&out.text, sub_out.text.ptr as *const u8, take_e)
@@ -2084,6 +2153,13 @@ function dispatch_tool(
 	local _u3 = buf.buf_push_byte(&out.text, 39)
 end
 
+function log_tool_failure(a: *AgentState, name: *const u8, n: usize, out: *const tools.ToolOut)
+	if out.is_error ~= 0 and (out.timed_out or out.failure == tools.INTERNAL) and
+		not append_failure(a, tools.outcome(out), out.wall_ms, 0 as *const prov.LlmReply, name, n) then
+		print_stderr("abra: could not append ~/.abra/failures.jsonl\n")
+	end
+end
+
 function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size: usize, out: *tools.ToolOut): bool
 	// MCP requests have no turn boundary; the caller owns loop detection.
 	local a = ctx as *AgentState
@@ -2108,10 +2184,12 @@ function mcp_dispatch(ctx: u64, name: *const u8, n: usize, args: *const u8, size
 			out.negative = false
 			local _error = buf.buf_push_cstr(&out.text, "Tool output is not valid UTF-8")
 		end
+		log_tool_failure(a, name, n, out)
 		show_tool_result(a, name, n, &target, out)
 		return true
 	end
 	dispatch_tool(a, name, n, args, size, out)
+	log_tool_failure(a, name, n, out)
 	return true
 end
 
@@ -2988,6 +3066,7 @@ export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_l
 	stats.interrupted = rc ~= 0 or a.ui_progress.cancelled or a.p_cfg.aborted ~= 0
 	stats.rate = a.view.rate; stats.cache_read = a.view.cached
 	if not journal.usage(&a.session, &stats) then
+		log_failure(a, "journal_commit", 0, 0 as *const prov.LlmReply)
 		print_stderr("abra: journal commit failed; verify effects before retrying.\n")
 		a.journal_failed = true
 		return -2
@@ -3184,6 +3263,9 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		a.p_cfg.stream_cb_fn = 0
 		a.p_cfg.stream_cb_ctx = 0
 		if not ok or reply.is_error ~= 0 then
+			if a.p_cfg.aborted == 0 and not a.ui_progress.cancelled and not a.ui_progress.steered then
+				log_failure(a, "provider", wall_ms, &reply)
+			end
 			if external then a.uncertain = true end
 			agent_reset_acp_session(a)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
@@ -3482,7 +3564,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 								if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
 									extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
 								end
-								if not append_native_result(a, bb_ide, bb_tce.id_len, bb_outp) then
+								if not append_native_result(a, bb_ide, bb_tce.id_len, bb_nme, bb_tce.name_len, bb_outp) then
 									buf.buf_free(&bb_targ)
 									bb_append_err = true
 									break
@@ -3542,7 +3624,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				a.yield_on_steer = false
 				if a.ui_progress.steered and tout.is_error ~= 0 then tout.failure = tools.CANCELLED end
 			end
-			if not admitted or not append_native_result(a, id_p, tc.id_len, &tout) then
+			if not admitted or not append_native_result(a, id_p, tc.id_len, nm_p, tc.name_len, &tout) then
 				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
 				prov.llm_reply_free(&reply)
@@ -5899,6 +5981,7 @@ end
 // before replacing the visible conversation or discarding an active tab.
 function select_branch(a: *AgentState, leaf: u32): bool
 	if a.automatic or a.has_session == 0 or sess.session_set_leaf(&a.session, leaf) then return true end
+	log_failure(a, "journal_branch", 0, 0 as *const prov.LlmReply)
 	a.journal_failed = true
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch saved branch. Reopen the session.")
 	return false
@@ -6536,9 +6619,9 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			return 0
 		end
 		local direct = a.has_session ~= 0 and (s.operation == server.TOOL or s.operation == server.COMMAND)
-		if direct and not journal.record(&a.session, sess.REC_CUSTOM, journal.DIRECT_START, "direct", 6) then return -1 end
+		if direct and not save_record(a, sess.REC_CUSTOM, journal.DIRECT_START, "direct", 6) then return -1 end
 		local ok = worker_action(a, s.operation, text_ptr, text_len, out_text)
-		if direct and not journal.record(&a.session, sess.REC_CUSTOM, journal.DIRECT_END, "returned", 8) then return -1 end
+		if direct and not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "returned", 8) then return -1 end
 		if ok then return 0 end
 		return -1
 	elseif s.operation == server.SKILL then
