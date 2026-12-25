@@ -221,7 +221,16 @@ def peer():
                 update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
                 update('agent_thought_chunk', content=dict(type='text', text='private'))
                 update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
+                def wait_for(marker):
+                    deadline = time.monotonic() + 6
+                    while not Path(marker).exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(.01)
+
                 split = text.endswith(('split events', 'tail events'))
+                identified = text.endswith('identified events')
+                if identified:
+                    update('agent_message_chunk', messageId='one', content=dict(type='text', text='**First'))
                 if split:
                     update('agent_message_chunk', content=dict(type='text', text='Before tools.'))
                 args = dict(ServerName='abra', ToolName='read', Arguments=dict(path='sample.txt'))
@@ -230,9 +239,16 @@ def peer():
                 if split:
                     update('agent_message_chunk', content=dict(type='text', text=' **uninter'))
                 update('tool_call_update', toolCallId='g', status='completed', content=[dict(content=dict(type='text', text='matched line'))])
+                if text.endswith('tail events'):
+                    wait_for('first-visible')
+                if identified:
+                    update('agent_message_chunk', messageId='one', content=dict(type='text', text=' reply**'))
+                    update('agent_message_chunk', messageId='two', content=dict(type='text', text='Next: '))
                 if split:
                     update('agent_message_chunk', content=dict(type='text', text='rupted**\n```py\nprint('))
                 update('tool_call_update', toolCallId='r', status='completed', rawOutput='result')
+                if text.endswith('tail events'):
+                    wait_for('both-visible')
                 if split:
                     ending = '\n' if text.endswith('tail events') else '\n\n'
                     update('agent_message_chunk', content=dict(type='text', text='42)\n\nsecond_line\n```' + ending))
@@ -485,8 +501,16 @@ def interactive(cmd, work, env):
         os.write(master, b'/model\rhydrogen\rlow\r')
         expect('Switched model -> Google Antigravity ACP/Gemini 4 Hydrogen · low'.encode())
         os.write(master, b'tail events\r')
-        live = expect('+ 1 grep · 1 read'.encode())
-        for marker in (b'uninterrupted', b'print(42)', '╰──'.encode(), b'ack'):
+        live = expect(b'+ 1 grep')
+        (work / 'first-visible').touch()
+        live += expect('+ 1 grep · 1 read'.encode())
+        os.write(master, b'\x0f')
+        live += expect(b'matched line')
+        os.write(master, b'\x0f')
+        expect('+ 1 grep · 1 read'.encode())
+        (work / 'both-visible').touch()
+        live += expect(b'ack')
+        for marker in (b'uninterrupted', b'print(42)', '╰──'.encode()):
             assert marker in live, (marker, live[-1200:])
         os.write(master, b'hold-turn\r')
         expect(b'waiting-for-queue')
@@ -573,8 +597,12 @@ def main():
         assert [(e['tool'], e['output']) for e in records if e['type'] == 'tool_result'] == [('grep', 'matched line'), ('read', 'result')]
         assert events['tool_call']['tool'] == 'grep'
         assert 'usage_update' in events and events['assistant_message']['text'] == 'ack'
-        subprocess.run([*cmd, '--provider', 'acp', '-p', 'split events'], cwd=work, env=env,
-                       timeout=10, check=True, capture_output=True)
+        identified = subprocess.run([*cmd, '--provider', 'acp', '-p', 'identified events'], cwd=work, env=env,
+                                    timeout=10, check=True, capture_output=True)
+        assert identified.stdout.strip() == b'**First reply**\n\nNext: ack', identified.stdout
+        split = subprocess.run([*cmd, '--provider', 'acp', '-p', 'split events'], cwd=work, env=env,
+                               timeout=10, check=True, capture_output=True)
+        assert b'Before tools.\n\n **uninterrupted**' in split.stdout, split.stdout
         from test_steering import Terminal
         tty = Terminal([*cmd, '--no-plugins'], work)
         try:

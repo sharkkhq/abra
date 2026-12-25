@@ -3187,13 +3187,6 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 			return
 		end
 		if a.sse_out_fd >= 0 then return end
-		// Native provider rounds end before tools run. ACP and MCP completions
-		// can race the next token and are not message boundaries.
-		local native = size > 0 and json.json_obj_get(doc, idx, "toolCallId", 10) < 0 and sl == 0
-		if native and a.mode == MODE_TUI and a.tui_st.last_stream_had_bytes ~= 0 then
-			tui.tui_stream_end(&a.tui_st)
-			tui.tui_stream_begin(&a.tui_st)
-		end
 		show_tool_result(a, name.ptr, name.len, &target, &out)
 		if a.mode == MODE_TUI then tui.tui_thinking(&a.tui_st) end
 	elseif start and a.sse_out_fd < 0 then
@@ -4031,6 +4024,11 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				local _rs = rpc.rpc_emit_event_text("agent_settled", "", 0)
 			end
 			return 0
+		end
+
+		if a.sse_out_fd >= 0 and reply.text.len > 0 then
+			local boundary = "{\"messageEnd\":true}"
+			if not server.server_sse_send(a.sse_out_fd, "message_end", boundary, buf.cstr_len(boundary)) then a.p_cfg.aborted = 1 end
 		end
 
 		// Execute tool calls in order, batching contiguous runs of >=2 bash/shell calls
@@ -8871,6 +8869,13 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if ctx.a.following then
 			tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp)
 			tui.tui_thinking(&ctx.a.tui_st)
+		end
+		return 0
+	end
+	if json.json_obj_get(&doc, 0, "messageEnd", 10) >= 0 then
+		if ctx.to_tui ~= 0 then
+			tui.tui_stream_end(&ctx.a.tui_st)
+			tui.tui_stream_begin(&ctx.a.tui_st)
 		end
 		return 0
 	end

@@ -3897,12 +3897,24 @@ end
 
 function tx_push_line(t: *TuiState, ptr: *const u8, len: usize)
 	tx_store_line(t, &t.tx_offs, ptr, len)
-	t.tx_count = (t.tx_offs.len / 16) as u32
+	if t.tx_offs.len / 16 == t.tx_count as usize then return end
+	// The live tool group follows the unfinished Markdown block as it grows.
+	if t.pending_tool_offs.len > 0 and t.tool_group_cache.len > 0 then
+		local groups = t.tool_group_cache.ptr as *ToolGroupCache
+		local tail = &groups[t.tool_group_cache.len / sizeof(ToolGroupCache) - 1]
+		if tail.first == t.tx_count then tail.first += 1; tail.end_idx += 1 end
+	end
+	t.tx_count += 1
+end
+
+function tx_pair(t: *const TuiState, idx: u32): *u64
+	local rows = &t.tx_offs
+	if idx >= t.tx_count then rows = &t.pending_tool_offs; idx -= t.tx_count end
+	return ((rows.ptr as u64) + (((idx as usize) * 16) as u64)) as *u64
 end
 
 function tx_get_line(t: *const TuiState, idx: u32): (*const u8, usize)
-	local base = (t.tx_offs.ptr as u64) + (((idx as usize) * 16) as u64)
-	local pair = base as *const u64
+	local pair = tx_pair(t, idx) as *const u64
 	local off = pair[0] as usize
 	local ln = pair[1] as usize
 	local p = ((t.tx_pool.ptr as u64) + (off as u64)) as *const u8
@@ -5094,7 +5106,9 @@ function tool_group_sync(t: *TuiState, first: u32, out_idx: *usize): (bool, u32)
 	end
 	local groups = t.tool_group_cache.ptr as *ToolGroupCache
 	local g = &groups[idx]
-	while g.end_idx < t.tx_count do
+	local limit = t.tx_count
+	if first == limit then limit += (t.pending_tool_offs.len / 16) as u32 end
+	while g.end_idx < limit do
 		local p, n = tx_get_line(t, g.end_idx)
 		if not tool_record(p, n) then break end
 		local off = ((p as u64) - (t.tx_pool.ptr as u64)) as usize
@@ -5274,8 +5288,8 @@ function load_output(t: *TuiState, index: u32, p: *const u8, n: usize): bool
 	row.ptr[1] = row.ptr[1] & (~TOOL_FLAG_DEFERRED as u8)
 	local offset = t.tx_pool.len
 	if not buf.buf_push_bytes(&t.tx_pool, row.ptr, row.len) then return false end
-	local pairs = t.tx_offs.ptr as *u64
-	pairs[index * 2] = offset as u64; pairs[index * 2 + 1] = row.len as u64
+	local pair = tx_pair(t, index)
+	pair[0] = offset as u64; pair[1] = row.len as u64
 	return true
 end
 
@@ -5288,7 +5302,7 @@ function activate_row(t: *TuiState, row: u32, col: u32)
 		i -= 1
 		local g = &groups[i]
 		if not g.visible or (row == 0 and g.detail) or (row ~= 0 and row ~= g.row) then continue end
-		if g.index >= t.tx_count then return end
+		if g.index >= t.tx_count + (t.pending_tool_offs.len / 16) as u32 then return end
 		local p, n = tx_get_line(t, g.index)
 		if g.copy_col > 0 then
 			if not over_copy(g, row, col) or n == 0 or p[0] ~= RESPONSE then continue end
@@ -5308,6 +5322,7 @@ function activate_row(t: *TuiState, row: u32, col: u32)
 		local tag = p as *u8
 		if g.detail then tag[1] = tag[1] ^ TOOL_FLAG_FULL
 		elseif tag[0] == TOOL_OPEN then tag[0] = TOOL_CLOSED else tag[0] = TOOL_OPEN end
+		if g.index >= t.tx_count then return end
 		local inv = g.index
 		while inv > 0 do
 			local pp, pn = tx_get_line(t, inv - 1)
@@ -5478,7 +5493,14 @@ function tx_find_row_line(t: *const TuiState, limit: u32, target_row: u32): u32
 	return lo
 end
 
-function render_queue_into(t: *TuiState, width: u32, margin: u32, vis: *FrameLines)
+function render_tail(t: *TuiState, width: u32, margin: u32, vis: *FrameLines)
+	if t.pending_tool_offs.len > 0 then
+		local pad: u32 = 0
+		if width >= 12 then pad = 3 end
+		vis.indent = margin + pad
+		frame_push_line(vis, "", 0)
+		local _end = render_tools(t, t.tx_count, width - pad, vis)
+	end
 	if tui_queue_count(t) == 0 then return end
 	vis.indent = margin
 	if t.tx_cur_line.len > 0 or not tx_last_is_blank(t) then frame_push_line(vis, "", 0) end
@@ -5613,14 +5635,14 @@ function compose_and_flush_screen(
 		end
 		local cached_vis = tx_prefix_get(t, tail_start)
 		local tail_vis: u32 = 0
-		if tail_start < limit or tui_queue_count(t) > 0 then
+		if tail_start < limit or t.pending_tool_offs.len > 0 or tui_queue_count(t) > 0 then
 			frame_clear(&t.scratch_vis)
 			local saved_tools = t.tool_rows.len
 			local ti = tail_start
 			while ti < limit do
 				ti = render_tx_item(t, ti, limit, width, margin, &t.scratch_vis)
 			end
-			render_queue_into(t, width, margin, &t.scratch_vis)
+			render_tail(t, width, margin, &t.scratch_vis)
 			tail_vis = t.scratch_vis.count
 			t.tool_rows.len = saved_tools
 		end
@@ -5714,7 +5736,7 @@ function compose_and_flush_screen(
 			li = render_tx_item(t, li, limit, width, margin, &t.scratch_vis)
 		end
 		if li >= limit and vis_origin + t.scratch_vis.count < target_end then
-			render_queue_into(t, width, margin, &t.scratch_vis)
+			render_tail(t, width, margin, &t.scratch_vis)
 		end
 		if top > vis_origin then
 			vis_slice_start = top - vis_origin
@@ -6109,10 +6131,10 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 	end
 	if not buf.buf_push_byte(&line, 10) or not tui_sanitize_into(&line, card.output, card.output_len, true) then return end
 	if card.deferred ~= 0 and not buf.buf_push_bytes(&line, &card.deferred as *const u8, 8) then return end
-	// Keep completed cards in the transcript pool, but publish their rows
-	// only between Markdown blocks. Activity counters update independently.
+	// Show completions immediately, but only commit their positions between blocks.
 	if t.last_stream_had_bytes ~= 0 and (t.md_line.len > 0 or t.in_code_fence ~= 0 or not tx_last_is_blank(t)) then
 		tx_store_line(t, &t.pending_tool_offs, line.ptr, line.len)
+		render_busy_screen(t, false)
 		return
 	end
 	tx_push_line(t, line.ptr, line.len)

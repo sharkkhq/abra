@@ -2250,7 +2250,12 @@ function _activity_drain(c: *AcpClient)
 	end
 end
 
-function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64): i32
+struct MessageStream
+	id: buf.Buf
+	between: bool
+end
+
+function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64, stream: *MessageStream): i32
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -2304,7 +2309,11 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	local update = _get(&doc, params, "update" as *const u8)
 	local kind = _get(&doc, update, "sessionUpdate" as *const u8)
 	if not _str_eq_tok(&doc, kind, "agent_message_chunk" as *const u8, 19) then
-		if _str_eq_tok(&doc, kind, "usage_update", 12) then
+		// For peers without message IDs, use new reasoning or tool requests,
+		// never asynchronous completions, to separate successive replies.
+		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
+			stream.between = true
+		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
 			if used > 0 then c.context_used = used end
 			local size = _get_num(&doc, update, "size")
@@ -2328,6 +2337,8 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				if output < 0 then output = _get(&doc, update, "content") end
 				local _output, n = json.json_raw_slice(&doc, output)
 				c.tool_bytes += n
+			elseif _str_eq_tok(&doc, kind, "tool_call", 9) and not _str_eq_tok(&doc, status, "cancelled", 9) then
+				stream.between = true
 			end
 			_activity_drain(c)
 			if _mirror(c, &doc, update, false) then return 0 end
@@ -2348,13 +2359,34 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		_set_error_cstr(c, "stream decode failed" as *const u8)
 		return -1
 	end
-	if tmp.len > 0 and (c.timing as u64) ~= 0 and c.timing.first_text == 0 then c.timing.first_text = host.time_mono_ns() end
-	if not buf.buf_push_bytes(req.out_text, tmp.ptr as *const u8, tmp.len) then
+	if tmp.len == 0 then return 0 end
+	local id, size = json.json_raw_slice(&doc, _get(&doc, update, "messageId"))
+	if size > 0 then
+		if stream.id.len > 0 then stream.between = not buf.bytes_eq(stream.id.ptr, stream.id.len, id, size) end
+		buf.buf_clear(&stream.id)
+		if not buf.buf_push_bytes(&stream.id, id, size) then _set_error_cstr(c, "out of memory"); return -1 end
+	end
+	if (c.timing as u64) ~= 0 and c.timing.first_text == 0 then c.timing.first_text = host.time_mono_ns() end
+	// Join distinct messages once, identically for streaming, copying and replay.
+	local out = req.out_text
+	if stream.between and out.len > 0 then
+		local breaks: usize = 0
+		while breaks < 2 and breaks < out.len and out.ptr[out.len - breaks - 1] == 10 do breaks += 1 end
+		local i: usize = 0
+		while breaks < 2 and i < tmp.len and tmp.ptr[i] == 10 do i += 1; breaks += 1 end
+		if breaks < 2 and _emit_text(c, req, "\n\n", 2 - breaks) ~= 0 then return -1 end
+	end
+	stream.between = false
+	return _emit_text(c, req, tmp.ptr, tmp.len)
+end
+
+function _emit_text(c: *AcpClient, req: *AcpPromptReq, ptr: *const u8, len: usize): i32
+	if not buf.buf_push_bytes(req.out_text, ptr, len) then
 		_set_error_cstr(c, "stream decode failed" as *const u8)
 		return -1
 	end
 	if req.stream_cb_fn ~= 0 then
-		local cr = host.call_stream_cb(req.stream_cb_fn, req.stream_cb_ctx, tmp.ptr as *const u8, tmp.len)
+		local cr = host.call_stream_cb(req.stream_cb_fn, req.stream_cb_ctx, ptr, len)
 		if cr ~= 0 then
 			if (req.aborted_ptr as u64) ~= 0 then
 				req.aborted_ptr[0] = 1
@@ -2432,6 +2464,10 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	defer buf.buf_free(&line)
+	local stream: MessageStream
+	local _id = buf.buf_init(&stream.id, 0)
+	defer buf.buf_free(&stream.id)
+	stream.between = false
 	local cancel_until: u64 = 0
 	while true do
 		_activity_drain(c)
@@ -2457,7 +2493,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		end
 		local ls = _next_line(c, &line)
 		while ls > 0 do
-			local ps = _process_prompt_line(c, req, &line, pid_req)
+			local ps = _process_prompt_line(c, req, &line, pid_req, &stream)
 			if ps > 0 then
 				return true
 			elseif ps < 0 then
