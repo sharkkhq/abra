@@ -48,7 +48,9 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 
 `Abra-Protocol: 1` and `Abra-Features` advertise support on HTTP responses without a separate handshake. Older hosts without these headers use full snapshots. `catalogETags` in capabilities indicates conditional reads. Send the quoted `ETag` from a previous catalog response in `If-None-Match` to receive a bodyless `304` if unchanged. Applies to sessions, models, providers, tools and capabilities. Root catalogs and session snapshots support sequential HTTP/1.1 keep-alive; authenticate every request. Never retry an uncertain mutation.
 
-With `historyTail`, `GET /sessions/:id?tail=N` returns the last N committed messages and matching cards. `msg_count` remains the full count; `messageOffset` (default zero) is the number omitted. Card positions remain absolute. Increase N to load earlier history. Older servers may ignore the parameter and return the full snapshot.
+With `historyRecent`, `GET /sessions/:id?recentMs=1800000` returns complete turns ending within 30 minutes of the latest committed message. To expand the snapshot, append `&before=N` with the previous `messageOffset`: the window ends at the last turn before N, skipping idle gaps, and newer messages remain included. Use `?from=N` to refresh from the same positive offset as new messages arrive. Omit the query for full history.
+
+With `historyTail`, `GET /sessions/:id?tail=N` returns the last N committed messages. All ranges include matching cards and response metadata at absolute positions. `msg_count` remains the full count; `messageOffset` (default zero) is the number omitted. Older servers may ignore unknown parameters and return the full snapshot.
 
 | Method and path | Behavior |
 | --- | --- |

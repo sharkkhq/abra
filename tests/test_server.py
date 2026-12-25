@@ -96,7 +96,7 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 self.server.abort_cursor = headers.get('Last-Event-ID')
             if request.startswith(b'GET /v1/sessions HTTP'):
                 assert self.server.index_ready.wait(10)
-            if b'?tail=' in request:
+            if b'?recentMs=1800000' in request:
                 assert self.server.journal_ready.wait(10)
             if b'/link ' in request and self.server.cut:
                 self.server.cut = False
@@ -739,7 +739,7 @@ def exercise(cmd, root, provider):
             api(url, '', 'sessions', status=401)
             defaults = request('capabilities')
             assert defaults['abort'] and [s['name'] for s in defaults['skills']] == ['abra']
-            assert defaults['catalogETags'] and defaults['historyTail']
+            assert defaults['catalogETags'] and defaults['historyTail'] and defaults['historyRecent']
             assert request('health')['protocol'] == 1
             conn = http.client.HTTPConnection('127.0.0.1', actual, timeout=3)
             headers = {'Authorization': 'Bearer test-only', 'Connection': 'keep-alive'}
@@ -811,9 +811,20 @@ def exercise(cmd, root, provider):
             assert provider.last_messages[-1]['content'] == index + '\n\nExplain extensions'
             override = skill.parent / 'abra.md'
             override.write_text('Local override $1')
+            time.sleep(.01)  # Separate the final two turns by more than the 1 ms window.
             request(project + '/prompt', {'skill': 'abra', 'message': 'wins'})
             assert provider.last_messages[-1]['content'] == 'Local override wins'
             assert page('')['text'] == index
+            full = request(project)
+            recent = request(project + '?recentMs=1')
+            assert recent['messageOffset'] == 4 and recent['messages'] == full['messages'][4:]
+            assert recent['responses'] == full['responses'][2:]
+            assert request(project + '?from=4') == recent
+            earlier = request(project + '?recentMs=1&before=4')
+            assert earlier['messageOffset'] == 2 and earlier['messages'] == full['messages'][2:]
+            assert request(project + '?recentMs=1800000') == full
+            request(project + '?recentMs=0', status=400)
+            request(project + '?recentMs=1&before=bad', status=400)
             override.unlink()
             request(project, {'reload': True}, method='PATCH')
             headers = {'Authorization': 'Bearer test-only'}

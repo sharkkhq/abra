@@ -123,6 +123,35 @@ export function restore(s: *const sess.Session, messages: *buf.Buf, count: *u64,
 end
 
 export function restore_chat(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf): bool
+	return restore_indexed(s, messages, count, stats, cards, 0 as *buf.Buf)
+end
+
+struct TurnTime
+	offset: u64
+	last_ms: u64
+end
+
+export function index_turn(times: *buf.Buf, offset: u64, ms: u64): bool
+	local turn: TurnTime
+	turn.offset = offset
+	turn.last_ms = ms
+	return buf.buf_push_bytes(times, &turn as *const u8, sizeof(TurnTime))
+end
+
+// Anchor at the last message before the visible window, skipping idle gaps.
+export function recent_offset(times: *const buf.Buf, before: u64, span_ms: u64): u64
+	local turns = times.ptr as *const TurnTime
+	local i = times.len / sizeof(TurnTime)
+	while i > 0 and turns[i - 1].offset >= before do i -= 1 end
+	if i == 0 then return 0 end
+	local latest = turns[i - 1].last_ms
+	if latest <= span_ms then return 0 end
+	while i > 1 and turns[i - 2].last_ms >= latest - span_ms do i -= 1 end
+	return turns[i - 1].offset
+end
+
+export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf): bool
+	if (times as u64) ~= 0 then buf.buf_clear(times) end
 	if (cards as u64) ~= 0 then buf.buf_clear(cards) end
 	buf.buf_clear(messages)
 	count[0] = 0
@@ -246,6 +275,15 @@ export function restore_chat(s: *const sess.Session, messages: *buf.Buf, count: 
 			buf.buf_clear(&obj)
 			if not buf.buf_push_cstr(&obj, prefix) or not buf.buf_push_json_str(&obj, pay.ptr, pay.len) or
 				not buf.buf_push_byte(&obj, 125) or not append(messages, obj.ptr, obj.len) then return false end
+		end
+		if (times as u64) ~= 0 then
+			local ms = s.nodes[(path[i - 1] - 1) as usize].ts_ms
+			if kind == sess.REC_USER or times.len == 0 then
+				if not index_turn(times, count[0], ms) then return false end
+			else
+				local turns = times.ptr as *TurnTime
+				turns[times.len / sizeof(TurnTime) - 1].last_ms = ms
+			end
 		end
 		count[0] += 1
 	end

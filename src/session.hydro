@@ -46,7 +46,7 @@ export const DEDUP_MIN_CONTENT: usize = 512
 const ABRA_HDR_SZ: usize = 64
 const ABRA_REC_HDR_SZ: usize = 40
 const ABRA_REC_CRC_PREFIX_SZ: usize = 32
-const ENTRY_NODE_SZ: usize = 32
+const ENTRY_NODE_SZ: usize = 40
 const COMPRESS_MIN_LEN: usize = 256
 const CONTENT_REF_MAGIC: u32 = 0x31525441 // "ATR1" LE
 const CONTENT_REF_VERSION: u16 = 1
@@ -94,8 +94,9 @@ export struct EntryNode
 	disk_len: u32
 	is_ref: u32
 	file_off: u64
+	ts_ms: u64
 end
-const assert(sizeof(EntryNode) == 32)
+const assert(sizeof(EntryNode) == ENTRY_NODE_SZ)
 
 // Versioned payload descriptor for FLAG_DEDUP_REF records. The stored record
 // payload is this struct followed by prefix_len bytes (before the JSON content
@@ -1420,6 +1421,7 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		nodes[idx].disk_len = rec.disk_len
 		nodes[idx].is_ref = node_is_ref
 		nodes[idx].file_off = off
+		nodes[idx].ts_ms = rec.ts_ms
 		s.node_count = expected_id
 		expected_id = expected_id + 1
 		off = rec_end
@@ -1755,6 +1757,7 @@ function commit_op(s: *Session, op: *const AppendOp): u32
 		nodes[idx].is_ref = 1
 	end
 	nodes[idx].file_off = rec_off
+	nodes[idx].ts_ms = ts
 
 	s.node_count = new_id
 	s.write_off = rec_off + (ABRA_REC_HDR_SZ as u64) + (disk_len as u64)
@@ -2055,13 +2058,7 @@ export function session_export_jsonl(s: *const Session, out: *buf.Buf): bool
 		local node_id = s.nodes[idx].id
 		local parent_id = s.nodes[idx].parent_id
 		local kind = s.nodes[idx].kind
-		local file_off = s.nodes[idx].file_off
-
-		local ts_ms: u64 = 0
-		if not pread_exact(s.fd, &ts_ms as *u8, 8, file_off + 16) then
-			buf.buf_free(&payload)
-			return false
-		end
+		local ts_ms = s.nodes[idx].ts_ms
 
 		buf.buf_clear(&payload)
 		if not session_read_payload(s, node_id, &payload) then

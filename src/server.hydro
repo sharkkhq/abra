@@ -62,6 +62,7 @@ export struct ServerSession
 	model:      buf.Buf
 	messages:   buf.Buf
 	cards:      buf.Buf
+	turn_times: buf.Buf
 	msg_count:  u64
 	turns:      u64
 	in_tokens:  u64
@@ -321,7 +322,7 @@ function _send_response(fd: *Peer, code: u32, ctype: *const u8, body_ptr: *const
 	ok = ok and buf.buf_push_u64(&out, code as u64)
 	ok = ok and buf.buf_push_byte(&out, 32)
 	ok = ok and buf.buf_push_cstr(&out, _status_reason(code))
-	ok = ok and buf.buf_push_cstr(&out, "\r\nAbra-Protocol: 1\r\nAbra-Features: tail, etags, scoped-events\r\nContent-Type: " as *const u8)
+	ok = ok and buf.buf_push_cstr(&out, "\r\nAbra-Protocol: 1\r\nAbra-Features: tail, recent, etags, scoped-events\r\nContent-Type: " as *const u8)
 	ok = ok and buf.buf_push_cstr(&out, ctype)
 	if tag.len > 0 then ok = ok and buf.buf_push_cstr(&out, "\r\nCache-Control: private, no-cache\r\nETag: ") and buf.buf_push_bytes(&out, tag.ptr, tag.len) end
 	if code ~= 304 then ok = ok and buf.buf_push_cstr(&out, "\r\nContent-Length: ") and buf.buf_push_u64(&out, body_len as u64) end
@@ -445,6 +446,7 @@ function _session_free_fields(s: *ServerSession)
 	buf.buf_free(&s.model)
 	buf.buf_free(&s.messages)
 	buf.buf_free(&s.cards)
+	buf.buf_free(&s.turn_times)
 	buf.buf_free(&s.events)
 	buf.buf_free(&s.agent)
 	buf.buf_free(&s.endpoint)
@@ -1174,7 +1176,7 @@ function hydrate(s: *ServerSession): bool
 	if not session.session_open(&file, s.file.ptr) then return false end
 	defer session.session_close(&file)
 	local stats: journal.Stats
-	if not journal.restore_chat(&file, &s.messages, &s.msg_count, &stats, &s.cards) then return false end
+	if not journal.restore_indexed(&file, &s.messages, &s.msg_count, &stats, &s.cards, &s.turn_times) then return false end
 	if stats.title_id ~= 0 and (s.title.len == 0 or placeholder_title(s.title.ptr, s.title.len)) then
 		local saved: buf.Buf
 		if not buf.buf_init(&saved, 0) then return false end
@@ -1808,7 +1810,7 @@ function _session_response(fd: *Peer, sess: *const ServerSession, status: u32)
 	local _sr = _send_json_body(fd, status, &b)
 end
 
-function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_len: usize, tail: u64)
+function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_len: usize, query: *const u8, len: usize)
 	local idx = _find_session(srv, id_ptr, id_len)
 	if idx < 0 then
 		local _se = _send_error(fd, 404, "not found" as *const u8)
@@ -1827,6 +1829,25 @@ function _handle_get_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, id_
 		return
 	end
 	defer buf.buf_free(&b)
+	local tail: u64 = 0
+	local by_count = buf.bytes_starts_with(query, len, "?tail=", 6)
+	if buf.bytes_starts_with(query, len, "?recentMs=", 10) then
+		local at, found = buf.bytes_find(query, len, "&before=", 8, 10)
+		local before = sess.msg_count
+		if found then
+			local n, valid = buf.parse_u64(&query[at + 8], len - at - 8)
+			if not valid or n == 0 then local _bad = _send_error(fd, 400, "invalid before"); return end
+			if n < before then before = n end
+		else at = len end
+		local span, valid = buf.parse_u64(&query[10], at - 10)
+		if not valid or span == 0 then local _bad = _send_error(fd, 400, "invalid recentMs"); return end
+		tail = sess.msg_count - journal.recent_offset(&sess.turn_times, before, span)
+	elseif by_count or buf.bytes_starts_with(query, len, "?from=", 6) then
+		local n, valid = buf.parse_u64(&query[6], len - 6)
+		if not valid or n == 0 then local _bad = _send_error(fd, 400, "invalid history range"); return end
+		if by_count then tail = n
+		elseif n < sess.msg_count then tail = sess.msg_count - n end
+	end
 	if not session_page(sess, &b, true, tail) then
 		local _se4 = _send_error(fd, 500, "oom" as *const u8)
 		return
@@ -1950,6 +1971,7 @@ function _handle_patch_session(srv: *AbraServer, fd: *Peer, id_ptr: *const u8, i
 			sess.allowance = 0; sess.rate = 0
 			buf.buf_clear(&sess.messages)
 			buf.buf_clear(&sess.cards)
+			buf.buf_clear(&sess.turn_times)
 			buf.buf_clear(&sess.events)
 			sess.msg_count = 0
 			sess.turns = 0
@@ -2283,14 +2305,8 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		end
 		if slash == rem then
 			if buf.bytes_eq(method_ptr, method_len, "GET" as *const u8, 3) then
-				local tail: u64 = 0
-				if meta.target_len >= qi + 6 and buf.bytes_eq(&target_ptr[qi], 6, "?tail=", 6) then
-					local n, valid = buf.parse_u64(&target_ptr[qi + 6], meta.target_len - qi - 6)
-					if not valid or n == 0 then local _bad = _send_error(fd, 400, "invalid tail"); return end
-					tail = n
-				end
 				fd.persistent = meta.persistent and fd.need == reqbuf.len
-				_handle_get_session(srv, fd, id_ptr, slash, tail)
+				_handle_get_session(srv, fd, id_ptr, slash, &target_ptr[qi], meta.target_len - qi)
 			elseif buf.bytes_eq(method_ptr, method_len, "PATCH" as *const u8, 5) then
 				_handle_patch_session(srv, fd, id_ptr, slash, body.ptr as *const u8, body.len)
 			elseif buf.bytes_eq(method_ptr, method_len, "DELETE" as *const u8, 6) then
@@ -2586,6 +2602,7 @@ function cool(s: *ServerSession)
 	if s.lease < 0 then
 		buf.buf_free(&s.messages)
 		buf.buf_free(&s.cards)
+		buf.buf_free(&s.turn_times)
 		s.cold = true
 	end
 end
@@ -2866,6 +2883,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			if c.status == 0 or c.status == 1 then
 				if not buf.buf_push_bytes(&s.messages, delta, c.appended) or not buf.buf_push_bytes(&s.cards, cards, c.cards) then return false end
 				if c.appended > 0 then
+					if not journal.index_turn(&s.turn_times, s.msg_count, host.time_real_ns() / 1000000) then return false end
 					local skip: usize = 0
 					if delta[0] == 44 then skip = 1 end
 					local dst = s.listeners as *Peer

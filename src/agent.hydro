@@ -64,7 +64,7 @@ export struct SessionTab
 	queued_selection: u64
 	queued_next: u64
 	history_offset: u64
-	history_tail: u64
+	history_loaded: bool
 	tx_count:   u32
 	flags:      u32 // bit0=busy, bit1=unread
 	turns:      u64
@@ -855,6 +855,13 @@ end
 // Replay display records through the normal sanitizers. Never run a saved
 // command, tool, plugin or provider while reconstructing the transcript.
 function replay_history(a: *AgentState)
+	local active = tab_at(a, a.active_tab)
+	local offset: u64 = 0
+	if (active as u64) ~= 0 then offset = active.history_offset end
+	replay_from(a, offset)
+end
+
+function replay_from(a: *AgentState, pos: u64)
 	local t = &a.tui_st
 	if t.raw_active == 0 then return end
 	local data: buf.Buf
@@ -882,9 +889,7 @@ function replay_history(a: *AgentState)
 	defer buf.buf_free(&args)
 	defer buf.buf_free(&target)
 	local call: i32 = -1
-	local pos: u64 = 0
-	local active = tab_at(a, a.active_tab)
-	if a.browse and (active as u64) ~= 0 then pos = active.history_offset end
+	if pos > 0 then tui.tui_append_notice_cstr(t, tui.TUI_NOTIFY_INFO, "Scroll up for earlier messages.") end
 	local saved = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 1), 0)
 	local i = json.json_arr_get(&doc, json.json_arr_get(&doc, 0, 0), 0)
 	while i >= 0 or saved >= 0 do
@@ -3587,7 +3592,7 @@ function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *cons
 		if not buf.buf_init(&inspected, 0) then return end
 		defer buf.buf_free(&inspected)
 		local tab = tab_at(a, a.active_tab)
-		if a.browse and not load_full_history(a, tab) then return end
+		if not load_full_history(a, tab) then return end
 		if context.inspect_message(&a.messages, ord, &inspected) then
 			tui.tui_append_lines(&a.tui_st, inspected.ptr as *const u8, inspected.len, true)
 		else
@@ -7205,7 +7210,12 @@ function swap_tab_history(a: *AgentState, t: *SessionTab)
 end
 
 function detach_history(a: *AgentState)
-	if a.shared and a.tab_count > 0 then unlink_tab(tab_at(a, a.active_tab)) end
+	if a.shared and a.tab_count > 0 then
+		local t = tab_at(a, a.active_tab)
+		unlink_tab(t)
+		t.history_offset = 0
+		t.history_loaded = false
+	end
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	a.has_session = 0
 	a.journal_failed = false
@@ -7446,6 +7456,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 		if saved.saved_path.len > 0 or a.browse then
 			buf.buf_free(&saved.tx_pool); buf.buf_free(&saved.tx_offs); saved.tx_count = 0
 			buf.buf_free(&saved.messages); buf.buf_free(&saved.cards); saved.msg_count = 0
+			saved.history_offset = 0; saved.history_loaded = false
 		end
 	end
 	local t = tab_at(a, idx)
@@ -7793,7 +7804,7 @@ function command_export(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
 	local t = tab_at(a, a.active_tab)
 	local title: *const buf.Buf = 0 as *const buf.Buf
 	if (t as u64) ~= 0 then title = &t.title end
-	if a.browse and not load_full_history(a, t) then return end
+	if not load_full_history(a, t) then return end
 	if not journal.markdown(&a.messages as *const buf.Buf, title, with_tools, &md) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot export this conversation.")
 		return
@@ -7936,7 +7947,6 @@ function resume_all(a: *AgentState): bool
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot resume: session is in use or unreadable.")
 		return false
 	end
-	replay_history(a)
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 	if not moved and e.cwd_len == 0 then
@@ -8276,7 +8286,7 @@ end
 
 function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 	local caps = &srv.capabilities
-	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"attachments\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
+	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"historyRecent\":true,\"attachments\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
 	ok = ok and json_switch(caps, ",\"readOnly\":", srv.readonly) and json_switch(caps, ",\"codeMode\":", srv.code_mode) and json_switch(caps, ",\"subagents\":", srv.subagents)
 	ok = ok and buf.buf_push_cstr(caps, ",\"defaultModel\":") and buf.buf_push_json_str(caps, srv.default_model.ptr, srv.default_model.len) and describe_extensions(a, caps)
 	// Public provider metadata is an allowlist. Never serialize SavedProvider.
@@ -9182,6 +9192,10 @@ end
 // Fetch only the selected remote tab. A local tab also mirrors messages
 // submitted from another UI, without rerunning any tools or plugin hooks.
 function refresh_transcript(a: *AgentState, t: *SessionTab): bool
+	return fetch_transcript(a, t, not t.history_loaded, t.history_offset)
+end
+
+function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u64): bool
 	local data: buf.Buf
 	local _init = buf.buf_init(&data, 0)
 	defer buf.buf_free(&data)
@@ -9191,10 +9205,13 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	local query: buf.Buf
 	if not buf.buf_init(&query, 0) then return false end
 	defer buf.buf_free(&query)
-	if a.browse and a.remote_cli.history_tail and (t.history_tail > 0 or t.history_offset == 0) then
-		if t.history_tail == 0 then t.history_tail = (a.tui_st.rows as u64) + 1 end
-		if not buf.buf_push_cstr(&query, "?tail=") or not buf.buf_push_u64(&query, t.history_tail) or not buf.buf_ensure_nul(&query) then return false end
+	if recent and not buf.buf_push_cstr(&query, "?recentMs=1800000") then return false end
+	if start > 0 then
+		local key: *const u8 = "?from="
+		if recent then key = "&before=" end
+		if not buf.buf_push_cstr(&query, key) or not buf.buf_push_u64(&query, start) then return false end
 	end
+	if not buf.buf_ensure_nul(&query) then return false end
 	if not client.get_session(&a.remote_cli, &t.remote_id, query.ptr, &data) or not json.json_parse(&doc, data.ptr, data.len) then return false end
 	local arr = json.json_obj_get(&doc, 0, "messages", 8)
 	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
@@ -9223,14 +9240,15 @@ function refresh_transcript(a: *AgentState, t: *SessionTab): bool
 	local offset = session_counter(&doc, "messageOffset")
 	local changed = offset ~= t.history_offset or not buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, len)
 	if changed or count ~= a.msg_count then
-		t.history_offset = offset
 		buf.buf_clear(&a.cards)
 		if not mirror_cards(a, &doc) or not tab_buf_copy(&a.messages, ptr, len) then return false end
 		a.msg_count = count
-		replay_history(a)
+		t.history_offset = offset
+		replay_from(a, offset)
 		local uncertain, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "uncertain", 9))
 		if known and uncertain then print_stderr("abra: interrupted tool outcome unknown; verify effects before retrying.\n") end
 	end
+	t.history_loaded = true
 	tabs_sync_tui(a)
 	sync_tui_status(a)
 	return true
@@ -9239,10 +9257,7 @@ end
 function load_full_history(a: *AgentState, t: *SessionTab): bool
 	if (t as u64) == 0 then return false end
 	if t.history_offset == 0 then return true end
-	local previous = t.history_tail
-	t.history_tail = 0
-	if refresh_transcript(a, t) and t.history_offset == 0 then return true end
-	t.history_tail = previous
+	if fetch_transcript(a, t, false, 0) and t.history_offset == 0 then return true end
 	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot load complete history.")
 	return false
 end
@@ -9251,11 +9266,8 @@ function load_older(ctx: u64)
 	local a = ctx as *AgentState
 	local t = tab_at(a, a.active_tab)
 	if (t as u64) == 0 or t.history_offset == 0 or a.tui_st.spinner_active ~= 0 then return end
-	local previous = t.history_tail
 	local scroll = a.tui_st.tx_scroll
-	t.history_tail += previous
-	if not refresh_transcript(a, t) then
-		t.history_tail = previous
+	if not fetch_transcript(a, t, true, t.history_offset) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Could not load earlier messages. Scroll up to retry.")
 	end
 	a.tui_st.tx_scroll = scroll
@@ -9499,6 +9511,8 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 		return false
 	end
 	release_queue(t)
+	t.history_offset = pending.history_offset
+	t.history_loaded = pending.history_loaded
 	old = t.remote_id; t.remote_id = pending.remote_id; pending.remote_id = old
 	old = t.server_options; t.server_options = pending.server_options; pending.server_options = old
 	old = t.title; t.title = pending.title; pending.title = old
@@ -10545,7 +10559,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 	if a.tui_st.raw_active ~= 0 then
 		a.tui_st.update_ctx = a as u64
-		if a.browse then a.tui_st.on_older = load_older end
+		a.tui_st.on_older = load_older
 		a.tui_st.on_command = busy_command
 		a.tui_st.on_attach = stage_attachment
 		a.tui_st.on_queue = queue_changed
@@ -10809,6 +10823,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote conversation reset failed.")
 					continue
 				end
+				t.history_offset = 0
 			else detach_history(a) end
 			buf.buf_clear(&a.messages)
 			buf.buf_clear(&a.cards)

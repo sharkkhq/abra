@@ -5,6 +5,7 @@ import re
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,24 @@ def copy_response(tty, answer, width, prefix=''):
     tty.send(click + b'M' + click + b'm')
     tty.expect(b'\x1b]52;c;')
     assert base64.b64decode(tty.expect(b'\x07')) == f'{prefix}**{answer}**'.encode()
+
+
+def backdate_turn(path):
+    # Move the fixture's first exchange back one hour, retaining valid ABRA1 records.
+    data = bytearray(path.read_bytes())
+    pos = 64
+    while pos < len(data):
+        end = pos + 40 + struct.unpack_from('<I', data, pos + 28)[0]
+        stamp, = struct.unpack_from('<Q', data, pos + 16)
+        struct.pack_into('<Q', data, pos + 16, stamp - 3_600_000)
+        crc = 0xffffffff
+        for byte in data[pos:pos + 32] + data[pos + 40:end]:
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+        struct.pack_into('<I', data, pos + 32, crc ^ 0xffffffff)
+        pos = end
+    path.write_bytes(data)
 
 
 def exercise(cmd, work, srv):
@@ -202,8 +221,20 @@ def exercise(cmd, work, srv):
     (work / 'override').write_text('LAUNCH_ONLY_SYSTEM_DATA')
     run('--session', 'explicit.abra', '--system-prompt', 'override', '-p', 'explicit history')
     assert b'LAUNCH_ONLY_SYSTEM_DATA' not in (work / 'explicit.abra').read_bytes()
+    backdate_turn(work / 'explicit.abra')
     run('--session', 'explicit.abra', '-p', 'resume explicit')
     assert srv.turns[-1][0]['content'] == 'explicit history'
+    tty = Terminal([*base, '--session', 'explicit.abra'], work)
+    try:
+        tty.expect(b'resume explicit')
+        recent = '\n'.join(tty.redraw(108, 36))
+        assert 'Scroll up for earlier messages' in recent and 'explicit history' not in recent, recent
+        tty.send(b'\x1b[5~')
+        tty.expect(b'explicit history')
+        full = '\n'.join(tty.redraw(108, 36))
+        assert 'resume explicit' in full and 'Scroll up for earlier messages' not in full, full
+    finally:
+        tty.close()
     # Responsive roomier modal geometry and navigation tooling in /resume.
     modal_ws = work / 'modal_ws'
     modal_ws.mkdir()
