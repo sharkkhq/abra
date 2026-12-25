@@ -21,6 +21,7 @@ export const REMOTE_OFFLINE: u32 = 3
 
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
+export const TUI_ACT_FOLLOW: u32 = 3
 export const TUI_ACT_TAB_NEW: u32 = 10
 export const TUI_ACT_TAB_NEXT: u32 = 11
 export const TUI_ACT_TAB_PREV: u32 = 12
@@ -98,12 +99,39 @@ export struct Animator
 	next_ns: u64
 end
 
+export struct Transcript
+	pool: buf.Buf
+	offs: buf.Buf
+	line: buf.Buf
+	pending: buf.Buf
+	markdown: buf.Buf
+	prefix: buf.Buf
+	groups: buf.Buf
+	counts: buf.Buf
+	jobs: buf.Buf
+	shells: usize
+	subagents: usize
+	count: u32
+	scroll: u32
+	anchor: u32
+	top: u32
+	valid: u32
+	width: u32
+	margin: u32
+	fence: u32
+	had_bytes: u32
+	utf8_len: u32
+	utf8: [4]u8
+end
+
 export struct TuiState
 	anim: Animator
 	update_fd: i64
 	update_ctx: u64
 	on_update: function(u64): bool
 	on_older: function(u64)
+	on_output: function(u64, u64, *buf.Buf): bool
+	follow_ready: bool
 	on_command: function(u64, u32): bool
 	on_attach: function(u64, *const u8, usize, *buf.Buf): bool
 	busy_action: u32
@@ -249,6 +277,9 @@ export struct TuiState
 	tx_vis_width: u32
 	tx_vis_margin: u32
 	tx_view_top: u32
+	// Incremental tool-group count cache
+	tool_group_cache: buf.Buf
+	tool_group_counts: buf.Buf
 end
 
 struct Job
@@ -269,6 +300,8 @@ export struct TuiToolCard
 	arg_len: usize
 	output: *const u8
 	output_len: usize
+	deferred: u64
+	output_bytes: u64
 	wall_ms: u64
 	is_error: u32
 	negative: bool
@@ -284,6 +317,7 @@ const RESPONSE: u8 = 4
 const TOOL_FLAG_ERROR: u8 = 1
 const TOOL_FLAG_FULL: u8 = 2
 const TOOL_FLAG_NEGATIVE: u8 = 4
+const TOOL_FLAG_DEFERRED: u8 = 8
 
 struct TabHit
 	index: u32
@@ -293,9 +327,17 @@ struct TabHit
 end
 
 struct ToolCount
-	name: *const u8
+	off: usize
 	len: usize
 	count: u64
+end
+
+struct ToolGroupCache
+	first: u32
+	end_idx: u32
+	failures: u32
+	count_off: usize
+	count_len: usize
 end
 
 struct ToolGroup
@@ -1099,7 +1141,7 @@ end
 // ============================================================================
 
 export function tui_set_progress(t: *TuiState, active: bool)
-	if t.is_tty == 0 then
+	if t.is_tty == 0 or t.replaying then
 		return
 	end
 	lock_terminal(t)
@@ -1172,6 +1214,8 @@ export function tui_init(t: *TuiState)
 	local _sw = buf.buf_init(&t.scratch_wrap, 0)
 	local _st = buf.buf_init(&t.scratch_stream, 0)
 	local _vp = buf.buf_init(&t.tx_vis_prefix, 0)
+	local _tgc = buf.buf_init(&t.tool_group_cache, 0)
+	local _tgn = buf.buf_init(&t.tool_group_counts, 0)
 	t.queue_next_id = 1
 end
 
@@ -1300,6 +1344,8 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.scratch_wrap)
 	buf.buf_free(&t.scratch_stream)
 	buf.buf_free(&t.tx_vis_prefix)
+	buf.buf_free(&t.tool_group_cache)
+	buf.buf_free(&t.tool_group_counts)
 end
 
 export function tui_restore_title(t: *TuiState)
@@ -1473,6 +1519,7 @@ export function tui_transcript_import(
 	t.tx_offs.ptr = new_offs.ptr
 	t.tx_offs.len = new_offs.len
 	t.tx_offs.cap = new_offs.cap
+	tool_group_cache_clear(t)
 	t.tx_count = eff_count
 	buf.buf_clear(&t.pending_tool_offs)
 	buf.buf_clear(&t.tx_cur_line)
@@ -4972,23 +5019,91 @@ function tool_record(p: *const u8, n: usize): bool
 	return n >= 2 + sizeof(usize) and (p[0] == TOOL_CLOSED or p[0] == TOOL_OPEN)
 end
 
-function count_tool(counts: *buf.Buf, p: *const u8, n: usize): bool
+function count_tool_cached(t: *TuiState, count_off: *usize, count_len: *usize, p: *const u8, rec_off: usize, n: usize): bool
 	local name = &p[2 + sizeof(usize)]
 	local len: usize = 0
 	host.mem_copy(&len as *u8, &p[2], sizeof(usize))
 	if len > n - 2 - sizeof(usize) then return false end
-	local entries = counts.ptr as *ToolCount
+	local entries = t.tool_group_counts.ptr as *ToolCount
+	local base = count_off[0]
+	local cnt = count_len[0]
 	local i: usize = 0
-	while i < counts.len / sizeof(ToolCount) do
-		if buf.bytes_eq(entries[i].name, entries[i].len, name, len) then
-			entries[i].count += 1
+	while i < cnt do
+		local e = &entries[base + i]
+		local ename = ((t.tx_pool.ptr as u64) + (e.off as u64)) as *const u8
+		if buf.bytes_eq(ename, e.len, name, len) then
+			e.count += 1
 			return true
 		end
 		i += 1
 	end
+	local total = t.tool_group_counts.len / sizeof(ToolCount)
+	if base + cnt ~= total then
+		if not buf.buf_reserve(&t.tool_group_counts, (cnt + 1) * sizeof(ToolCount)) then return false end
+		if cnt > 0 then
+			local src = ((t.tool_group_counts.ptr as u64) + ((base * sizeof(ToolCount)) as u64)) as *const u8
+			local dst = ((t.tool_group_counts.ptr as u64) + (t.tool_group_counts.len as u64)) as *u8
+			host.mem_copy(dst, src, cnt * sizeof(ToolCount))
+			t.tool_group_counts.len += cnt * sizeof(ToolCount)
+		end
+		count_off[0] = total
+	end
 	local entry: ToolCount
-	entry.name = name; entry.len = len; entry.count = 1
-	return buf.buf_push_bytes(counts, &entry as *const u8, sizeof(ToolCount))
+	entry.off = rec_off + 2 + sizeof(usize)
+	entry.len = len
+	entry.count = 1
+	if not buf.buf_push_bytes(&t.tool_group_counts, &entry as *const u8, sizeof(ToolCount)) then return false end
+	count_len[0] = cnt + 1
+	return true
+end
+
+function tool_group_cache_clear(t: *TuiState)
+	buf.buf_clear(&t.tool_group_cache)
+	buf.buf_clear(&t.tool_group_counts)
+end
+
+function tool_group_find(t: *const TuiState, first: u32): (bool, usize)
+	local n = t.tool_group_cache.len / sizeof(ToolGroupCache)
+	if n == 0 then return false, 0 end
+	local groups = t.tool_group_cache.ptr as *const ToolGroupCache
+	local last = groups[n - 1].first
+	if first == last then return true, n - 1 end
+	if first > last then return false, n end
+	local lo: usize = 0
+	local hi: usize = n - 1
+	while lo < hi do
+		local mid = lo + (hi - lo) / 2
+		if groups[mid].first < first then lo = mid + 1 else hi = mid end
+	end
+	return groups[lo].first == first, lo
+end
+
+// Transcript rows are append-only between explicit clears/imports. Offsets
+// stay valid across pool growth and switching tabs.
+function tool_group_sync(t: *TuiState, first: u32, out_idx: *usize): (bool, u32)
+	local found, idx = tool_group_find(t, first)
+	if not found then
+		local entry: ToolGroupCache
+		entry.first = first; entry.end_idx = first; entry.failures = 0
+		entry.count_off = t.tool_group_counts.len / sizeof(ToolCount); entry.count_len = 0
+		local n = t.tool_group_cache.len / sizeof(ToolGroupCache)
+		if not buf.buf_push_bytes(&t.tool_group_cache, &entry as *const u8, sizeof(ToolGroupCache)) then return false, first + 1 end
+		local list = t.tool_group_cache.ptr as *ToolGroupCache
+		while n > idx do list[n] = list[n - 1]; n -= 1 end
+		list[idx] = entry
+	end
+	local groups = t.tool_group_cache.ptr as *ToolGroupCache
+	local g = &groups[idx]
+	while g.end_idx < t.tx_count do
+		local p, n = tx_get_line(t, g.end_idx)
+		if not tool_record(p, n) then break end
+		local off = ((p as u64) - (t.tx_pool.ptr as u64)) as usize
+		if not count_tool_cached(t, &g.count_off, &g.count_len, p, off, n) then return false, g.end_idx + 1 end
+		if (p[1] & TOOL_FLAG_ERROR) ~= 0 then g.failures += 1 end
+		g.end_idx += 1
+	end
+	out_idx[0] = idx
+	return true, g.end_idx
 end
 
 function tool_detail(palette: *const shade.Palette, vis: *FrameLines, line: *buf.Buf, width: u32, p: *const u8, n: usize)
@@ -4996,6 +5111,7 @@ function tool_detail(palette: *const shade.Palette, vis: *FrameLines, line: *buf
 	local summary = true
 	local indent = vis.indent
 	local full = (p[1] & TOOL_FLAG_FULL) ~= 0
+	if (p[1] & TOOL_FLAG_DEFERRED) ~= 0 and n >= 8 then n -= 8 end
 	while i < n do
 		local start = i
 		while i < n and p[i] ~= 10 do i += 1 end
@@ -5055,64 +5171,60 @@ function tool_detail(palette: *const shade.Palette, vis: *FrameLines, line: *buf
 end
 
 function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u32
+	local cache_idx: usize = 0
+	local ok, err_next = tool_group_sync(t, first, &cache_idx)
+	if not ok then return err_next end
+	local groups = t.tool_group_cache.ptr as *const ToolGroupCache
+	local end_idx = groups[cache_idx].end_idx
+	local failures = groups[cache_idx].failures
+	local count_off = groups[cache_idx].count_off
+	local count_len = groups[cache_idx].count_len
 	local head, _n = tx_get_line(t, first)
 	local expanded = head[0] == TOOL_OPEN
-	local counts: buf.Buf
-	local _counts = buf.buf_init(&counts, 0)
-	defer buf.buf_free(&counts)
-	local failures: u32 = 0
-	local end_idx = first
-	while end_idx < t.tx_count do
-		local p, n = tx_get_line(t, end_idx)
-		if not tool_record(p, n) then break end
-		if not count_tool(&counts, p, n) then return end_idx + 1 end
-		if (p[1] & TOOL_FLAG_ERROR) ~= 0 then failures += 1 end
-		end_idx += 1
-	end
-	local line: buf.Buf
-	if not buf.buf_init(&line, 128) then return end_idx end
-	defer buf.buf_free(&line)
+	local line = &t.scratch_line
+	buf.buf_clear(line)
 	local group: ToolGroup
 	group.copy_col = 0
 	group.index = first
 	group.row = vis.count
 	group.visible = false
 	group.detail = false
-	if expanded then local _minus = buf.buf_push_cstr(&line, "- ") else local _plus = buf.buf_push_cstr(&line, "+ ") end
-	local entries = counts.ptr as *const ToolCount
+	if expanded then local _minus = buf.buf_push_cstr(line, "- ") else local _plus = buf.buf_push_cstr(line, "+ ") end
+	local entries = t.tool_group_counts.ptr as *const ToolCount
 	local j: usize = 0
-	while j < counts.len / sizeof(ToolCount) do
-		if j > 0 then local _sep = buf.buf_push_cstr(&line, " · ") end
-		local _count = buf.buf_push_u64(&line, entries[j].count) and buf.buf_push_byte(&line, 32)
-		local _name = buf.buf_push_bytes(&line, entries[j].name, entries[j].len)
+	while j < count_len do
+		if j > 0 then local _sep = buf.buf_push_cstr(line, " · ") end
+		local entry = &entries[count_off + j]
+		local name_ptr = ((t.tx_pool.ptr as u64) + (entry.off as u64)) as *const u8
+		local _count = buf.buf_push_u64(line, entry.count) and buf.buf_push_byte(line, 32)
+		local _name = buf.buf_push_bytes(line, name_ptr, entry.len)
 		j += 1
 	end
 	local failure_start = line.len
 	if failures > 0 then
-		local _err = buf.buf_push_cstr(&line, " · ") and buf.buf_push_u64(&line, failures as u64) and buf.buf_push_cstr(&line, " failed")
+		local _err = buf.buf_push_cstr(line, " · ") and buf.buf_push_u64(line, failures as u64) and buf.buf_push_cstr(line, " failed")
 	end
 	local failure_end = line.len
 	local used = str_display_width(line.ptr, line.len)
 	if width >= used + 8 then
-		push_spaces(&line, width - used - 6)
-		local _hint = buf.buf_push_cstr(&line, "ctrl+o")
+		push_spaces(line, width - used - 6)
+		local _hint = buf.buf_push_cstr(line, "ctrl+o")
 	end
-	local row: buf.Buf
-	local _init = buf.buf_init(&row, 0)
-	defer buf.buf_free(&row)
-	shade.paint(&t.palette, &row, shade.SECONDARY)
+	local row = &t.scratch_wrap
+	buf.buf_clear(row)
+	shade.paint(&t.palette, row, shade.SECONDARY)
 	local room = width
 	local failure_width = str_display_width(&line.ptr[failure_start], failure_end - failure_start)
 	if room > failure_width + 5 then room -= failure_width end
-	local filled = push_ellipsized(&row, line.ptr, failure_start, room)
+	local filled = push_ellipsized(row, line.ptr, failure_start, room)
 	if failures > 0 then
-		local _red = push_esc(&row, "[31m")
-		filled += push_trunc_str(&row, ((line.ptr as u64) + (failure_start as u64)) as *const u8, failure_end - failure_start, width - filled)
-		local _reset = push_esc(&row, "[0m")
-		shade.paint(&t.palette, &row, shade.SECONDARY)
+		local _red = push_esc(row, "[31m")
+		filled += push_trunc_str(row, ((line.ptr as u64) + (failure_start as u64)) as *const u8, failure_end - failure_start, width - filled)
+		local _reset = push_esc(row, "[0m")
+		shade.paint(&t.palette, row, shade.SECONDARY)
 	end
-	local _text = push_trunc_str(&row, ((line.ptr as u64) + (failure_end as u64)) as *const u8, line.len - failure_end, width - filled)
-	local _end = push_esc(&row, "[0m")
+	local _text = push_trunc_str(row, ((line.ptr as u64) + (failure_end as u64)) as *const u8, line.len - failure_end, width - filled)
+	local _end = push_esc(row, "[0m")
 	frame_push_line(vis, row.ptr, row.len)
 	if expanded then
 		local i = first
@@ -5120,7 +5232,7 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 			local p, n = tx_get_line(t, i)
 			local item: ToolGroup
 			item.copy_col = 0; item.index = i; item.row = vis.count; item.detail = true; item.visible = false
-			tool_detail(&t.palette, vis, &line, width, p, n)
+			tool_detail(&t.palette, vis, line, width, p, n)
 			item.last = vis.count - 1
 			local _item = buf.buf_push_bytes(&t.tool_rows, &item as *const u8, sizeof(ToolGroup))
 			i += 1
@@ -5149,6 +5261,24 @@ function update_hover(t: *TuiState, ev: *const KeyEvent, tab: u32): bool
 	return true
 end
 
+function load_output(t: *TuiState, index: u32, p: *const u8, n: usize): bool
+	if n < 11 or t.on_output == nil then return false end
+	local key: u64 = 0
+	host.mem_copy(&key as *u8, &p[n - 8], 8)
+	local text: buf.Buf
+	local row: buf.Buf
+	local _init = buf.buf_init(&text, 0) and buf.buf_init(&row, 0)
+	defer buf.buf_free(&text)
+	defer buf.buf_free(&row)
+	if not t.on_output(t.update_ctx, key, &text) or not buf.buf_push_bytes(&row, p, n - 8) or not tui_sanitize_into(&row, text.ptr, text.len, true) then return false end
+	row.ptr[1] = row.ptr[1] & (~TOOL_FLAG_DEFERRED as u8)
+	local offset = t.tx_pool.len
+	if not buf.buf_push_bytes(&t.tx_pool, row.ptr, row.len) then return false end
+	local pairs = t.tx_offs.ptr as *u64
+	pairs[index * 2] = offset as u64; pairs[index * 2 + 1] = row.len as u64
+	return true
+end
+
 // Mouse presses address a specific heading. Ctrl+O addresses the last group
 // in view, even when a long result has scrolled its heading out of sight.
 function activate_row(t: *TuiState, row: u32, col: u32)
@@ -5167,6 +5297,14 @@ function activate_row(t: *TuiState, row: u32, col: u32)
 			return
 		end
 		if not tool_record(p, n) then return end
+		if g.detail and (p[1] & TOOL_FLAG_DEFERRED) ~= 0 then
+			if not load_output(t, g.index, p, n) then
+				tui_append_notice_cstr(t, TUI_NOTIFY_WARN, "Tool output unavailable. Refresh the session and retry.")
+				return
+			end
+			local updated, _len = tx_get_line(t, g.index)
+			p = updated
+		end
 		local tag = p as *u8
 		if g.detail then tag[1] = tag[1] ^ TOOL_FLAG_FULL
 		elseif tag[0] == TOOL_OPEN then tag[0] = TOOL_CLOSED else tag[0] = TOOL_OPEN end
@@ -5238,10 +5376,22 @@ function tx_sync_heights(t: *TuiState, width: u32, margin: u32)
 				start -= 1
 			end
 		elseif tool_record(np, nl) then
-			while start > 0 do
-				local pp, pl = tx_get_line(t, start - 1)
-				if not tool_record(pp, pl) then break end
-				start -= 1
+			local prev, len = tx_get_line(t, start - 1)
+			if tool_record(prev, len) then
+				local height = tx_prefix_get(t, start)
+				local first = tx_find_row_line(t, start, height - 1)
+				local head, _n = tx_get_line(t, first)
+				if head[0] == TOOL_OPEN then start = first
+				else
+					// A collapsed group always occupies one row. Extend its
+					// prefix without rewriting heights for the existing calls.
+					while start < t.tx_count do
+						local p, size = tx_get_line(t, start)
+						if not tool_record(p, size) then break end
+						if not buf.buf_push_bytes(&t.tx_vis_prefix, &height as *const u8, 4) then return end
+						start += 1
+					end
+				end
 			end
 		elseif nl > 0 and np[0] ~= RESPONSE and md.has_cells(np, nl) then
 			while start > 0 do
@@ -5817,7 +5967,57 @@ end
 // Public Transcript API
 // ============================================================================
 
+export function free_transcript(v: *Transcript)
+	buf.buf_free(&v.pool); buf.buf_free(&v.offs)
+	buf.buf_free(&v.line); buf.buf_free(&v.pending)
+	buf.buf_free(&v.markdown); buf.buf_free(&v.prefix)
+	buf.buf_free(&v.groups); buf.buf_free(&v.counts)
+	local jobs = v.jobs.ptr as *Job
+	for i in 0 ..< v.jobs.len / sizeof(Job) do
+		buf.buf_free(&jobs[i].label); buf.buf_free(&jobs[i].output)
+	end
+	buf.buf_free(&v.jobs)
+	host.mem_zero(v as *u8, sizeof(Transcript))
+end
+
+// Move the parser and layout along with the rows. A suspended stream can
+// end anywhere, including inside a code fence or a UTF-8 character.
+export function swap_transcript(t: *TuiState, v: *Transcript)
+	local b = t.tx_pool; t.tx_pool = v.pool; v.pool = b
+	b = t.tx_offs; t.tx_offs = v.offs; v.offs = b
+	b = t.tx_cur_line; t.tx_cur_line = v.line; v.line = b
+	b = t.pending_tool_offs; t.pending_tool_offs = v.pending; v.pending = b
+	b = t.md_line; t.md_line = v.markdown; v.markdown = b
+	b = t.tx_vis_prefix; t.tx_vis_prefix = v.prefix; v.prefix = b
+	b = t.tool_group_cache; t.tool_group_cache = v.groups; v.groups = b
+	b = t.tool_group_counts; t.tool_group_counts = v.counts; v.counts = b
+	b = t.jobs; t.jobs = v.jobs; v.jobs = b
+	local n = t.shells; t.shells = v.shells; v.shells = n
+	n = t.subagents; t.subagents = v.subagents; v.subagents = n
+	local k = t.tx_count; t.tx_count = v.count; v.count = k
+	k = t.tx_scroll; t.tx_scroll = v.scroll; v.scroll = k
+	k = t.tx_anchor; t.tx_anchor = v.anchor; v.anchor = k
+	k = t.tx_top; t.tx_top = v.top; v.top = k
+	k = t.tx_vis_valid; t.tx_vis_valid = v.valid; v.valid = k
+	k = t.tx_vis_width; t.tx_vis_width = v.width; v.width = k
+	k = t.tx_vis_margin; t.tx_vis_margin = v.margin; v.margin = k
+	k = t.in_code_fence; t.in_code_fence = v.fence; v.fence = k
+	k = t.last_stream_had_bytes; t.last_stream_had_bytes = v.had_bytes; v.had_bytes = k
+	k = t.utf8_pend_len; t.utf8_pend_len = v.utf8_len; v.utf8_len = k
+	for i in 0 ..< 4 do
+		local byte = t.utf8_pend[i]; t.utf8_pend[i] = v.utf8[i]; v.utf8[i] = byte
+	end
+	t.tool_anchor = 0; t.copy_hover = 0; t.stream_dirty = false
+	t.job_open = false; t.job_detail = false; t.job_first = 0; t.job_index = 0
+	buf.buf_clear(&t.tool_rows); buf.buf_free(&t.job_wrap)
+end
+
+export function redraw_tab(t: *TuiState)
+	render_busy_screen(t, false)
+end
+
 export function tui_clear_transcript(t: *TuiState)
+	tool_group_cache_clear(t)
 	buf.buf_clear(&t.tx_pool)
 	buf.buf_clear(&t.tx_offs)
 	buf.buf_clear(&t.pending_tool_offs)
@@ -5874,8 +6074,9 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 	defer buf.buf_free(&line)
 	local tag = TOOL_CLOSED
 	local flags: u8 = 0
-	if muted then flags = TOOL_FLAG_NEGATIVE
-	elseif card.is_error ~= 0 then flags = TOOL_FLAG_ERROR end
+	if card.deferred ~= 0 then flags = TOOL_FLAG_DEFERRED end
+	if muted then flags = flags | TOOL_FLAG_NEGATIVE
+	elseif card.is_error ~= 0 then flags = flags | TOOL_FLAG_ERROR end
 	if buf.bytes_eq(card.tool_ptr, card.tool_len, "!", 1) then tag = TOOL_OPEN; flags = flags | TOOL_FLAG_FULL end
 	if not buf.buf_push_byte(&line, tag) or not buf.buf_push_byte(&line, flags) then return end
 	local name_len: usize = 0
@@ -5888,7 +6089,9 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 	if card.arg_len > 0 then
 		if not buf.buf_push_cstr(&line, "  ") or not tui_sanitize_into(&line, card.arg_ptr, card.arg_len, false) then return end
 	end
-	if card.output_len > 0 then
+	if card.deferred ~= 0 then
+		if not buf.buf_push_cstr(&line, " · ") or not buf.buf_push_u64(&line, card.output_bytes) or not buf.buf_push_cstr(&line, " bytes") then return end
+	elseif card.output_len > 0 then
 		local lines: u64 = 0
 		local i: usize = 0
 		while i < card.output_len do
@@ -5905,6 +6108,7 @@ export function tui_append_tool_call(t: *TuiState, card: *const TuiToolCard)
 		else push_duration_s(&line, card.wall_ms) end
 	end
 	if not buf.buf_push_byte(&line, 10) or not tui_sanitize_into(&line, card.output, card.output_len, true) then return end
+	if card.deferred ~= 0 and not buf.buf_push_bytes(&line, &card.deferred as *const u8, 8) then return end
 	// Keep completed cards in the transcript pool, but publish their rows
 	// only between Markdown blocks. Activity counters update independently.
 	if t.last_stream_had_bytes ~= 0 and (t.md_line.len > 0 or t.in_code_fence ~= 0 or not tx_last_is_blank(t)) then
@@ -7800,6 +8004,7 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		local_edit = ev.kind == KEY_CHAR or ev.kind == KEY_BACKSPACE or ev.kind == KEY_DELETE or ev.kind == KEY_PASTE
 		if t.job_open and activity_key(t, &ev) then continue end
 		if ev.kind == KEY_RESIZE then
+			if t.follow_ready then return TUI_ACT_FOLLOW end
 			local _ws1 = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
 			continue
