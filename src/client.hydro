@@ -437,7 +437,7 @@ export function client_directories(c: *RemoteClient, path: *const buf.Buf, out_j
 	return road_request(c, "/v1/directories", &body, out_json)
 end
 
-function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, ephemeral: bool): bool
+function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, cwd: *const buf.Buf, ephemeral: bool): bool
 	if title_len > 0 and (title_ptr as u64) == 0 then
 		return false
 	end
@@ -448,13 +448,16 @@ function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: us
 	ok = ok and buf.buf_push_json_str(body, title_ptr, title_len)
 	ok = ok and buf.buf_push_cstr(body, ",\"model\":" as *const u8)
 	ok = ok and buf.buf_push_json_str(body, model_ptr, model_len)
+	if (cwd as u64) ~= 0 and cwd.len > 0 then
+		ok = ok and buf.buf_push_cstr(body, ",\"cwd\":") and buf.buf_push_json_str(body, cwd.ptr, cwd.len)
+	end
 	if ephemeral then
 		ok = ok and buf.buf_push_cstr(body, ",\"ephemeral\":true" as *const u8)
 	end
 	return ok and buf.buf_push_byte(body, 125)
 end
 
-export function client_create_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
+export function client_create_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, cwd: *const buf.Buf, ephemeral: bool, out_id: *buf.Buf): bool
 	if (c as u64) == 0 or (out_id as u64) == 0 then
 		return false
 	end
@@ -463,22 +466,7 @@ export function client_create_session(c: *const RemoteClient, title_ptr: *const 
 		return false
 	end
 	defer buf.buf_free(&body)
-	if not _build_session_body(&body, title_ptr, title_len, model_ptr, model_len, false) then
-		return false
-	end
-	return create_json(c, &body, out_id)
-end
-
-export function client_create_ephemeral_session(c: *const RemoteClient, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
-	if (c as u64) == 0 or (out_id as u64) == 0 then
-		return false
-	end
-	local body: buf.Buf
-	if not buf.buf_init(&body, title_len + model_len + 112) then
-		return false
-	end
-	defer buf.buf_free(&body)
-	if not _build_session_body(&body, title_ptr, title_len, model_ptr, model_len, true) then
+	if not _build_session_body(&body, title_ptr, title_len, model_ptr, model_len, cwd, ephemeral) then
 		return false
 	end
 	return create_json(c, &body, out_id)

@@ -3309,7 +3309,7 @@ function sync_tui_status(a: *AgentState)
 	else
 		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 	end
-	if a.browse and a.active_tab < a.tab_count then
+	if a.remote_mode ~= 0 and a.active_tab < a.tab_count then
 		local tab = tab_at(a, a.active_tab)
 		tui.tui_set_cwd(&a.tui_st, tab.cwd.ptr, tab.cwd.len)
 	else tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len) end
@@ -7212,6 +7212,13 @@ function tabs_sync_tui(a: *AgentState)
 	tui.tui_tabs_set(&a.tui_st, a.active_tab as u32, a.tab_count as u32, titles.ptr as *const u8, titles.len, flags.ptr as *const u8)
 end
 
+function save_tab_model(a: *AgentState, t: *SessionTab): bool
+	if a.remote_mode ~= 0 then return tab_buf_copy(&t.model_spec, a.p_cfg.model.ptr, a.p_cfg.model.len) end
+	if a.provider_configured ~= 0 then return provider_status_label(a, &t.model_spec) end
+	buf.buf_clear(&t.model_spec)
+	return true
+end
+
 function tab_append_empty(a: *AgentState, title_ptr: *const u8, title_len: usize): i32
 	if not buf.buf_reserve(&a.tabs, sizeof(SessionTab)) then
 		return -1
@@ -7229,20 +7236,20 @@ function tab_append_empty(a: *AgentState, title_ptr: *const u8, title_len: usize
 		return -1
 	end
 	if not tab_buf_copy(&slot.title, title_ptr, title_len) then tab_free_fields(slot); return -1 end
-	local _sc = tab_buf_copy(&slot.cwd, a.cwd.ptr as *const u8, a.cwd.len)
-	if a.provider_configured ~= 0 or a.remote_mode ~= 0 then
-		local _sm = provider_status_label(a, &slot.model_spec)
+	if a.remote_mode == 0 then
+		ok = tab_buf_copy(&slot.cwd, a.cwd.ptr, a.cwd.len)
+	elseif a.active_tab < a.tab_count then
+		local parent = tab_at(a, a.active_tab)
+		ok = tab_buf_copy(&slot.cwd, parent.cwd.ptr, parent.cwd.len)
 	end
+	if not ok or not save_tab_model(a, slot) then tab_free_fields(slot); return -1 end
 	a.tab_count = a.tab_count + 1
 	a.tabs.len = a.tab_count * (sizeof(SessionTab) as usize)
 	return (a.tab_count - 1) as i32
 end
 
-function remote_tab_create(a: *AgentState, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, out_id: *buf.Buf): bool
-	if a.no_session ~= 0 then
-		return client.client_create_ephemeral_session(&a.remote_cli as *const client.RemoteClient, title_ptr, title_len, model_ptr, model_len, out_id)
-	end
-	return client.client_create_session(&a.remote_cli as *const client.RemoteClient, title_ptr, title_len, model_ptr, model_len, out_id)
+function remote_tab_create(a: *AgentState, t: *SessionTab): bool
+	return client.client_create_session(&a.remote_cli, t.title.ptr, t.title.len, t.model_spec.ptr, t.model_spec.len, &t.cwd, a.no_session ~= 0, &t.remote_id)
 end
 
 function swap_tab_history(a: *AgentState, t: *SessionTab)
@@ -7278,12 +7285,8 @@ function tab_save_active(a: *AgentState, draft: *const buf.Buf)
 	t.coarse = a.view.coarse
 	t.allowance = a.view.allowance; t.rate = a.view.rate; t.cache_read = a.view.cached
 	t.literal_draft = a.tui_st.literal_draft
-	if a.provider_configured ~= 0 or a.remote_mode ~= 0 then
-		local _sp = provider_status_label(a, &t.model_spec)
-	else
-		buf.buf_clear(&t.model_spec)
-	end
-	if not a.browse then local _sc = tab_buf_copy(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len) end
+	local _sp = save_tab_model(a, t)
+	if a.remote_mode == 0 then local _sc = tab_buf_copy(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len) end
 	if (draft as u64) ~= 0 then
 		local _sd = tab_buf_copy(&t.draft, draft.ptr as *const u8, draft.len)
 	else
@@ -7421,7 +7424,7 @@ function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usiz
 	local created = true
 	if a.remote_mode ~= 0 then
 		if (seed as u64) ~= 0 then created = client.create_json(&a.remote_cli, seed, &t.remote_id)
-		else created = remote_tab_create(a, t.title.ptr, t.title.len, t.model_spec.ptr, t.model_spec.len, &t.remote_id) end
+		else created = remote_tab_create(a, t) end
 	end
 	if not created then
 		tab_free_fields(t)
@@ -9243,7 +9246,7 @@ function remote_populate_tabs(a: *AgentState)
 		local tidx0 = tab_append_empty(a, "", 0)
 		if tidx0 >= 0 then
 			local t0 = tab_at(a, tidx0 as usize)
-			local _cs = remote_tab_create(a, "", 0, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len, &t0.remote_id)
+			local _cs = remote_tab_create(a, t0)
 		end
 	end
 	if a.tab_count > 0 then
@@ -9336,7 +9339,7 @@ function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u
 	a.total_out_tok = session_counter(&doc, "out_tokens")
 	read_metrics(a, &doc)
 	local _title = extract_str_arg(&doc, 0, "title", 5, &t.title)
-	if a.browse and not extract_str_arg(&doc, 0, "cwd", 3, &t.cwd) then return false end
+	if a.remote_mode ~= 0 and not extract_str_arg(&doc, 0, "cwd", 3, &t.cwd) and a.browse then return false end
 	if not a.shared then local _model = extract_str_arg(&doc, 0, "model", 5, &a.p_cfg.model) end
 	// A background turn may already be committed. Only follow live streams.
 	if a.remote_cli.road then
@@ -9940,7 +9943,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			return -1
 		end
 	elseif t.remote_id.len == 0 then
-		if not remote_tab_create(a, t.title.ptr as *const u8, t.title.len, t.model_spec.ptr as *const u8, t.model_spec.len, &t.remote_id) then
+		if not remote_tab_create(a, t) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to allocate remote session.")
 			return -1
 		end
@@ -10708,7 +10711,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			local rid: buf.Buf
 			local _ri = buf.buf_init(&rid, 64)
 			defer buf.buf_free(&rid)
-			if not client.client_create_ephemeral_session(&a.remote_cli, "oneshot", 7, a.p_cfg.model.ptr, a.p_cfg.model.len, &rid) then
+			if not client.client_create_session(&a.remote_cli, "oneshot", 7, a.p_cfg.model.ptr, a.p_cfg.model.len, 0 as *const buf.Buf, true, &rid) then
 				print_stderr("Error: failed creating remote session\n")
 				return 1
 			end

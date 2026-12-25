@@ -395,7 +395,14 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert created['attached'] and created['durable']
             tty.send(b'!printf "picked=%s" "$PWD"\r')
             tty.expect(b'picked=' + os.fsencode(project))
-            tty.send(b'/tab close\r')
+            tty.send(b'/new Inherited\r')
+            tty.expect(b'What would you like')
+            tty.send(b'\x14')  # Ctrl+T before the new tab has run anything
+            tty.expect(b'What would you like')
+            tty.send(b'!printf "inherited=%s" "$PWD"\r')
+            tty.expect(b'inherited=' + os.fsencode(project))
+            assert any(s['title'] == 'Inherited' and s['cwd'] == str(project) for s in request('sessions'))
+            tty.send(b'/tab close\r/tab close\r/tab close\r')
             tty.expect(b'reply from-road')
             tty.send(b'cancel\r')
             assert provider.cancelling.wait(5)
