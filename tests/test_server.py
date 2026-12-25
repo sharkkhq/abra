@@ -250,8 +250,13 @@ def road_browser(cmd, root, provider):
     skill = root / '.abra/skills/host-only'
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\nname: host-only\ndescription: On host\n---\nexpanded $ARGUMENTS')
+    (root / 'copilot').symlink_to('/bin/false')
+    (root / '.abra/copilot-models').write_text('host-reviewer\t0\n')
+    (root / '.abra/providers.toml').write_text('version = 1\n[[provider]]\nname = "github-copilot"\n'
+                                               'wire = "copilot-oauth"\nbase_url = "acp://copilot"\ndefault_model = "auto"\n')
     owner = Terminal([*cmd, '--no-plugins', '--provider', 'openai', '--base-url',
-                      f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only'], root)
+                      f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only'], root,
+                     str(root) + ':' + os.environ['PATH'])
     try:
         owner.expect(b'What would you like')
         info = json.loads((root / '.abra/server.json').read_text())
@@ -339,6 +344,29 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             proxy.journal_ready.set()
             tty.expect(b'10.10.0.3')
             tty.expect(b'reply continued')
+            local = root / '.abra/allonsy.toml'
+            local.write_text('git_guidance = "client only"\n')
+            tty.send(b'/allonsy\r')
+            tty.expect(b'Allonsy (remote host)')
+            tty.send(b'reviewer\r\r')
+            tty.expect(b'host-reviewer')
+            tty.send(b'host-reviewer\r')
+            tty.expect(b'Reviewer models')
+            tty.send(b'\x03edit prompts\rgit guidance\r')
+            tty.expect(b'In Git repositories')
+            tty.send(b'\x15Remote Git guidance\r')
+            tty.expect(b'Edit prompts')
+            tty.send(b'allons-y!\r')
+            tty.expect(b'Prompt: allons-y!')
+            tty.send(b'\x15Host shortcut\r')
+            tty.expect(b'Edit prompts')
+            tty.send(b'\x03\x03')
+            assert local.read_text() == 'git_guidance = "client only"\n'
+            saved = request(path + '/allonsy')['toml']
+            assert 'Remote Git guidance' in saved and 'Host shortcut' in saved and 'github-copilot/host-reviewer' in saved
+            request(path + '/allonsy', {'previous': 'stale', 'toml': ''}, status=400)
+            request(path + '/allonsy', {'previous': saved, 'toml': '[roles]\nreviewer = ["ghost"]'}, status=400)
+            assert request(path + '/allonsy')['toml'] == saved
             tty.send(b'from-')
             tty.expect(b'from-')
             proxy.disconnect.set()
@@ -346,6 +374,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'road\r')
             tty.expect(b'reply from-road')
             owner.expect(b'reply from-road')
+            assert 'Remote Git guidance' in provider.last_messages[0]['content']
             tty.expect(b'Follow up')
             tty.send(b'/skill host-only on-peer\r')
             tty.expect(b'reply expanded on-peer')
@@ -898,6 +927,8 @@ def exercise(cmd, root, provider):
             request('sessions', {'messages': [123]}, status=400)
             history = [dict(role='user', content=s) for s in ['first', 'a,}{"\\', 'last']]
             paged = 'sessions/' + request('sessions', {'messages': history}, status=201)['id']
+            request(paged + '/allonsy', status=403)
+            request(paged + '/allonsy', {'previous': '', 'toml': ''}, status=403)
             page = request(paged + '?tail=2')
             assert page['msg_count'] == 3 and page['messageOffset'] == 1 and page['messages'] == history[-2:]
             assert request(paged + '?tail=4')['messages'] == history

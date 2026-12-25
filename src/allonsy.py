@@ -309,7 +309,7 @@ def toml_string(value):
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def save_config(cfg):
+def config_toml(cfg):
     lines = [
         "git_guidance = " + toml_string(cfg["git_guidance"]),
         "invariants_enabled = " + ("true" if cfg["invariants_enabled"] else "false"),
@@ -323,7 +323,11 @@ def save_config(cfg):
     lines.extend(["", "[triggers]"])
     for key in cfg["triggers"]:
         lines.append(toml_string(key) + " = " + toml_string(cfg["triggers"][key]))
-    if not _abra_allonsy_set("\n".join(lines) + "\n"):
+    return "\n".join(lines) + "\n"
+
+
+def save_config(cfg):
+    if not _abra_allonsy_set(config_toml(cfg)):
         raise RuntimeError("Could not save Allonsy settings")
 
 
@@ -510,7 +514,17 @@ def edit_prompts(cfg):
         save_config(cfg)
 
 
-def open_allonsy():
+def save_host_allonsy():
+    raw = _abra_allonsy_get()
+    data = tomllib.loads(raw)
+    validate_settings(data)
+    for ids in data.get("roles", {}).values():
+        if len(normalize_role_model_list(ids)) != len(ids):
+            return False
+    return _abra_allonsy_set(raw)
+
+
+def open_allonsy(remote=False):
     global _config_error
     _config_error = ""
     cfg = load_config()
@@ -554,7 +568,7 @@ def open_allonsy():
             "desc": "Close Allonsy menu",
         })
 
-        choice = abra.ui.select("Allonsy", opts)
+        choice = abra.ui.select("Allonsy (remote host)" if remote else "Allonsy", opts)
         if choice < 0:
             return
 

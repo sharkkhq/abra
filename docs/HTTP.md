@@ -137,6 +137,8 @@ Abra tool completions include `outcome`: `completed`, `no_match`, `validation_fa
 | Method and path | Behavior |
 | --- | --- |
 | `POST /sessions/:id/tool` | `{"name":"read","arguments":{"path":"README.md"}}` → `{isError, text, exitCode, outcome}`. Uses the session's native dispatcher and permissions. For `bash`, `expected_exit_codes` can declare additional normal probe statuses (integers 0–123). Probe misses return `isError:false` with the original `exitCode`. Direct calls do not add messages. |
+| `GET /sessions/:id/allonsy` | Host-wide Allonsy settings as normalized `toml` and the host's role `models`. Requires an idle, writable session. |
+| `POST /sessions/:id/allonsy` | `{previous, toml}` replaces host settings after validation. Send the last normalized TOML as `previous`; reopen on conflict. Returns `{saved:true}`. Same permissions as GET; applies on subsequent turns. |
 | `POST /sessions/:id/command` | `{"line":"/plugin-name args"}` → `{notices, stdout, stderr}` for a registered plugin command. Plugin dialogs require the terminal. |
 | `POST /sessions/:id/save` | `{}` → `{id, leaf}` for the current committed position. Repeated saves of an unchanged branch reuse the same journal. Store both fields. |
 | `GET /sessions/:id/history` | Project history, newest first: `[{id, title, updatedMs}]`. |

@@ -61,6 +61,8 @@ export struct PluginRuntime
 	model_ctx:            u64
 	pick_model:           function(u64, *const u8, *buf.Buf, *buf.Buf): bool
 	notices:              *buf.Buf
+	allonsy_input:        *buf.Buf
+	remote_save:          function(u64, *buf.Buf, *const u8, usize): bool
 end
 const assert(offsetof(PluginRuntime, stdout_buf) == 0)
 const assert(offsetof(PluginRuntime, stderr_buf) == 24)
@@ -967,6 +969,7 @@ function _plug_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u6
 	elseif native_id == (NAT_UI_NOTIFY as u64) then
 		return _nat_ui_notify(vm, rt, args, argc)
 	elseif native_id == (NAT_ALLONSY_GET as u64) then
+		if (rt.allonsy_input as u64) ~= 0 then return cb.cb_str_new(vm, rt.allonsy_input.ptr as *const u8, rt.allonsy_input.len as u64) end
 		if argc == 0 then return _settings_read(vm, rt, "allonsy.toml", 12, true) end
 		local legacy = _settings_read(vm, rt, "allonsy.json", 12, true)
 		if legacy ~= cb.VAL_NONE then return legacy end
@@ -975,6 +978,10 @@ function _plug_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u6
 		if argc ~= 1 then return cb.VAL_FALSE end
 		local data, n = cb.cb_val_as_str(args[0])
 		if (data as u64) == 0 then return cb.VAL_FALSE end
+		if (rt.remote_save as u64) ~= 0 then
+			if rt.remote_save(rt.model_ctx, rt.allonsy_input, data, n) then return cb.VAL_TRUE end
+			return cb.VAL_FALSE
+		end
 		local saved = _settings_write(vm, rt, "allonsy.toml", 12, true, data, n)
 		if saved == cb.VAL_TRUE then rt.needs_prompt_rebuild = 1 end
 		return saved
@@ -1322,9 +1329,26 @@ export function load_runtime(rt: *PluginRuntime, home_ptr: *const u8, home_len: 
 	return loaded_ok
 end
 
+export function host_allonsy(rt: *PluginRuntime, out: *buf.Buf, previous: *const buf.Buf, update: *buf.Buf): bool
+	if (rt.vm as u64) == 0 then return false end
+	local read = "_plug_result(config_toml(load_config()))"
+	buf.buf_clear(&rt.result_buf)
+	local _v, status = _vm_eval(rt.vm, read, buf.cstr_len(read))
+	if status ~= cb.CHAI_STATUS_OK or rt.result_buf.len == 0 then return false end
+	if (update as u64) == 0 then return buf.buf_push_json_str(out, rt.result_buf.ptr, rt.result_buf.len) end
+	if not buf.bytes_eq(previous.ptr, previous.len, rt.result_buf.ptr, rt.result_buf.len) then return false end
+	rt.allonsy_input = update
+	defer do rt.allonsy_input = 0 as *buf.Buf end
+	buf.buf_clear(&rt.result_buf)
+	local write = "_plug_result('ok' if save_host_allonsy() else '')"
+	local _saved, st = _vm_eval(rt.vm, write, buf.cstr_len(write))
+	return st == cb.CHAI_STATUS_OK and rt.result_buf.len == 2 and buf.buf_push_cstr(out, "{\"saved\":true}")
+end
+
 export function open_allonsy(rt: *PluginRuntime): bool
 	if (rt.vm as u64) == 0 or rt.is_tty == 0 then return false end
-	local call = "open_allonsy()"
+	local call: *const u8 = "open_allonsy()"
+	if (rt.remote_save as u64) ~= 0 then call = "open_allonsy(True)" end
 	local _value, st = _vm_eval(rt.vm, call, buf.cstr_len(call))
 	return st == cb.CHAI_STATUS_OK
 end

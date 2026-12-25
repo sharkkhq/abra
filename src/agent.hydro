@@ -5297,23 +5297,26 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
 	if not json.json_parse(&doc, mjson.ptr as *const u8, mjson.len) or doc.count == 0 then return true end
-	local root = json.json_tok_get(&doc as *const json.JsonDoc, 0)
-	if (root as u64) == 0 or root.kind ~= json.JSON_ARR then return true end
+	return add_model_catalog(a, pool, recs, strict, &doc, 0)
+end
+
+function add_model_catalog(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict: bool, doc: *const json.JsonDoc, idx: i32): bool
+	if idx < 0 or doc.toks[idx as usize].kind ~= json.JSON_ARR then return false end
 	local tmp: buf.Buf
 	if not buf.buf_init(&tmp, 128) then return false end
 	defer buf.buf_free(&tmp)
-	local ei = json.json_arr_get(&doc, 0, 0)
+	local ei = json.json_arr_get(doc, idx, 0)
 	while ei >= 0 do
-		if models_json_parse_entry(&doc, ei, &tmp) and tmp.len > 0 then
-			local wire = json.json_obj_get(&doc, ei, "wire", 4)
-			local wp, wn = json.json_raw_slice(&doc, wire)
+		if models_json_parse_entry(doc, ei, &tmp) and tmp.len > 0 then
+			local wire = json.json_obj_get(doc, ei, "wire", 4)
+			local wp, wn = json.json_raw_slice(doc, wire)
 			local is_acp = buf.bytes_eq(wp, wn, "acp", 3)
 			if wire < 0 and a.remote_mode ~= 0 then
 				// Older servers only advertise the provider name.
 				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
 			end
-			local levels = acp.effort_options(&doc, json.json_obj_get(&doc, ei, "efforts", 7))
-			if not _model_add(is_acp, pool, recs, &tmp, levels, positive_field(&doc, ei, "contextWindow", 0)) then return false end
+			local levels = acp.effort_options(doc, json.json_obj_get(doc, ei, "efforts", 7))
+			if not _model_add(is_acp, pool, recs, &tmp, levels, positive_field(doc, ei, "contextWindow", 0)) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
@@ -5359,12 +5362,13 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	local pool = &a.model_pool
 	local recs = &a.model_options
 	local roles = mode == PICK_ROLE or mode == RESOLVE_ROLE
-	local strict = roles and (a.remote_mode == 0 or a.shared or a.browse)
-	if (a.role_sources.len > 0) ~= strict then clear_model_catalog(a) end
-	if strict or recs.len == 0 then
+	// Remote Allonsy preloads the host's strict catalog with its settings.
+	local preloaded = roles and a.remote_mode ~= 0
+	if not preloaded and (a.role_sources.len > 0) ~= roles then clear_model_catalog(a) end
+	if not preloaded and (roles or recs.len == 0) then
 		local spec = 0 as *const buf.Buf
 		if mode == RESOLVE_ROLE then spec = out_spec end
-		if not _model_list_load(a, pool, recs, strict, spec) then clear_model_catalog(a); return 0 end
+		if not _model_list_load(a, pool, recs, roles, spec) then clear_model_catalog(a); return 0 end
 	end
 	local count = recs.len / sizeof(_ModelOption)
 	if roles and count == 0 then
@@ -8126,6 +8130,23 @@ function checkpoint_session(a: *AgentState, out: *buf.Buf): bool
 end
 
 function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: *buf.Buf): bool
+	if op == server.ALLONSY then
+		clear_model_catalog(a)
+		buf.buf_clear(&a.prov_store.seat_models)
+		buf.buf_clear(&a.prov_store.acp_models)
+		local models: buf.Buf
+		if not buf.buf_init(&models, 0) then return false end
+		defer buf.buf_free(&models)
+		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
+		if not pstore.role_models_json(&a.prov_store, a.envp, &a.role_sources, 0 as *const buf.Buf, &models) then return false end
+		if models.len == 0 and not buf.buf_push_cstr(&models, "[]") then return false end
+		local catalog: json.JsonDoc
+		json.json_doc_init(&catalog)
+		defer json.json_doc_free(&catalog)
+		if not json.json_parse(&catalog, models.ptr, models.len) or not add_model_catalog(a, &a.model_pool, &a.model_options, true, &catalog, 0) then return false end
+		return buf.buf_push_cstr(out, "{\"models\":") and buf.buf_push_bytes(out, models.ptr, models.len) and
+			buf.buf_push_cstr(out, ",\"toml\":") and plugins.host_allonsy(&a.plugins_rt, out, 0 as *const buf.Buf, 0 as *buf.Buf) and buf.buf_push_byte(out, 125)
+	end
 	if op == server.HISTORY then return server_history(a, ptr, len, out) end
 	if op == server.SAVE then return checkpoint_session(a, out) end
 	if op == server.CATALOG then
@@ -8142,7 +8163,13 @@ function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: 
 	local _n = buf.buf_init(&name, 0)
 	defer buf.buf_free(&name)
 	if not json.json_parse(&doc, ptr, len) then return false end
-	if op == server.SKILL then
+	if op == server.SAVE_ALLONSY then
+		local previous: buf.Buf
+		if not buf.buf_init(&previous, 0) then return false end
+		defer buf.buf_free(&previous)
+		return extract_str_arg(&doc, 0, "previous", 8, &previous) and extract_str_arg(&doc, 0, "toml", 4, &name) and
+			plugins.host_allonsy(&a.plugins_rt, out, &previous, &name)
+	elseif op == server.SKILL then
 		local args: buf.Buf
 		local _args = buf.buf_init(&args, 0)
 		defer buf.buf_free(&args)
@@ -8196,6 +8223,10 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if not copilot and level > 0 and model.ptr[base] == 45 then sep = "-" end
 		model.len = base
 		if not buf.buf_push_cstr(model, sep) or not buf.buf_push_cstr(model, acp.acp_effort_name(ctz32(s.effort as u32))) or not buf.buf_ensure_nul(model) then return -1 end
+	end
+	if ctx.initialized and s.refresh_allonsy and s.operation <= server.SKILL then
+		clear_model_catalog(a)
+		if not agent_rebuild_system_prompt(a) then return -1 end
 	end
 	if not ctx.initialized then
 		if s.lease >= 0 then
@@ -8289,6 +8320,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		local ok = worker_action(a, s.operation, text_ptr, text_len, out_text)
 		if direct and not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "returned", 8) then return -1 end
 		if ok then return 0 end
+		if s.operation == server.ALLONSY or s.operation == server.SAVE_ALLONSY then return server.REJECTED end
 		return -1
 	elseif s.operation == server.SKILL then
 		if not worker_action(a, s.operation, text_ptr, text_len, &expanded) then return -1 end
@@ -9815,10 +9847,44 @@ function exit_command(line: *const buf.Buf): bool
 	return buf.bytes_eq(line.ptr, line.len, "/quit", 5) or buf.bytes_eq(line.ptr, line.len, "/exit", 5)
 end
 
+function save_remote_allonsy(ctx: u64, previous: *buf.Buf, data: *const u8, n: usize): bool
+	local a = ctx as *AgentState
+	local t = tab_at(a, a.active_tab)
+	return client.save_allonsy(&a.remote_cli, &t.remote_id, previous, data, n) and tab_buf_copy(previous, data, n)
+end
+
+function remote_allonsy(a: *AgentState): bool
+	local t = tab_at(a, a.active_tab)
+	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
+	local page: buf.Buf
+	local settings: buf.Buf
+	local _init = buf.buf_init(&page, 0) and buf.buf_init(&settings, 0)
+	defer buf.buf_free(&page)
+	defer buf.buf_free(&settings)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not client.get_session(&a.remote_cli, &t.remote_id, "/allonsy", &page) or not json.json_parse(&doc, page.ptr, page.len) or
+		not extract_str_arg(&doc, 0, "toml", 4, &settings) then return false end
+	local idx = json.json_obj_get(&doc, 0, "models", 6)
+	clear_model_catalog(a)
+	defer clear_model_catalog(a)
+	if not add_model_catalog(a, &a.model_pool, &a.model_options, true, &doc, idx) then return false end
+	local rt: plugins.PluginRuntime
+	plugins.plugins_init(&rt, a.envp, &a.tui_st, 1)
+	defer plugins.plugins_free(&rt)
+	rt.model_ctx = a as u64
+	rt.pick_model = role_model
+	rt.allonsy_input = &settings
+	rt.remote_save = save_remote_allonsy
+	local _load = plugins.load_runtime(&rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, false, false)
+	return plugins.open_allonsy(&rt)
+end
+
 function info_command(a: *AgentState, line: *const buf.Buf): bool
 	if a.remote_cli.road and (buf.bytes_starts_with(line.ptr, line.len, "/provider", 9) or buf.bytes_starts_with(line.ptr, line.len, "/acp", 4) or
 		buf.bytes_eq(line.ptr, line.len, "/copilot", 8) or buf.bytes_eq(line.ptr, line.len, "/config", 7) or buf.bytes_eq(line.ptr, line.len, "/settings", 9) or
-		buf.bytes_eq(line.ptr, line.len, "/plugins", 8) or buf.bytes_eq(line.ptr, line.len, "/allonsy", 8) or buf.bytes_eq(line.ptr, line.len, "/mcp", 4)) then
+		buf.bytes_eq(line.ptr, line.len, "/plugins", 8) or buf.bytes_eq(line.ptr, line.len, "/mcp", 4)) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Manage configuration on the Road host. Use /model for this session.")
 		return true
 	end
@@ -9837,6 +9903,12 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 		elseif a.mcp_servers.names.len == 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No local MCP servers enabled.")
 		else tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, a.mcp_servers.names.ptr, a.mcp_servers.names.len) end
 	elseif buf.bytes_eq(line.ptr, line.len, "/allonsy", 8) then
+		if a.remote_mode ~= 0 then
+			if not remote_allonsy(a) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot open or save host Allonsy settings. Reopen on an idle, writable session with an updated server.")
+			end
+			return true
+		end
 		if a.role_sources.len > 0 then clear_model_catalog(a) end
 		buf.buf_clear(&a.prov_store.seat_models)
 		buf.buf_clear(&a.prov_store.acp_models)

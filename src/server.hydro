@@ -30,6 +30,11 @@ export const SAVE: u8 = 6
 export const CONTEXT: u8 = 7
 export const COMPACT: u8 = 8
 export const LIVE_TOOL: u8 = 9
+export const ALLONSY: u8 = 10
+export const SAVE_ALLONSY: u8 = 11
+
+// A rejected settings request leaves the worker and journal intact.
+export const REJECTED: i32 = 2
 
 // Reserved worker frame lengths: zero requests steering, all ones withdraws it.
 export const UNSTEER: u64 = 0xFFFFFFFFFFFFFFFF
@@ -101,6 +106,7 @@ export struct ServerSession
 	owner_turn: bool
 	auto_title: bool
 	operation: u8
+	refresh_allonsy: bool
 	warm_wire: u8 // confirmed by the worker, never inferred from provider aliases
 	effort: u8    // pending bit for the next worker message
 	readonly_floor: bool
@@ -2520,6 +2526,8 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		local op = TURN
 		if post and buf.bytes_eq(suffix_ptr, suffix_len, "tool", 4) then op = TOOL
 		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "command", 7) then op = COMMAND
+		elseif (get or post) and buf.bytes_eq(suffix_ptr, suffix_len, "allonsy", 7) then
+			if get then op = ALLONSY else op = SAVE_ALLONSY end
 		elseif get and buf.bytes_eq(suffix_ptr, suffix_len, "capabilities", 12) then op = CATALOG; fd.catalog = true
 		elseif get and (buf.bytes_eq(suffix_ptr, suffix_len, "history", 7) or (suffix_len > 8 and buf.bytes_eq(suffix_ptr, 8, "history/", 8))) then op = HISTORY
 		elseif post and buf.bytes_eq(suffix_ptr, suffix_len, "save", 4) then op = SAVE
@@ -2530,10 +2538,21 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
 			local s = server_session_at(srv, idx as usize)
 			if s.busy ~= 0 then local _busy = _send_error(fd, 409, "session busy"); return end
-			if (op == COMMAND and (s.readonly or s.no_plugins)) or (op == SAVE and s.ephemeral) then
+			if ((op == ALLONSY or op == SAVE_ALLONSY) and s.readonly) or (op == COMMAND and (s.readonly or s.no_plugins)) or (op == SAVE and s.ephemeral) then
 				local _denied = _send_error(fd, 403, "disabled for this session"); return
 			end
-			if op == TOOL or op == COMMAND then
+			if op == SAVE_ALLONSY then
+				// The compare-and-save spans workers, but the file is host-wide.
+				local i: usize = 0
+				while i < srv.session_count do
+					local other = server_session_at(srv, i)
+					if other.busy ~= 0 and other.operation == SAVE_ALLONSY then
+						local _conflict = _send_error(fd, 409, "Allonsy settings busy"); return
+					end
+					i += 1
+				end
+			end
+			if op == TOOL or op == COMMAND or op == SAVE_ALLONSY then
 				local doc: json.JsonDoc
 				local valid = _parse_body_obj(body.ptr, body.len, &doc)
 				defer json.json_doc_free(&doc)
@@ -2903,6 +2922,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		buf.buf_clear(&msg)
 		buf.buf_clear(&answer)
 		if not _recv_exact(fd, &s.operation, 1) or not _recv_exact(fd, &s.auto_title as *u8, 1) or not _recv_exact(fd, &s.effort, 1) or
+			not _recv_exact(fd, &s.refresh_allonsy as *u8, 1) or
 			not buf.buf_reserve(&msg, len) or not _recv_exact(fd, msg.ptr, len) then return end
 		local old = s.messages.len
 		local old_cards = s.cards.len
@@ -2930,13 +2950,14 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 		if c.appended > 0 and host.fd_write_all(fd, added, c.appended) < 0 then return end
 		if c.cards > 0 and host.fd_write_all(fd, &s.cards.ptr[old_cards], c.cards) < 0 then return end
 		if answer.len > 0 and host.fd_write_all(fd, answer.ptr, answer.len) < 0 then return end
-		if c.status ~= 0 then return end
+		if c.status ~= 0 and c.status ~= (REJECTED as i64) then return end
 	end
 end
 
 function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): bool
 	if s.worker ~= 0 and (s.worker as *Peer).closing then _retire(srv, s) end
-	local inspect = s.operation == CONTEXT or s.operation == CATALOG or s.operation == HISTORY or s.operation == COMPACT
+	local inspect = s.operation == CONTEXT or s.operation == CATALOG or s.operation == HISTORY or s.operation == COMPACT or
+		s.operation == ALLONSY or s.operation == SAVE_ALLONSY
 	if not inspect and s.file.len == 0 and not s.ephemeral and srv.home.len > 0 then _retire(srv, s) end
 	if s.worker == 0 and (s.file.len > 0 or not inspect) and not register(srv, s) then return false end
 	if s.worker == 0 then
@@ -2963,11 +2984,13 @@ function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): 
 	end
 	local w = s.worker as *Peer
 	if not buf.buf_push_bytes(&w.output, &msg.len as *const u8, 8) or not buf.buf_push_byte(&w.output, s.operation) or
-		not buf.buf_push_byte(&w.output, s.auto_title as u8) or not buf.buf_push_byte(&w.output, s.effort) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
+		not buf.buf_push_byte(&w.output, s.auto_title as u8) or not buf.buf_push_byte(&w.output, s.effort) or
+		not buf.buf_push_byte(&w.output, s.refresh_allonsy as u8) or not buf.buf_push_bytes(&w.output, msg.ptr, msg.len) then
 		_retire(srv, s)
 		return false
 	end
 	s.effort = 0
+	if s.operation <= SKILL then s.refresh_allonsy = false end
 	s.busy = 1
 	s.cancelling = false
 	if s.operation <= SKILL then
@@ -3022,6 +3045,13 @@ end
 function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: bool)
 	s.busy = 0
 	if s.operation <= SKILL then s.interrupted = not ok end
+	if ok and s.operation == SAVE_ALLONSY then
+		local i: usize = 0
+		while i < srv.session_count do
+			server_session_at(srv, i).refresh_allonsy = true
+			i += 1
+		end
+	end
 	if s.accept_peer ~= 0 then
 		local dst = s.accept_peer as *Peer
 		s.accept_peer = 0
@@ -3146,7 +3176,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			_finish(srv, s, &text, ok)
 			buf.buf_clear(&p.input)
 			p.deadline = host.time_mono_ns() + 60000000000
-			return ok and not (s.local_client and s.links == 0)
+			return (ok or c.status == (REJECTED as i64)) and not (s.local_client and s.links == 0)
 		end
 		local end_pos, found = buf.bytes_find(data, n, "\n\n", 2, p.head)
 		if not found then
