@@ -50,6 +50,12 @@ All paths below are relative to `/v1`. Use the returned opaque session ID for `:
 
 With `historyRecent`, `GET /sessions/:id?recentMs=1800000` returns complete turns ending within 30 minutes of the latest committed message. To expand the snapshot, append `&before=N` with the previous `messageOffset`: the window ends at the last turn before N, skipping idle gaps, and newer messages remain included. Use `?from=N` to refresh from the same positive offset as new messages arrive. Omit the query for full history.
 
+When a snapshot includes `historyEpoch`, refresh with `GET /sessions/:id?since=EPOCH:COUNT` using its full `msg_count`. An `appendFrom` equal to COUNT means append only the returned records, retaining the old window. An empty delta still updates metadata. Without `appendFrom`, replace the window. Epochs and stream IDs require lossless integer handling. A reset, journal change outside the server, or restart can invalidate cursors.
+
+`Abra-Compact: tools` opts into display-only snapshots. When `compactTools` is true, some tool results have an empty body, `outputBytes` and an opaque `deferred` key. Resolve one with `GET /sessions/:id?output=EPOCH:KEY` for `{output}`. On `409`, refresh instead of reusing the key. Omit the header for exports or model input.
+
+Managed clients can request `GET /sessions/:id/link` with `Abra-Snapshot: recent`. A response with `Abra-Snapshot: N` starts with exactly N bytes of snapshot JSON followed by SSE notifications. Without that header, the stream is notifications only; fetch history separately. A compact opening snapshot can include ordered `turnFrames` and a `turnCursor` for a running turn. Apply the frames once, then follow `/events` with that cursor.
+
 With `historyTail`, `GET /sessions/:id?tail=N` returns the last N committed messages. All ranges include matching cards and response metadata at absolute positions. `msg_count` remains the full count; `messageOffset` (default zero) is the number omitted. Older servers may ignore unknown parameters and return the full snapshot.
 
 | Method and path | Behavior |
@@ -90,6 +96,8 @@ Choose one response style:
 - Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
 - `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...], toolCards?:[...]}` with this turn's new records on the submitting stream.
 - `"async":true`: receive `202` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
+
+`Abra-Catchup: 1` on a turn's `/events` request asks the server to bracket a nonempty replay with unnumbered `catchup` events (`{"catchup":true}` then `{"catchup":false}`). Apply the numbered events in order but paint once. `done` can include the absolute half-open committed range `[startMessage,endMessage)` to reconcile a live reply with a history delta.
 
 Adjacent text deltas can share a frame. Replay cursors are assigned after batching; tool and state transitions remain distinct. `GET /sessions/:id/events` replays the current or most recent turn, follows it live if busy, then closes. Send `Last-Event-ID` with the last complete SSE `id` string to resume after that frame. IDs are opaque; keep them as strings. The next prompt, idle eviction or restart can expire the replay. On `409`, fetch the committed session. Without a cursor replace the partial turn on reconnect to avoid duplicating deltas. Split SSE on blank lines, join all `data:` lines for each event, then parse JSON. A network chunk can contain part of an event or several events.
 
