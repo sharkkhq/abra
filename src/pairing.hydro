@@ -234,6 +234,17 @@ export function authorized(s: *State, src: u32, token: *const u8): bool
 	return check(s, src, token, false) == ACTIVE
 end
 
+// Report the stage of the lease `finish` just issued, so a peer that asked for
+// inline state learns "allowed"/"pending" in the same reply instead of spending
+// a follow-up /road/check round trip. Unknown leases report nothing.
+export function issued_state(s: *State, src: u32, out: *buf.Buf): bool
+	if out.len ~= 32 then return false end
+	local stage = check(s, src, out.ptr, false)
+	if stage == ACTIVE then return buf.buf_push_cstr(out, "\nallowed") end
+	if stage == WAITING then return buf.buf_push_cstr(out, "\npending") end
+	return false
+end
+
 function record(out: *buf.Buf, e: *Entry): bool
 	return buf.buf_push_bytes(out, &e.key[0], 64) and buf.buf_push_byte(out, 32) and buf.buf_push_cstr(out, &e.name[0]) and buf.buf_push_byte(out, 10)
 end
