@@ -888,6 +888,8 @@ def provider(cmd, work, version=None, scenario='abort'):
                     tty.close()
                     tty = Terminal([*cmd, *flags[:-1], '--continue'], work)
                 tty.expect(b'PROBES_DONE')
+                if not replay:
+                    tty.expect(b'\x1b[?1003l')  # The idle composer handles Ctrl+L.
                 rows = '\n'.join(tty.redraw(108))
                 assert rows.count('+ 4 bash') == 1 and '+ 4 bash ·' not in rows, rows
                 assert '+ 1 chai · 2 bash · 1 failed' in rows, rows

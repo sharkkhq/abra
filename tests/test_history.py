@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 
+from test_server import api
 from test_steering import Terminal
 
 
@@ -219,16 +220,38 @@ def exercise(cmd, work, srv):
     assert 'Active branch' not in str(srv.turns[-1])
     assert [m['content'] for m in srv.turns[-1] if m['role'] == 'user'] == ['keep this', 'still here', 'verify active']
     (work / 'override').write_text('LAUNCH_ONLY_SYSTEM_DATA')
-    run('--session', 'explicit.abra', '--system-prompt', 'override', '-p', 'explicit history')
+    run('--session', 'explicit.abra', '--system-prompt', 'override', '-p', 'explicit history inspect notes')
     assert b'LAUNCH_ONLY_SYSTEM_DATA' not in (work / 'explicit.abra').read_bytes()
     backdate_turn(work / 'explicit.abra')
     run('--session', 'explicit.abra', '-p', 'resume explicit')
-    assert srv.turns[-1][0]['content'] == 'explicit history'
+    old = srv.turns[-1][:-1]
+    assert old[0]['content'] == 'explicit history inspect notes' and old[2]['role'] == 'tool'
     tty = Terminal([*base, '--session', 'explicit.abra'], work)
     try:
         tty.expect(b'resume explicit')
         recent = '\n'.join(tty.redraw(108, 36))
         assert 'Scroll up for earlier messages' in recent and 'explicit history' not in recent, recent
+        info = json.loads((config / 'server.json').read_text())
+        def get(path):
+            return api(f'http://127.0.0.1:{info["port"]}', info['token'], path)
+        linked, = [s for s in get('sessions') if s['attached']]
+        assert linked['cold'] and linked['msg_count'] == len(old) + 2
+        path = 'sessions/' + linked['id']
+        page = get(path + '?recentMs=1800000')
+        assert page['messageOffset'] == len(old) and page['messages'][0]['content'] == 'resume explicit'
+        assert 'toolCards' not in page and page['responses'][0]['message'] == len(old) + 1
+        assert get(path + '?tail=1')['messages'] == page['messages'][-1:]
+        earlier = get(path + f'?recentMs=1800000&before={len(old)}')
+        assert earlier['cold'] and earlier['messages'] == old + page['messages'] and 'messageOffset' not in earlier
+        # A cold link still owns the writer lease. Sending without scrolling
+        # must hydrate the hidden prefix before the worker takes its snapshot.
+        run('--session', 'explicit.abra', '-p', 'locked', success=False)
+        answer = len(srv.turns) + 1
+        tty.send(b'write from recent\r')
+        tty.expect(f'ANSWER_{answer}'.encode())
+        tty.expect(' example · '.encode())  # Page Up belongs to the idle composer.
+        assert [m['content'] for m in srv.turns[-1] if m['role'] == 'user'] == [
+            'explicit history inspect notes', 'resume explicit', 'write from recent']
         tty.send(b'\x1b[5~')
         tty.expect(b'explicit history')
         full = '\n'.join(tty.redraw(108, 36))

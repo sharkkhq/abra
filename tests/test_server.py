@@ -76,10 +76,14 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 break
             lines.append(line)
         headers = dict(line.decode().strip().split(': ', 1) for line in lines)
+        self.server.paths.append(request.split()[1])
         body = self.rfile.read(int(headers.get('Content-Length', 0)))
         with socket.create_connection(('10.10.0.3', 7742)) as peer:
             # This fault proxy forwards a single request per connection.
             lines = [line for line in lines if not line.lower().startswith(b'connection:')]
+            # First attachment simulates an older host without inline snapshots.
+            if b'/link ' in request and self.server.cut:
+                lines = [line for line in lines if not line.lower().startswith(b'abra-snapshot:')]
             peer.sendall(request + b''.join(lines) + b'Connection: close\r\n\r\n' + body)
             if b'/prompt ' in request:
                 self.server.prompts.append(json.loads(body))
@@ -274,7 +278,7 @@ def road_browser(cmd, root, provider):
             proxy.link_ready = threading.Event()
             proxy.journal_ready = threading.Event()
             proxy.disconnect = threading.Event()
-            proxy.prompts, proxy.cursors = [], []
+            proxy.prompts, proxy.cursors, proxy.paths = [], [], []
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             client = Path(home, '.abra/road.json')
             client.parent.mkdir()
@@ -284,7 +288,7 @@ def road_browser(cmd, root, provider):
                 browse_peer(cmd, Path(home), owner, request, path, proxy, provider)
                 assert [p['message'] for p in proxy.prompts] == ['from-road', 'on-peer', 'cancel', 'hold']
                 assert proxy.prompts[1]['skill'] == 'host-only' and not proxy.prompts[0].get('cancelOnDisconnect')
-                assert len(proxy.cursors) == 4 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
+                assert len(proxy.cursors) == 5 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
                 assert proxy.abort_cursor == proxy.cursors[2]
             finally:
                 proxy.shutdown()
@@ -347,6 +351,29 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.expect(b'reply expanded on-peer')
             owner.expect(b'reply expanded on-peer')
             tty.expect(b'Follow up')
+            body = 'ROAD_OUTPUT_' + 'abcdefgh' * 2000
+            lazy = request('sessions', {'title': 'Lazy result', 'cwd': tools, 'ephemeral': True, 'messages': [
+                dict(role='assistant', tool_calls=[dict(id='x', function=dict(name='read', arguments='{}'))]),
+                dict(role='tool', tool_call_id='x', content=body)]}, status=201)
+            prefix = ('/v1/sessions/' + lazy['id']).encode()
+            tty.send(b'/resume\rLazy result\r')
+            tty.expect(b'+ 1 read')
+            tty.send(b'\x0f')
+            tty.expect(b'16012 bytes')
+            rows = tty.redraw(108)
+            y = next(i for i, row in enumerate(rows, 1) if '16012 bytes' in row)
+            assert [p for p in proxy.paths if p.startswith(prefix)] == [prefix + b'/link']
+            tty.send(f'\x1b[<0;8;{y}M\x1b[<0;8;{y}m'.encode())
+            tty.expect(b'ROAD_OUTPUT_')
+            tty.send(b'\x1b1')
+            tty.expect(b'reply from-road')
+            tty.send(b'\x1b2')
+            tty.expect(b'ROAD_OUTPUT_')
+            reads = [p for p in proxy.paths if p.startswith(prefix)]
+            assert len(reads) == 2 and reads[1].startswith(prefix + b'?output='), reads
+            tty.send(b'/tab close\r')
+            tty.expect(b'reply from-road')
+            request('sessions/' + lazy['id'], method='DELETE')
             other = request('sessions', {'title': 'Other project', 'cwd': tools}, status=201)
             tty.send(b'/resume\rOther project\r')
             tty.expect(b'What would you like')
@@ -387,12 +414,24 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'/road\r')
             tty.expect(b'No active Silph Road peers')
             status.write_text(connected)
+            owner.send(b'hold\r')
+            assert provider.started.wait(5)
             tty.send(b'/road\r')
             tty.expect(b'Silph Road / Machines')
             tty.send(b'studio\r')
             tty.expect(b'Shared sessions')
             tty.send(path.split('/')[-1].encode() + b'\r')
-            tty.expect('\x1b[0;35m● remote'.encode())
+            opening = tty.expect('\x1b[0;35m● remote'.encode())
+            # The inline snapshot must show the in-flight prompt before the
+            # provider replies, then follow from its cursor without a second POST.
+            assert opening.count(b'hold') == 1, opening[-1500:]
+            provider.release.set()
+            tty.expect(b'reply hold')
+            owner.expect(b'reply hold')
+            tty.expect(b'Follow up')
+            assert sum(row.count('reply hold') for row in tty.redraw(108)) == 1
+            provider.release.clear()
+            provider.started.clear()
             tty.send(b'hold\r')
             assert provider.started.wait(5)
             tty.send(b'/exit\r')
@@ -512,6 +551,11 @@ def shared_clients(cmd, root, provider):
             peer.send(b'/resume\rclient-00\r')
             peer.expect(b'reply preserved-recover')
             assert request(path)['busy']
+            opening = urllib.request.Request(url + '/v1/' + path + '/link', headers={
+                'Authorization': 'Bearer ' + info['token'], 'Abra-Snapshot': 'recent', 'Abra-Compact': 'tools'})
+            with urllib.request.urlopen(opening, timeout=3) as link:
+                snapshot = json.loads(link.read(int(link.headers['Abra-Snapshot'])))
+                assert snapshot['turnFrames'][0]['message'] == 'hold' and snapshot['turnCursor'] > 0
             joined = request('sessions', {'local': {'history': first['id']}, 'model': 'other', 'readOnly': False})
             assert joined['id'] == first['id'] and joined['model'] == first['model'] and joined['readOnly']
             request(path + '/prompt', {'message': 'overlap'}, status=409)
@@ -715,6 +759,92 @@ def reconnect_remote(cmd, root, provider):
         proc.wait(timeout=5)
 
 
+def cached_tabs(cmd, root):
+    """Hold each read until the TUI proves it has drawn the cached tab."""
+    release = threading.Event()
+    stop = threading.Event()
+    requests = []
+    cursors = []
+    prompts = []
+
+    class Peer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def stream(self, frames):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            data = ''.join(f'data: {json.dumps(body)}\n' + (f'id: {i}\n' if i else '') + '\n'
+                           for i, body in frames)
+            self.wfile.write(data.encode())
+            stop.wait(15)
+
+        def do_POST(self):
+            prompts.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            self.stream([(1, {'message': 'work'}), (2, {'text': 'visible before switch\n\n'})])
+
+        def do_GET(self):
+            requests.append(self.path)
+            path = self.path.split('?')[0].split('/')[-1]
+            if path == 'events':
+                cursors.append(self.headers.get('Last-Event-ID'))
+                if len(cursors) > 1:
+                    self.send_error(409)
+                    return
+                assert self.headers.get('Abra-Catchup') == '1' and release.wait(6)
+                tools = [(i, dict(sessionUpdate='tool_call', toolCallId=str(i), name='read', status='completed'))
+                         for i in range(3, 1003)]
+                self.stream([(None, {'catchup': True}), *tools, (None, {'catchup': False}),
+                             (1003, {'text': 'caught up\n\n'})])
+                return
+            content = 'fresh snapshot' if len(cursors) > 1 and path == 'alpha' else 'body-' + path
+            page = dict(title=path, messages=[dict(role='user', content=content)])
+            if path == 'beta' and '?' not in self.path:
+                assert release.wait(6)
+                page['messages'].append(dict(role='assistant', content='refresh arrived'))
+            data = json.dumps({'health': {}, 'sessions': [dict(id=i, title=i) for i in ('alpha', 'beta')]}.get(path, page)).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Peer) as peer:
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        tty = Terminal([*cmd, '--connect', f'http://127.0.0.1:{peer.server_port}', '--token', 'test-only'], root)
+        try:
+            tty.expect(b'body-alpha')
+            tty.send(b'work\r')
+            tty.expect(b'visible before switch')
+            tty.send(b'\x1b2')
+            tty.expect(b'body-beta')
+            begin = time.monotonic()
+            tty.send(b'\x1b1')
+            tty.expect(b'visible before switch')
+            switched = time.monotonic()
+            release.set()
+            output = tty.expect(b'caught up')
+            assert b'1000 read' in output and b'999 read' not in output and output.count(b' read') == 1
+            assert b'\x1b]9;4;' not in output  # No per-tool terminal progress pulses during replay.
+            assert cursors == ['2'] and len(prompts) == 1 and sum('/alpha?' in p for p in requests) == 1
+            print(f'Cached tab {(switched-begin)*1000:.2f} ms; 1000 tools {(time.monotonic()-switched)*1000:.2f} ms, {len(output)} PTY bytes')
+            release.clear()
+            tty.send(b'\x1b2')
+            tty.expect(b'body-beta')
+            tty.send(b'editable')
+            tty.expect(b'editable')
+            release.set()
+            tty.expect(b'refresh arrived')
+            tty.send(b'\x1b1')
+            tty.expect(b'fresh snapshot')
+            assert cursors == ['2', '1003'] and len(prompts) == 1
+        finally:
+            release.set()
+            stop.set()
+            tty.close()
+            peer.shutdown()
+
+
 def exercise(cmd, root, provider):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
     skill = root / 'project/.abra/skills/example'
@@ -765,6 +895,28 @@ def exercise(cmd, root, provider):
             assert page['msg_count'] == 3 and page['messageOffset'] == 1 and page['messages'] == history[-2:]
             assert request(paged + '?tail=4')['messages'] == history
             request(paged + '?tail=0', status=400)
+            epoch = page['historyEpoch']
+            same = request(f'{paged}?since={epoch}:3')
+            assert same['appendFrom'] == 3 and same['messages'] == []
+            assert request(f'{paged}?since={epoch}:1')['messages'] == history[1:]
+            assert 'appendFrom' not in request(f'{paged}?since=0:3')
+            request(f'{paged}?since=bad', status=400)
+            output = 'escaped "tool" text\n' * 512
+            tool = 'sessions/' + request('sessions', {'ephemeral': True, 'messages': [
+                dict(role='assistant', tool_calls=[dict(id='one', function=dict(name='read', arguments='{}'))]),
+                dict(role='tool', tool_call_id='one', content=output)]}, status=201)['id']
+            compact = urllib.request.Request(url + '/v1/' + tool, headers={**headers, 'Abra-Compact': 'tools'})
+            with urllib.request.urlopen(compact, timeout=3) as response:
+                body = response.read()
+                assert len(body) < len(output)
+                view = json.loads(body)
+            result = view['messages'][1]
+            assert result['content'] == '' and view['compactTools'] and result['outputBytes'] == len(output.encode())
+            detail = f"{tool}?output={view['historyEpoch']}:{result['deferred']}"
+            assert request(detail)['output'] == request(tool)['messages'][1]['content'] == output
+            request(tool, {'reset': True}, method='PATCH')
+            request(detail, status=409)
+            request(tool, method='DELETE')
             request(paged, method='DELETE')
             large = [{'role': 'user', 'content': 'x' * (4 * 1024 * 1024 + 1)}]
             imported = request('sessions', {'messages': large}, status=201, timeout=15)
@@ -923,6 +1075,7 @@ if __name__ == '__main__':
                 with tempfile.TemporaryDirectory() as home:
                     road_pairing(cmd, Path(home))
                 sys.exit(0)
+            cached_tabs(cmd, Path(tmp))
             exercise(cmd, Path(tmp), server)
             shared_clients(cmd, Path(tmp), server)
             with tempfile.TemporaryDirectory() as remote:
