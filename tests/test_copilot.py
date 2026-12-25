@@ -259,7 +259,8 @@ def test(cmd, work):
         tty.expect(b'95% cached')
         rows = tty.redraw(112)
         assert rows[0].strip().startswith('Greeting tools'), rows
-        assert rows[29].strip().endswith('╯') and '130.5k/262.1k tokens' in rows[30], rows
+        assert rows[28].strip().endswith('╯') and not rows[29].strip(), rows
+        assert '130.5k/262.1k tokens' in rows[30], rows
         assert '\x1b[0m\x1b[22;2m130.5k/262.1k tokens · 95% cached' in tty.redraw(112, raw=True)[30]
         assert any('+ 1 bash · 1 read · 1 failed' in row and 'unknown' not in row for row in rows), rows
         assert 'abra-' not in ''.join(rows)
