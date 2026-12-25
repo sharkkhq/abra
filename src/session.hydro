@@ -1933,11 +1933,16 @@ function read_payload(fd: i64, payload_off: u64, codec: u8, raw_len: usize, disk
 end
 
 export function session_branch_path(s: *const Session, leaf_id: u32, out_ids: *buf.Buf): bool
+	return session_branch_suffix(s, leaf_id, 0, out_ids)
+end
+
+// Include first_id and reject a stale index pointing outside this branch.
+export function session_branch_suffix(s: *const Session, leaf_id: u32, first_id: u32, out_ids: *buf.Buf): bool
 	if s.failed ~= 0 then
 		return false
 	end
 	if leaf_id == 0 then
-		return true
+		return first_id == 0
 	end
 	if leaf_id > s.node_count then
 		return false
@@ -1956,8 +1961,13 @@ export function session_branch_path(s: *const Session, leaf_id: u32, out_ids: *b
 			out_ids.len = start_len
 			return false
 		end
-		cur = s.nodes[(cur - 1) as usize].parent_id
 		steps = steps + 1
+		if cur == first_id then break end
+		cur = s.nodes[(cur - 1) as usize].parent_id
+	end
+	if cur ~= first_id then
+		out_ids.len = start_len
+		return false
 	end
 
 	// Reverse the pushed u32 IDs in place into root-to-leaf order

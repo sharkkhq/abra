@@ -98,15 +98,16 @@ end
 // Complete the provider's tool protocol without making up a successful result.
 // Only the projection gets these explicit notices. Never replay an effect.
 function interrupted(ids: *const buf.Buf, index: usize, sent: u64, messages: *buf.Buf, stats: *Stats): bool
-	local obj: buf.Buf
-	if not buf.buf_init(&obj, 0) then return false end
-	defer buf.buf_free(&obj)
 	local msg: *const u8 = "Interrupted before dispatch."
 	if (index as u64) < sent then
 		msg = "Outcome unknown after interruption. Verify effects before retrying."
 		stats.uncertain = true
 	end
 	stats.interrupted = true
+	if (messages as u64) == 0 then return true end
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, 0) then return false end
+	defer buf.buf_free(&obj)
 	return buf.buf_push_cstr(&obj, "{\"role\":\"tool\",\"tool_call_id\":") and buf.buf_push_json_str(&obj, ids.ptr, ids.len) and
 		buf.buf_push_cstr(&obj, ",\"content\":") and buf.buf_push_json_str(&obj, msg, buf.cstr_len(msg)) and buf.buf_push_byte(&obj, 125) and append(messages, obj.ptr, obj.len)
 end
@@ -129,12 +130,14 @@ end
 struct TurnTime
 	offset: u64
 	last_ms: u64
+	first_id: u32
 end
 
 export function index_turn(times: *buf.Buf, offset: u64, ms: u64): bool
 	local turn: TurnTime
 	turn.offset = offset
 	turn.last_ms = ms
+	turn.first_id = 0
 	return buf.buf_push_bytes(times, &turn as *const u8, sizeof(TurnTime))
 end
 
@@ -151,9 +154,33 @@ export function recent_offset(times: *const buf.Buf, before: u64, span_ms: u64):
 end
 
 export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf): bool
+	return replay(s, messages, count, stats, cards, times, 0)
+end
+
+// Page into request-local buffers. Start at a whole turn even for a tail
+// inside a tool exchange; the serializer can trim that turn after replay.
+export function restore_page(s: *const sess.Session, times: *const buf.Buf, offset: u64, total: u64, messages: *buf.Buf, cards: *buf.Buf, base: *u64): bool
+	local turns = times.ptr as *const TurnTime
+	local i = times.len / sizeof(TurnTime)
+	while i > 0 and turns[i - 1].offset > offset do i -= 1 end
+	local first: u32 = 0
+	base[0] = 0
+	if i > 0 and turns[i - 1].offset > 0 then
+		first = turns[i - 1].first_id
+		base[0] = turns[i - 1].offset
+	end
+	local stats: Stats
+	local count: u64 = 0
+	return replay(s, messages, &count, &stats, cards, 0 as *buf.Buf, first) and count + base[0] == total
+end
+
+// A null message sink builds only metadata and turn positions. Tool call
+// cardinality still matters: missing results occupy synthetic message slots.
+function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf, first: u32): bool
+	local render = (messages as u64) ~= 0
 	if (times as u64) ~= 0 then buf.buf_clear(times) end
 	if (cards as u64) ~= 0 then buf.buf_clear(cards) end
-	buf.buf_clear(messages)
+	if render then buf.buf_clear(messages) end
 	count[0] = 0
 	host.mem_zero(stats as *u8, sizeof(Stats))
 	if s.hdr.leaf_id == 0 then return true end
@@ -175,7 +202,7 @@ export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, coun
 	local calls: json.JsonDoc
 	json.json_doc_init(&calls)
 	defer json.json_doc_free(&calls)
-	if not sess.session_branch_path(s, s.hdr.leaf_id, &ids) then return false end
+	if not sess.session_branch_suffix(s, s.hdr.leaf_id, first, &ids) then return false end
 	local path = ids.ptr as *const u32
 	local pending: i32 = -1
 	local position: usize = 0
@@ -190,7 +217,9 @@ export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, coun
 			local node = &s.nodes[(path[i] - 1) as usize]
 			kind = node.kind; flags = node.flags
 			buf.buf_clear(&pay)
-			if not sess.session_read_payload(s, path[i], &pay) then return false end
+			local need = render or kind == sess.REC_TOOL_CALL or kind == sess.REC_CONTEXT_EDIT or kind == sess.REC_USAGE or
+				(kind == sess.REC_CUSTOM and flags == DISPATCH)
+			if need and not sess.session_read_payload(s, path[i], &pay) then return false end
 			i += 1
 			if kind == sess.REC_SESSION_INFO and flags == CHAT_TITLE then
 				stats.title_id = path[i - 1]
@@ -228,9 +257,7 @@ export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, coun
 					stats.turns = counter(&doc, 0); stats.input = counter(&doc, 1)
 					stats.output = counter(&doc, 2); stats.cached = counter(&doc, 3)
 					stats.interrupted = counter(&doc, 4) ~= 0
-					if doc.toks[0].size >= 7 then
-						stats.rate = counter(&doc, 5); stats.cache_read = counter(&doc, 6)
-					end
+					stats.rate = counter(&doc, 5); stats.cache_read = counter(&doc, 6)
 				end
 				continue
 			elseif kind ~= sess.REC_USER and kind ~= sess.REC_ASSISTANT and kind ~= sess.REC_TOOL_CALL and kind ~= sess.REC_TOOL_RESULT then
@@ -254,18 +281,21 @@ export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, coun
 			if not json.json_parse(&calls, call.ptr, call.len) then return false end
 			local role, size = json.json_raw_slice(&calls, json.json_obj_get(&calls, 0, "role", 4))
 			pending = json.json_arr_get(&calls, json.json_obj_get(&calls, 0, "tool_calls", 10), 0)
-			if pending < 0 or not buf.bytes_eq(role, size, "assistant", 9) or not append(messages, call.ptr, call.len) then return false end
+			if pending < 0 or not buf.bytes_eq(role, size, "assistant", 9) or (render and not append(messages, call.ptr, call.len)) then return false end
 			position = 0; sent = 0
 			stats.interrupted = true
 		elseif kind == sess.REC_TOOL_RESULT then
 			if flags ~= sess.FLAG_MESSAGE_JSON then continue end
-			local doc: json.JsonDoc
-			json.json_doc_init(&doc)
-			defer json.json_doc_free(&doc)
-			if pending < 0 or not json.json_parse(&doc, pay.ptr, pay.len) then return false end
-			local role, size = json.json_raw_slice(&doc, json.json_obj_get(&doc, 0, "role", 4))
-			if not buf.bytes_eq(role, size, "tool", 4) or not extract(&calls, pending, "id", &id) or not extract(&doc, 0, "tool_call_id", &obj) or
-				not buf.bytes_eq(id.ptr, id.len, obj.ptr, obj.len) or not append(messages, pay.ptr, pay.len) then return false end
+			if pending < 0 then return false end
+			if render then
+				local doc: json.JsonDoc
+				json.json_doc_init(&doc)
+				defer json.json_doc_free(&doc)
+				if not json.json_parse(&doc, pay.ptr, pay.len) then return false end
+				local role, size = json.json_raw_slice(&doc, json.json_obj_get(&doc, 0, "role", 4))
+				if not buf.bytes_eq(role, size, "tool", 4) or not extract(&calls, pending, "id", &id) or not extract(&doc, 0, "tool_call_id", &obj) or
+					not buf.bytes_eq(id.ptr, id.len, obj.ptr, obj.len) or not append(messages, pay.ptr, pay.len) then return false end
+			end
 			pending = calls.toks[pending as usize].next_sib
 			position += 1
 		else
@@ -273,13 +303,15 @@ export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, coun
 			if kind == sess.REC_ASSISTANT then prefix = "{\"role\":\"assistant\",\"content\":" end
 			stats.interrupted = kind == sess.REC_USER
 			buf.buf_clear(&obj)
-			if not buf.buf_push_cstr(&obj, prefix) or not buf.buf_push_json_str(&obj, pay.ptr, pay.len) or
-				not buf.buf_push_byte(&obj, 125) or not append(messages, obj.ptr, obj.len) then return false end
+			if render and (not buf.buf_push_cstr(&obj, prefix) or not buf.buf_push_json_str(&obj, pay.ptr, pay.len) or
+				not buf.buf_push_byte(&obj, 125) or not append(messages, obj.ptr, obj.len)) then return false end
 		end
 		if (times as u64) ~= 0 then
 			local ms = s.nodes[(path[i - 1] - 1) as usize].ts_ms
 			if kind == sess.REC_USER or times.len == 0 then
 				if not index_turn(times, count[0], ms) then return false end
+				local turns = times.ptr as *TurnTime
+				turns[times.len / sizeof(TurnTime) - 1].first_id = path[i - 1]
 			else
 				local turns = times.ptr as *TurnTime
 				turns[times.len / sizeof(TurnTime) - 1].last_ms = ms
