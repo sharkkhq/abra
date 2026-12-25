@@ -31,6 +31,34 @@ class Provider(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers['Content-Length']))
         obj = json.loads(raw.decode('utf-8'))
         self.server.requests.append(obj)
+        if self.path in ('/api/chat', '/v1/completions') or 'optional fixture' in str(obj):
+            status, mime = 200, 'application/json'
+            if self.path == '/api/chat':
+                mime = 'application/x-ndjson'
+                if obj['messages'][-1]['role'] == 'user':
+                    message = dict(role='assistant', content='', tool_calls=[dict(function=dict(name='read', arguments=dict(path='a.txt')))])
+                    chunks = [dict(message=message, done=False)]
+                else:
+                    chunks = [dict(message=dict(content=s), done=False) for s in ('na', 'tive')]
+                chunks.append(dict(message=dict(content=''), done=True, done_reason='stop', prompt_eval_count=40, eval_count=2))
+                data = '\n'.join(map(json.dumps, chunks)).encode()
+            elif self.path == '/v1/completions':
+                mime = 'text/event-stream'
+                data = b'data: {"choices":[{"text":"leg"}]}\n\ndata: {"choices":[{"text":"acy","finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            elif 'stream_options' in obj:
+                status = 422
+                data = b'{"error":{"message":"stream_options not supported"}}'
+            elif 'parallel_tool_calls' in obj:
+                status = 400
+                data = b'{"error":{"message":"unknown field parallel_tool_calls"}}'
+            else:
+                data = json.dumps(dict(choices=[dict(message=dict(content='compatible'))]), indent=2).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if 'attachment fixture' in str(obj):
             if 'contents' in obj:
                 data = json.dumps({'candidates': [{'content': {'parts': [{'text': 'ok'}]}, 'finishReason': 'STOP'}]}).encode()
@@ -337,6 +365,43 @@ def run(cmd, root, mock):
     log.unlink()
     log.symlink_to(root/'a.txt')
     assert b'could not append' in reject() and (root/'a.txt').read_text() == 'alfa'
+
+    for wire, expected in [('openai-legacy', 'legacy'), ('ollama', 'native'), ('openai-compat', 'compatible')]:
+        native = wire == 'ollama'
+        mock.catalog = {'models': [dict(model='family/large', context_length=8192)]} if native else {'data': [dict(name='family/large', context_length=8192, supports_parallel_tool_calls=True)]}
+        config.write_text(settings.replace('openai-compat', wire).replace(base, base[:-3] if native else base))
+        mock.requests.clear()
+        p = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'fixture', '--no-plugins'], env=env, cwd=root,
+                             stderr=subprocess.PIPE, text=True)
+        try:
+            url = p.stderr.readline().split()[-1]
+            target = 'sessions/' + req('sessions', {'ephemeral': True}, status=201)['id']
+            assert req(target + '/context')['advertisedWindow'] == 8192
+            assert mock.lookups[-1] == ('/api/tags' if native else '/v1/models')
+            message = 'optional fixture'
+            if native:
+                png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+                message = dict(text='[file: image.png #1123456789abcdef01234567] optional fixture',
+                               files=[dict(mime='image/png', data=png)])
+            result = req(target + '/prompt', {'message': message})
+            assert result['text'] == expected, result
+            first = mock.requests[0]
+            assert first['model'] == 'family/large' and first['stream']
+            if native:
+                assert first['tools'] and 'stream_options' not in first
+                assert first['messages'][-1]['images'] == [png] and isinstance(first['messages'][-1]['content'], str)
+                call, tool = mock.requests[1]['messages'][-2:]
+                assert call['tool_calls'][0]['function']['arguments'] == {'path': 'a.txt'}
+                assert tool['tool_name'] == 'read' and 'alfa' in tool['content']
+            elif wire == 'openai-legacy':
+                assert first['prompt'].endswith('optional fixture\nassistant:') and 'tools' not in first and 'messages' not in first
+            else:
+                assert len(mock.requests) == 3 and 'stream_options' in first and first['parallel_tool_calls']
+                assert mock.requests[1] == {k: v for k, v in first.items() if k != 'stream_options'}
+                assert mock.requests[2] == {k: v for k, v in mock.requests[1].items() if k != 'parallel_tool_calls'}
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
 
     # Input and output fields have different meanings. Match only the selected
     # model and keep provider overrides and discovery results separate.

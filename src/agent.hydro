@@ -3238,6 +3238,8 @@ function display_provider(out: *buf.Buf, p: *const u8, n: usize): bool
 	if buf.bytes_ieq(p, n, "github-copilot", 14) or buf.bytes_ieq(p, n, "copilot", 7) then return buf.buf_push_cstr(out, "GitHub Copilot") end
 	if buf.bytes_ieq(p, n, "copilot-oauth", 13) then return buf.buf_push_cstr(out, "GitHub Copilot OAuth") end
 	if buf.bytes_ieq(p, n, "openai", 6) then return buf.buf_push_cstr(out, "OpenAI") end
+	if buf.bytes_ieq(p, n, "ollama", 6) then return buf.buf_push_cstr(out, "Ollama") end
+	if buf.bytes_ieq(p, n, "openai-legacy", 13) then return buf.buf_push_cstr(out, "OpenAI Legacy") end
 	if buf.bytes_ieq(p, n, "openai-compat", 13) then return buf.buf_push_cstr(out, "OpenAI Compatible") end
 	if buf.bytes_ieq(p, n, "openai-responses", 16) then return buf.buf_push_cstr(out, "OpenAI Responses") end
 	if buf.bytes_ieq(p, n, "anthropic", 9) then return buf.buf_push_cstr(out, "Anthropic") end
@@ -4357,7 +4359,7 @@ function print_help()
 	print_stdout("  abra acp models                       Refresh and list Antigravity models\n")
 	print_stdout("  abra copilot login [--device-code]      Authorize GitHub Copilot and load seat models\n")
 	print_stdout("  abra copilot status | models            Validate access or list enabled model IDs\n")
-	print_stdout("  --provider <deepseek|openai|anthropic|gemini|github-copilot|copilot-oauth|acp>\n")
+	print_stdout("  --provider <deepseek|openai|openai-responses|openai-legacy|ollama|anthropic|gemini|github-copilot|copilot-oauth|acp>\n")
 	print_stdout("  --model <id>              Model ID (or acp/<gemini-model> for Gemini via ACP)\n")
 	print_stdout("  --base-url <url>          Override API base URL\n")
 	print_stdout("  --connect <url>           Connect to remote `abra serve` HTTP/SSE server\n")
@@ -4466,7 +4468,11 @@ function configure_provider_defaults(a: *AgentState, prov_name: *const u8, prov_
 		local _cdm = buf.buf_push_bytes(&a.p_cfg.model, d_model.ptr as *const u8, d_model.len)
 	end
 	local _cdmn = buf.buf_ensure_nul(&a.p_cfg.model)
-	if a.p_cfg.api_key.len == 0 then
+	if a.p_cfg.model.len == 0 and (wire == prov.PROV_LEGACY or wire == prov.PROV_OLLAMA) then
+		print_stderr("Specify --model with this provider or configure a default model via /provider.\n")
+		return false
+	end
+	if a.p_cfg.api_key.len == 0 and d_env.len > 0 then
 		local kp, kl = buf.env_get(a.envp, d_env.ptr as *const u8, d_env.len)
 		if ((kp as u64) == 0 or kl == 0) and a.p_cfg.kind == prov.PROV_GITHUB_COPILOT then
 			local kp2, kl2 = buf.env_get(a.envp, "GH_TOKEN", 8)
@@ -4887,6 +4893,10 @@ function run_preset_provider_wizard(a: *AgentState, name: *const u8, len: usize)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Unknown provider. Run /provider to add one.")
 		return
 	end
+	if entry.wire == prov.PROV_OLLAMA or entry.wire == prov.PROV_LEGACY then
+		custom_provider_details(a, &entry)
+		return
+	end
 	local _key, key_len = buf.env_get(a.envp, entry.api_key_env.ptr, entry.api_key_env.len)
 	if key_len == 0 then
 		local title: buf.Buf
@@ -4912,7 +4922,7 @@ function custom_provider_name(url: *const buf.Buf, name: *buf.Buf): bool
 		if c <= 32 or c == 127 or c == 63 or c == 35 or c == 64 then return false end
 		i += 1
 	end
-	return buf.buf_push_bytes(name, ((url.ptr as u64) + (parts[2] as u64)) as *const u8, parts[3] as usize)
+	return name.len > 0 or buf.buf_push_bytes(name, ((url.ptr as u64) + (parts[2] as u64)) as *const u8, parts[3] as usize)
 end
 
 function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bool
@@ -4942,7 +4952,11 @@ function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bo
 		return false
 	end
 	if ids.len == 0 then
-		if not tui.tui_input(&a.tui_st, "Model list unavailable", "Enter a model ID", false, &entry.default_model) then return false end
+		local hint = "Enter a model ID"
+		if status == 0 then hint = "Connection failed or timed out; enter model ID"
+		elseif status == 200 then hint = "No usable IDs returned; enter model ID"
+		elseif status == 404 then hint = "Catalog not found; check base URL or enter model ID" end
+		if not tui.tui_input(&a.tui_st, "Model list unavailable", hint, false, &entry.default_model) then return false end
 		if prov.valid_model_id(entry.default_model.ptr, entry.default_model.len) then return true end
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter a model ID without spaces.")
 		return false
@@ -4975,12 +4989,20 @@ function run_custom_provider_wizard(a: *AgentState)
 	local _w1 = tui.tui_menu_add_cstr(&wire_menu, "anthropic", "Anthropic Messages (/v1/messages)")
 	local _w2 = tui.tui_menu_add_cstr(&wire_menu, "openai-responses", "OpenAI Responses (/responses)")
 	local _w3 = tui.tui_menu_add_cstr(&wire_menu, "gemini", "Google Gemini GenerateContent")
+	local _w4 = tui.tui_menu_add_cstr(&wire_menu, "openai-legacy", "OpenAI text completions (/completions, no tools)")
+	local _w5 = tui.tui_menu_add_cstr(&wire_menu, "ollama", "Ollama native (/api/chat)")
 
 	local wchoice = tui.tui_select(&a.tui_st, "API type", &wire_menu, 0, false)
 	if wchoice < 0 then return end
 	local wire, len = tui.menu_get_label(&wire_menu, wchoice as usize)
 	entry.wire = pstore.wire_cstr_to_kind(wire, len)
-	if not tui.tui_input(&a.tui_st, "Base URL", "https://api.example.com/v1", false, &entry.base_url) then return end
+	custom_provider_details(a, &entry)
+end
+
+function custom_provider_details(a: *AgentState, entry: *pstore.SavedProvider)
+	local hint = "https://api.example.com/v1"
+	if entry.wire == prov.PROV_OLLAMA then hint = "http://localhost:11434" end
+	if not tui.tui_input(&a.tui_st, "Base URL", hint, false, &entry.base_url) then return end
 	if not custom_provider_name(&entry.base_url, &entry.name) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter an HTTP or HTTPS base URL without credentials, query or fragment.")
 		return
@@ -5002,7 +5024,7 @@ function run_custom_provider_wizard(a: *AgentState)
 		end
 	end
 
-	if choose_provider_model(a, &entry) then activate_provider(a, &entry) end
+	if choose_provider_model(a, entry) then activate_provider(a, entry) end
 end
 
 function run_remove_provider_wizard(a: *AgentState)
@@ -5270,7 +5292,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 			// Leave type-ahead for the picker, not the busy-turn composer.
 			local _acp_ref = refresh_catalog(a, false, false)
 		end
-		got = pstore.provider_store_models_json(&a.prov_store as *const pstore.ProviderStore, &mjson) and mjson.len > 0
+		got = pstore.picker_models_json(&a.prov_store, a.envp, &mjson) and mjson.len > 0
 	end
 	if not got then return true end
 	local doc: json.JsonDoc

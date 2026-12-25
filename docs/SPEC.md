@@ -293,11 +293,14 @@ Abra uses **one** clean engine with zero-overhead invariants plus optional model
 
 ---
 
-## 7. Multi-Provider LLM Wire Layer (4 Protocols + Pure Sapphire Copilot SDK)
+## 7. Multi-Provider LLM Wire Layer
 
-Following Pi's *"Four APIs"* principle — plus first-class native **GitHub Copilot** support — Abra implements four native streaming HTTP/TLS 1.3 drivers directly on Sapphire `std/net/tls13.asm` + `std/net/https.asm` + `std/net/http_chunked.asm` + `std/json.asm`, alongside a standalone pure-Sapphire Copilot SDK:
+Abra implements native streaming HTTP drivers alongside a standalone pure-Sapphire Copilot SDK. Two additional wire formats support local inference:
 
-1. **`openai-completions`** — `POST /v1/chat/completions` (SSE). Covers OpenAI, Ollama, vLLM, llama.cpp, LM Studio, OpenRouter, Groq, Cerebras, DeepSeek, Mistral, xAI, Together, Fireworks, and any self-hosted server. Includes explicit per-provider **compat quirk flags** in `models.toml`:
+- **`openai-legacy`** — `POST /v1/completions` (SSE or JSON). Role-delimited text prompt, `choices[].text` responses, no native tools or images. Shares `/v1/models` discovery with Chat Completions and Responses.
+- **`ollama`** — `GET /api/tags` and `POST /api/chat` (NDJSON). Native image arrays, object-valued tool arguments, named tool results and final token counts.
+
+1. **`openai-compat`** — `POST /v1/chat/completions` (SSE). Covers OpenAI, Ollama, vLLM, llama.cpp, LM Studio, OpenRouter, Groq, Cerebras, DeepSeek, Mistral, xAI, Together, Fireworks, and any self-hosted server. Includes explicit per-provider **compat quirk flags** in `models.toml`:
    - `supports_developer_role: bool`
    - `max_tokens_field: "max_completion_tokens" | "max_tokens"`
    - `supports_store: bool`

@@ -320,6 +320,8 @@ end
 // ============================================================================
 
 export function wire_kind_to_cstr(wire: u32): *const u8
+	if wire == prov.PROV_LEGACY then return "openai-legacy" end
+	if wire == prov.PROV_OLLAMA then return "ollama" end
 	if wire == prov.PROV_ANTHROPIC then
 		return "anthropic"
 	elseif wire == prov.PROV_OPENAI_RESPONSES then
@@ -337,6 +339,8 @@ export function wire_kind_to_cstr(wire: u32): *const u8
 end
 
 export function wire_cstr_to_kind(ptr: *const u8, len: usize): u32
+	if buf.bytes_ieq(ptr, len, "openai-legacy", 13) then return prov.PROV_LEGACY end
+	if buf.bytes_ieq(ptr, len, "ollama", 6) then return prov.PROV_OLLAMA end
 	if buf.bytes_ieq(ptr, len, "copilot-oauth", 13) then return prov.PROV_COPILOT_OAUTH end
 	if (ptr as u64) == 0 or len == 0 then
 		return prov.PROV_OPENAI_COMPAT
@@ -613,7 +617,7 @@ export function provider_store_load(s: *ProviderStore, path_cstr: *const u8): bo
 			if ev.int_val ~= 0 then cur.parallel_tool_calls = prov.CALLS_MULTI end
 		elseif kind == toml.TOML_KV_INT then
 			if in_prov ~= 0 and _ev_key_is(&ev, "wire" as *const u8, 4) then
-				if ev.int_val >= 0 and ev.int_val <= 6 then
+				if ev.int_val >= 0 and ev.int_val <= (prov.PROV_OLLAMA as i64) then
 					cur.wire = ev.int_val as u32
 				end
 			end
@@ -1053,6 +1057,16 @@ export function provider_builtin_defaults(name_ptr: *const u8, name_len: usize, 
 		url_s = "https://api.openai.com/v1" as *const u8
 		model_s = "gpt-5" as *const u8
 		env_s = "OPENAI_API_KEY" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "ollama", 6) then
+		wire = prov.PROV_OLLAMA
+		url_s = "http://localhost:11434"
+		model_s = ""
+		env_s = ""
+	elseif buf.bytes_ieq(name_ptr, name_len, "openai-legacy", 13) then
+		wire = prov.PROV_LEGACY
+		url_s = "https://api.openai.com/v1"
+		model_s = ""
+		env_s = ""
 	elseif buf.bytes_ieq(name_ptr, name_len, "openai-responses" as *const u8, 16) then
 		wire = prov.PROV_OPENAI_RESPONSES
 		url_s = "https://api.openai.com/v1" as *const u8
@@ -1694,6 +1708,10 @@ export function role_models_json(s: *ProviderStore, envp: *const u64, seen: *buf
 end
 
 export function provider_store_models_json(s: *const ProviderStore, out: *buf.Buf): bool
+	return picker_models_json(s, 0 as *const u64, out)
+end
+
+export function picker_models_json(s: *const ProviderStore, envp: *const u64, out: *buf.Buf): bool
 	if (out as u64) == 0 then
 		return false
 	end
@@ -1728,6 +1746,9 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 			end
 			if buf.bytes_ieq(nptr, nlen, "deepseek" as *const u8, 8) then
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "deepseek-flash") or not _models_acc_emit_cstr(&acc, out, nptr, nlen, "deepseek-v4-pro") then return false end
+			elseif (envp as u64) ~= 0 and (p.wire == prov.PROV_LEGACY or p.wire == prov.PROV_OLLAMA or
+				((p.wire == prov.PROV_OPENAI_COMPAT or p.wire == prov.PROV_OPENAI_RESPONSES) and not buf.bytes_eq(p.base_url.ptr, p.base_url.len, "https://api.openai.com/v1", 25))) then
+				if not _emit_provider_roles(&acc, out, p, envp) then return false end
 			elseif buf.bytes_ieq(nptr, nlen, "anthropic" as *const u8, 9) or p.wire == prov.PROV_ANTHROPIC then
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "claude-sonnet-4-5" as *const u8) then
 					return false
@@ -1738,7 +1759,7 @@ export function provider_store_models_json(s: *const ProviderStore, out: *buf.Bu
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "claude-haiku-4-5" as *const u8) then
 					return false
 				end
-			elseif buf.bytes_ieq(nptr, nlen, "openai" as *const u8, 6) or buf.bytes_ieq(nptr, nlen, "openai-responses" as *const u8, 16) or p.wire == prov.PROV_OPENAI_RESPONSES then
+			elseif buf.bytes_ieq(nptr, nlen, "openai" as *const u8, 6) or buf.bytes_ieq(nptr, nlen, "openai-responses" as *const u8, 16) then
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "gpt-5" as *const u8) then
 					return false
 				end

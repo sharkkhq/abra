@@ -545,7 +545,9 @@ def provider_setup(cmd, work):
                 catalog = {'models': [dict(name='models/embedding', supportedGenerationMethods=['embedContent']),
                                       dict(name='models/only', supportedGenerationMethods=['generateContent'])]}
             elif self.path == '/v1/models':
-                catalog = {'data': [dict(id='bad\nmodel'), dict(id='first'), dict(id='org/second')]}
+                catalog = {'data': [dict(id='bad\nmodel'), 'first', dict(id='org/second')]}
+            elif self.path == '/api/tags':
+                catalog = {'models': [dict(name='tiny:latest'), dict(model='large:7b')]}
             else:
                 self.send_error(401 if self.path == '/denied/models' else 404)
                 return
@@ -589,6 +591,19 @@ def provider_setup(cmd, work):
             assert 'gem-key' not in config.read_text() and settings['provider'][-1]['api_key_env'] == 'CUSTOM_API_KEY'
             models = {p['name']: p['default_model'] for p in settings['provider']}
             assert models['127.0.0.1-gemini'] == 'only' and models['127.0.0.1'] == 'org/second'
+            tty.send(custom + b'\x1b[B' * 5 + b'\r' + base + b'\r')
+            tty.expect(b'Provider name already in use')
+            tty.send(b'-ollama\r\r\r')
+            tty.expect(b'Select Model')
+            assert calls[-1] == ('/api/tags', None, None)
+            tty.send(b'large\r')
+            tty.expect(b'Provider switched to 127.0.0.1-ollama')
+            entry = tomllib.loads(config.read_text())['provider'][-1]
+            assert entry['wire'] == 'ollama' and entry['default_model'] == 'large:7b'
+            tty.send(b'/model\r')
+            tty.expect(b'Select Model')
+            menu = tty.expect(b'Esc cancel')
+            assert b'tiny:latest' in menu and b'first' in menu, menu
         finally:
             tty.close()
             srv.shutdown()

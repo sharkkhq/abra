@@ -1,5 +1,5 @@
 // src/provider.hydro — Abra Multi-Provider LLM Wire Layer
-// Native support for OpenAI Completions, Anthropic Messages, OpenAI Responses,
+// Native support for OpenAI Chat, Completions and Responses, Ollama, Anthropic Messages,
 // Google Gemini, and Direct GitHub Copilot (short-lived token exchange + seat routing).
 // Zero artificial limits: all buffers use growable buf.Buf.
 
@@ -23,6 +23,8 @@ export const PROV_GEMINI: u32 = 3
 export const PROV_GITHUB_COPILOT: u32 = 4
 export const PROV_ACP: u32 = 5
 export const PROV_COPILOT_OAUTH: u32 = 6
+export const PROV_LEGACY: u32 = 7
+export const PROV_OLLAMA: u32 = 8
 
 // ---- Tool Emission Flags ----
 
@@ -113,6 +115,8 @@ export struct ProviderCfg
 	calls_mode: u16
 	model_checked: bool
 	no_images: bool
+	omit_usage: bool
+	omit_parallel: bool
 	attachment_home: *const buf.Buf
 end
 const assert(sizeof(ProviderCfg) == 392)
@@ -157,6 +161,7 @@ const assert(sizeof(SseTcAcc) == 80)
 const SSE_MODE_OPENAI: u32 = 0
 const SSE_MODE_ANTHROPIC: u32 = 1
 const SSE_MODE_RESPONSES: u32 = 2
+const SSE_MODE_OLLAMA: u32 = 3
 
 // Live SSE streaming state shared with the HTTP chunk callback.
 struct SseStream
@@ -177,7 +182,7 @@ struct SseStream
 	got_chunk: u32
 	done: u32
 	mode: u32
-	_pad_mode: u32
+	raw_json: bool
 end
 
 region text
@@ -193,6 +198,8 @@ export function reset_model(cfg: *ProviderCfg, calls: u16)
 	cfg.calls_mode = calls
 	cfg.model_checked = false
 	cfg.no_images = false
+	cfg.omit_usage = false
+	cfg.omit_parallel = false
 end
 
 export function provider_cfg_init(cfg: *ProviderCfg)
@@ -1003,6 +1010,10 @@ function _build_url(cfg: *ProviderCfg, out: *buf.Buf): bool
 	if not _base_url(cfg, out) then return false end
 	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
 		return buf.buf_push_cstr(out, "/chat/completions" as *const u8)
+	elseif cfg.kind == PROV_LEGACY then
+		return buf.buf_push_cstr(out, "/completions")
+	elseif cfg.kind == PROV_OLLAMA then
+		return buf.buf_push_cstr(out, "/api/chat")
 	elseif cfg.kind == PROV_ANTHROPIC then
 		return buf.buf_push_cstr(out, "/v1/messages" as *const u8)
 	elseif cfg.kind == PROV_OPENAI_RESPONSES then
@@ -1040,7 +1051,7 @@ end
 function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
 	buf.buf_clear(out)
 	local ok = true
-	if cfg.kind == PROV_OPENAI_COMPAT then
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_LEGACY or cfg.kind == PROV_OLLAMA or cfg.kind == PROV_OPENAI_RESPONSES then
 		if cfg.api_key.len > 0 then
 			ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
 		end
@@ -1050,12 +1061,6 @@ function _build_headers(cfg: *ProviderCfg, out: *buf.Buf): bool
 		ok = _push_hdr_kv(out, "x-api-key: " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
 		ok = ok and buf.buf_push_cstr(out, "anthropic-version: 2023-06-01\r\n" as *const u8)
 		ok = ok and buf.buf_push_cstr(out, "content-type: application/json\r\n" as *const u8)
-		return ok
-	elseif cfg.kind == PROV_OPENAI_RESPONSES then
-		if cfg.api_key.len > 0 then
-			ok = _push_hdr_kv(out, "Authorization: Bearer " as *const u8, cfg.api_key.ptr as *const u8, cfg.api_key.len)
-		end
-		ok = ok and buf.buf_push_cstr(out, "Content-Type: application/json\r\n" as *const u8)
 		return ok
 	elseif cfg.kind == PROV_GEMINI then
 		if cfg.api_key.len > 0 then
@@ -1201,9 +1206,14 @@ function _catalog(cfg: *ProviderCfg, body: *const buf.Buf, ids: *buf.Buf)
 	defer buf.buf_free(&id)
 	while i >= 0 do
 		buf.buf_clear(&id)
-		local field: *const u8 = "id"
-		if cfg.kind == PROV_GEMINI then field = "name" end
-		if _json_field_str(&doc, i, field, &id) then
+		if doc.toks[i as usize].kind == json.JSON_STR then
+			if not _json_tok_string(&doc, i, &id) then return end
+		elseif cfg.kind == PROV_GEMINI then
+			local _name = _json_field_str(&doc, i, "name", &id)
+		elseif not _json_field_str(&doc, i, "id", &id) and not _json_field_str(&doc, i, "model", &id) then
+			local _name = _json_field_str(&doc, i, "name", &id)
+		end
+		if id.len > 0 then
 			local start: usize = 0
 			if cfg.kind == PROV_GEMINI and buf.bytes_starts_with(id.ptr, id.len, "models/", 7) then start = 7 end
 			local model = ((id.ptr as u64) + (start as u64)) as *const u8
@@ -1254,7 +1264,8 @@ export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	// OpenAI's official catalog currently publishes IDs only.
 	if (ids as u64) == 0 and buf.bytes_eq(url.ptr, url.len, "https://api.openai.com/v1", 25) then return 0 end
 	local path: *const u8 = "/models"
-	if cfg.kind == PROV_ANTHROPIC then path = "/v1/models"
+	if cfg.kind == PROV_OLLAMA then path = "/api/tags"
+	elseif cfg.kind == PROV_ANTHROPIC then path = "/v1/models"
 	elseif cfg.kind == PROV_GEMINI then path = "/v1beta/models" end
 	if not buf.buf_push_cstr(&url, path) or not _build_headers(cfg, &headers) then return 0 end
 	if cfg.insecure_tls == 0 and cfg.ca_pem.len == 0 and buf.bytes_starts_with(url.ptr, url.len, "https:", 6) then
@@ -1263,6 +1274,7 @@ export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	local lookup: Lookup
 	lookup.parent = cfg.progress
 	lookup.deadline = host.time_mono_ns() + 2000000000
+	if (ids as u64) ~= 0 and (cfg.progress as u64) ~= 0 then lookup.deadline = host.time_mono_ns() + 15000000000 end
 	local ui: progress.Progress
 	host.mem_zero(&ui as *u8, sizeof(progress.Progress))
 	ui.ctx = &lookup as u64; ui.on_tick = _lookup_tick
@@ -1445,11 +1457,12 @@ function _build_body_openai(
 		ok = ok and buf.buf_push_byte(out, 44)
 		ok = ok and buf.buf_push_bytes(out, inner_p, inner_len)
 	end
+	if cfg.kind == PROV_LEGACY or cfg.kind == PROV_OLLAMA then return ok and buf.buf_push_cstr(out, "]}") end
 	ok = ok and buf.buf_push_cstr(out, "],\"tools\":" as *const u8)
 	if not ok then
 		return false
 	end
-	if not _emit_tools_openai(out, cfg.enable_chai ~= 0, cfg.tool_flags) or not _parallel_option(cfg, out) then
+	if not _emit_tools_openai(out, cfg.enable_chai ~= 0, cfg.tool_flags) or (not cfg.omit_parallel and not _parallel_option(cfg, out)) then
 		return false
 	end
 	if cfg.kind == PROV_OPENAI_COMPAT and cfg.cache_key.len > 0 and cfg.base_url.len > 0 then
@@ -1472,6 +1485,7 @@ function _build_body_openai(
 		end
 	end
 	if cfg.stream_cb_fn ~= 0 then
+		if cfg.omit_usage then return buf.buf_push_cstr(out, ",\"stream\":true}") end
 		return buf.buf_push_cstr(out, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}" as *const u8)
 	end
 	return buf.buf_push_cstr(out, ",\"stream\":false}" as *const u8)
@@ -2471,7 +2485,7 @@ function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmRe
 	out.cached_tokens = cached
 end
 
-function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
+function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply, ollama: bool, streamed: bool): bool
 	local id_buf: buf.Buf
 	local name_buf: buf.Buf
 	local args_buf: buf.Buf
@@ -2483,17 +2497,21 @@ function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 	defer buf.buf_free(&args_buf)
 
 	local choices = _json_get(doc, 0, "choices" as *const u8)
-	if choices >= 0 then
+	if choices >= 0 or ollama then
 		local c0 = json.json_arr_get(doc, choices, 0)
+		if ollama then c0 = 0 end
 		if c0 >= 0 then
 			local fr = _json_get(doc, c0, "finish_reason" as *const u8)
 			if fr >= 0 then
 				local _sr = _json_tok_string(doc, fr, &out.stop_reason)
 			end
 			local msg = _json_get(doc, c0, "message" as *const u8)
+			if msg < 0 then local _legacy = _json_field_str(doc, c0, "text", &out.text) end
 			if msg >= 0 then
-				local _tx = _collect_content_text(doc, msg, &out.text)
-				if not _json_field_str(doc, msg, "reasoning_content" as *const u8, &out.reasoning) then
+				if not streamed and not _collect_content_text(doc, msg, &out.text) then return false end
+				if ollama then
+					local _thought = _json_field_str(doc, msg, "thinking", &out.reasoning)
+				elseif not _json_field_str(doc, msg, "reasoning_content" as *const u8, &out.reasoning) then
 					local _rz = _json_field_str(doc, msg, "reasoning" as *const u8, &out.reasoning)
 				end
 				local tcs = _json_get(doc, msg, "tool_calls" as *const u8)
@@ -2510,7 +2528,7 @@ function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 								buf.buf_clear(&args_buf)
 								local _gid = _json_field_str(doc, tci, "id" as *const u8, &id_buf)
 								if id_buf.len == 0 then
-									if not _synth_call_id(&id_buf, k) then
+									if not _synth_call_id(&id_buf, (out.tc_items.len / sizeof(ToolCallItem)) as u32) then
 										return false
 									end
 								end
@@ -2543,6 +2561,15 @@ function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply): bool
 		end
 	end
 
+	if ollama then
+		local done, valid = json.json_as_bool_loose(doc, _json_get(doc, 0, "done"))
+		if done and valid then
+			out.prompt_tokens = _json_field_u64(doc, 0, "prompt_eval_count")
+			out.completion_tokens = _json_field_u64(doc, 0, "eval_count")
+			local _reason = _json_field_str(doc, 0, "done_reason", &out.stop_reason)
+		end
+		return streamed or (done and valid)
+	end
 	local usage = _json_get(doc, 0, "usage" as *const u8)
 	_capture_openai_usage(doc, usage, out)
 	return true
@@ -2915,7 +2942,7 @@ function _sse_state_init(st: *SseStream, cfg: *ProviderCfg, out: *LlmReply, mode
 	st.got_chunk = 0
 	st.done = 0
 	st.mode = mode
-	st._pad_mode = 0
+	st.raw_json = false
 	json.json_doc_init(&st.doc)
 	local o1 = buf.buf_init(&st.line_buf, 0)
 	local o2 = buf.buf_init(&st.event_data, 0)
@@ -3111,6 +3138,8 @@ function _sse_dispatch_openai(st: *SseStream): i32
 				end
 			end
 			local delta = _json_get(&st.doc, c0, "delta" as *const u8)
+			if delta < 0 then delta = _json_get(&st.doc, c0, "message") end
+			if delta < 0 and _sse_emit_text_delta(st, _json_get(&st.doc, c0, "text")) ~= 0 then return 1 end
 			if delta >= 0 then
 				local cidx = _json_get(&st.doc, delta, "content" as *const u8)
 				local crc = _sse_emit_text_delta(st, cidx)
@@ -3496,12 +3525,33 @@ function _sse_dispatch_event(st: *SseStream, payload: *const u8, plen: usize): i
 		return _sse_dispatch_responses(st)
 	end
 	capture_model(&st.doc, 0, st.out)
+	if st.mode == SSE_MODE_OLLAMA then
+		local message = _json_get(&st.doc, 0, "message")
+		if _sse_emit_text_delta(st, _json_get(&st.doc, message, "content")) ~= 0 then return 1 end
+		if not _parse_openai_chat(&st.doc, st.out, true, true) then
+			_sse_fail(st, "invalid Ollama chat message")
+			return 1
+		end
+		local done, valid = json.json_as_bool_loose(&st.doc, _json_get(&st.doc, 0, "done"))
+		if done and valid then st.done = 1 end
+		return 0
+	end
+	if st.raw_json then st.done = 1 end
 	return _sse_dispatch_openai(st)
 end
 
 // Line-level SSE protocol parser: accumulates data: lines into event_data and
 // dispatches the joined event on a blank line (per the SSE specification).
 function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
+	// Some compatible servers ignore stream=true and return a JSON document.
+	if st.mode == SSE_MODE_OPENAI and st.got_chunk == 0 and st.event_data.len == 0 then
+		local p, n = _trim_ws_span(line, llen)
+		st.raw_json = n > 0 and p[0] == 123
+	end
+	if st.raw_json then
+		if not buf.buf_push_bytes(&st.event_data, line, llen) or not buf.buf_push_byte(&st.event_data, 10) then return 1 end
+		return 0
+	end
 	if llen == 0 then
 		if st.event_data.len == 0 then
 			return 0
@@ -3510,6 +3560,7 @@ function _sse_handle_line(st: *SseStream, line: *const u8, llen: usize): i32
 		st.event_data.len = 0
 		return r
 	end
+	if st.mode == SSE_MODE_OLLAMA then return _sse_dispatch_event(st, line, llen) end
 	// SSE comment line
 	if line[0] == 58 then
 		return 0
@@ -3704,6 +3755,7 @@ function _sse_reset_for_retry(st: *SseStream, out: *LlmReply)
 	buf.buf_clear(&st.tc_accs)
 	buf.buf_clear(&st.line_buf)
 	buf.buf_clear(&st.event_data)
+	st.raw_json = false
 	buf.buf_clear(&st.delta_buf)
 	buf.buf_clear(&st.tmp_buf)
 	json.json_doc_free(&st.doc)
@@ -3871,7 +3923,7 @@ function _sse_run_stream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, out: 
 		_fail_empty_reply(out, st2)
 		return false
 	end
-	if state.mode == SSE_MODE_ANTHROPIC or state.mode == SSE_MODE_RESPONSES then
+	if state.mode == SSE_MODE_ANTHROPIC or state.mode == SSE_MODE_RESPONSES or state.mode == SSE_MODE_OLLAMA then
 		if state.done == 0 then
 			_sse_fail(&state, "incomplete SSE stream" as *const u8)
 			if _reply_is_empty(out) then out.failure_class = FAILURE_EMPTY else out.failure_class = FAILURE_INVALID_RESPONSE end
@@ -3930,6 +3982,10 @@ function file_part(cfg: *ProviderCfg, doc: *const json.JsonDoc, out: *buf.Buf): 
 			buf.buf_push_cstr(out, "\",\"data\":\"") and buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, "\"}")
 	end
 	if cfg.no_images and not pdf then return false end
+	if kind == PROV_LEGACY then return false end
+	if kind == PROV_OLLAMA then
+		return not pdf and buf.buf_push_cstr(out, ",{\"image\":\"") and buf.buf_push_bytes(out, data, size) and buf.buf_push_cstr(out, "\"}")
+	end
 	if kind == PROV_ANTHROPIC or kind == PROV_GEMINI then
 		local prefix = ",{\"inlineData\":{\"mimeType\":\""
 		if kind == PROV_ANTHROPIC then
@@ -4040,6 +4096,91 @@ function attach_body(cfg: *ProviderCfg, body: *buf.Buf): bool
 	return true
 end
 
+// Translate after file expansion so snapshots are resolved only on user messages.
+function _local_body(cfg: *ProviderCfg, body: *buf.Buf): bool
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, body.ptr, body.len) then return false end
+	local messages = _json_get(&doc, 0, "messages")
+	local out: buf.Buf
+	local text: buf.Buf
+	local entries: buf.Buf
+	local pool: buf.Buf
+	if not buf.buf_init(&out, body.len) then return false end
+	defer buf.buf_free(&out)
+	if not buf.buf_init(&text, 0) then return false end
+	defer buf.buf_free(&text)
+	if not buf.buf_init(&entries, 0) then return false end
+	defer buf.buf_free(&entries)
+	if not buf.buf_init(&pool, 0) then return false end
+	defer buf.buf_free(&pool)
+	local legacy = cfg.kind == PROV_LEGACY
+	if not _ps(&out, "{\"model\":") or not buf.buf_push_json_str(&out, cfg.model.ptr, cfg.model.len) then return false end
+	if not legacy and not _ps(&out, ",\"messages\":[") then return false end
+	local first = json.json_arr_get(&doc, messages, 0)
+	local i = first
+	while i >= 0 do
+		local role, n = json.json_raw_slice(&doc, _json_get(&doc, i, "role"))
+		local calls = _json_get(&doc, i, "tool_calls")
+		if legacy then
+			if not buf.buf_push_bytes(&text, role, n) or not _ps(&text, ": ") or not _collect_content_text(&doc, i, &text) then return false end
+			if calls >= 0 and not _json_append_raw(&doc, calls, &text) then return false end
+			if not buf.buf_push_byte(&text, 10) then return false end
+		else
+			if i ~= first and not buf.buf_push_byte(&out, 44) then return false end
+			buf.buf_clear(&text)
+			if not _collect_content_text(&doc, i, &text) or not _ps(&out, "{\"role\":") or not buf.buf_push_json_str(&out, role, n) or
+				not _ps(&out, ",\"content\":") or not buf.buf_push_json_str(&out, text.ptr, text.len) then return false end
+			local part = json.json_arr_get(&doc, _json_get(&doc, i, "content"), 0)
+			local images = false
+			while part >= 0 do
+				local image, size = json.json_raw_slice(&doc, _json_get(&doc, part, "image"))
+				if size > 0 then
+					if images then
+						if not buf.buf_push_byte(&out, 44) then return false end
+					elseif not _ps(&out, ",\"images\":[") then return false end
+					images = true
+					if not buf.buf_push_json_str(&out, image, size) then return false end
+				end
+				part = doc.toks[part as usize].next_sib
+			end
+			if images and not buf.buf_push_byte(&out, 93) then return false end
+			local tc = json.json_arr_get(&doc, calls, 0)
+			if tc >= 0 then
+				if not _ps(&out, ",\"tool_calls\":[") then return false end
+				while tc >= 0 do
+					local fn = _json_get(&doc, tc, "function")
+					local id, ilen = json.json_raw_slice(&doc, _json_get(&doc, tc, "id"))
+					local name, len = json.json_raw_slice(&doc, _json_get(&doc, fn, "name"))
+					buf.buf_clear(&text)
+					if not _map_put(&entries, &pool, id, ilen, name, len) or not _json_field_raw(&doc, fn, "arguments", &text) or
+						not _ps(&out, "{\"function\":{\"name\":") or not buf.buf_push_json_str(&out, name, len) or not _ps(&out, ",\"arguments\":") or
+						not buf.buf_push_bytes(&out, text.ptr, text.len) or not _ps(&out, "}}") then return false end
+					tc = doc.toks[tc as usize].next_sib
+					if tc >= 0 and not buf.buf_push_byte(&out, 44) then return false end
+				end
+				if not buf.buf_push_byte(&out, 93) then return false end
+			elseif buf.bytes_eq(role, n, "tool", 4) then
+				local id, ilen = json.json_raw_slice(&doc, _json_get(&doc, i, "tool_call_id"))
+				local name, len = _map_find(&entries, &pool, id, ilen)
+				if len > 0 and (not _ps(&out, ",\"tool_name\":") or not buf.buf_push_json_str(&out, name, len)) then return false end
+			end
+			if not buf.buf_push_byte(&out, 125) then return false end
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+	if legacy then
+		if not _ps(&text, "assistant:") or not _ps(&out, ",\"prompt\":") or not buf.buf_push_json_str(&out, text.ptr, text.len) or
+			not _ps(&out, ",\"stop\":[\"\\nuser:\",\"\\nsystem:\"]") then return false end
+	elseif not _ps(&out, "],\"tools\":") or not _emit_tools_openai(&out, cfg.enable_chai ~= 0, cfg.tool_flags) then return false end
+	local tail = ",\"stream\":false}"
+	if cfg.stream_cb_fn ~= 0 then tail = ",\"stream\":true}" end
+	if not _ps(&out, tail) then return false end
+	local old = body[0]; body[0] = out; out = old
+	return true
+end
+
 function _build_body_for_cfg(
 	cfg: *ProviderCfg,
 	sys_ptr: *const u8,
@@ -4048,7 +4189,7 @@ function _build_body_for_cfg(
 	msg_len: usize,
 	body: *buf.Buf
 ): bool
-	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT or cfg.kind == PROV_LEGACY or cfg.kind == PROV_OLLAMA then
 		return _build_body_openai(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
 	elseif cfg.kind == PROV_ANTHROPIC then
 		return _build_body_anthropic(cfg, sys_ptr, sys_len, msg_ptr, msg_len, body)
@@ -4163,8 +4304,8 @@ function _complete_nonstream(cfg: *ProviderCfg, opts: *const http.HttpReqOpts, o
 
 	capture_model(&doc, 0, out)
 	local pok = false
-	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
-		pok = _parse_openai_chat(&doc, out)
+	if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT or cfg.kind == PROV_LEGACY or cfg.kind == PROV_OLLAMA then
+		pok = _parse_openai_chat(&doc, out, cfg.kind == PROV_OLLAMA, false)
 	elseif cfg.kind == PROV_ANTHROPIC then
 		pok = _parse_anthropic(&doc, out)
 	elseif cfg.kind == PROV_OPENAI_RESPONSES then
@@ -4459,12 +4600,15 @@ export function provider_complete(
 			return false
 		end
 		if not attach_body(cfg, &body) then return attachment_error(out) end
+		if (cfg.kind == PROV_LEGACY or cfg.kind == PROV_OLLAMA) and not _local_body(cfg, &body) then return _fail_reply(out, "Could not translate provider messages") end
 		opts.body = body.ptr as *const u8
 		opts.body_len = body.len
 
 		local ok = false
 		if cfg.stream_cb_fn ~= 0 then
-			if cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_GITHUB_COPILOT then
+			if cfg.kind == PROV_OLLAMA then
+				ok = _sse_run_stream(cfg, &opts, out, SSE_MODE_OLLAMA)
+			elseif cfg.kind == PROV_OPENAI_COMPAT or cfg.kind == PROV_LEGACY or cfg.kind == PROV_GITHUB_COPILOT then
 				ok = _complete_openai_stream(cfg, &opts, out)
 			elseif cfg.kind == PROV_ANTHROPIC then
 				ok = _complete_anthropic_stream(cfg, &opts, out)
@@ -4477,6 +4621,9 @@ export function provider_complete(
 			ok = _complete_nonstream(cfg, &opts, out)
 		end
 
+		if ok and cfg.kind == PROV_LEGACY and out.tc_items.len > 0 then
+			return _fail_reply(out, "Unexpected tool call from a text-only completions endpoint")
+		end
 		if ok or out.is_error == 0 then
 			if recovery_retries > 0 then
 				out.timing.retries = out.timing.retries + recovery_retries
@@ -4490,6 +4637,20 @@ export function provider_complete(
 			return true
 		end
 
+		if cfg.kind == PROV_OPENAI_COMPAT and (out.http_status == 400 or out.http_status == 422) and _reply_can_retry(out) then
+			local msg = out.error_msg.ptr
+			local n = out.error_msg.len
+			if not cfg.omit_usage and cfg.stream_cb_fn ~= 0 and (_contains_ci(msg, n, "stream_options") or _contains_ci(msg, n, "include_usage")) then
+				cfg.omit_usage = true
+			elseif not cfg.omit_parallel and cfg.calls_setting == CALLS_AUTO and cfg.calls_mode == CALLS_MULTI and _contains_ci(msg, n, "parallel_tool_calls") then
+				cfg.omit_parallel = true
+			else
+				break
+			end
+			recovery_retries += out.timing.retries + 1
+			_reply_clear_result(out)
+			continue
+		end
 		// Guarded empty recovery: one repeat only, before any output reached the caller.
 		if out.failure_class == FAILURE_EMPTY and not recovered_empty and _reply_can_retry(out) then
 			recovered_empty = true
@@ -4502,13 +4663,11 @@ export function provider_complete(
 			continue
 		end
 
-
-		if recovery_retries > 0 then
-			out.timing.retries = out.timing.retries + recovery_retries
-			out.attempts = out.attempts + (recovery_retries as u32)
-		end
-		return false
+		break
 	end
+	out.timing.retries += recovery_retries
+	out.attempts += recovery_retries as u32
+	return false
 end
 
 export function provider_complete_stream(
