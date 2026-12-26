@@ -10,7 +10,9 @@ export struct Progress
 	next_ns: u64
 	cancelled: bool
 	steered: bool
+	has_input_fd: bool
 	cancel_fd: i32
+	input_fd: i32
 end
 
 // Absolute monotonic stamps, zero until observed. One generation or ACP prompt.
@@ -71,18 +73,124 @@ export function drain(p: *Progress): bool
 	return tick(p)
 end
 
+export function wait_ms(p: *const Progress, deadline_ns: u64): i64
+	local ms: i64 = WAIT_MS as i64
+	local now: u64 = 0
+	if (p as u64) ~= 0 and p.next_ns ~= 0 then
+		now = host.time_mono_ns()
+		if p.next_ns > now then
+			local rem = (p.next_ns - now + 999999) / 1000000
+			if rem < 1 then rem = 1 end
+			if rem < (ms as u64) then ms = rem as i64 end
+		else
+			ms = 1
+		end
+	end
+	if deadline_ns ~= 0 then
+		if now == 0 then now = host.time_mono_ns() end
+		if now >= deadline_ns then return -1 end
+		local rem = (deadline_ns - now + 999999) / 1000000
+		if rem < 1 then rem = 1 end
+		if rem < (ms as u64) then ms = rem as i64 end
+	end
+	return ms
+end
+
+// Wait for `fd` to become readable while waking immediately on cancel_fd or input_fd.
+// Returns 1 when `fd` is ready, 0 to continue waiting, or -1 on deadline/cancel/error.
+export function poll_fd(p: *Progress, fd: i64, deadline_ns: u64, paused: *bool): i64
+	local tmo = wait_ms(p as *const Progress, deadline_ns)
+	if tmo < 0 then return -1 end
+	local fds: [3]i64
+	local events: [3]u32
+	fds[0] = fd
+	local count: usize = 1
+	local cancel_idx: i32 = -1
+	local input_idx: i32 = -1
+	if (p as u64) ~= 0 then
+		if p.cancel_fd > 0 then
+			cancel_idx = count as i32
+			fds[count] = p.cancel_fd as i64
+			count += 1
+		end
+		if p.has_input_fd and ((paused as u64) == 0 or not paused[0]) then
+			input_idx = count as i32
+			fds[count] = p.input_fd as i64
+			count += 1
+		end
+	end
+	local rc = host.poll_fds(&fds[0], count as u64, tmo, &events[0])
+	if rc == -4 then return 0 end
+	if rc == 0 then
+		if (paused as u64) ~= 0 then paused[0] = false end
+		return 0
+	end
+	if rc < 0 then return -1 end
+	if cancel_idx >= 0 and events[cancel_idx as usize] ~= 0 then
+		p.cancelled = true
+		return -1
+	end
+	if input_idx >= 0 and events[input_idx as usize] ~= 0 then
+		if drain(p) then return -1 end
+		if (paused as u64) ~= 0 then
+			local in_fd = p.input_fd as i64
+			local still: u32 = 0
+			if host.poll_fds(&in_fd, 1, 0, &still) > 0 and still ~= 0 then paused[0] = true end
+		end
+	end
+	if events[0] ~= 0 then return 1 end
+	return 0
+end
+
 export function delay(p: *Progress, ns: u64): bool
 	if (p as u64) == 0 then
 		local _sleep = host.sleep_ns(ns)
 		return false
 	end
 	local until_ns = host.time_mono_ns() + ns
+	local paused = false
 	while not tick(p) do
-		local now = host.time_mono_ns()
-		if now >= until_ns then return false end
-		local remaining = until_ns - now
-		if remaining > WAIT_MS * 1000000 then remaining = WAIT_MS * 1000000 end
-		local _slice = host.sleep_ns(remaining)
+		local tmo = wait_ms(p as *const Progress, until_ns)
+		if tmo < 0 then return false end
+		local fds: [2]i64
+		local events: [2]u32
+		local count: usize = 0
+		local cancel_idx: i32 = -1
+		local input_idx: i32 = -1
+		if p.cancel_fd > 0 then
+			cancel_idx = count as i32
+			fds[count] = p.cancel_fd as i64
+			count += 1
+		end
+		if p.has_input_fd and not paused then
+			input_idx = count as i32
+			fds[count] = p.input_fd as i64
+			count += 1
+		end
+		if count == 0 then
+			local now = host.time_mono_ns()
+			if now >= until_ns then return false end
+			local remaining = until_ns - now
+			if remaining > WAIT_MS * 1000000 then remaining = WAIT_MS * 1000000 end
+			local _slice = host.sleep_ns(remaining)
+			paused = false
+		else
+			local rc = host.poll_fds(&fds[0], count as u64, tmo, &events[0])
+			if rc == 0 then
+				paused = false
+			elseif rc > 0 then
+				if cancel_idx >= 0 and events[cancel_idx as usize] ~= 0 then
+					p.cancelled = true
+					return true
+				end
+				if input_idx >= 0 and events[input_idx as usize] ~= 0 then
+					if drain(p) then return true end
+					local in_fd = p.input_fd as i64
+					local still: u32 = 0
+					if host.poll_fds(&in_fd, 1, 0, &still) > 0 and still ~= 0 then paused = true end
+				end
+			end
+		end
 	end
 	return true
 end

@@ -903,12 +903,12 @@ function _run_io(job: *_BlockingIO, ui: *progress.Progress): i64
 		local _wr = host.fs_close(job.notify)
 		return -1
 	end
-	local ready: u32 = 0
+	local input_paused = false
 	local stop = false
 	while true do
-		local rc = host.poll_fds(&rd, 1, progress.WAIT_MS, &ready)
-		if rc > 0 then break end
-		if (rc < 0 and rc ~= -4) or progress.tick(ui) then
+		local pr = progress.poll_fd(ui, rd, 0, &input_paused)
+		if pr > 0 then break end
+		if pr < 0 or progress.tick(ui) then
 			stop = true
 			local _shutdown = host.net_shutdown(job.fd as i32, 2)
 			break
@@ -940,12 +940,11 @@ function _resolve(name: *const u8, ui: *progress.Progress, deadline: u64): i64
 	local _wr = host.fs_close(wr)
 	defer do local _rd = host.fs_close(rd) end
 	if pid < 0 then return -1 end
-	local ready: u32 = 0
+	local input_paused = false
 	while not progress.tick(ui) do
-		if deadline ~= 0 and host.time_mono_ns() >= deadline then break end
-		local rc = host.poll_fds(&rd, 1, progress.WAIT_MS, &ready)
-		if rc == 0 or rc == -4 then continue end
-		if rc < 0 then break end
+		local pr = progress.poll_fd(ui, rd, deadline, &input_paused)
+		if pr == 0 then continue end
+		if pr < 0 then break end
 		local n = host.fd_read(rd, &ip as *u8, 8)
 		if n == -4 then continue end
 		if host.proc_wait(pid, 0) == 0 and n == 8 then return ip end
@@ -993,8 +992,9 @@ end
 function finish_connect(fd: i64, ui: *progress.Progress, deadline: u64): i64
 	if fd < 0 then return fd end
 	while not progress.tick(ui) do
-		if deadline ~= 0 and host.time_mono_ns() >= deadline then break end
-		local rc = host.poll_fd_write(fd, progress.WAIT_MS)
+		local wait_ms = progress.wait_ms(ui, deadline)
+		if wait_ms < 0 then break end
+		local rc = host.poll_fd_write(fd, wait_ms)
 		if rc == -4 or rc == 0 then continue end
 		if rc > 0 and host.net_socket_error(fd) == 0 and host.net_set_nonblock(fd, 0) == 0 then return fd end
 		break
@@ -1427,26 +1427,11 @@ end
 
 // Only interactive requests need a wakeup while waiting for the next bytes.
 export function read_interactive(fd: i64, dst: *u8, cap: usize, ui: *progress.Progress, deadline_ns: u64): i64
-	local ready: u32 = 0
+	local input_paused = false
 	while not progress.tick(ui) do
-		local wait_ms: i64 = progress.WAIT_MS as i64
-		if deadline_ns ~= 0 then
-			local now = host.time_mono_ns()
-			if now >= deadline_ns then return -1 end
-			local rem = (deadline_ns - now + 999999) / 1000000
-			if rem < 1 then rem = 1 end
-			if rem < (wait_ms as u64) then wait_ms = rem as i64 end
-		end
-		local rc: i64 = 0
-		if (ui as u64) ~= 0 and ui.cancel_fd > 0 then
-			local fds: [2]i64
-			local events: [2]u32
-			fds[0] = fd; fds[1] = ui.cancel_fd as i64
-			rc = host.poll_fds(&fds[0], 2, wait_ms, &events[0])
-			if rc > 0 and events[1] ~= 0 then ui.cancelled = true; return -1 end
-		else rc = host.poll_fds(&fd, 1, wait_ms, &ready) end
-		if rc == -4 or rc == 0 then continue end
-		if rc < 0 then return -1 end
+		local pr = progress.poll_fd(ui, fd, deadline_ns, &input_paused)
+		if pr < 0 then return -1 end
+		if pr == 0 then continue end
 		local n = host.net_recv_some(fd, dst, cap)
 		if n ~= -4 and n ~= -11 then return n as i64 end
 	end

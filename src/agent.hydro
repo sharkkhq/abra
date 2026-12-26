@@ -2620,6 +2620,7 @@ function open_activity_pipe(a: *AgentState, path: *const u8)
 	a.ui_progress.on_tick = _child_tick
 	a.ui_progress.on_activity = job_event
 	a.ui_progress.ctx = a as u64
+	a.ui_progress.has_input_fd = false
 end
 
 function activity_send(a: *AgentState, kind: *const u8, ptr: *const u8, n: usize): bool
@@ -4671,6 +4672,8 @@ function refresh_catalog(a: *AgentState, copilot: bool, interactive: bool): bool
 		else
 			host.mem_zero(&picker as *u8, sizeof(progress.Progress))
 			picker.on_tick = _picker_input_pending
+			picker.input_fd = host.STDIN_FD as i32
+			picker.has_input_fd = true
 			ui = &picker
 		end
 		if copilot then tui.tui_spinner_tick(&a.tui_st, "Checking Copilot access", 23, 0)
@@ -8313,6 +8316,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			a.ui_progress.on_tick = _client_disconnected
 			a.ui_progress.on_activity = job_event
 			a.ui_progress.ctx = a as u64
+			a.ui_progress.has_input_fd = false
 		end
 		defer do a.sse_out_fd = -1 end
 		local direct = a.has_session ~= 0 and (s.operation == server.TOOL or s.operation == server.LIVE_TOOL or s.operation == server.COMMAND)
@@ -8336,6 +8340,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		a.ui_progress.on_tick = _client_disconnected
 		a.ui_progress.on_activity = job_event
 		a.ui_progress.ctx = a as u64
+		a.ui_progress.has_input_fd = false
 		a.p_cfg.progress = &a.ui_progress
 	end
 	local rc = agent_run_prompt(a, text_ptr, text_len, out_text)
@@ -10505,6 +10510,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.ui_progress.on_tick = _child_tick
 			a.ui_progress.ctx = (&a) as u64
 			a.ui_progress.on_activity = job_event
+			a.ui_progress.has_input_fd = false
 			a.p_cfg.progress = &a.ui_progress
 		elseif buf.bytes_eq(arg, alen, "-p", 2) or buf.bytes_eq(arg, alen, "--print", 7) then
 			if a.mode == MODE_TUI then
@@ -10892,6 +10898,8 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.on_activity = job_event
 		a.ui_progress.ctx = a as u64
+		a.ui_progress.input_fd = host.STDIN_FD as i32
+		a.ui_progress.has_input_fd = true
 		a.p_cfg.progress = &a.ui_progress
 		a.remote_cli.progress = &a.ui_progress
 	end
