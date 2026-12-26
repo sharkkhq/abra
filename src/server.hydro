@@ -128,6 +128,9 @@ export struct AbraServer
 	road_peers: usize
 	road_events_pid: i64
 	road_events_fd: i64
+	road_events_buf: [512]u8
+	road_events_len: usize
+	road_events_skip: bool
 	road_dirty: bool
 	access: pairing.State
 	port:         u16
@@ -796,6 +799,8 @@ function _stop_road_events(srv: *AbraServer)
 		local _wait = host.proc_wait(srv.road_events_pid, 0)
 	end
 	srv.road_events_pid = -1
+	srv.road_events_len = 0
+	srv.road_events_skip = false
 end
 
 // Probe once: legacy CLIs may exit immediately. Keep polling too because
@@ -826,19 +831,45 @@ function _read_road_events(srv: *AbraServer)
 	local n = host.fd_read(srv.road_events_fd, &chunk[0], 4096)
 	if n == -11 or n == -4 then return end
 	if n <= 0 then _stop_road_events(srv); return end
-	// Lines are only wakeups. No need to buffer an arbitrarily large snapshot.
+	// Reassemble split lines across reads; skip oversized lines (>512 bytes) to next '\n' and trigger refresh.
+	local refresh = false
 	local i: usize = 0
 	while i < n as usize do
 		local endpos, found = buf.bytes_find(&chunk[0], n as usize, "\n", 1, i)
-		if not found then break end
-		local _peer_pos, peer = buf.bytes_find(&chunk[i], endpos - i, "\"event\":\"peer_changed\"", 22, 0)
-		local _pos, services = buf.bytes_find(&chunk[i], endpos - i, "\"event\":\"services_changed\"", 26, 0)
-		if not peer and not services then
-			if srv.road_pid > 0 then srv.road_dirty = true
-			else local _refresh = refresh_road(srv) end
-			return
+		local seg_end = n as usize
+		if found then seg_end = endpos end
+		local seg_len = seg_end - i
+		if srv.road_events_skip then
+			if found then
+				srv.road_events_skip = false
+				srv.road_events_len = 0
+				refresh = true
+			end
+		elseif srv.road_events_len + seg_len > 512 then
+			srv.road_events_len = 0
+			if found then
+				refresh = true
+			else
+				srv.road_events_skip = true
+			end
+		else
+			if seg_len > 0 then
+				host.mem_copy(&srv.road_events_buf[srv.road_events_len], &chunk[i], seg_len)
+				srv.road_events_len += seg_len
+			end
+			if found then
+				local _peer_pos, peer = buf.bytes_find(&srv.road_events_buf[0], srv.road_events_len, "\"event\":\"peer_changed\"", 22, 0)
+				local _pos, services = buf.bytes_find(&srv.road_events_buf[0], srv.road_events_len, "\"event\":\"services_changed\"", 26, 0)
+				if not peer and not services then refresh = true end
+				srv.road_events_len = 0
+			end
 		end
+		if not found then break end
 		i = endpos + 1
+	end
+	if refresh then
+		if srv.road_pid > 0 then srv.road_dirty = true
+		else local _refresh = refresh_road(srv) end
 	end
 end
 

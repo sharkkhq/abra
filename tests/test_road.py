@@ -123,7 +123,13 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                 else:
                                     with self.server.lock:
                                         self.server.transcript_gets += 1
+                            elif line.startswith(b'GET /v1/health '):
+                                if self.server.delay_health.is_set():
+                                    time.sleep(0.5)
                             elif line.startswith(b'POST /v1/sessions/') and b'/prompt ' in line:
+                                if self.server.drop_prompt_immediately.is_set():
+                                    stop.set()
+                                    return
                                 state['is_prompt'] = True
                         up.sendall(chunk)
                 except OSError:
@@ -145,8 +151,15 @@ class InspectProxy(socketserver.StreamRequestHandler):
                             break
                         if state['is_prompt'] and self.server.drop_prompt_at_done.is_set():
                             data = hold + chunk
-                            pos = data.find(b'event: done')
-                            if pos != -1:
+                            positions = [
+                                p for p in (
+                                    data.find(b'event: done'),
+                                    data.find(b'event: error'),
+                                    data.find(b'data: {"error":'),
+                                ) if p != -1
+                            ]
+                            if positions:
+                                pos = min(positions)
                                 if pos > 0:
                                     self.connection.sendall(data[:pos])
                                 time.sleep(0.05)
@@ -198,6 +211,14 @@ class MockProviderHandler(http.server.BaseHTTPRequestHandler):
         msgs = body.get('messages', [])
         user_text = msgs[-1].get('content', '').splitlines()[-1] if msgs else ''
         self.server.prompts.append(user_text)
+        if user_text.startswith('fail:'):
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            err = b'{"error":{"message":"mock provider failure"}}'
+            self.send_header('Content-Length', str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+            return
         if user_text.startswith('slow:'):
             time.sleep(1.2)
         reply = 'echo:' + user_text
@@ -646,7 +667,9 @@ def test_post_turn_drop_and_link_resilience(cmd):
                 proxy.target = ('10.42.1.5', 7742)
                 proxy.blocked = threading.Event()
                 proxy.drop_prompt_at_done = threading.Event()
+                proxy.drop_prompt_immediately = threading.Event()
                 proxy.drop_events = threading.Event()
+                proxy.delay_health = threading.Event()
                 proxy.lock = threading.Lock()
                 proxy.link_count = 0
                 proxy.transcript_gets = 0
@@ -697,6 +720,44 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     assert b'Stream interrupted' not in tty.screen[mark:], 'false Stream interrupted on drop at event: done'
                     assert b'Reconnected to Road session.' not in tty.screen[mark:], 'false reconnect notice on drop at event: done'
 
+                    # 1b. Dropped prompt that never reached server MUST NOT falsely succeed.
+                    with proxy.lock:
+                        links_before = proxy.link_count
+                    proxy.drop_prompt_immediately.set()
+                    proxy.drop_events.set()
+                    tty.send(b'never-reached-server\r')
+                    tty.expect(b'Stream interrupted', timeout=10)
+                    proxy.drop_prompt_immediately.clear()
+                    proxy.drop_events.clear()
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        with proxy.lock:
+                            if proxy.link_count > links_before:
+                                break
+                        time.sleep(0.05)
+                    with proxy.lock:
+                        assert proxy.link_count > links_before, '1b did not trigger reconnect_road'
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+
+                    # 1c. Failed prompt (server marks interrupted=true) dropped at done MUST NOT falsely succeed.
+                    with proxy.lock:
+                        links_before = proxy.link_count
+                    proxy.drop_prompt_at_done.set()
+                    proxy.drop_events.set()
+                    tty.send(b'fail:boom\r')
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        with proxy.lock:
+                            if proxy.link_count > links_before:
+                                break
+                        time.sleep(0.05)
+                    proxy.drop_prompt_at_done.clear()
+                    proxy.drop_events.clear()
+                    with proxy.lock:
+                        assert proxy.link_count > links_before, 'failed prompt drop falsely succeeded instead of reconnecting'
+                    tty.expect(b'Follow up', timeout=10)
+                    mark = len(tty.screen)
+
                     # 2. LINK : ping\n\n heartbeat (both whole and split across chunks) must NOT trigger transcript refresh.
                     time.sleep(0.15)
                     with proxy.lock:
@@ -715,14 +776,23 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     )
                     assert b'Attempting to reconnect' not in tty.screen[mark:], 'LINK ping caused reconnect'
 
-                    # 3. LINK EOF silently re-links without full reconnect_road when server is reachable.
+                    # 3. LINK EOF silently re-links asynchronously without blocking UI or flashing reconnect notice.
                     with proxy.lock:
                         links_before = proxy.link_count
+                    proxy.delay_health.set()
                     link_stop.set()
                     try:
                         link_conn.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
+                    # Typing while silent re-link probe is in flight (delayed 500ms) must remain responsive!
+                    time.sleep(0.05)
+                    t_type = time.monotonic()
+                    tty.send(b'async-relink-')
+                    tty.expect(b'async-relink-', timeout=1.0)
+                    type_ms = (time.monotonic() - t_type) * 1000.0
+                    assert type_ms < 350.0, f'UI blocked during LINK EOF silent re-link ({type_ms:.1f} ms)'
+                    proxy.delay_health.clear()
                     deadline = time.monotonic() + 5.0
                     while time.monotonic() < deadline:
                         with proxy.lock:
@@ -735,9 +805,9 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     assert b'Attempting to reconnect' not in tty.screen[mark:], 'LINK EOF triggered full reconnect_road'
                     assert b'Reconnected to Road session.' not in tty.screen[mark:], 'LINK EOF flashed reconnect notice'
 
-                    # Verify session remains fully interactive after silent re-link.
-                    tty.send(b'after-silent-relink\r')
-                    tty.expect(b'echo:after-silent-relink', timeout=10)
+                    # Verify session remains fully interactive after silent re-link (submitting the draft typed during re-link).
+                    tty.send(b'done\r')
+                    tty.expect(b'echo:async-relink-done', timeout=10)
                     tty.expect(b'Follow up', timeout=8)
                     assert b'Stream interrupted' not in tty.screen[mark:], 'unexpected Stream interrupted after silent re-link'
                     assert b'Reconnected to Road session.' not in tty.screen[mark:], 'unexpected reconnect notice after silent re-link'

@@ -32,6 +32,7 @@ end
 
 const CHALLENGE: u32 = 1
 const MAX_CHALLENGES: usize = 64
+const MAX_CHALLENGES_PER_SRC: usize = 8
 export const WAITING: u32 = 2
 export const ACTIVE: u32 = 3
 const IDLE: u64 = 300000000000
@@ -162,17 +163,28 @@ export function start(s: *State, src: u32, hello: *const buf.Buf, out: *buf.Buf)
 	sweep(s)
 	local off: usize = 0
 	local count: usize = 0
+	local src_count: usize = 0
 	local oldest: usize = 0
+	local oldest_src: usize = 0
 	while off < s.entries.len do
 		local e = at(s, off)
 		if e.stage == CHALLENGE then
 			if e.source == src and buf.bytes_eq(&e.hello[0], 32, hello.ptr, 32) then break end
 			if count == 0 or e.expires < at(s, oldest).expires then oldest = off end
 			count += 1
+			if e.source == src then
+				if src_count == 0 or e.expires < at(s, oldest_src).expires then oldest_src = off end
+				src_count += 1
+			end
 		end
 		off += sizeof(Entry)
 	end
-	if off == s.entries.len and count >= MAX_CHALLENGES then off = oldest end
+	if off == s.entries.len then
+		if src_count >= MAX_CHALLENGES_PER_SRC then off = oldest_src
+		elseif count >= MAX_CHALLENGES then
+			if src_count > 0 then off = oldest_src else off = oldest end
+		end
+	end
 	if off == s.entries.len then
 		if not buf.buf_reserve(&s.entries, sizeof(Entry)) then return false end
 		s.entries.len += sizeof(Entry)

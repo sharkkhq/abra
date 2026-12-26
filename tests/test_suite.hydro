@@ -4096,6 +4096,54 @@ function test_pairing(): i64
 	buf.buf_clear(&reply)
 	if s.entries.len ~= before.len * 65 or pairing.finish(&s, 23, &proof, &reply, true, &notify) then return fail(name, "oldest not evicted") end
 	if pairing.check(&s, 23, lease.ptr, true) ~= pairing.ACTIVE or pairing.touch(&s, 23, lease.ptr) or pairing.is_authorized(&s, 23, lease.ptr) then return fail(name, "closed lease revived") end
+
+	// Per-source CHALLENGE cap (8): a single peer flooding challenges evicts
+	// its own oldest challenge and never starves another peer's challenge.
+	local s2: pairing.State
+	host.mem_zero(&s2 as *u8, sizeof(pairing.State))
+	defer pairing.free(&s2)
+	if host.rand_fill(&s2.id.seed[0], 32) ~= 0 then return fail(name, "per-src seed") end
+	if not buf.buf_push_cstr(&s2.address, "192.168.50.23") or not buf.buf_ensure_nul(&s2.address) then return fail(name, "per-src addr") end
+	if not identity.public_key(&s2.id, &s2.trusted) or not buf.buf_push_cstr(&s2.trusted, " test\n") then return fail(name, "per-src trust") end
+	local ip90: buf.Buf
+	local ip91: buf.Buf
+	local h_other: buf.Buf
+	local p_other: buf.Buf
+	local h_first: buf.Buf
+	local p_first: buf.Buf
+	local p_last: buf.Buf
+	local _i2 = buf.buf_init(&ip90, 0) and buf.buf_init(&ip91, 0) and buf.buf_init(&h_other, 0) and buf.buf_init(&p_other, 0) and buf.buf_init(&h_first, 0) and buf.buf_init(&p_first, 0) and buf.buf_init(&p_last, 0)
+	defer buf.buf_free(&ip90)
+	defer buf.buf_free(&ip91)
+	defer buf.buf_free(&h_other)
+	defer buf.buf_free(&p_other)
+	defer buf.buf_free(&h_first)
+	defer buf.buf_free(&p_first)
+	defer buf.buf_free(&p_last)
+	if not buf.buf_push_cstr(&ip90, "192.168.50.90") or not buf.buf_push_cstr(&ip91, "192.168.50.91") then return fail(name, "per-src ips") end
+	buf.buf_clear(&reply)
+	if not pairing.random(&h_other) or not pairing.start(&s2, 91, &h_other, &reply) or not pairing.answer(&s2.id, s2.address.ptr, &ip91, &h_other, &reply, &p_other) then return fail(name, "per-src other") end
+	local j: u32 = 0
+	while j < 9 do
+		buf.buf_clear(&hello)
+		buf.buf_clear(&reply)
+		if not pairing.random(&hello) or not pairing.start(&s2, 90, &hello, &reply) then return fail(name, "per-src flood") end
+		if j == 0 then
+			if not pairing.answer(&s2.id, s2.address.ptr, &ip90, &hello, &reply, &p_first) then return fail(name, "per-src first answer") end
+		elseif j == 8 then
+			if not pairing.answer(&s2.id, s2.address.ptr, &ip90, &hello, &reply, &p_last) then return fail(name, "per-src last answer") end
+		end
+		j += 1
+	end
+	// 1 entry for src=91 + 8 capped entries for src=90 = 9 entries total.
+	if s2.entries.len ~= before.len * 9 then return fail(name, "per-src cap count") end
+	buf.buf_clear(&reply)
+	if pairing.finish(&s2, 90, &p_first, &reply, true, &notify) then return fail(name, "per-src oldest not evicted") end
+	buf.buf_clear(&reply)
+	if not pairing.finish(&s2, 91, &p_other, &reply, true, &notify) then return fail(name, "other peer starved") end
+	buf.buf_clear(&reply)
+	if not pairing.finish(&s2, 90, &p_last, &reply, true, &notify) then return fail(name, "per-src newest evicted") end
+
 	print_cstr("[PASS] pairing\n")
 	return 0
 end

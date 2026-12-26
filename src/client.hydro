@@ -1247,9 +1247,31 @@ function cursor_header(r: *_ReqArgs, id: u64): bool
 	return buf.buf_push_cstr(&r.headers, "Last-Event-ID: ") and buf.buf_push_u64(&r.headers, id) and buf.buf_push_cstr(&r.headers, "\r\n")
 end
 
-function _sse_flush_eof(st: *_SseState): bool
+function _sse_flush_eof(st: *_SseState, road: bool): bool
 	// Flush a final unterminated line, then any pending data block if the
 	// server omitted the terminating blank line.
+	if road then
+		// On Road streams, server.hydro emits `id:` AFTER `data:`.
+		// Never flush an unterminated line, never dispatch a non-done Road
+		// data block without `st.frame_id > 0`, and never dispatch truncated
+		// `done` JSON.
+		if st.rx.len > 0 then
+			return true
+		end
+		if st.seen_data ~= 0 then
+			if st.frame_is_done then
+				if st.data.len == 0 or st.data.ptr[st.data.len - 1] ~= 125 then
+					return true
+				end
+			elseif st.frame_id == 0 then
+				return true
+			end
+			if _sse_dispatch(st) ~= 0 then
+				return false
+			end
+		end
+		return true
+	end
 	if st.rx.len > 0 then
 		if not buf.buf_push_byte(&st.rx, 10) then
 			return false
@@ -1288,13 +1310,13 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 		if rc ~= 0 or not _resp_ok(&resp) then
 			return false
 		end
-		return _sse_flush_eof(&st)
+		return _sse_flush_eof(&st, false)
 	end
 	if rc == http.HTTP_ERR_ABORTED or ((r.c.progress as u64) ~= 0 and r.c.progress.cancelled) then
 		return false
 	end
 	if rc == 0 and _resp_ok(&resp) then
-		if not _sse_flush_eof(&st) then return false end
+		if not _sse_flush_eof(&st, true) then return false end
 	end
 	if st.saw_done then
 		return true
@@ -1320,7 +1342,7 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 		_req_free(&next)
 		if st.aborted ~= 0 or result == http.HTTP_ERR_ABORTED then return false end
 		if result == 0 and accepted then
-			if not _sse_flush_eof(&st) then return false end
+			if not _sse_flush_eof(&st, true) then return false end
 		end
 		if st.saw_done then return true end
 		if result == 0 and not accepted then break end
