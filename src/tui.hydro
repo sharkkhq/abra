@@ -16,8 +16,10 @@ import "shades.hydro" as shade
 import "progress.hydro" as progress
 
 export const REMOTE_ONLINE: u32 = 1
-const REMOTE_RETRY: u32 = 2
+export const REMOTE_RETRY: u32 = 2
 export const REMOTE_OFFLINE: u32 = 3
+export const REMOTE_UNAVAILABLE: u32 = 4
+export const REMOTE_APPROVAL: u32 = 5
 
 export const TUI_ACT_SUBMIT: u32 = 1
 export const TUI_ACT_QUIT: u32 = 2
@@ -215,6 +217,8 @@ export struct TuiState
 	queue_edit_id: u64
 	queue_next_id: u64
 	on_queue: function(u64): bool
+	on_menu_action: function(u64, usize, u32): bool
+	on_cancel_reconnect: function(u64): bool
 	spinner_started_ns: u64
 	jobs: buf.Buf
 	job_open: bool
@@ -3830,13 +3834,31 @@ end
 
 function remote_badge(line: *buf.Buf, status: u32, budget: u32, now: u64): u32
 	local color = "[0;35m"
-	if status == REMOTE_OFFLINE then color = "[0;91m" end
+	if status == REMOTE_OFFLINE or status == REMOTE_UNAVAILABLE then color = "[0;91m"
+	elseif status == REMOTE_APPROVAL then color = "[0;33m" end
 	local phase = (now / 90000000 % 11) as u32
 	if status == REMOTE_RETRY and phase < 2 then color = "[1;95m" end
 	local _dot = push_esc(line, color) and buf.buf_push_cstr(line, "●")
 	if budget < 12 then return 1 end
-	if status == REMOTE_RETRY then return 1 + push_shine(line, " remote", phase, 7, true) end
+	if status == REMOTE_RETRY then
+		local w = 1 + push_shine(line, " remote", phase, 7, true)
+		if budget >= 28 then
+			local _r = push_esc(line, "[0;35m") and buf.buf_push_cstr(line, " · Reconnecting")
+			return w + 15
+		end
+		return w
+	end
 	local _label = buf.buf_push_cstr(line, " remote")
+	if status == REMOTE_OFFLINE and budget >= 20 then
+		local _s = buf.buf_push_cstr(line, " · Offline")
+		return 18
+	elseif status == REMOTE_UNAVAILABLE and budget >= 24 then
+		local _s = buf.buf_push_cstr(line, " · Unavailable")
+		return 22
+	elseif status == REMOTE_APPROVAL and budget >= 30 then
+		local _s = buf.buf_push_cstr(line, " · Awaiting approval")
+		return 28
+	end
 	return 8
 end
 
@@ -8130,6 +8152,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 		elseif ev.kind == KEY_ESC then
 			if cl.count > 0 and rc.popup_dismissed == 0 then
 				rc.popup_dismissed = 1
+			elseif t.remote_status == REMOTE_RETRY and t.on_cancel_reconnect ~= nil then
+				local _cancel = t.on_cancel_reconnect(t.update_ctx)
+				t.force_full_redraw = 1
 			end
 			continue
 		elseif ev.kind == KEY_ENTER then
@@ -9542,13 +9567,21 @@ export function tui_select(
 		read_key_event(t, &ev)
 
 		if ev.kind == KEY_RESIZE then
-			// A live menu can change descriptions while a filter is active.
-			if query.len > 0 then
-				mcount = select_refilter(menu, &query, &matches)
-				if sc.sel >= mcount then sc.sel = 0; sc.scroll_off = 0 end
-			end
+			// A live menu can add items or change descriptions while open.
+			mcount = select_refilter(menu, &query, &matches)
+			if mcount == 0 then sc.sel = 0; sc.scroll_off = 0
+			elseif sc.sel >= mcount then sc.sel = mcount - 1; sc.scroll_off = 0 end
 			local _ws = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
+			continue
+		elseif t.on_menu_action ~= nil and mcount > 0 and ((ev.kind == KEY_CHAR and ev.cp == 42) or (ev.kind == KEY_CTRL and ev.cp == 6)) then
+			local target = match_get(&matches as *const buf.Buf, sc.sel)
+			if t.on_menu_action(t.update_ctx, target, ev.cp) then
+				mcount = select_refilter(menu, &query, &matches)
+				if mcount == 0 then sc.sel = 0; sc.scroll_off = 0
+				elseif sc.sel >= mcount then sc.sel = mcount - 1; sc.scroll_off = 0 end
+				t.force_full_redraw = 1
+			end
 			continue
 		elseif ev.kind == KEY_CTRL and ev.cp == 108 then
 			clear_screen(t)
