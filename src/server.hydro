@@ -169,6 +169,7 @@ const WATCH: u32 = 5
 const FEED: u32 = 6
 const LINK: u32 = 7
 const ACCEPT: u32 = 8
+const MAX_LISTENER_BACKLOG: usize = 1048576
 
 struct Peer
 	fd: i64
@@ -321,11 +322,11 @@ function _send_response(fd: *Peer, code: u32, ctype: *const u8, body_ptr: *const
 	if (ctype as u64) == 0 then
 		return false
 	end
-	local out: buf.Buf
-	if not buf.buf_init(&out, 256 + body_len) then
+	local out = &fd.output
+	buf.buf_clear(out)
+	if not buf.buf_reserve(out, 256 + body_len) then
 		return false
 	end
-	defer buf.buf_free(&out)
 	local tag: buf.Buf
 	if not buf.buf_init(&tag, 0) then return false end
 	defer buf.buf_free(&tag)
@@ -334,28 +335,27 @@ function _send_response(fd: *Peer, code: u32, ctype: *const u8, body_ptr: *const
 		if buf.bytes_eq(&fd.validator[0], 34, tag.ptr, tag.len) then code = 304; body_len = 0 end
 	end
 	fd.persistent = fd.persistent and (code == 200 or code == 304)
-	local ok = buf.buf_push_cstr(&out, "HTTP/1.1 " as *const u8)
-	ok = ok and buf.buf_push_u64(&out, code as u64)
-	ok = ok and buf.buf_push_byte(&out, 32)
-	ok = ok and buf.buf_push_cstr(&out, _status_reason(code))
-	ok = ok and buf.buf_push_cstr(&out, "\r\nAbra-Protocol: 1\r\nAbra-Features: tail, recent, etags, scoped-events, history-deltas, link-snapshot, compact-tools, catchup\r\nContent-Type: " as *const u8)
-	ok = ok and buf.buf_push_cstr(&out, ctype)
-	if tag.len > 0 then ok = ok and buf.buf_push_cstr(&out, "\r\nCache-Control: private, no-cache\r\nETag: ") and buf.buf_push_bytes(&out, tag.ptr, tag.len) end
-	if code ~= 304 then ok = ok and buf.buf_push_cstr(&out, "\r\nContent-Length: ") and buf.buf_push_u64(&out, body_len as u64) end
-	if fd.persistent then ok = ok and buf.buf_push_cstr(&out, "\r\nConnection: keep-alive\r\n\r\n")
-	else ok = ok and buf.buf_push_cstr(&out, "\r\nConnection: close\r\n\r\n") end
+	local ok = buf.buf_push_cstr(out, "HTTP/1.1 " as *const u8)
+	ok = ok and buf.buf_push_u64(out, code as u64)
+	ok = ok and buf.buf_push_byte(out, 32)
+	ok = ok and buf.buf_push_cstr(out, _status_reason(code))
+	ok = ok and buf.buf_push_cstr(out, "\r\nAbra-Protocol: 1\r\nAbra-Features: tail, recent, etags, scoped-events, history-deltas, link-snapshot, compact-tools, catchup\r\nContent-Type: " as *const u8)
+	ok = ok and buf.buf_push_cstr(out, ctype)
+	if tag.len > 0 then ok = ok and buf.buf_push_cstr(out, "\r\nCache-Control: private, no-cache\r\nETag: ") and buf.buf_push_bytes(out, tag.ptr, tag.len) end
+	if code ~= 304 then ok = ok and buf.buf_push_cstr(out, "\r\nContent-Length: ") and buf.buf_push_u64(out, body_len as u64) end
+	if fd.persistent then ok = ok and buf.buf_push_cstr(out, "\r\nConnection: keep-alive\r\n\r\n")
+	else ok = ok and buf.buf_push_cstr(out, "\r\nConnection: close\r\n\r\n") end
 	if ok and body_len > 0 then
 		if (body_ptr as u64) == 0 then
 			return false
 		end
-		ok = ok and buf.buf_push_bytes(&out, body_ptr, body_len)
+		ok = ok and buf.buf_push_bytes(out, body_ptr, body_len)
 	end
 	if not ok then
+		buf.buf_clear(out)
 		return false
 	end
 	fd.state = REPLY
-	fd.output = out
-	host.mem_zero(&out as *u8, sizeof(buf.Buf))
 	return true
 end
 
@@ -385,25 +385,24 @@ function _send_sse_headers(fd: *Peer): bool
 	return buf.buf_push_cstr(&fd.output, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n")
 end
 
-export function server_sse_send(fd: i64, event_cstr: *const u8, data_ptr: *const u8, data_len: usize): bool
-	if fd < 0 then
+export function server_sse_send_buf(fd: i64, frame: *buf.Buf, event_cstr: *const u8, data_ptr: *const u8, data_len: usize): bool
+	if fd < 0 or (frame as u64) == 0 then
 		return false
 	end
-	local frame: buf.Buf
-	if not buf.buf_init(&frame, data_len + 96) then
+	buf.buf_clear(frame)
+	if not buf.buf_reserve(frame, data_len + 96) then
 		return false
 	end
-	defer buf.buf_free(&frame)
-	local ok = buf.buf_push_cstr(&frame, "event: " as *const u8)
+	local ok = buf.buf_push_cstr(frame, "event: " as *const u8)
 	if (event_cstr as u64) ~= 0 then
-		ok = ok and buf.buf_push_cstr(&frame, event_cstr)
+		ok = ok and buf.buf_push_cstr(frame, event_cstr)
 	end
-	ok = ok and buf.buf_push_byte(&frame, 10)
+	ok = ok and buf.buf_push_byte(frame, 10)
 	if not ok then
 		return false
 	end
 	if data_len == 0 or (data_ptr as u64) == 0 then
-		ok = buf.buf_push_cstr(&frame, "data: \n" as *const u8)
+		ok = buf.buf_push_cstr(frame, "data: \n" as *const u8)
 	else
 		local start: usize = 0
 		local i: usize = 0
@@ -415,34 +414,46 @@ export function server_sse_send(fd: i64, event_cstr: *const u8, data_ptr: *const
 				if c == 13 and i + 1 < data_len and data_ptr[i + 1] == 10 then
 					i = i + 1
 				end
-				ok = ok and buf.buf_push_cstr(&frame, "data: " as *const u8)
+				ok = ok and buf.buf_push_cstr(frame, "data: " as *const u8)
 				if line_end > start then
 					local lp = ((data_ptr as u64) + (start as u64)) as *const u8
-					ok = ok and buf.buf_push_bytes(&frame, lp, line_end - start)
+					ok = ok and buf.buf_push_bytes(frame, lp, line_end - start)
 				end
-				ok = ok and buf.buf_push_byte(&frame, 10)
+				ok = ok and buf.buf_push_byte(frame, 10)
 				start = i + 1
 				ended_with_eol = true
 			end
 			i = i + 1
 		end
 		if ok and start < data_len then
-			ok = ok and buf.buf_push_cstr(&frame, "data: " as *const u8)
+			ok = ok and buf.buf_push_cstr(frame, "data: " as *const u8)
 			local lp2 = ((data_ptr as u64) + (start as u64)) as *const u8
-			ok = ok and buf.buf_push_bytes(&frame, lp2, data_len - start)
-			ok = ok and buf.buf_push_byte(&frame, 10)
+			ok = ok and buf.buf_push_bytes(frame, lp2, data_len - start)
+			ok = ok and buf.buf_push_byte(frame, 10)
 			ended_with_eol = false
 		end
 		if ok and ended_with_eol then
-			ok = ok and buf.buf_push_cstr(&frame, "data: \n" as *const u8)
+			ok = ok and buf.buf_push_cstr(frame, "data: \n" as *const u8)
 		end
 	end
-	ok = ok and buf.buf_push_byte(&frame, 10)
+	ok = ok and buf.buf_push_byte(frame, 10)
 	if not ok then
 		return false
 	end
 	local sr = host.net_send_all(fd, frame.ptr as *const u8, frame.len)
 	return sr >= 0 and (sr as usize) == frame.len
+end
+
+export function server_sse_send(fd: i64, event_cstr: *const u8, data_ptr: *const u8, data_len: usize): bool
+	if fd < 0 then
+		return false
+	end
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, data_len + 96) then
+		return false
+	end
+	defer buf.buf_free(&frame)
+	return server_sse_send_buf(fd, &frame, event_cstr, data_ptr, data_len)
 end
 
 // ============================================================================
@@ -2660,8 +2671,17 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				// Replay and subscribe in the same event-loop turn: no race
 				// between retrieving the prefix and following live deltas.
 				local offset: usize = 0
+				local cur_ptr: *const u8 = 0 as *const u8
+				local cur_len: usize = 0
 				if meta.cursor_len > 0 then
-					local id, valid = buf.parse_u64(&reqbuf.ptr[meta.cursor_off], meta.cursor_len)
+					cur_ptr = &reqbuf.ptr[meta.cursor_off]
+					cur_len = meta.cursor_len
+				elseif qi < meta.target_len and buf.bytes_starts_with(&target_ptr[qi], meta.target_len - qi, "?after=", 7) then
+					cur_ptr = &target_ptr[qi + 7]
+					cur_len = meta.target_len - qi - 7
+				end
+				if cur_len > 0 then
+					local id, valid = buf.parse_u64(cur_ptr, cur_len)
 					if not valid or id < s.replay_first or id - s.replay_first >= (s.event_ends.len / sizeof(usize)) as u64 then
 						local _gone = _send_error(fd, 409, "event expired; refresh session"); return
 					end
@@ -2757,6 +2777,7 @@ function _notify(srv: *AbraServer, s: *const ServerSession, kind: *const u8, loc
 		i += 1
 		if p.state ~= FEED and not (p.state == LINK and (local_change or (starting and p.follow_starts))) then continue end
 		if p.sid.len > 0 and not buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then continue end
+		if p.output.len - p.sent > MAX_LISTENER_BACKLOG then p.closing = true; continue end
 		local out = &p.output
 		local ok = buf.buf_push_cstr(out, "event: session\ndata: {\"type\":\"") and buf.buf_push_cstr(out, kind) and buf.buf_push_cstr(out, "\",\"id\":")
 		ok = ok and buf.buf_push_json_str(out, s.id.ptr, s.id.len) and buf.buf_push_cstr(out, ",\"busy\":") and _bool(out, s.busy ~= 0)
@@ -3017,8 +3038,13 @@ function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: us
 		// Tool previews belong only to the requesting terminal, never prompt replay.
 		if s.listeners ~= 0 then
 			local dst = s.listeners as *Peer
-			if not buf.buf_push_bytes(&dst.output, ptr, len) then dst.closing = true end
-			_arm(srv, dst)
+			local backlog = dst.output.len - dst.sent
+			if backlog + len > MAX_LISTENER_BACKLOG or not buf.buf_push_bytes(&dst.output, ptr, len) then
+				dst.closing = true
+				_drop(srv, dst)
+			else
+				_arm(srv, dst)
+			end
 		end
 		return
 	end
@@ -3038,12 +3064,20 @@ function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: us
 	end
 	local p = s.listeners as *Peer
 	while (p as u64) ~= 0 do
+		local next = p.next as *Peer
 		if p.state == STREAM or p.state == WATCH then
 			local pending = p.sent < p.output.len
-			if not buf.buf_push_bytes(&p.output, ptr, len) then p.closing = true end
-			if not pending then _arm(srv, p) end
+			local backlog = p.output.len - p.sent
+			if backlog + len > MAX_LISTENER_BACKLOG or not buf.buf_push_bytes(&p.output, ptr, len) then
+				// Slow listener exceeded backlog cap: close it without cancelling the turn
+				// so the client reconnects and resumes via cursor recovery.
+				p.owner = false
+				_drop(srv, p)
+			elseif not pending then
+				_arm(srv, p)
+			end
 		end
-		p = p.next as *Peer
+		p = next
 	end
 end
 
@@ -3286,7 +3320,8 @@ function _service(srv: *AbraServer, p: *Peer, events: u32): bool
 			p.state = READING; p.need = 0; p.sent = 0
 			p.persistent = false; p.catalog = false; p.validator[0] = 0
 			p.deadline = host.time_mono_ns() + 15000000000
-			buf.buf_free(&p.output)
+			if p.output.cap > 65536 then buf.buf_free(&p.output)
+			else buf.buf_clear(&p.output) end
 		elseif p.sent > 0 then
 			buf.buf_clear(&p.output)
 			p.sent = 0; p.deadline = 0

@@ -31,6 +31,21 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if text == 'hold':
             self.server.started.set()
             self.server.release.wait(timeout=10)
+        elif text == 'flood':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            piece = 'x' * 32768
+            for i in range(100):
+                delta = piece if i < 99 else 'END_FLOOD'
+                chunk = dict(choices=[dict(delta=dict(content=delta), finish_reason=None)])
+                self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
+                self.wfile.flush()
+            done_chunk = dict(choices=[dict(delta=dict(), finish_reason='stop')],
+                              usage=dict(prompt_tokens=11, completion_tokens=100))
+            self.wfile.write(('data: ' + json.dumps(done_chunk) + '\n\ndata: [DONE]\n\n').encode())
+            self.wfile.flush()
+            return
         elif text == 'cancel':
             self.server.cancelling.set()
             self.connection.settimeout(6)
@@ -1058,8 +1073,60 @@ def exercise(cmd, root, provider):
                 resume = urllib.request.Request(url + '/v1/' + a + '/events', headers={**headers, 'Last-Event-ID': cursor})
                 with urllib.request.urlopen(resume, timeout=3) as tail:
                     assert tail.read().decode() == '\n\n'.join(frames[1:]) + '\n\n'
+                resume_q = urllib.request.Request(url + '/v1/' + a + '/events?after=' + cursor, headers=headers)
+                with urllib.request.urlopen(resume_q, timeout=3) as tail_q:
+                    assert tail_q.read().decode() == '\n\n'.join(frames[1:]) + '\n\n'
             assert request(a)['messages'][-1]['content'] == 'reply hold'
             assert request(b)['messages'][-1]['content'] == 'reply fast'
+            # Slow listener backlog cap: stalled SSE client is dropped without cancelling
+            # the turn and recovers seamlessly via ?after=<cursor>.
+            with socket.create_connection(('127.0.0.1', actual), timeout=5) as slow:
+                slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                payload = json.dumps({'message': 'flood', 'stream': True}).encode()
+                req_raw = (
+                    f'POST /v1/{b}/prompt HTTP/1.1\r\n'
+                    f'Host: 127.0.0.1:{actual}\r\n'
+                    f'Authorization: Bearer test-only\r\n'
+                    f'Content-Type: application/json\r\n'
+                    f'Accept: text/event-stream\r\n'
+                    f'Content-Length: {len(payload)}\r\n'
+                    f'Connection: close\r\n\r\n'
+                ).encode() + payload
+                slow.sendall(req_raw)
+                buf = b''
+                while b'\r\n\r\n' not in buf:
+                    chunk = slow.recv(1024)
+                    assert chunk
+                    buf += chunk
+                _, rest = buf.split(b'\r\n\r\n', 1)
+                while b'\n\n' not in rest:
+                    chunk = slow.recv(1024)
+                    assert chunk
+                    rest += chunk
+                first_frame = rest.split(b'\n\n', 1)[0].decode()
+                slow_cursor = first_frame.splitlines()[-1].removeprefix('id: ')
+                assert slow_cursor.isdigit()
+                # Stop reading on `slow`; wait for the turn to complete on the server.
+                deadline = time.monotonic() + 10
+                while request(b)['busy']:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+                # Drain buffered bytes: server must have dropped `slow` before `event: done`.
+                slow.settimeout(2)
+                dropped_tail = rest
+                while True:
+                    try:
+                        chunk = slow.recv(16384)
+                    except ConnectionResetError:
+                        break
+                    if not chunk:
+                        break
+                    dropped_tail += chunk
+                assert b'event: done' not in dropped_tail
+            recover_req = urllib.request.Request(url + '/v1/' + b + '/events?after=' + slow_cursor, headers=headers)
+            with urllib.request.urlopen(recover_req, timeout=5) as recovered:
+                recovered_body = recovered.read().decode()
+            assert 'END_FLOOD' in recovered_body and 'event: done' in recovered_body
             text = 'quoted "line"\nnext \\ line'
             stream = request(b + '/prompt', {'message': text, 'includeMessages': True}, stream=True)
             assert json.loads(stream.splitlines()[1][6:])['message'] == text

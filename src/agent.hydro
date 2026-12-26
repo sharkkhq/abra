@@ -200,6 +200,10 @@ export struct AgentState
 	title_request_len:  usize
 	peer_title:         buf.Buf
 	sse_out_fd:         i64
+	sse_doc:            json.JsonDoc
+	sse_tmp:            buf.Buf
+	sse_json:           buf.Buf
+	sse_frame:          buf.Buf
 	activity:           tool_server.Output
 	activity_seq:       u64
 	remote_mode:        u32
@@ -470,6 +474,10 @@ function agent_free(a: *AgentState)
 	clear_pending_calls(a)
 	buf.buf_free(&a.pending_calls)
 	buf.buf_free(&a.peer_title)
+	json.json_doc_free(&a.sse_doc)
+	buf.buf_free(&a.sse_tmp)
+	buf.buf_free(&a.sse_json)
+	buf.buf_free(&a.sse_frame)
 	prov.provider_cfg_free(&a.p_cfg)
 	buf.buf_free(&a.safe_envp)
 	buf.buf_free(&a.cwd)
@@ -2850,16 +2858,16 @@ function _server_stream_cb(ctx_u: u64, ptr: *const u8, len: usize): i32
 	if (a as u64) == 0 or a.sse_out_fd < 0 or len == 0 then
 		return 0
 	end
-	local jb: buf.Buf
-	if not buf.buf_init(&jb, len + 32) then
+	local jb = &a.sse_json
+	buf.buf_clear(jb)
+	if not buf.buf_reserve(jb, len + 32) then
 		return 0
 	end
-	defer buf.buf_free(&jb)
-	local ok = buf.buf_push_cstr(&jb, "{\"text\":")
-	ok = ok and buf.buf_push_json_str(&jb, ptr, len)
-	ok = ok and buf.buf_push_byte(&jb, 125)
+	local ok = buf.buf_push_cstr(jb, "{\"text\":")
+	ok = ok and buf.buf_push_json_str(jb, ptr, len)
+	ok = ok and buf.buf_push_byte(jb, 125)
 	if ok then
-		if not server.server_sse_send(a.sse_out_fd, "delta" as *const u8, jb.ptr as *const u8, jb.len) then return 1 end
+		if not server.server_sse_send_buf(a.sse_out_fd, &a.sse_frame, "delta" as *const u8, jb.ptr as *const u8, jb.len) then return 1 end
 	end
 	return 0
 end
@@ -8887,97 +8895,94 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	if (ctx as u64) == 0 or (data_ptr as u64) == 0 or data_len == 0 then
 		return 0
 	end
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	if not json.json_parse(&doc, data_ptr, data_len) or doc.count == 0 then
-		json.json_doc_free(&doc)
+	local doc = &ctx.a.sse_doc
+	if not json.json_parse(doc, data_ptr, data_len) or doc.count == 0 then
 		return 0
 	end
-	defer json.json_doc_free(&doc)
 
-	local tmp: buf.Buf
-	if not buf.buf_init(&tmp, 256) then
+	local tmp = &ctx.a.sse_tmp
+	buf.buf_clear(tmp)
+	if not buf.buf_reserve(tmp, 256) then
 		return 0
 	end
-	defer buf.buf_free(&tmp)
 
 	if ctx.to_tui ~= 0 and ctx.a.following then
-		local batch, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "catchup", 7))
+		local batch, known = json.json_as_bool_loose(doc, json.json_obj_get(doc, 0, "catchup", 7))
 		if known then
 			ctx.a.tui_st.replaying = batch
 			if not batch then tui.redraw_tab(&ctx.a.tui_st) end
 			return 0
 		end
 	end
-	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "message", 7, &tmp) then
+	if ctx.to_tui ~= 0 and extract_str_arg(doc, 0, "message", 7, tmp) then
 		ctx.a.stream_ready = true
 		queue_dispatch_commit(ctx.a)
 		if ctx.a.following then
-			tui.commit_prompt_to_transcript(&ctx.a.tui_st, &tmp)
+			tui.commit_prompt_to_transcript(&ctx.a.tui_st, tmp)
 			tui.tui_thinking(&ctx.a.tui_st)
 		end
 		return 0
 	end
-	if json.json_obj_get(&doc, 0, "messageEnd", 10) >= 0 then
+	if json.json_obj_get(doc, 0, "messageEnd", 10) >= 0 then
 		if ctx.to_tui ~= 0 then
 			tui.tui_stream_end(&ctx.a.tui_st)
 			tui.tui_stream_begin(&ctx.a.tui_st)
 		end
 		return 0
 	end
-	if receive_activity(ctx.a, &doc, &tmp) then return 0 end
-	if ctx.to_tui ~= 0 and extract_str_arg(&doc, 0, "chatTitle", 9, &tmp) then
+	if receive_activity(ctx.a, doc, tmp) then return 0 end
+	if ctx.to_tui ~= 0 and extract_str_arg(doc, 0, "chatTitle", 9, tmp) then
 		if not show_chat_title(ctx.a, tmp.ptr, tmp.len) then return 1 end
 		return 0
 	end
-	local appended = json.json_obj_get(&doc, 0, "append", 6)
+	local appended = json.json_obj_get(doc, 0, "append", 6)
 	if appended >= 0 and ctx.a.shared then
-		if not mirror_turn(ctx.a, &doc, json.json_arr_get(&doc, appended, 0)) or not mirror_cards(ctx.a, &doc) then ctx.saw_error = 1 end
+		if not mirror_turn(ctx.a, doc, json.json_arr_get(doc, appended, 0)) or not mirror_cards(ctx.a, doc) then ctx.saw_error = 1 end
 		return 0
 	end
-	if json.json_obj_get(&doc, 0, "sessionUpdate", 13) >= 0 then
-		if ctx.to_tui ~= 0 then acp_update(ctx.a as u64, &doc, 0) end
+	if json.json_obj_get(doc, 0, "sessionUpdate", 13) >= 0 then
+		if ctx.to_tui ~= 0 then acp_update(ctx.a as u64, doc, 0) end
 		return 0
 	end
-	local ok_idx = json.json_obj_get(&doc as *const json.JsonDoc, 0, "ok", 2)
+	local ok_idx = json.json_obj_get(doc as *const json.JsonDoc, 0, "ok", 2)
 	if ok_idx >= 0 then
 		// Final "done" event
-		read_metrics(ctx.a, &doc)
+		read_metrics(ctx.a, doc)
 		ctx.saw_done = 1
-		if ctx.to_tui ~= 0 and json.json_obj_get(&doc, 0, "startMessage", 12) >= 0 then
+		if ctx.to_tui ~= 0 and json.json_obj_get(doc, 0, "startMessage", 12) >= 0 then
 			local tab = tab_at(ctx.a, ctx.a.active_tab)
-			local first = session_counter(&doc, "startMessage")
+			local first = session_counter(doc, "startMessage")
 			if tab.displayed_end == 0 or tab.displayed_end ~= first then tab.displayed_from = first end
-			tab.displayed_end = session_counter(&doc, "endMessage")
+			tab.displayed_end = session_counter(doc, "endMessage")
 		end
 		queue_dispatch_commit(ctx.a)
-		local ok_val, ok_b = json.json_as_bool_loose(&doc as *const json.JsonDoc, ok_idx)
+		local ok_val, ok_b = json.json_as_bool_loose(doc as *const json.JsonDoc, ok_idx)
 		if ok_b and not ok_val then
 			ctx.saw_error = 1
 		end
-		local ti = json.json_obj_get(&doc as *const json.JsonDoc, 0, "turns", 5)
+		local ti = json.json_obj_get(doc as *const json.JsonDoc, 0, "turns", 5)
 		if ti >= 0 then
-			local tv, tok = json.json_as_i64_loose(&doc as *const json.JsonDoc, ti)
+			local tv, tok = json.json_as_i64_loose(doc as *const json.JsonDoc, ti)
 			if tok and tv >= 0 then
 				ctx.a.turn_count = tv as u64
 			end
 		end
-		local oi = json.json_obj_get(&doc as *const json.JsonDoc, 0, "out_tokens", 10)
+		local oi = json.json_obj_get(doc as *const json.JsonDoc, 0, "out_tokens", 10)
 		if oi >= 0 then
-			local ov, ook = json.json_as_i64_loose(&doc as *const json.JsonDoc, oi)
+			local ov, ook = json.json_as_i64_loose(doc as *const json.JsonDoc, oi)
 			if ook and ov >= 0 then
 				ctx.a.total_out_tok = ov as u64
 			end
 		end
 		if ctx.to_tui ~= 0 then
-			local meta = json.json_obj_get(&doc, 0, "response", 8)
-			if meta >= 0 and extract_str_arg(&doc, meta, "responseModel", 13, &ctx.model) then
-				local _agent = extract_str_arg(&doc, meta, "agent", 5, &ctx.agent)
-				ctx.wall_ms = positive_field(&doc, meta, "wall_ms", 0)
+			local meta = json.json_obj_get(doc, 0, "response", 8)
+			if meta >= 0 and extract_str_arg(doc, meta, "responseModel", 13, &ctx.model) then
+				local _agent = extract_str_arg(doc, meta, "agent", 5, &ctx.agent)
+				ctx.wall_ms = positive_field(doc, meta, "wall_ms", 0)
 			end
 		end
 		// Deltas may include progress before tool calls. Copy only the final answer.
-		if (ctx.to_tui ~= 0 or ctx.saw_delta == 0) and extract_str_arg(&doc, 0, "text", 4, &tmp) and tmp.len > 0 then
+		if (ctx.to_tui ~= 0 or ctx.saw_delta == 0) and extract_str_arg(doc, 0, "text", 4, tmp) and tmp.len > 0 then
 			if ctx.saw_delta == 0 then
 				if ctx.to_tui ~= 0 then tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr, tmp.len)
 				else local _w1 = host.fd_write_all(host.STDOUT_FD, tmp.ptr, tmp.len) end
@@ -8987,7 +8992,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		return 0
 	end
 
-	if extract_str_arg(&doc as *const json.JsonDoc, 0, "error", 5, &tmp) and tmp.len > 0 then
+	if extract_str_arg(doc as *const json.JsonDoc, 0, "error", 5, tmp) and tmp.len > 0 then
 		if ctx.reported and buf.bytes_eq(tmp.ptr, tmp.len, "prompt failed", 13) then return 0 end
 		ctx.reported = true
 		ctx.saw_error = 1
@@ -9001,7 +9006,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		return 0
 	end
 
-	if extract_str_arg(&doc as *const json.JsonDoc, 0, "text", 4, &tmp) and tmp.len > 0 then
+	if extract_str_arg(doc as *const json.JsonDoc, 0, "text", 4, tmp) and tmp.len > 0 then
 		ctx.saw_delta = 1
 		if ctx.to_tui ~= 0 then
 			if not ctx.a.tui_st.replaying and progress.tick(ctx.a.remote_cli.progress) then
