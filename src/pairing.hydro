@@ -3,6 +3,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "identity.hydro" as identity
+import "road.hydro" as road
 import "providers_store.hydro" as store
 
 // Challenges are single-use and tied to a tunnel source. A browser gets
@@ -30,6 +31,7 @@ struct Entry
 end
 
 const CHALLENGE: u32 = 1
+const MAX_CHALLENGES: usize = 64
 export const WAITING: u32 = 2
 export const ACTIVE: u32 = 3
 const IDLE: u64 = 300000000000
@@ -118,10 +120,12 @@ export function sweep(s: *State)
 	s.entries.len = keep
 end
 
-export function source(fd: i64): u32
+export function source(s: *const State, fd: i64): u32
+	local ip: u32 = 0x000a0a
+	if s.address.len > 0 and not road.parse_ipv4(s.address.ptr, s.address.len, &ip) then return 0 end
 	local addr: [4]u32
 	local n: u32 = 16
-	if host.net_peer4(fd, &addr[0], &n) ~= 0 or n ~= 16 or (addr[0] & 65535) ~= 2 or (addr[1] & 0xffffff) ~= 0x000a0a then return 0 end
+	if host.net_peer4(fd, &addr[0], &n) ~= 0 or n ~= 16 or (addr[0] & 65535) ~= 2 or (addr[1] & 0xffffff) ~= (ip & 0xffffff) then return 0 end
 	local octet = addr[1] >> 24
 	if octet == 255 then return 0 end
 	return octet
@@ -138,14 +142,15 @@ function transcript(out: *buf.Buf, ip: *const u8, src: u32, hello: *const u8, ch
 end
 
 export function answer(id: *identity.Identity, ip: *const u8, local_ip: *const buf.Buf, hello: *const buf.Buf, reply: *const buf.Buf, proof: *buf.Buf): bool
-	if reply.len ~= 224 or not hex(reply.ptr, reply.len) or local_ip.len <= 8 then return false end
-	local src, ok = buf.parse_u64(&local_ip.ptr[8], local_ip.len - 8)
+	local local_addr: u32 = 0
+	if reply.len ~= 224 or not hex(reply.ptr, reply.len) or not road.parse_ipv4(local_ip.ptr, local_ip.len, &local_addr) then return false end
+	local src = local_addr >> 24
 	local msg: buf.Buf
 	local name: buf.Buf
 	local _init = buf.buf_init(&msg, 0) and buf.buf_init(&name, 0)
 	defer buf.buf_free(&msg)
 	defer buf.buf_free(&name)
-	if not ok or not transcript(&msg, ip, src as u32, hello.ptr, reply.ptr, &reply.ptr[32]) or not identity.verify(&reply.ptr[32], &msg, &reply.ptr[96]) then return false end
+	if not transcript(&msg, ip, src, hello.ptr, reply.ptr, &reply.ptr[32]) or not identity.verify(&reply.ptr[32], &msg, &reply.ptr[96]) then return false end
 	if not buf.read_file_all("/proc/sys/kernel/hostname", &name) then return false end
 	if name.len > 0 and name.ptr[name.len - 1] == 10 then name.len -= 1 end
 	if not label(name.ptr, name.len) then buf.buf_clear(&name); if not buf.buf_push_cstr(&name, "device") then return false end end
@@ -156,11 +161,18 @@ export function start(s: *State, src: u32, hello: *const buf.Buf, out: *buf.Buf)
 	if src == 0 or hello.len ~= 32 or not hex(hello.ptr, 32) then return false end
 	sweep(s)
 	local off: usize = 0
+	local count: usize = 0
+	local oldest: usize = 0
 	while off < s.entries.len do
 		local e = at(s, off)
-		if e.source == src and e.stage == CHALLENGE and buf.bytes_eq(&e.hello[0], 32, hello.ptr, 32) then break end
+		if e.stage == CHALLENGE then
+			if e.source == src and buf.bytes_eq(&e.hello[0], 32, hello.ptr, 32) then break end
+			if count == 0 or e.expires < at(s, oldest).expires then oldest = off end
+			count += 1
+		end
 		off += sizeof(Entry)
 	end
+	if off == s.entries.len and count >= MAX_CHALLENGES then off = oldest end
 	if off == s.entries.len then
 		if not buf.buf_reserve(&s.entries, sizeof(Entry)) then return false end
 		s.entries.len += sizeof(Entry)
@@ -212,7 +224,7 @@ export function finish(s: *State, src: u32, proof: *const buf.Buf, out: *buf.Buf
 	return true
 end
 
-export function check(s: *State, src: u32, token: *const u8, close: bool): u32
+function lease_stage(s: *State, src: u32, token: *const u8, close: bool, renew: bool): u32
 	local off: usize = 0
 	local now = host.time_mono_ns()
 	while off < s.entries.len do
@@ -224,14 +236,26 @@ export function check(s: *State, src: u32, token: *const u8, close: bool): u32
 		while i < 32 do diff = diff | (token[i] ^ e.secret[i]); i += 1 end
 		if diff ~= 0 then continue end
 		if close then e.expires = 0
-		elseif e.stage == ACTIVE then e.expires = host.time_mono_ns() + IDLE end
+		elseif renew and e.stage == ACTIVE then e.expires = now + IDLE end
 		return e.stage
 	end
 	return 0
 end
 
-export function authorized(s: *State, src: u32, token: *const u8): bool
+export function check(s: *State, src: u32, token: *const u8, close: bool): u32
+	return lease_stage(s, src, token, close, true)
+end
+
+export function is_authorized(s: *State, src: u32, token: *const u8): bool
+	return lease_stage(s, src, token, false, false) == ACTIVE
+end
+
+export function touch(s: *State, src: u32, token: *const u8): bool
 	return check(s, src, token, false) == ACTIVE
+end
+
+export function authorized(s: *State, src: u32, token: *const u8): bool
+	return touch(s, src, token)
 end
 
 // Report the stage of the lease `finish` just issued, so a peer that asked for

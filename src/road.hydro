@@ -768,6 +768,36 @@ export function query_peers(envp: *const u64, out: *RoadSnapshot, legacy_status:
 	return parse_status_text(raw.ptr, raw.len, out)
 end
 
+// Read the Road ID and address from the same status snapshot. Still resolve
+// the device from the kernel rather than trusting the advertised interface.
+export function discover_listener(envp: *const u64, address: *buf.Buf, device: *buf.Buf, road_id: *u64): bool
+	road_id[0] = 0
+	buf.buf_clear(address)
+	buf.buf_clear(device)
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&raw)
+	if not status_json(envp, &raw) or raw.len == 0 or raw.ptr[0] ~= 123 then return discover(envp, address, device) end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+	// A successful status without local identity means the tunnel is down.
+	local ip: buf.Buf
+	if not buf.buf_init(&ip, 16) then return false end
+	defer buf.buf_free(&ip)
+	if not json_copy_str(&doc, 0, "address", 7, &ip) or not address_ok(ip.ptr, ip.len) then return true end
+	local idx = json.json_obj_get(&doc, 0, "road", 4)
+	if idx < 0 then idx = json.json_obj_get(&doc, 0, "road_id", 7) end
+	if idx >= 0 then
+		local p, n = json.json_raw_slice(&doc, idx)
+		local id, ok = buf.parse_u64(p, n)
+		if not ok or id == 0 then return true end
+		road_id[0] = id
+	end
+	return resolve_tunnel(envp, &ip, address, device)
+end
+
 export function discover(envp: *const u64, address: *buf.Buf, device: *buf.Buf): bool
 	local raw: buf.Buf
 	if not buf.buf_init(&raw, 0) then return false end
@@ -794,7 +824,12 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 			return false
 		end
 	end
+	return resolve_tunnel(envp, &ip_tmp, address, device) and device.len > 0
+end
 
+// A successful kernel query with no matching interface is a confirmed down
+// state (empty outputs), not a subprocess failure eligible for retry grace.
+function resolve_tunnel(envp: *const u64, ip_tmp: *const buf.Buf, address: *buf.Buf, device: *buf.Buf): bool
 	local ip_exe: [4096]u8
 	if not find_ip_exe(envp, &ip_exe[0], 4096) then return false end
 
@@ -817,7 +852,7 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 	defer buf.buf_free(&dev_tmp)
 
 	if not parse_local_device(ip_out.ptr as *const u8, ip_out.len, ip_tmp.ptr as *const u8, ip_tmp.len, &dev_tmp) then
-		return false
+		return true
 	end
 
 	if not buf.buf_push_bytes(address, ip_tmp.ptr as *const u8, ip_tmp.len) or not buf.buf_ensure_nul(address) or

@@ -28,9 +28,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.last_messages = req['messages']
         text = req['messages'][-1]['content'].splitlines()[-1]
-        if text == 'hold':
+        if text in ('hold', 'heartbeat'):
             self.server.started.set()
-            self.server.release.wait(timeout=10)
+            self.server.release.wait(timeout=25 if text == 'heartbeat' else 10)
         elif text == 'flood':
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -111,6 +111,7 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 return
             if b'/events ' in request:
                 self.server.cursors.append(headers.get('Last-Event-ID'))
+                self.server.following.set()
             if b'/abort ' in request:
                 self.server.abort_cursor = headers.get('Last-Event-ID')
             if request.startswith(b'GET /v1/sessions HTTP'):
@@ -123,6 +124,8 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 self.wfile.write(peer.recv(4096))
                 assert self.server.disconnect.wait(10)
                 return
+            if b'/link ' in request:
+                self.server.relinked.set()
             while data := peer.recv(16384):
                 try:
                     self.wfile.write(data)
@@ -131,13 +134,60 @@ class RoadProxy(socketserver.StreamRequestHandler):
                     return
 
 
+def wait_road(url, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with urllib.request.urlopen(url + '/road/info', timeout=3) as res:
+                assert res.read() == b'Abra Road v1'
+            return
+        except urllib.error.URLError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.05)
+
+
+def road_sockets(state, address='192.168.50.3'):
+    local = f'{socket.inet_aton(address)[::-1].hex().upper()}:{7742:04X}'
+    rows = Path('/proc/net/tcp').read_text().splitlines()[1:]
+    return {r[9] for r in map(str.split, rows) if r[1] == local and r[3] == state}
+
+
+def wait_socket_change(predicate, timeout):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, 'timed out waiting for Road socket change'
+        time.sleep(.05)
+
+
+def road_rebind(watcher, identity, tty):
+    listener, links = road_sockets('0A'), road_sockets('01')
+    assert listener and links
+    # Only change the observed ifindex, not the namespace's loopback transport.
+    index = '/sys/class/net/roadtest/ifindex'
+    subprocess.run(['mount', '--bind', '/sys/class/net/roadtest/mtu', index], check=True)
+    try:
+        watcher.write(b'{"event":"snapshot"}\n')
+        wait_socket_change(lambda: road_sockets('0A') - listener, 3)
+        assert road_sockets('01') & links, 'ifindex-only rebind disconnected live lease'
+        identity.write_text('{"address":"192.168.50.3","road":"456"}')
+        watcher.write(b'{"event":"connectivity_changed"}\n')
+        wait_socket_change(lambda: not road_sockets('01') & links, 3)
+        tty.expect(b'Attempting to reconnect', timeout=3)
+        tty.expect(b'Reconnected to Road session.', timeout=12)
+        wait_socket_change(lambda: road_sockets('01'), 5)
+    finally:
+        subprocess.run(['umount', index], check=True)
+
+
 def road_pairing(cmd, root):
     # The isolated loopback carries both ends of this tunnel fixture.
     subprocess.run(['ip', 'link', 'set', 'lo', 'down'], check=True)
     subprocess.run(['ip', 'link', 'set', 'lo', 'name', 'roadtest'], check=True)
     subprocess.run(['ip', 'link', 'set', 'roadtest', 'up'], check=True)
+    subprocess.run(['ip', 'addr', 'add', '192.168.50.3/32', 'dev', 'roadtest'], check=True)
     status = root / 'silphroad'
-    status.write_text("#!/bin/sh\necho 'Address: 10.10.0.3'\necho 'studio  10.10.0.3  Direct'\n")
+    status.write_text("#!/bin/sh\necho 'Address: 192.168.50.3'\necho 'studio  192.168.50.3  Direct'\n")
     status.chmod(0o700)
     path = str(root) + ':' + os.environ['PATH']
     env = dict(HOME=str(root), PATH=path)
@@ -147,17 +197,8 @@ def road_pairing(cmd, root):
     owner = Terminal([*cmd, '--no-plugins'], root, path)
     try:
         owner.expect(b'What would you like')
-        url = 'http://10.10.0.3:7742'
-        deadline = time.monotonic() + 6
-        while True:
-            try:
-                with urllib.request.urlopen(url + '/road/info', timeout=3) as res:
-                    assert res.read() == b'Abra Road v1'
-                break
-            except urllib.error.URLError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.05)
+        url = 'http://192.168.50.3:7742'
+        wait_road(url, 6)
         info = json.loads((root / '.abra/server.json').read_text())
         api(url, info['token'], 'sessions', status=401)
         api(url, '', 'road', {}, status=401)
@@ -227,16 +268,30 @@ def road_pairing(cmd, root):
                 tty.send(session['id'].encode() + b'\r')
                 tty.expect(b'persisted on Road')
                 tty.expect('\x1b[0;35m● remote'.encode())
-                manage('server', 'restart')
-                tty.expect(b'Reconnected to Road session.', timeout=12)
-                assert key in manage('road', 'trusted')
-                subprocess.run(['ip', 'addr', 'add', '10.10.0.4/32', 'dev', 'roadtest'], check=True)
-                status.write_text(status.read_text().replace('10.10.0.3', '10.10.0.4'))
+                events = root / 'events'
+                os.mkfifo(events)
+                identity = root / 'identity'
+                identity.write_text('{"address":"192.168.50.3","road":"123"}')
+                status.write_text(f'''#!/bin/sh
+if [ "$*" = "events --json" ]; then exec cat "{events}"; fi
+if [ "$*" = "status --json" ]; then exec cat "{identity}"; fi
+''' + original)
+                with open(events, 'r+b', buffering=0) as watcher:
+                    manage('server', 'restart')
+                    tty.expect(b'Reconnected to Road session.', timeout=12)
+                    assert key in manage('road', 'trusted')
+                    road_rebind(watcher, identity, tty)
+                # EOF on the event pipe must leave five-second discovery running.
+                subprocess.run(['ip', 'addr', 'add', '192.168.50.4/32', 'dev', 'roadtest'], check=True)
+                status.write_text(status.read_text().replace('192.168.50.3', '192.168.50.4'))
+                identity.write_text('{"address":"192.168.50.4","road":"456"}')
+                wait_road('http://192.168.50.4:7742', 9)
                 tty.expect(b'Attempting to reconnect', timeout=12)
                 tty.expect(b'Reconnected to Road session.', timeout=15)
-                with urllib.request.urlopen('http://10.10.0.4:7742/road/info', timeout=3) as res:
-                    assert res.read() == b'Abra Road v1'
+                wait_socket_change(lambda: road_sockets('01', '192.168.50.4'), 8)
+                links = road_sockets('01', '192.168.50.4')
                 assert 'Road access updated' in manage('road', 'revoke', key)
+                wait_socket_change(lambda: not road_sockets('01', '192.168.50.4') & links, 1)
                 tty.expect(b'Attempting to reconnect')
                 tty.expect(b'\x1b[1;95m')
                 tty.send(b'\x1b')
@@ -252,6 +307,34 @@ def road_pairing(cmd, root):
     finally:
         owner.close()
         manage('server', 'stop')
+
+
+def road_heartbeats(road, token, provider, path):
+    base = f'{road}/v1/{path}/'
+    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'text/event-stream',
+               'Content-Type': 'application/json'}
+    provider.release.clear()
+    provider.started.clear()
+    try:
+        prompt = urllib.request.Request(base + 'prompt', b'{"message":"heartbeat"}', headers)
+        link = urllib.request.Request(base + 'link', headers=headers)
+        watch = urllib.request.Request(base + 'events', headers=headers)
+        with (urllib.request.urlopen(prompt, timeout=20) as stream,
+              urllib.request.urlopen(link, timeout=20) as linked,
+              urllib.request.urlopen(watch, timeout=20) as watching):
+            assert provider.started.wait(3)
+            for response in (stream, linked, watching):
+                for line in response:
+                    if line == b': ping\n':
+                        assert response.readline() == b'\n'
+                        break
+                else:
+                    raise AssertionError('SSE closed before heartbeat')
+            provider.release.set()
+            assert b'event: done' in stream.read()
+    finally:
+        provider.release.set()
+        provider.started.clear()
 
 
 def road_browser(cmd, root, provider):
@@ -298,6 +381,8 @@ def road_browser(cmd, root, provider):
             proxy.link_ready = threading.Event()
             proxy.journal_ready = threading.Event()
             proxy.disconnect = threading.Event()
+            proxy.relinked = threading.Event()
+            proxy.following = threading.Event()
             proxy.prompts, proxy.cursors, proxy.paths = [], [], []
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             client = Path(home, '.abra/road.json')
@@ -312,6 +397,7 @@ def road_browser(cmd, root, provider):
                 assert proxy.abort_cursor == proxy.cursors[2]
             finally:
                 proxy.shutdown()
+        road_heartbeats(road, token, provider, path)
     finally:
         owner.close()
         subprocess.run([*cmd, 'server', 'stop'], env=dict(HOME=str(root), PATH=os.environ['PATH']), timeout=10, check=True)
@@ -385,7 +471,8 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'from-')
             tty.expect(b'from-')
             proxy.disconnect.set()
-            tty.expect(b'Reconnected to Road session.')
+            # A valid lease can silently reopen the link without re-pairing.
+            assert proxy.relinked.wait(6)
             tty.send(b'road\r')
             tty.expect(b'reply from-road')
             owner.expect(b'reply from-road')
@@ -465,6 +552,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'/road\r')
             tty.expect(b'No active Silph Road peers')
             status.write_text(connected)
+            proxy.following.clear()
             owner.send(b'hold\r')
             assert provider.started.wait(5)
             tty.send(b'/road\r')
@@ -476,6 +564,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             # The inline snapshot must show the in-flight prompt before the
             # provider replies, then follow from its cursor without a second POST.
             assert opening.count(b'hold') == 1, opening[-1500:]
+            assert proxy.following.wait(5), 'missing inline snapshot follow'
             provider.release.set()
             tty.expect(b'reply hold')
             owner.expect(b'reply hold')
@@ -483,8 +572,10 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             assert sum(row.count('reply hold') for row in tty.redraw(108)) == 1
             provider.release.clear()
             provider.started.clear()
+            proxy.following.clear()
             tty.send(b'hold\r')
             assert provider.started.wait(5)
+            assert proxy.following.wait(5), 'missing truncated prompt follow'
             tty.send(b'/exit\r')
             tty.expect(b'\x1b[?1049l')
             assert tty.proc.wait(timeout=5) == 0
@@ -1064,9 +1155,10 @@ def exercise(cmd, root, provider):
                 clients = [pool.submit(request, 'sessions', {'title': str(j)}, status=201) for j in range(32)]
                 assert len({f.result()['id'] for f in clients}) == 32
                 provider.release.set()
-                events = active.result()
+                # Transport comments aren't part of the replay log.
+                events = active.result().replace(': ping\n\n', '')
                 assert 'event: delta' in events and 'event: done' in events and 'reply hold' in events
-                assert watcher.result() == events == request(a + '/events', stream=True)
+                assert watcher.result().replace(': ping\n\n', '') == events == request(a + '/events', stream=True)
                 frames = events.strip().split('\n\n')
                 cursor = frames[0].splitlines()[-1].removeprefix('id: ')
                 assert cursor.isdigit()

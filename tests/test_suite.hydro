@@ -26,6 +26,7 @@ import "abra/client.asm" as cli
 import "abra/acp.asm" as acp
 import "abra/identity.asm" as identity
 import "abra/road.asm" as road
+import "abra/pairing.asm" as pairing
 
 region text
 
@@ -4056,6 +4057,49 @@ end
 // Suite 22: Silph Road JSON consumer, service correlation, legacy fallback, cache
 // ============================================================================
 
+function test_pairing(): i64
+	local name = "pairing"
+	local s: pairing.State
+	host.mem_zero(&s as *u8, sizeof(pairing.State))
+	defer pairing.free(&s)
+	if host.rand_fill(&s.id.seed[0], 32) ~= 0 then return fail(name, "seed") end
+	local hello: buf.Buf
+	local reply: buf.Buf
+	local proof: buf.Buf
+	local lease: buf.Buf
+	local before: buf.Buf
+	local _init = buf.buf_init(&hello, 0) and buf.buf_init(&reply, 0) and buf.buf_init(&proof, 0) and buf.buf_init(&lease, 0) and buf.buf_init(&before, 0)
+	defer buf.buf_free(&hello)
+	defer buf.buf_free(&reply)
+	defer buf.buf_free(&proof)
+	defer buf.buf_free(&lease)
+	defer buf.buf_free(&before)
+	if not buf.buf_push_cstr(&s.address, "192.168.50.23") or not buf.buf_ensure_nul(&s.address) or not pairing.random(&hello) then return fail(name, "setup") end
+	if not pairing.start(&s, 23, &hello, &reply) or not pairing.answer(&s.id, s.address.ptr, &s.address, &hello, &reply, &proof) then return fail(name, "variable-length subnet") end
+	local notify = false
+	if not identity.public_key(&s.id, &s.trusted) or not buf.buf_push_cstr(&s.trusted, " test\n") or not pairing.finish(&s, 23, &proof, &lease, true, &notify) then return fail(name, "activate") end
+	if not buf.buf_push_bytes(&before, s.entries.ptr, s.entries.len) or not pairing.is_authorized(&s, 23, lease.ptr) or not buf.bytes_eq(before.ptr, before.len, s.entries.ptr, s.entries.len) then return fail(name, "read renewed lease") end
+	if not pairing.touch(&s, 23, lease.ptr) or buf.bytes_eq(before.ptr, before.len, s.entries.ptr, s.entries.len) then return fail(name, "touch did not renew") end
+	host.mem_copy(before.ptr, s.entries.ptr, s.entries.len)
+	if not pairing.authorized(&s, 23, lease.ptr) or buf.bytes_eq(before.ptr, before.len, s.entries.ptr, s.entries.len) then return fail(name, "request did not renew") end
+
+	// Retain a valid proof for the oldest challenge while filling the table.
+	buf.buf_clear(&reply)
+	buf.buf_clear(&proof)
+	if not pairing.start(&s, 23, &hello, &reply) or not pairing.answer(&s.id, s.address.ptr, &s.address, &hello, &reply, &proof) then return fail(name, "oldest challenge") end
+	local i: u32 = 24
+	while i <= 87 do
+		buf.buf_clear(&reply)
+		if not pairing.start(&s, i, &hello, &reply) then return fail(name, "fill challenges") end
+		i += 1
+	end
+	buf.buf_clear(&reply)
+	if s.entries.len ~= before.len * 65 or pairing.finish(&s, 23, &proof, &reply, true, &notify) then return fail(name, "oldest not evicted") end
+	if pairing.check(&s, 23, lease.ptr, true) ~= pairing.ACTIVE or pairing.touch(&s, 23, lease.ptr) or pairing.is_authorized(&s, 23, lease.ptr) then return fail(name, "closed lease revived") end
+	print_cstr("[PASS] pairing\n")
+	return 0
+end
+
 function test_road(dir_ptr: *const u8, dir_len: usize): i64
 	local name = "road"
 
@@ -4240,12 +4284,13 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_extensions(envp) end
 	if rc == 0 then rc = test_tabs_server_client(envp) end
 	if rc == 0 then rc = test_subagents_settings(envp) end
+	if rc == 0 then rc = test_pairing() end
 	if rc == 0 then rc = test_road(dir.ptr as *const u8, dir.len) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 22 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 23 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end
