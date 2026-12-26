@@ -1,22 +1,288 @@
-// src/road.hydro — Automatic Silph Road tunnel discovery and peer service detection
+// src/road.hydro — Native Silph Road JSON/legacy discovery, service correlation, cache, and peer scanning
 
 module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "json.hydro" as json
 import "std/os/poll.asm" as poll
 
-const ROAD_PORT: u16 = 7742
+export const ROAD_PORT: u16 = 7742
 const CMD_TIMEOUT_NS: u64 = 2000000000
 const PROBE_TIMEOUT_NS: u64 = 1500000000
 
+export const PATH_OFFLINE: u8 = 0
+export const PATH_DIRECT: u8 = 1
+export const PATH_RELAY: u8 = 2
+
+export const SERVICE_UNKNOWN: u8 = 0
+export const SERVICE_ABRA: u8 = 1
+export const SERVICE_NONE: u8 = 2
+export const SERVICE_FAILED: u8 = 3
+
+export const PEER_STATUS_OK: u8 = 0
+export const PEER_STATUS_AWAITING: u8 = 1
+export const PEER_STATUS_UNAVAILABLE: u8 = 2
+export const PEER_STATUS_RECONNECTING: u8 = 3
+export const PEER_STATUS_OFFLINE: u8 = 4
+
+export struct RoadPeer
+	slot: i32
+	address: [16]u8
+	address_len: usize
+	name: [64]u8
+	name_len: usize
+	path: u8
+	has_rtt: bool
+	rtt_ms: u64
+	has_jitter: bool
+	jitter_ms: u64
+	service_state: u8
+	abra_port: u16
+	favorite: bool
+	last_used: i64
+	session_count: i32
+	status_code: u8
+end
+
+export struct RoadSnapshot
+	from_json: bool
+	hub_connected: bool
+	presence_fresh: bool
+	services_available: bool
+	peers: buf.Buf
+	count: usize
+end
+
 region text
 
+// Parse canonical dotted-quad IPv4 (no leading zeros, no loopback/zero/broadcast).
+// Writes network-byte-order u32 into out_be when non-null.
+export function parse_ipv4(ip: *const u8, len: usize, out_be: *u32): bool
+	if (ip as u64) == 0 or len < 7 or len > 15 then return false end
+	local octets: [4]u32
+	local idx: usize = 0
+	local pos: usize = 0
+	while idx < 4 do
+		if pos >= len then return false end
+		local start = pos
+		while pos < len and ip[pos] >= 48 and ip[pos] <= 57 do pos += 1 end
+		local dlen = pos - start
+		if dlen == 0 or dlen > 3 then return false end
+		if dlen > 1 and ip[start] == 48 then return false end
+		local val, ok = buf.parse_u64(&ip[start], dlen)
+		if not ok or val > 255 then return false end
+		octets[idx] = val as u32
+		if idx < 3 then
+			if pos >= len or ip[pos] ~= 46 then return false end
+			pos += 1
+		end
+		idx += 1
+	end
+	if pos ~= len then return false end
+	// Reject 0.x.x.x, 127.x.x.x, 255.x.x.x
+	if octets[0] == 0 or octets[0] == 127 or octets[0] == 255 then return false end
+	if octets[3] == 0 or octets[3] == 255 then return false end
+	if (out_be as u64) ~= 0 then
+		out_be[0] = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
+	end
+	return true
+end
+
 export function address_ok(ip: *const u8, len: usize): bool
-	if (ip as u64) == 0 or len < 9 or len > 11 then return false end
-	if not buf.bytes_starts_with(ip, len, "10.10.0.", 8) or ip[8] == 48 then return false end
-	local octet, valid = buf.parse_u64(&ip[8], len - 8)
-	return valid and octet >= 1 and octet <= 254
+	return parse_ipv4(ip, len, 0 as *u32)
+end
+
+export function peer_init(p: *RoadPeer)
+	host.mem_zero(p as *u8, sizeof(RoadPeer))
+	p.slot = -1
+	p.abra_port = ROAD_PORT
+	p.session_count = -1
+end
+
+export function snapshot_init(s: *RoadSnapshot): bool
+	host.mem_zero(s as *u8, sizeof(RoadSnapshot))
+	return buf.buf_init(&s.peers, 0)
+end
+
+export function snapshot_free(s: *RoadSnapshot)
+	buf.buf_free(&s.peers)
+	s.count = 0
+end
+
+export function snapshot_clear(s: *RoadSnapshot)
+	buf.buf_clear(&s.peers)
+	s.count = 0
+	s.from_json = false
+	s.hub_connected = false
+	s.presence_fresh = false
+	s.services_available = false
+end
+
+export function snapshot_at(s: *const RoadSnapshot, idx: usize): *RoadPeer
+	if idx >= s.count then return 0 as *RoadPeer end
+	return ((s.peers.ptr as u64) + ((idx as u64) * (sizeof(RoadPeer) as u64))) as *RoadPeer
+end
+
+export function snapshot_push(s: *RoadSnapshot, p: *const RoadPeer): bool
+	if not buf.buf_reserve(&s.peers, sizeof(RoadPeer)) then return false end
+	local dst = ((s.peers.ptr as u64) + ((s.count as u64) * (sizeof(RoadPeer) as u64))) as *u8
+	host.mem_copy(dst, p as *const u8, sizeof(RoadPeer))
+	s.count += 1
+	s.peers.len = s.count * sizeof(RoadPeer)
+	return true
+end
+
+export function snapshot_find_by_slot(s: *const RoadSnapshot, slot: i32): i32
+	if slot < 0 then return -1 end
+	local i: usize = 0
+	while i < s.count do
+		local p = snapshot_at(s, i)
+		if p.slot == slot then return i as i32 end
+		i += 1
+	end
+	return -1
+end
+
+export function snapshot_find_by_addr(s: *const RoadSnapshot, addr: *const u8, len: usize): i32
+	if (addr as u64) == 0 or len == 0 then return -1 end
+	local i: usize = 0
+	while i < s.count do
+		local p = snapshot_at(s, i)
+		if buf.bytes_eq(&p.address[0], p.address_len, addr, len) then return i as i32 end
+		i += 1
+	end
+	return -1
+end
+
+export function snapshot_find_peer(s: *const RoadSnapshot, query: *const u8, len: usize): i32
+	if (query as u64) == 0 or len == 0 then return -1 end
+	local by_addr = snapshot_find_by_addr(s, query, len)
+	if by_addr >= 0 then return by_addr end
+	local i: usize = 0
+	while i < s.count do
+		local p = snapshot_at(s, i)
+		if p.name_len > 0 and buf.bytes_ieq(&p.name[0], p.name_len, query, len) then return i as i32 end
+		i += 1
+	end
+	return -1
+end
+
+function peer_compare(a: *const RoadPeer, b: *const RoadPeer): i32
+	// Favorites first
+	if a.favorite ~= b.favorite then
+		if a.favorite then return -1 end
+		return 1
+	end
+	// Recently used next (higher timestamp first)
+	if a.last_used ~= b.last_used then
+		if a.last_used > b.last_used then return -1 end
+		return 1
+	end
+	// Online before offline
+	local a_on = a.path ~= PATH_OFFLINE
+	local b_on = b.path ~= PATH_OFFLINE
+	if a_on ~= b_on then
+		if a_on then return -1 end
+		return 1
+	end
+	// Lexicographic by name (or address if unnamed)
+	local ap = &a.address[0]
+	local al = a.address_len
+	if a.name_len > 0 then ap = &a.name[0]; al = a.name_len end
+	local bp = &b.address[0]
+	local bl = b.address_len
+	if b.name_len > 0 then bp = &b.name[0]; bl = b.name_len end
+	local n = al
+	if bl < n then n = bl end
+	local i: usize = 0
+	while i < n do
+		local ca = ap[i]
+		local cb = bp[i]
+		if ca >= 65 and ca <= 90 then ca += 32 end
+		if cb >= 65 and cb <= 90 then cb += 32 end
+		if ca < cb then return -1 end
+		if ca > cb then return 1 end
+		i += 1
+	end
+	if al < bl then return -1 end
+	if al > bl then return 1 end
+	return 0
+end
+
+export function snapshot_sort(s: *RoadSnapshot)
+	if s.count < 2 then return end
+	local i: usize = 1
+	while i < s.count do
+		local cur: RoadPeer
+		host.mem_copy(&cur as *u8, snapshot_at(s, i) as *const u8, sizeof(RoadPeer))
+		local j = i
+		while j > 0 do
+			local prev = snapshot_at(s, j - 1)
+			if peer_compare(prev, &cur) <= 0 then break end
+			host.mem_copy(snapshot_at(s, j) as *u8, prev as *const u8, sizeof(RoadPeer))
+			j -= 1
+		end
+		host.mem_copy(snapshot_at(s, j) as *u8, &cur as *const u8, sizeof(RoadPeer))
+		i += 1
+	end
+end
+
+// Merge live snapshot into dst (which may hold cached peers).
+// Preserves favorite, last_used, and cached session_count; marks missing cached peers offline.
+export function snapshot_merge_live(dst: *RoadSnapshot, live: *const RoadSnapshot): bool
+	local i: usize = 0
+	while i < dst.count do
+		local p = snapshot_at(dst, i)
+		p.path = PATH_OFFLINE
+		p.has_rtt = false
+		p.has_jitter = false
+		p.status_code = PEER_STATUS_OFFLINE
+		i += 1
+	end
+	dst.from_json = live.from_json
+	dst.hub_connected = live.hub_connected
+	dst.presence_fresh = live.presence_fresh
+	dst.services_available = live.services_available
+	i = 0
+	while i < live.count do
+		local lp = snapshot_at(live, i)
+		local idx = snapshot_find_by_addr(dst, &lp.address[0], lp.address_len)
+		if idx < 0 and lp.name_len > 0 then
+			local j: usize = 0
+			while j < dst.count do
+				local dp = snapshot_at(dst, j)
+				if dp.path == PATH_OFFLINE and dp.name_len > 0 and buf.bytes_ieq(&dp.name[0], dp.name_len, &lp.name[0], lp.name_len) then
+					idx = j as i32
+					break
+				end
+				j += 1
+			end
+		end
+		if idx >= 0 then
+			local dp = snapshot_at(dst, idx as usize)
+			dp.slot = lp.slot
+			host.mem_copy(&dp.address[0], &lp.address[0], 16)
+			dp.address_len = lp.address_len
+			if lp.name_len > 0 then
+				host.mem_copy(&dp.name[0], &lp.name[0], 64)
+				dp.name_len = lp.name_len
+			end
+			dp.path = lp.path
+			dp.has_rtt = lp.has_rtt
+			dp.rtt_ms = lp.rtt_ms
+			dp.has_jitter = lp.has_jitter
+			dp.jitter_ms = lp.jitter_ms
+			dp.service_state = lp.service_state
+			dp.abra_port = lp.abra_port
+			dp.status_code = PEER_STATUS_OK
+		else
+			if not snapshot_push(dst, lp) then return false end
+		end
+		i += 1
+	end
+	snapshot_sort(dst)
+	return true
 end
 
 function device_ok(dev: *const u8, len: usize): bool
@@ -64,6 +330,27 @@ end
 
 function parse_silphroad_address(raw: *const u8, raw_len: usize, out_ip: *buf.Buf): bool
 	buf.buf_clear(out_ip)
+	// Support optional JSON top-level "address" if passed a JSON snapshot.
+	if raw_len > 0 and raw[0] == 123 then
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		if json.json_parse(&doc, raw, raw_len) and doc.toks[0].kind == json.JSON_OBJ then
+			local aidx = json.json_obj_get(&doc, 0, "address", 7)
+			if aidx >= 0 and doc.toks[aidx as usize].kind == json.JSON_STR then
+				local tmp: buf.Buf
+				if buf.buf_init(&tmp, 32) then
+					defer buf.buf_free(&tmp)
+					if json.json_unescape(&doc, aidx, &tmp) and address_ok(tmp.ptr, tmp.len) then
+						if buf.buf_push_bytes(out_ip, tmp.ptr, tmp.len) and buf.buf_ensure_nul(out_ip) then
+							return true
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
 	local found = false
 	local pos: usize = 0
 	while pos < raw_len do
@@ -185,6 +472,293 @@ export function status(envp: *const u64, out: *buf.Buf): bool
 	return buf.run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out, true)
 end
 
+export function status_json(envp: *const u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local exe: [4096]u8
+	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
+	local argv: [4]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("status" as *const u8) as u64
+	argv[2] = ("--json" as *const u8) as u64
+	argv[3] = 0
+	return buf.run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out, false)
+end
+
+export function services_json(envp: *const u64, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local exe: [4096]u8
+	if host.proc_find_on_path("silphroad", envp as **const u8, &exe[0], 4096) == 0 then return false end
+	local argv: [4]u64
+	argv[0] = (&exe[0]) as u64
+	argv[1] = ("services" as *const u8) as u64
+	argv[2] = ("--json" as *const u8) as u64
+	argv[3] = 0
+	return buf.run_cmd(&exe[0], &argv[0], envp, CMD_TIMEOUT_NS, out, false)
+end
+
+function json_copy_str(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, tmp: *buf.Buf): bool
+	buf.buf_clear(tmp)
+	local idx = json.json_obj_get(doc, obj_idx, key, key_len)
+	if idx < 0 or doc.toks[idx as usize].kind ~= json.JSON_STR then return false end
+	return json.json_unescape(doc, idx, tmp)
+end
+
+export function parse_status_json(raw: *const u8, raw_len: usize, out: *RoadSnapshot): bool
+	snapshot_clear(out)
+	if (raw as u64) == 0 or raw_len < 2 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw, raw_len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+
+	local peers_idx = json.json_obj_get(&doc, 0, "peers", 5)
+	local fresh_idx = json.json_obj_get(&doc, 0, "presence_fresh", 14)
+	local hub_idx = json.json_obj_get(&doc, 0, "hub_connected", 13)
+	if peers_idx < 0 and fresh_idx < 0 and hub_idx < 0 then return false end
+
+	if hub_idx >= 0 then
+		local v, ok = json.json_as_bool_loose(&doc, hub_idx)
+		if ok then out.hub_connected = v end
+	end
+	if fresh_idx >= 0 then
+		local v, ok = json.json_as_bool_loose(&doc, fresh_idx)
+		if ok then out.presence_fresh = v end
+	end
+	out.from_json = true
+
+	if peers_idx < 0 or doc.toks[peers_idx as usize].kind ~= json.JSON_ARR then
+		return true
+	end
+
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 64) then return false end
+	defer buf.buf_free(&tmp)
+
+	local n = doc.toks[peers_idx as usize].size as u32
+	local i: u32 = 0
+	while i < n do
+		local item = json.json_arr_get(&doc, peers_idx, i)
+		i += 1
+		if item < 0 or doc.toks[item as usize].kind ~= json.JSON_OBJ then continue end
+		if not json_copy_str(&doc, item, "address", 7, &tmp) then continue end
+		if not address_ok(tmp.ptr, tmp.len) or tmp.len >= 16 then continue end
+		if snapshot_find_by_addr(out, tmp.ptr, tmp.len) >= 0 then continue end
+
+		local peer: RoadPeer
+		peer_init(&peer)
+		host.mem_copy(&peer.address[0], tmp.ptr, tmp.len)
+		peer.address[tmp.len] = 0
+		peer.address_len = tmp.len
+
+		local slot_idx = json.json_obj_get(&doc, item, "slot", 4)
+		if slot_idx >= 0 then
+			local sv, sok = json.json_as_i64_loose(&doc, slot_idx)
+			if sok and sv >= 0 and sv <= 65535 then peer.slot = sv as i32 end
+		end
+
+		if json_copy_str(&doc, item, "name", 4, &tmp) and tmp.len > 0 then
+			local nl = tmp.len
+			if nl > 63 then nl = 63 end
+			host.mem_copy(&peer.name[0], tmp.ptr, nl)
+			peer.name[nl] = 0
+			peer.name_len = nl
+		end
+
+		if json_copy_str(&doc, item, "path", 4, &tmp) then
+			if buf.bytes_ieq(tmp.ptr, tmp.len, "direct", 6) then peer.path = PATH_DIRECT
+			elseif buf.bytes_ieq(tmp.ptr, tmp.len, "relay", 5) then peer.path = PATH_RELAY
+			else continue end
+		else
+			continue
+		end
+
+		local rtt_idx = json.json_obj_get(&doc, item, "rtt_ms", 6)
+		if rtt_idx >= 0 then
+			local rv, rok = json.json_as_i64_loose(&doc, rtt_idx)
+			if rok and rv >= 0 then
+				peer.has_rtt = true
+				peer.rtt_ms = rv as u64
+			end
+		end
+
+		local jit_idx = json.json_obj_get(&doc, item, "jitter_ms", 9)
+		if jit_idx >= 0 then
+			local jv, jok = json.json_as_i64_loose(&doc, jit_idx)
+			if jok and jv >= 0 then
+				peer.has_jitter = true
+				peer.jitter_ms = jv as u64
+			end
+		end
+
+		if not snapshot_push(out, &peer) then return false end
+	end
+	return true
+end
+
+// Correlate `silphroad services --json` to peers by `slot` (falling back to `address`).
+export function apply_services_json(raw: *const u8, raw_len: usize, snap: *RoadSnapshot): bool
+	if (raw as u64) == 0 or raw_len < 2 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw, raw_len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+
+	local avail_idx = json.json_obj_get(&doc, 0, "available", 9)
+	if avail_idx >= 0 then
+		local av, aok = json.json_as_bool_loose(&doc, avail_idx)
+		if aok then snap.services_available = av end
+	end
+
+	local svcs_idx = json.json_obj_get(&doc, 0, "services", 8)
+	if svcs_idx < 0 or doc.toks[svcs_idx as usize].kind ~= json.JSON_ARR then
+		return avail_idx >= 0
+	end
+
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 64) then return false end
+	defer buf.buf_free(&tmp)
+
+	local n = doc.toks[svcs_idx as usize].size as u32
+	local i: u32 = 0
+	while i < n do
+		local item = json.json_arr_get(&doc, svcs_idx, i)
+		i += 1
+		if item < 0 or doc.toks[item as usize].kind ~= json.JSON_OBJ then continue end
+		if not json_copy_str(&doc, item, "name", 4, &tmp) then continue end
+		if not buf.bytes_ieq(tmp.ptr, tmp.len, "abra", 4) then continue end
+		if json_copy_str(&doc, item, "protocol", 8, &tmp) and not buf.bytes_ieq(tmp.ptr, tmp.len, "tcp", 3) then continue end
+
+		local port: u16 = ROAD_PORT
+		local port_idx = json.json_obj_get(&doc, item, "port", 4)
+		if port_idx >= 0 then
+			local pv, pok = json.json_as_i64_loose(&doc, port_idx)
+			if not pok or pv <= 0 or pv > 65535 then continue end
+			port = pv as u16
+		end
+
+		local peer_idx: i32 = -1
+		local slot_idx = json.json_obj_get(&doc, item, "slot", 4)
+		if slot_idx >= 0 then
+			local sv, sok = json.json_as_i64_loose(&doc, slot_idx)
+			if sok and sv >= 0 and sv <= 65535 then
+				peer_idx = snapshot_find_by_slot(snap, sv as i32)
+			end
+		end
+		if peer_idx < 0 and json_copy_str(&doc, item, "address", 7, &tmp) then
+			peer_idx = snapshot_find_by_addr(snap, tmp.ptr, tmp.len)
+		end
+		if peer_idx >= 0 then
+			local p = snapshot_at(snap, peer_idx as usize)
+			p.service_state = SERVICE_ABRA
+			p.abra_port = port
+		end
+	end
+	return true
+end
+
+// Legacy adapter fallback: parse human-readable `silphroad status` text output.
+export function parse_status_text(raw: *const u8, raw_len: usize, out: *RoadSnapshot): bool
+	snapshot_clear(out)
+	out.from_json = false
+	local pos: usize = 0
+	while pos < raw_len do
+		local start = pos
+		while pos < raw_len and raw[pos] ~= 10 do pos += 1 end
+		local line = &raw[start]
+		local len = pos - start
+		pos += 1
+		while len > 0 and (line[len - 1] == 13 or is_space(line[len - 1])) do len -= 1 end
+		if len == 0 then continue end
+
+		// First token may be IPv4 directly, or peer name followed by IPv4.
+		local t1_end: usize = 0
+		while t1_end < len and line[t1_end] > 32 do t1_end += 1 end
+		if t1_end == 0 or t1_end == len then continue end
+
+		local name_ptr: *const u8 = 0 as *const u8
+		local name_len: usize = 0
+		local ip_ptr = line
+		local ip_len = t1_end
+		local rest = t1_end
+
+		if not address_ok(ip_ptr, ip_len) then
+			// Skip lines like "Address: 10.10.0.1" or "Hub: Connected"
+			if line[t1_end - 1] == 58 then continue end
+			name_ptr = line
+			name_len = t1_end
+			local skip = t1_end
+			while skip < len and is_space(line[skip]) do skip += 1 end
+			if skip == len then continue end
+			local t2_start = skip
+			while skip < len and line[skip] > 32 do skip += 1 end
+			ip_ptr = &line[t2_start]
+			ip_len = skip - t2_start
+			rest = skip
+			if not address_ok(ip_ptr, ip_len) then continue end
+		end
+
+		local col = rest
+		while col < len and is_space(line[col]) do col += 1 end
+		if col == rest or col == len then continue end
+		local path_ptr = &line[col]
+		local path_len = len - col
+
+		local path_val: u8 = PATH_OFFLINE
+		if buf.bytes_eq(path_ptr, path_len, "Direct", 6) then path_val = PATH_DIRECT
+		elseif buf.bytes_eq(path_ptr, path_len, "Relay", 5) then path_val = PATH_RELAY
+		else continue end
+
+		if snapshot_find_by_addr(out, ip_ptr, ip_len) >= 0 then continue end
+
+		local peer: RoadPeer
+		peer_init(&peer)
+		host.mem_copy(&peer.address[0], ip_ptr, ip_len)
+		peer.address[ip_len] = 0
+		peer.address_len = ip_len
+		if name_len > 0 then
+			local nl = name_len
+			if nl > 63 then nl = 63 end
+			host.mem_copy(&peer.name[0], name_ptr, nl)
+			peer.name[nl] = 0
+			peer.name_len = nl
+		end
+		peer.path = path_val
+		if not snapshot_push(out, &peer) then return false end
+	end
+	return true
+end
+
+// Primary discovery path: try `silphroad status --json` + `silphroad services --json`,
+// falling back cleanly to legacy `silphroad status` text parsing if `--json` fails or returns non-JSON.
+export function query_peers(envp: *const u64, out: *RoadSnapshot, legacy_status: *buf.Buf): bool
+	snapshot_clear(out)
+	if (legacy_status as u64) ~= 0 then buf.buf_clear(legacy_status) end
+	local jbuf: buf.Buf
+	if not buf.buf_init(&jbuf, 0) then return false end
+	defer buf.buf_free(&jbuf)
+
+	if status_json(envp, &jbuf) and parse_status_json(jbuf.ptr, jbuf.len, out) then
+		local sbuf: buf.Buf
+		if buf.buf_init(&sbuf, 0) then
+			defer buf.buf_free(&sbuf)
+			if services_json(envp, &sbuf) then
+				local _applied = apply_services_json(sbuf.ptr, sbuf.len, out)
+			end
+		end
+		return true
+	end
+
+	// Legacy fallback: run `silphroad status` and parse text output.
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&raw)
+	if not status(envp, &raw) then return false end
+	if (legacy_status as u64) ~= 0 then
+		if not buf.buf_push_bytes(legacy_status, raw.ptr, raw.len) then return false end
+	end
+	return parse_status_text(raw.ptr, raw.len, out)
+end
+
 export function discover(envp: *const u64, address: *buf.Buf, device: *buf.Buf): bool
 	local raw: buf.Buf
 	if not buf.buf_init(&raw, 0) then return false end
@@ -199,7 +773,18 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 	if not buf.buf_init(&ip_tmp, 16) then return false end
 	defer buf.buf_free(&ip_tmp)
 
-	if not parse_silphroad_address(status_out.ptr as *const u8, status_out.len, &ip_tmp) then return false end
+	local got_addr = false
+	if (status_out as u64) ~= 0 and status_out.len > 0 then
+		got_addr = parse_silphroad_address(status_out.ptr as *const u8, status_out.len, &ip_tmp)
+	end
+	if not got_addr then
+		local fallback: buf.Buf
+		if not buf.buf_init(&fallback, 0) then return false end
+		defer buf.buf_free(&fallback)
+		if not status(envp, &fallback) or not parse_silphroad_address(fallback.ptr as *const u8, fallback.len, &ip_tmp) then
+			return false
+		end
+	end
 
 	local ip_exe: [4096]u8
 	if not find_ip_exe(envp, &ip_exe[0], 4096) then return false end
@@ -235,49 +820,63 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 	return true
 end
 
-// Probe only listed peers concurrently. One deadline covers the whole /24.
+// Probe only listed peers concurrently across arbitrary IPv4 addresses and per-peer ports.
 struct Probe
 	fd: i64
 	sent: usize
 	reply: buf.Buf
 end
 
-export function scan(device: *const u8, peers: *u8, notify: i64): bool
+export function scan_peers(device: *const u8, peers: *RoadPeer, count: usize, notify: i64): bool
+	if count == 0 then return true end
 	local name: [16]u8
 	local len = buf.cstr_len(device)
 	if not device_ok(device, len) then return false end
 	host.mem_zero(&name[0], 16)
 	host.mem_copy(&name[0], device, len)
+
 	local loop: poll.Poller
 	if poll.open(&loop) < 0 then return false end
 	defer do local _close = poll.close(&loop) end
-	local slots: [255]Probe
-	host.mem_zero(&slots[0] as *u8, sizeof(Probe) * 255)
+
+	local slots_buf: buf.Buf
+	if not buf.buf_init(&slots_buf, sizeof(Probe) * count) then return false end
+	defer buf.buf_free(&slots_buf)
+	host.mem_zero(slots_buf.ptr, sizeof(Probe) * count)
+	local slots = slots_buf.ptr as *Probe
+
 	local pending: usize = 0
-	local i: usize = 1
+	local i: usize = 0
 	local deadline = host.time_mono_ns() + PROBE_TIMEOUT_NS
-	while i <= 254 do
+	while i < count do
 		local slot = &slots[i]
 		slot.fd = -1
-		if peers[i] == 1 then
-			local fd = host.net_tcp_open()
-			if fd >= 0 then
-				local addr: [4]u32
-				addr[0] = 2 | ((ROAD_PORT as u32) << 24) | (((ROAD_PORT as u32) >> 8) << 16)
-				addr[1] = 0x000a0a | ((i as u32) << 24)
-				addr[2] = 0; addr[3] = 0
-				if host.net_bind_device(fd, &name[0]) == 0 then
-					local rc = host.net_connect4(fd, &addr[0])
-					if (rc == 0 or rc == -115 or rc == -4) and poll.add(&loop, fd, 2, i as u64) == 0 then
-						slot.fd = fd
-						pending += 1
+		local peer = &peers[i]
+		if peer.path ~= PATH_OFFLINE and peer.service_state == SERVICE_UNKNOWN then
+			local ip_be: u32 = 0
+			if parse_ipv4(&peer.address[0], peer.address_len, &ip_be) then
+				local port = peer.abra_port
+				if port == 0 then port = ROAD_PORT end
+				local fd = host.net_tcp_open()
+				if fd >= 0 then
+					local addr: [4]u32
+					addr[0] = 2 | ((port as u32) << 24) | (((port as u32) >> 8) << 16)
+					addr[1] = ip_be
+					addr[2] = 0; addr[3] = 0
+					if host.net_bind_device(fd, &name[0]) == 0 then
+						local rc = host.net_connect4(fd, &addr[0])
+						if (rc == 0 or rc == -115 or rc == -4) and poll.add(&loop, fd, 2, i as u64) == 0 then
+							slot.fd = fd
+							pending += 1
+						end
 					end
+					if slot.fd < 0 then local _bad = host.net_close(fd as i32) end
 				end
-				if slot.fd < 0 then local _bad = host.net_close(fd as i32) end
 			end
 		end
 		i += 1
 	end
+
 	local req = "GET /road/info HTTP/1.0\r\nConnection: close\r\n\r\n"
 	local size = buf.cstr_len(req)
 	local chunk: [512]u8
@@ -304,9 +903,18 @@ export function scan(device: *const u8, peers: *u8, notify: i64): bool
 				local endpos, found = buf.bytes_find(p.reply.ptr, p.reply.len, "\r\n\r\n", 4, 0)
 				if found and p.reply.len >= endpos + 16 then
 					if buf.bytes_starts_with(p.reply.ptr, p.reply.len, "HTTP/1.1 200 ", 13) and buf.bytes_eq(&p.reply.ptr[endpos + 4], 12, "Abra Road v1", 12) then
-						peers[idx] = 2
-						local octet = idx as u8
-						if notify >= 0 and host.fd_write_all(notify, &octet, 1) ~= 1 then return false end
+						peers[idx].service_state = SERVICE_ABRA
+						if notify >= 0 then
+							// Notify parent: [tag=2 (1 byte), idx (u32 LE)]
+							local msg: [5]u8
+							msg[0] = 2
+							local u = idx as u32
+							msg[1] = (u & 255) as u8
+							msg[2] = ((u >> 8) & 255) as u8
+							msg[3] = ((u >> 16) & 255) as u8
+							msg[4] = ((u >> 24) & 255) as u8
+							if host.fd_write_all(notify, &msg[0], 5) ~= 5 then return false end
+						end
 					end
 				elseif p.reply.len < 16384 then continue end
 			end
@@ -315,11 +923,213 @@ export function scan(device: *const u8, peers: *u8, notify: i64): bool
 		p.fd = -1
 		pending -= 1
 	end
-	i = 1
-	while i <= 254 do
+	i = 0
+	while i < count do
 		if slots[i].fd >= 0 then local _close = host.net_close(slots[i].fd as i32) end
 		buf.buf_free(&slots[i].reply)
 		i += 1
+	end
+	return true
+end
+
+// --- Cache persistence in ~/.abra/road.json (preserving manual interface/listen/peers) ---
+
+export function cache_load(path: *const u8, out: *RoadSnapshot): bool
+	snapshot_clear(out)
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 0) then return false end
+	defer buf.buf_free(&raw)
+	if buf.read_file_status(path, &raw) ~= 0 or raw.len == 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+	local arr = json.json_obj_get(&doc, 0, "cache", 5)
+	if arr < 0 or doc.toks[arr as usize].kind ~= json.JSON_ARR then return false end
+
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 64) then return false end
+	defer buf.buf_free(&tmp)
+
+	local n = doc.toks[arr as usize].size as u32
+	local i: u32 = 0
+	while i < n do
+		local item = json.json_arr_get(&doc, arr, i)
+		i += 1
+		if item < 0 or doc.toks[item as usize].kind ~= json.JSON_OBJ then continue end
+		if not json_copy_str(&doc, item, "address", 7, &tmp) then continue end
+		if not address_ok(tmp.ptr, tmp.len) or tmp.len >= 16 then continue end
+		if snapshot_find_by_addr(out, tmp.ptr, tmp.len) >= 0 then continue end
+
+		local peer: RoadPeer
+		peer_init(&peer)
+		host.mem_copy(&peer.address[0], tmp.ptr, tmp.len)
+		peer.address[tmp.len] = 0
+		peer.address_len = tmp.len
+
+		if json_copy_str(&doc, item, "name", 4, &tmp) and tmp.len > 0 then
+			local nl = tmp.len
+			if nl > 63 then nl = 63 end
+			host.mem_copy(&peer.name[0], tmp.ptr, nl)
+			peer.name[nl] = 0
+			peer.name_len = nl
+		end
+
+		local slot_idx = json.json_obj_get(&doc, item, "slot", 4)
+		if slot_idx >= 0 then
+			local sv, sok = json.json_as_i64_loose(&doc, slot_idx)
+			if sok and sv >= 0 and sv <= 65535 then peer.slot = sv as i32 end
+		end
+
+		local port_idx = json.json_obj_get(&doc, item, "port", 4)
+		if port_idx >= 0 then
+			local pv, pok = json.json_as_i64_loose(&doc, port_idx)
+			if pok and pv > 0 and pv <= 65535 then peer.abra_port = pv as u16 end
+		end
+
+		if json_copy_str(&doc, item, "path", 4, &tmp) then
+			if buf.bytes_ieq(tmp.ptr, tmp.len, "direct", 6) then peer.path = PATH_DIRECT
+			elseif buf.bytes_ieq(tmp.ptr, tmp.len, "relay", 5) then peer.path = PATH_RELAY
+			else peer.path = PATH_OFFLINE end
+		end
+
+		local rtt_idx = json.json_obj_get(&doc, item, "rtt_ms", 6)
+		if rtt_idx >= 0 then
+			local rv, rok = json.json_as_i64_loose(&doc, rtt_idx)
+			if rok and rv >= 0 then peer.has_rtt = true; peer.rtt_ms = rv as u64 end
+		end
+
+		local fav_idx = json.json_obj_get(&doc, item, "favorite", 8)
+		if fav_idx >= 0 then
+			local fv, fok = json.json_as_bool_loose(&doc, fav_idx)
+			if fok then peer.favorite = fv end
+		end
+
+		local lu_idx = json.json_obj_get(&doc, item, "last_used", 9)
+		if lu_idx >= 0 then
+			local lv, lok = json.json_as_i64_loose(&doc, lu_idx)
+			if lok and lv > 0 then peer.last_used = lv end
+		end
+
+		local sc_idx = json.json_obj_get(&doc, item, "sessions", 8)
+		if sc_idx >= 0 then
+			local scv, scok = json.json_as_i64_loose(&doc, sc_idx)
+			if scok and scv >= 0 then peer.session_count = scv as i32 end
+		end
+
+		local st_idx = json.json_obj_get(&doc, item, "service", 7)
+		if st_idx >= 0 then
+			local stv, stok = json.json_as_i64_loose(&doc, st_idx)
+			if stok and stv >= 0 and stv <= 3 then peer.service_state = stv as u8 end
+		end
+
+		if not snapshot_push(out, &peer) then return false end
+	end
+	snapshot_sort(out)
+	return out.count > 0
+end
+
+function append_raw_field(out: *buf.Buf, first: *bool, doc: *const json.JsonDoc, key: *const u8, key_len: usize): bool
+	local idx = json.json_obj_get(doc, 0, key, key_len)
+	if idx < 0 then return true end
+	local raw_p, raw_l = json.json_raw_slice(doc, idx)
+	if not first[0] then
+		if not buf.buf_push_byte(out, 44) then return false end
+	end
+	first[0] = false
+	if not buf.buf_push_json_str(out, key, key_len) or not buf.buf_push_byte(out, 58) then return false end
+	if doc.toks[idx as usize].kind == json.JSON_STR then
+		return buf.buf_push_byte(out, 34) and buf.buf_push_bytes(out, raw_p, raw_l) and buf.buf_push_byte(out, 34)
+	end
+	return buf.buf_push_bytes(out, raw_p, raw_l)
+end
+
+export function cache_save(path: *const u8, snap: *const RoadSnapshot): bool
+	local out: buf.Buf
+	if not buf.buf_init(&out, 512) then return false end
+	defer buf.buf_free(&out)
+
+	// Preserve existing manual configuration keys (interface, listen, peers) if present.
+	local existing: buf.Buf
+	if not buf.buf_init(&existing, 0) then return false end
+	defer buf.buf_free(&existing)
+
+	local first = true
+	if not buf.buf_push_byte(&out, 123) then return false end
+	if buf.read_file_status(path, &existing) == 0 and existing.len > 0 then
+		local doc: json.JsonDoc
+		json.json_doc_init(&doc)
+		defer json.json_doc_free(&doc)
+		if json.json_parse(&doc, existing.ptr, existing.len) and doc.toks[0].kind == json.JSON_OBJ then
+			if not append_raw_field(&out, &first, &doc, "interface", 9) or
+				not append_raw_field(&out, &first, &doc, "listen", 6) or
+				not append_raw_field(&out, &first, &doc, "peers", 5) then
+				return false
+			end
+		end
+	end
+
+	if not first then
+		if not buf.buf_push_byte(&out, 44) then return false end
+	end
+	if not buf.buf_push_cstr(&out, "\"cache\":[") then return false end
+	local i: usize = 0
+	while i < snap.count do
+		local p = snapshot_at(snap, i)
+		if i > 0 and not buf.buf_push_byte(&out, 44) then return false end
+		if not buf.buf_push_cstr(&out, "{\"address\":") or
+			not buf.buf_push_json_str(&out, &p.address[0], p.address_len) then return false end
+		if p.name_len > 0 then
+			if not buf.buf_push_cstr(&out, ",\"name\":") or
+				not buf.buf_push_json_str(&out, &p.name[0], p.name_len) then return false end
+		end
+		if p.slot >= 0 then
+			if not buf.buf_push_cstr(&out, ",\"slot\":") or not buf.buf_push_i64(&out, p.slot as i64) then return false end
+		end
+		if p.abra_port > 0 then
+			if not buf.buf_push_cstr(&out, ",\"port\":") or not buf.buf_push_u64(&out, p.abra_port as u64) then return false end
+		end
+		local path_str: *const u8 = "offline"
+		if p.path == PATH_DIRECT then path_str = "direct"
+		elseif p.path == PATH_RELAY then path_str = "relay" end
+		if not buf.buf_push_cstr(&out, ",\"path\":\"") or not buf.buf_push_cstr(&out, path_str) or not buf.buf_push_byte(&out, 34) then return false end
+		if p.has_rtt then
+			if not buf.buf_push_cstr(&out, ",\"rtt_ms\":") or not buf.buf_push_u64(&out, p.rtt_ms) then return false end
+		end
+		if p.favorite then
+			if not buf.buf_push_cstr(&out, ",\"favorite\":true") then return false end
+		end
+		if p.last_used > 0 then
+			if not buf.buf_push_cstr(&out, ",\"last_used\":") or not buf.buf_push_i64(&out, p.last_used) then return false end
+		end
+		if p.session_count >= 0 then
+			if not buf.buf_push_cstr(&out, ",\"sessions\":") or not buf.buf_push_i64(&out, p.session_count as i64) then return false end
+		end
+		if p.service_state ~= SERVICE_UNKNOWN then
+			if not buf.buf_push_cstr(&out, ",\"service\":") or not buf.buf_push_u64(&out, p.service_state as u64) then return false end
+		end
+		if not buf.buf_push_byte(&out, 125) then return false end
+		i += 1
+	end
+	if not buf.buf_push_cstr(&out, "]}\n") then return false end
+
+	local tmp_path: buf.Buf
+	if not buf.buf_init(&tmp_path, buf.cstr_len(path) + 32) then return false end
+	defer buf.buf_free(&tmp_path)
+	if not buf.buf_push_cstr(&tmp_path, path) or not buf.buf_push_cstr(&tmp_path, ".tmp.") or
+		not buf.buf_push_u64(&tmp_path, host.proc_getpid() as u64) or not buf.buf_push_byte(&tmp_path, 46) or
+		not buf.buf_push_u64(&tmp_path, host.time_mono_ns()) or not buf.buf_ensure_nul(&tmp_path) then return false end
+	local fd = host.fs_open_excl_temp(tmp_path.ptr)
+	if fd < 0 then return false end
+	local ok = host.fd_write_all(fd, out.ptr, out.len) == out.len as i64
+	local _c = host.fs_close(fd)
+	if not ok then
+		local _u = host.fs_unlink(tmp_path.ptr)
+		return false
+	end
+	if host.fs_rename(tmp_path.ptr, path) ~= 0 then
+		local _u = host.fs_unlink(tmp_path.ptr)
+		return false
 	end
 	return true
 end

@@ -102,7 +102,9 @@ abra/journal.asm: src/journal.hydro src/session.hydro src/buf.hydro src/json.hyd
 abra/agent.asm abra/server.asm: src/journal.hydro src/session.hydro src/context.hydro
 abra/agent.asm abra/server.asm: src/identity.hydro src/road.hydro src/pairing.hydro
 abra/pairing.asm: src/identity.hydro src/providers_store.hydro
-abra/road.asm abra/pairing.asm: abra/%.asm: src/%.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
+abra/road.asm: src/road.hydro src/buf.hydro src/json.hydro src/http.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+abra/pairing.asm: src/pairing.hydro src/buf.hydro src/http.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 abra/agent.asm: src/recall.hydro src/storage.hydro
 abra/tools.asm: src/session.hydro
