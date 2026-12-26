@@ -205,6 +205,37 @@ def test_json_and_legacy_and_cache(cmd):
                 tty2.expect(b'What would you like')
             finally:
                 tty2.close()
+
+        # 4. Malformed `peers` JSON falls back to legacy text (with leading whitespace),
+        #    and explicit `{}` road.json is preserved untouched without cache overwrite.
+        with tempfile.TemporaryDirectory() as empty_home:
+            eh = Path(empty_home)
+            cfg = eh / '.abra/road.json'
+            cfg.parent.mkdir()
+            cfg.write_text('{}\n')
+            cfg.chmod(0o600)
+            sr.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                '  echo \'{"hub_connected":true,"peers":{}}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'echo "  Address: 10.42.1.1"\n'
+                'printf "  \\t  fallbackbox  10.42.1.8  Direct\\n"\n'
+            )
+            sr.chmod(0o700)
+            tty3 = Terminal([*cmd, '--no-plugins'], eh, path)
+            try:
+                tty3.expect(b'What would you like')
+                tty3.send(b'/road\r')
+                out3 = tty3.expect(b'Silph Road / Machines')
+                out3 += tty3.expect(b'Esc cancel')
+                assert b'fallbackbox' in out3 and b'10.42.1.8' in out3, out3
+                tty3.send(b'\x1b')
+                tty3.expect(b'What would you like')
+            finally:
+                tty3.close()
+            assert cfg.read_text().strip() == '{}', f'explicit {{}} road.json was overwritten: {cfg.read_text()!r}'
     print('PASS native JSON + services correlation + legacy fallback + <50ms cache + favorites')
 
 

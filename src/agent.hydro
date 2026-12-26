@@ -5308,7 +5308,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 		if mjson.len == 0 then return true end
 		got = true
 	elseif a.remote_mode ~= 0 then
-		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models) end
+		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models, a.remote_cli.progress) end
 		got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
@@ -6617,9 +6617,9 @@ function road_cache_can_write(a: *AgentState, path: *buf.Buf): bool
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
 	if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
-	// Only write cache if the file already has a "cache" key or has no static config keys.
-	if json.json_obj_get(&doc, 0, "cache", 5) >= 0 then return true end
-	return json.json_obj_get(&doc, 0, "peers", 5) < 0 and json.json_obj_get(&doc, 0, "interface", 9) < 0 and json.json_obj_get(&doc, 0, "listen", 6) < 0
+	// Only write cache to an existing file if it already has a "cache" key;
+	// an explicit "{}" without "cache" is preserved as a static override.
+	return json.json_obj_get(&doc, 0, "cache", 5) >= 0
 end
 
 function road_cache_touch(a: *AgentState, ip: *const u8, name: *const u8, name_len: usize, port: u16, sessions: i32)
@@ -7626,7 +7626,8 @@ function tabs_sync_tui(a: *AgentState)
 		if a.remote_cli.road then
 			local url = &a.remote_cli.base_url
 			if a.road_peer_name[0] ~= 0 then
-				local _pn = buf.buf_push_cstr(&titles, &a.road_peer_name[0]) and buf.buf_push_cstr(&titles, " (") and
+				local _pn = tui.tui_sanitize_into(&titles, &a.road_peer_name[0], buf.cstr_len(&a.road_peer_name[0]), false) and
+					buf.buf_push_cstr(&titles, " (") and
 					buf.buf_push_bytes(&titles, &url.ptr[7], url.len - 7) and buf.buf_push_cstr(&titles, ")  ")
 			else
 				local _peer = buf.buf_push_bytes(&titles, &url.ptr[7], url.len - 7) and buf.buf_push_cstr(&titles, "  ")
@@ -9464,7 +9465,8 @@ function directory_page(a: *AgentState, cwd: *buf.Buf, prefetched: *client.Prefe
 		cancel_ui.has_input_fd = true
 		a.remote_cli.progress = &cancel_ui
 	end
-	local fetched = (prefetched as u64) ~= 0 and client.prefetch_take(prefetched, &data)
+	local fetched = (prefetched as u64) ~= 0 and client.prefetch_take(prefetched, &data, a.remote_cli.progress)
+	if cancel_ui.cancelled then return 0 end
 	if not fetched then fetched = client.client_directories(&a.remote_cli, cwd, &data) end
 	if cancel_ui.cancelled then return 0 end
 	if not fetched or not json.json_parse(&doc, data.ptr, data.len) or
@@ -9569,7 +9571,8 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 		cancel_ui.has_input_fd = true
 		a.remote_cli.progress = &cancel_ui
 	end
-	if a.remote_cli.sessions.len == 0 then local _ps = client.prefetch_take(&a.prefetch_sessions, &a.remote_cli.sessions) end
+	if a.remote_cli.sessions.len == 0 then local _ps = client.prefetch_take(&a.prefetch_sessions, &a.remote_cli.sessions, a.remote_cli.progress) end
+	if cancel_ui.cancelled then return 0 end
 	local fetched = client.client_list_sessions(&a.remote_cli, &data)
 	if cancel_ui.cancelled then return 0 end
 	if not fetched or not json.json_parse(&doc, data.ptr, data.len) then return -1 end
@@ -10052,7 +10055,10 @@ function renew_road(a: *AgentState): bool
 	while i < snap.count do
 		local p = road.snapshot_at(&snap, i)
 		i += 1
-		if p.service_state ~= road.SERVICE_ABRA or buf.bytes_eq(&p.address[0], p.address_len, &a.road_peer[0], buf.cstr_len(&a.road_peer[0])) then continue end
+		local same_addr = buf.bytes_eq(&p.address[0], p.address_len, &a.road_peer[0], buf.cstr_len(&a.road_peer[0]))
+		local peer_port = p.abra_port
+		if peer_port == 0 then peer_port = road.ROAD_PORT end
+		if p.service_state ~= road.SERVICE_ABRA or (same_addr and peer_port == a.road_port) then continue end
 		if pair_road(a, &p.address[0], p.abra_port, true, &status) then return true end
 	end
 	return false
@@ -10119,6 +10125,8 @@ function on_road_reconnect(ctx: u64): bool
 						c.road = true
 						host.mem_copy(&c.device[0], &res.device[0], 16)
 						c.progress = a.remote_cli.progress
+						client.prefetch_cancel(&a.prefetch_sessions)
+						client.prefetch_cancel(&a.prefetch_models)
 						client.client_free(&a.remote_cli)
 						a.remote_cli = c
 						a.shared_port = port
@@ -10135,6 +10143,7 @@ function on_road_reconnect(ctx: u64): bool
 			a.tui_st.update_fd = t.link_fd
 			a.tui_st.on_update = on_session_update
 			a.tui_st.remote_status = tui.REMOTE_ONLINE
+			a.tui_st.follow_ready = (t.flags & 1) ~= 0
 			tabs_sync_tui(a)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
 			return true
@@ -10376,6 +10385,8 @@ end
 
 function shared_session(a: *AgentState, t: *SessionTab): bool
 	if a.shared_port == 0 then
+		client.prefetch_cancel(&a.prefetch_sessions)
+		client.prefetch_cancel(&a.prefetch_models)
 		client.client_free(&a.remote_cli)
 		if not shared_connect(a, SERVER_RECOVER) then return false end
 		a.remote_cli.include_messages = 1

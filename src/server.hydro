@@ -2689,10 +2689,12 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 					offset = ends[(id - s.replay_first) as usize]
 				end
 				local batch = meta.catchup and s.events.len > offset
-				if not _send_sse_headers(fd) or
+				local add = s.events.len - offset
+				if batch then add += 81 end
+				if not _send_sse_headers(fd) or (fd.output.len - fd.sent) + add > MAX_LISTENER_BACKLOG or
 					(batch and not buf.buf_push_cstr(&fd.output, "event: catchup\ndata: {\"catchup\":true}\n\n")) or
 					not buf.buf_push_bytes(&fd.output, ((s.events.ptr as u64) + (offset as u64)) as *const u8, s.events.len - offset) or
-					(batch and not buf.buf_push_cstr(&fd.output, "event: catchup\ndata: {\"catchup\":false}\n\n")) then fd.closing = true; return end
+					(batch and not buf.buf_push_cstr(&fd.output, "event: catchup\ndata: {\"catchup\":false}\n\n")) then fd.owner = false; fd.closing = true; return end
 				if s.busy ~= 0 and s.operation <= SKILL and _buf_assign(&fd.sid, s.id.ptr, s.id.len) then
 					fd.state = WATCH
 					_subscribe(s, fd)
@@ -2777,12 +2779,19 @@ function _notify(srv: *AbraServer, s: *const ServerSession, kind: *const u8, loc
 		i += 1
 		if p.state ~= FEED and not (p.state == LINK and (local_change or (starting and p.follow_starts))) then continue end
 		if p.sid.len > 0 and not buf.bytes_eq(p.sid.ptr, p.sid.len, s.id.ptr, s.id.len) then continue end
-		if p.output.len - p.sent > MAX_LISTENER_BACKLOG then p.closing = true; continue end
+		local add = buf.cstr_len(kind) + s.id.len + 96
+		if (p.output.len - p.sent) + add > MAX_LISTENER_BACKLOG then p.owner = false; p.closing = true; continue end
 		local out = &p.output
+		local start_len = out.len
 		local ok = buf.buf_push_cstr(out, "event: session\ndata: {\"type\":\"") and buf.buf_push_cstr(out, kind) and buf.buf_push_cstr(out, "\",\"id\":")
 		ok = ok and buf.buf_push_json_str(out, s.id.ptr, s.id.len) and buf.buf_push_cstr(out, ",\"busy\":") and _bool(out, s.busy ~= 0)
 		ok = ok and buf.buf_push_cstr(out, ",\"updatedMs\":") and buf.buf_push_u64(out, s.updated_ms) and buf.buf_push_cstr(out, "}\n\n")
-		if not ok then p.closing = true end
+		if not ok or out.len - p.sent > MAX_LISTENER_BACKLOG then
+			out.len = start_len
+			p.owner = false
+			p.closing = true
+			continue
+		end
 		_arm(srv, p)
 	end
 end

@@ -838,8 +838,23 @@ export function prefetch_start(job: *PrefetchJob, c: *const RemoteClient, method
 	return started
 end
 
-export function prefetch_take(job: *PrefetchJob, out: *buf.Buf): bool
+export function prefetch_take(job: *PrefetchJob, out: *buf.Buf, ui: *progress.Progress): bool
 	if (job as u64) == 0 or job.stack.base == 0 then return false end
+	if (ui as u64) ~= 0 then
+		local paused = false
+		while not progress.tick(ui) do
+			local r = progress.poll_fd(ui, job.done, 0, &paused)
+			if r > 0 then break end
+			if r < 0 then
+				prefetch_cancel(job)
+				return false
+			end
+		end
+		if ui.cancelled then
+			prefetch_cancel(job)
+			return false
+		end
+	end
 	while thread.join(&job.worker) ~= 0 do local _wait = host.sleep_ns(1000000) end
 	local _stack = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
 	job.stack.base = 0

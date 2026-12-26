@@ -4156,6 +4156,39 @@ function test_road(dir_ptr: *const u8, dir_len: usize): i64
 	if not r0.favorite or not buf.bytes_eq(&r0.name[0], r0.name_len, "laptop", 6) then return fail(name, "reloaded favorite mismatch") end
 	if r1.session_count ~= 3 or r1.last_used ~= 1700000000 or r1.abra_port ~= 8842 then return fail(name, "reloaded metadata mismatch") end
 
+	// 6. Malformed `peers` JSON must fail parse_status_json (triggering legacy fallback)
+	local bad_j1 = "{\"hub_connected\":true,\"peers\":{}}"
+	if road.parse_status_json(bad_j1, buf.cstr_len(bad_j1), &snap) then return fail(name, "non-array peers object accepted") end
+	local bad_j2 = "{\"peers\":\"bad\"}"
+	if road.parse_status_json(bad_j2, buf.cstr_len(bad_j2), &snap) then return fail(name, "non-array peers string accepted") end
+
+	// 7. Control chars stripped from peer names in parse_status_json and cache_load
+	local dirty_j = "{\"hub_connected\":true,\"peers\":[{\"slot\":1,\"address\":\"10.42.1.6\",\"name\":\"dev\\u001b[31m\\n\\rbox\",\"path\":\"direct\"}]}"
+	if not road.parse_status_json(dirty_j, buf.cstr_len(dirty_j), &snap) or snap.count ~= 1 then return fail(name, "dirty name parse failed") end
+	local dp = road.snapshot_at(&snap, 0)
+	if not buf.bytes_eq(&dp.name[0], dp.name_len, "dev[31mbox", 10) then return fail(name, "dirty json peer name not sanitized") end
+
+	local cpath: buf.Buf
+	if not buf.buf_init(&cpath, 128) then return fail(name, "cpath init failed") end
+	defer buf.buf_free(&cpath)
+	local _cp = buf.buf_push_bytes(&cpath, dir_ptr, dir_len) and buf.buf_push_cstr(&cpath, "/road-dirty.json") and buf.buf_ensure_nul(&cpath)
+	local dirty_cache = "{\"cache\":[{\"address\":\"10.42.1.6\",\"name\":\"box\\u001b\\n\\r1\",\"path\":\"direct\"}]}\n"
+	local cfd = host.fs_open_excl_temp(cpath.ptr)
+	if cfd < 0 then return fail(name, "create dirty cache failed") end
+	local _cwr = host.fd_write_all(cfd, dirty_cache, buf.cstr_len(dirty_cache))
+	local _ccl = host.fs_close(cfd)
+	if not road.cache_load(cpath.ptr, &reloaded) or reloaded.count ~= 1 then return fail(name, "dirty cache_load failed") end
+	local dc = road.snapshot_at(&reloaded, 0)
+	if not buf.bytes_eq(&dc.name[0], dc.name_len, "box1", 4) then return fail(name, "dirty cache peer name not sanitized") end
+
+	// 8. Legacy text parser trims leading whitespace on rows
+	local lead_txt = "  Address: 10.42.1.1\n  \t  indented  10.42.1.8   Direct\n\t10.42.1.9  Relay\n"
+	if not road.parse_status_text(lead_txt, buf.cstr_len(lead_txt), &legacy) or legacy.count ~= 2 then return fail(name, "leading whitespace text parse failed") end
+	local ll0 = road.snapshot_at(&legacy, 0)
+	if not buf.bytes_eq(&ll0.name[0], ll0.name_len, "indented", 8) or not buf.bytes_eq(&ll0.address[0], ll0.address_len, "10.42.1.8", 9) then
+		return fail(name, "leading whitespace named row mismatch")
+	end
+
 	pass(name)
 	return 0
 end
