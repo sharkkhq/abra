@@ -66,6 +66,18 @@ export struct PageRead
 	ok: bool
 end
 
+export struct PrefetchJob
+	worker: thread.Thread
+	stack: thread.ThreadStack
+	done: i64
+	notify: i64
+	req: _ReqArgs
+	body: buf.Buf
+	owner: *const RemoteClient
+	data: buf.Buf
+	ok: bool
+end
+
 struct _SseState
 	cb_fn:         u64
 	cb_ctx:        u64
@@ -758,6 +770,104 @@ export function finish_page(job: *PageRead, page: *buf.Buf): bool
 	if job.ok and (page as u64) ~= 0 then local old = page[0]; page[0] = job.data; job.data = old end
 	buf.buf_free(&job.data)
 	return job.ok
+end
+
+function prefetch_cancelled(ctx: u64): bool
+	local job = ctx as *PrefetchJob
+	local ready: u32 = 0
+	return host.poll_fds(&job.notify, 1, 0, &ready) > 0
+end
+
+function prefetch_worker(arg: *u8)
+	local job = arg as *PrefetchJob
+	local ui: progress.Progress
+	host.mem_zero(&ui as *u8, sizeof(progress.Progress))
+	ui.ctx = job as u64
+	ui.on_tick = prefetch_cancelled
+	ui.cancel_fd = job.notify as i32
+	local opts: http.HttpReqOpts
+	_req_make_opts(&job.req, &opts)
+	opts.progress = &ui
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc: i32 = 0
+	if job.owner.road then rc = http.request_on_interface(&opts, &resp, 0, 0, &job.owner.device[0])
+	else rc = http.http_request(&opts, &resp) end
+	if rc == 0 and _resp_ok(&resp) then
+		local old = job.data
+		job.data = resp.body
+		resp.body = old
+		job.ok = true
+	end
+	local _done = host.fs_close(job.notify)
+end
+
+export function prefetch_start(job: *PrefetchJob, c: *const RemoteClient, method: *const u8, path: *const u8, body_ptr: *const u8, body_len: usize): bool
+	if (job as u64) == 0 or (c as u64) == 0 or job.stack.base ~= 0 then return false end
+	job.owner = c
+	job.ok = false
+	buf.buf_free(&job.data)
+	buf.buf_free(&job.body)
+	if not _req_init(&job.req, c, method, buf.cstr_len(method), 0) then return false end
+	local started = false
+	defer do if not started then _req_free(&job.req); buf.buf_free(&job.body) end end
+	if not _req_url_root(&job.req, path, buf.cstr_len(path)) then return false end
+	if body_len > 0 then
+		if not buf.buf_init(&job.body, body_len) or not buf.buf_push_bytes(&job.body, body_ptr, body_len) then return false end
+		job.req.body = job.body.ptr as *const u8
+		job.req.body_len = job.body.len
+	end
+	local pipe: [2]i32
+	if host.local_pair(&pipe[0]) < 0 then return false end
+	job.done = pipe[0] as i64
+	job.notify = pipe[1] as i64
+	job.stack.size = 1048576
+	job.stack.base = host.vm_alloc(job.stack.size as usize) as u64
+	if job.stack.base ~= 0 then
+		started = thread.spawn(&job.worker, prefetch_worker as *const u8, job as *u8, &job.stack) >= 0
+		if not started then
+			local _free = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+			job.stack.base = 0
+		end
+	end
+	if not started then
+		local _rd = host.fs_close(job.done)
+		local _wr = host.fs_close(job.notify)
+	end
+	return started
+end
+
+export function prefetch_take(job: *PrefetchJob, out: *buf.Buf): bool
+	if (job as u64) == 0 or job.stack.base == 0 then return false end
+	while thread.join(&job.worker) ~= 0 do local _wait = host.sleep_ns(1000000) end
+	local _stack = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+	job.stack.base = 0
+	local _rd = host.fs_close(job.done)
+	_req_free(&job.req)
+	buf.buf_free(&job.body)
+	local ok = job.ok
+	if ok and (out as u64) ~= 0 then
+		local old = out[0]
+		out[0] = job.data
+		job.data = old
+	end
+	buf.buf_free(&job.data)
+	job.ok = false
+	return ok
+end
+
+export function prefetch_cancel(job: *PrefetchJob)
+	if (job as u64) == 0 or job.stack.base == 0 then return end
+	local _stop = host.net_shutdown(job.done as i32, 1)
+	while thread.join(&job.worker) ~= 0 do local _wait = host.sleep_ns(1000000) end
+	local _stack = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+	job.stack.base = 0
+	local _rd = host.fs_close(job.done)
+	_req_free(&job.req)
+	buf.buf_free(&job.body)
+	buf.buf_free(&job.data)
+	job.ok = false
 end
 
 export function get_session(c: *RemoteClient, id: *const buf.Buf, suffix: *const u8, out: *buf.Buf): bool

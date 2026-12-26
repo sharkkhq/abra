@@ -225,6 +225,8 @@ export struct AgentState
 	remote_cli:        client.RemoteClient
 	page_read:         client.PageRead
 	ctrl_job:          client.ControlJob
+	prefetch_sessions: client.PrefetchJob
+	prefetch_models:   client.PrefetchJob
 	road_peer: [16]u8
 	road_key: [64]u8
 	pairing_match: usize
@@ -437,6 +439,8 @@ function agent_free(a: *AgentState)
 		end
 	end
 	if a.road_peer[0] ~= 0 then close_lease(&a.remote_cli) end
+	client.prefetch_cancel(&a.prefetch_sessions)
+	client.prefetch_cancel(&a.prefetch_models)
 	if a.remote_mode ~= 0 or a.shared then
 		client.client_free(&a.remote_cli)
 		a.remote_mode = 0
@@ -5290,6 +5294,7 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 		if mjson.len == 0 then return true end
 		got = true
 	elseif a.remote_mode ~= 0 then
+		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models) end
 		got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
@@ -9047,7 +9052,7 @@ function _cancel_tick(ctx: u64): bool
 end
 
 // Keep raw host paths separate from display labels. Return 2 to navigate, 1 to create.
-function directory_page(a: *AgentState, cwd: *buf.Buf): i32
+function directory_page(a: *AgentState, cwd: *buf.Buf, prefetched: *client.PrefetchJob): i32
 	local data: buf.Buf
 	local parent: buf.Buf
 	local label: buf.Buf
@@ -9069,7 +9074,8 @@ function directory_page(a: *AgentState, cwd: *buf.Buf): i32
 		cancel_ui.has_input_fd = true
 		a.remote_cli.progress = &cancel_ui
 	end
-	local fetched = client.client_directories(&a.remote_cli, cwd, &data)
+	local fetched = (prefetched as u64) ~= 0 and client.prefetch_take(prefetched, &data)
+	if not fetched then fetched = client.client_directories(&a.remote_cli, cwd, &data) end
 	if cancel_ui.cancelled then return 0 end
 	if not fetched or not json.json_parse(&doc, data.ptr, data.len) or
 		not extract_path_arg(&doc, 0, "path", 4, cwd) or not extract_str_arg(&doc, 0, "parent", 6, &parent) then return -1 end
@@ -9084,17 +9090,28 @@ function directory_page(a: *AgentState, cwd: *buf.Buf): i32
 	if parent.len > 0 and not tui.tui_menu_add_cstr(&menu, "..", "parent directory") then return -1 end
 	local first_child = menu.count as i32
 	if not directory_rows(&menu, &doc, children, "open directory") then return -1 end
+	if parent.len > 0 and (prefetched as u64) ~= 0 then
+		local pbody: buf.Buf
+		if buf.buf_init(&pbody, parent.len + 16) then
+			if buf.buf_push_cstr(&pbody, "{\"path\":") and buf.buf_push_json_str(&pbody, parent.ptr, parent.len) and buf.buf_push_byte(&pbody, 125) then
+				local _pf = client.prefetch_start(prefetched, &a.remote_cli, "POST", "/v1/directories", pbody.ptr as *const u8, pbody.len)
+			end
+			buf.buf_free(&pbody)
+		end
+	end
 	local choice = tui.tui_select(&a.tui_st, "New session / Working directory", &menu, 0, true)
-	if choice < 0 then return 0 end
-	if choice == here then return 1 end
+	if choice < 0 then client.prefetch_cancel(prefetched); return 0 end
+	if choice == here then client.prefetch_cancel(prefetched); return 1 end
 	if choice < here then
+		client.prefetch_cancel(prefetched)
 		buf.buf_clear(cwd)
 		if not json.json_unescape(&doc, json.json_arr_get(&doc, recent, choice as u32), cwd) or cwd.len == 0 then return -1 end
 		return 1
 	end
 	if choice < first_child then
-		if not tab_buf_copy(cwd, parent.ptr, parent.len) then return -1 end
+		if not tab_buf_copy(cwd, parent.ptr, parent.len) then client.prefetch_cancel(prefetched); return -1 end
 	else
+		client.prefetch_cancel(prefetched)
 		if cwd.ptr[cwd.len - 1] ~= 47 and not buf.buf_push_byte(cwd, 47) then return -1 end
 		if not json.json_unescape(&doc, json.json_arr_get(&doc, children, (choice - first_child) as u32), cwd) then return -1 end
 	end
@@ -9162,6 +9179,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 		cancel_ui.has_input_fd = true
 		a.remote_cli.progress = &cancel_ui
 	end
+	if a.remote_cli.sessions.len == 0 then local _ps = client.prefetch_take(&a.prefetch_sessions, &a.remote_cli.sessions) end
 	local fetched = client.client_list_sessions(&a.remote_cli, &data)
 	if cancel_ui.cancelled then return 0 end
 	if not fetched or not json.json_parse(&doc, data.ptr, data.len) then return -1 end
@@ -9236,6 +9254,10 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 	local cwd: buf.Buf
 	local _cwd = buf.buf_init(&cwd, 0)
 	defer buf.buf_free(&cwd)
+	local dir_pf: client.PrefetchJob
+	host.mem_zero(&dir_pf as *u8, sizeof(client.PrefetchJob))
+	defer client.prefetch_cancel(&dir_pf)
+	local _dpf = client.prefetch_start(&dir_pf, &a.remote_cli, "POST", "/v1/directories", "{}", 2)
 	local attach_error: i32 = -1
 	while true do
 		local choice = tui.tui_select(&a.tui_st, heading, &menu, initial, true)
@@ -9246,8 +9268,8 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 			break
 		end
 		buf.buf_clear(&cwd)
-		local picked = directory_page(a, &cwd)
-		while picked == 2 do picked = directory_page(a, &cwd) end
+		local picked = directory_page(a, &cwd, &dir_pf)
+		while picked == 2 do picked = directory_page(a, &cwd, &dir_pf) end
 		if picked == 0 then continue end
 		if picked < 0 then return BROWSE_DIRECTORY_ERROR end
 		if a.remote_cli.road then tui.road_load(&a.tui_st, "Opening a fresh journal...") end
@@ -10948,6 +10970,10 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	end
 	if not a.browse then local _te = tui.tui_enter(&a.tui_st) end
 	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then a.tui_st.remote_status = tui.REMOTE_ONLINE end
+	if a.remote_cli.road or a.remote_mode ~= 0 then
+		if a.remote_cli.sessions.len == 0 then local _ps = client.prefetch_start(&a.prefetch_sessions, &a.remote_cli, "GET", "/v1/sessions", 0 as *const u8, 0) end
+		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_start(&a.prefetch_models, &a.remote_cli, "GET", "/v1/models", 0 as *const u8, 0) end
+	end
 	if a.tui_st.raw_active ~= 0 then
 		a.tui_st.update_ctx = a as u64
 		a.tui_st.on_older = load_older
