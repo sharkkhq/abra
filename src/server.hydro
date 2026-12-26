@@ -2465,6 +2465,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	end
 	if buf.bytes_eq(path_ptr, path_len, "/v1/health" as *const u8, 10) then
 		if buf.bytes_eq(method_ptr, method_len, "GET" as *const u8, 3) then
+			fd.persistent = meta.persistent and fd.need == reqbuf.len
 			_handle_health(srv, fd)
 		else
 			local _s405 = _send_error(fd, 405, "method not allowed" as *const u8)
@@ -2481,6 +2482,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	end
 	if buf.bytes_eq(path_ptr, path_len, "/v1/directories" as *const u8, 15) then
 		if post then
+			fd.persistent = meta.persistent and fd.need == reqbuf.len
 			_handle_directories(srv, fd, body.ptr as *const u8, body.len)
 		else
 			local _s405f = _send_error(fd, 405, "method not allowed" as *const u8)
@@ -2626,6 +2628,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				if p.state == STREAM then p.owner = false end
 				p = p.next as *Peer
 			end
+			fd.persistent = meta.persistent and fd.need == reqbuf.len
 			local _ack = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
 			return
 		end
@@ -2641,6 +2644,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				if not buf.buf_push_bytes(&w.output, &signal as *const u8, 8) then local _err = _send_error(fd, 500, "steering failed"); return end
 				_arm(srv, w)
 			end
+			fd.persistent = meta.persistent and fd.need == reqbuf.len
 			local _steer = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
 			return
 		end
@@ -2650,6 +2654,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			local s = server_session_at(srv, idx as usize)
 			if post then
 				_cancel(s)
+				fd.persistent = meta.persistent and fd.need == reqbuf.len
 				local _cancelled = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
 			else
 				// Replay and subscribe in the same event-loop turn: no race
