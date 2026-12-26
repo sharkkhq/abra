@@ -77,6 +77,109 @@ class CutProxy(socketserver.StreamRequestHandler):
             t2.join(timeout=1)
 
 
+class InspectProxy(socketserver.StreamRequestHandler):
+    """TCP proxy that can drop prompt SSE right at event: done, inject LINK pings, and EOF LINK sockets."""
+
+    def handle(self):
+        if self.server.blocked.is_set():
+            return
+        try:
+            up = socket.create_connection(self.server.target, timeout=5)
+        except OSError:
+            return
+        with up:
+            self.connection.settimeout(0.1)
+            up.settimeout(0.1)
+            stop = threading.Event()
+            state = {'is_prompt': False, 'is_link': False}
+            c_buf = bytearray()
+
+            def pump_c2u():
+                nonlocal c_buf
+                try:
+                    while not stop.is_set():
+                        try:
+                            chunk = self.connection.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            stop.set()
+                            break
+                        c_buf.extend(chunk)
+                        while b'\r\n' in c_buf:
+                            idx = c_buf.index(b'\r\n')
+                            line = bytes(c_buf[:idx])
+                            del c_buf[:idx + 2]
+                            if line.startswith(b'GET /v1/sessions/'):
+                                if b'/link ' in line:
+                                    state['is_link'] = True
+                                    with self.server.lock:
+                                        self.server.link_count += 1
+                                        self.server.link_conns.append((self.connection, stop))
+                                elif b'/events ' in line:
+                                    if self.server.drop_events.is_set():
+                                        stop.set()
+                                        return
+                                else:
+                                    with self.server.lock:
+                                        self.server.transcript_gets += 1
+                            elif line.startswith(b'POST /v1/sessions/') and b'/prompt ' in line:
+                                state['is_prompt'] = True
+                        up.sendall(chunk)
+                except OSError:
+                    stop.set()
+
+            def pump_u2c():
+                hold = b''
+                try:
+                    while not stop.is_set():
+                        try:
+                            chunk = up.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            if hold:
+                                self.connection.sendall(hold)
+                                hold = b''
+                            stop.set()
+                            break
+                        if state['is_prompt'] and self.server.drop_prompt_at_done.is_set():
+                            data = hold + chunk
+                            pos = data.find(b'event: done')
+                            if pos != -1:
+                                if pos > 0:
+                                    self.connection.sendall(data[:pos])
+                                time.sleep(0.05)
+                                stop.set()
+                                break
+                            if len(data) > 16:
+                                self.connection.sendall(data[:-16])
+                                hold = data[-16:]
+                            else:
+                                hold = data
+                        else:
+                            self.connection.sendall(chunk)
+                except OSError:
+                    stop.set()
+
+            t1 = threading.Thread(target=pump_c2u, daemon=True)
+            t2 = threading.Thread(target=pump_u2c, daemon=True)
+            t1.start()
+            t2.start()
+            while not stop.is_set():
+                time.sleep(0.02)
+            try:
+                up.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            t1.join(timeout=1)
+            t2.join(timeout=1)
+
+
 class MockProvider(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
@@ -332,6 +435,7 @@ def test_shortcuts_and_draft_reconnect(cmd):
                     tty.expect(b'echo:unsent-before-and-during-reconnect', timeout=10)
                     assert 'unsent-before-and-during-reconnect' in provider.prompts
                     tty.send(b'/exit\r')
+                    tty.expect(b'\x1b[?1049l', timeout=5)
                     assert tty.proc.wait(timeout=5) == 0
                 finally:
                     tty.close()
@@ -491,6 +595,7 @@ def test_multi_tab_reconnect_and_pre_stream_switch(cmd):
                     )
 
                     tty.send(b'/exit\r')
+                    tty.expect(b'\x1b[?1049l', timeout=5)
                     assert tty.proc.wait(timeout=5) == 0
                 finally:
                     tty.close()
@@ -505,6 +610,154 @@ def test_multi_tab_reconnect_and_pre_stream_switch(cmd):
     print('PASS two remote tabs: no ping-pong reconnect, no pre-stream freeze, clean background finish')
 
 
+def test_post_turn_drop_and_link_resilience(cmd):
+    """Active-tab drop at event: done, LINK : ping heartbeats, and silent LINK EOF re-link."""
+    token = 'resilience-road-secret-token-0123456789abcdef'
+    with MockProvider() as provider, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        host_home = Path(tmp) / 'host'
+        client_home = Path(tmp) / 'client'
+        tools = Path(tmp) / 'bin'
+        host_home.mkdir()
+        client_home.mkdir()
+        tools.mkdir()
+
+        host_cfg = host_home / '.abra/road.json'
+        host_cfg.parent.mkdir()
+        host_cfg.write_text(json.dumps({'interface': 'lo', 'listen': {'address': '10.42.1.5', 'token': token}}))
+        host_cfg.chmod(0o600)
+
+        owner = Terminal([
+            *cmd, '--no-plugins', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_address[1]}/v1',
+            '--api-key', 'fake-key'
+        ], host_home, os.environ['PATH'])
+        try:
+            owner.expect(b'What would you like')
+            info = json.loads((host_home / '.abra/server.json').read_text())
+            url = f'http://127.0.0.1:{info["port"]}'
+            sess = api(url, info['token'], 'sessions')[0]
+            owner.send(b'seed-resilience\r')
+            owner.expect(b'echo:seed-resilience')
+            owner.expect(b'Follow up')
+
+            with socketserver.ThreadingTCPServer(('10.42.1.5', 0), InspectProxy) as proxy:
+                proxy.daemon_threads = True
+                proxy.target = ('10.42.1.5', 7742)
+                proxy.blocked = threading.Event()
+                proxy.drop_prompt_at_done = threading.Event()
+                proxy.drop_events = threading.Event()
+                proxy.lock = threading.Lock()
+                proxy.link_count = 0
+                proxy.transcript_gets = 0
+                proxy.link_conns = []
+                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+                sr = tools / 'silphroad'
+                sr.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":6}]}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                    f'  echo \'{{"available":true,"services":[{{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":{proxy.server_address[1]}}}]}}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'echo "Address: 10.42.1.1"\n'
+                )
+                sr.chmod(0o700)
+                c_path = str(tools) + ':' + os.environ['PATH']
+
+                c_cfg = client_home / '.abra/road.json'
+                c_cfg.parent.mkdir()
+                c_cfg.write_text(json.dumps({
+                    'interface': 'lo',
+                    'peers': {'10.42.1.5': {'token': token, 'port': proxy.server_address[1]}}
+                }))
+                c_cfg.chmod(0o600)
+
+                tty = Terminal([*cmd, 'road', 'workstation'], client_home, c_path)
+                try:
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess['id'].encode() + b'\r')
+                    tty.expect(b'echo:seed-resilience', timeout=8)
+                    tty.expect(b'Follow up', timeout=8)
+                    mark = len(tty.screen)
+
+                    # 1. Active-tab SSE disconnect right at event: done (with /events resume also dropped):
+                    #    client verifies turn completion via refresh_transcript -> zero Stream interrupted / reconnect.
+                    proxy.drop_prompt_at_done.set()
+                    proxy.drop_events.set()
+                    tty.send(b'drop-at-done\r')
+                    tty.expect(b'echo:drop-at-done', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+                    proxy.drop_prompt_at_done.clear()
+                    proxy.drop_events.clear()
+                    assert b'Stream interrupted' not in tty.screen[mark:], 'false Stream interrupted on drop at event: done'
+                    assert b'Reconnected to Road session.' not in tty.screen[mark:], 'false reconnect notice on drop at event: done'
+
+                    # 2. LINK : ping\n\n heartbeat (both whole and split across chunks) must NOT trigger transcript refresh.
+                    time.sleep(0.15)
+                    with proxy.lock:
+                        gets_before = proxy.transcript_gets
+                        link_conn, link_stop = proxy.link_conns[-1]
+                    link_conn.sendall(b': ping\n\n')
+                    time.sleep(0.05)
+                    link_conn.sendall(b': pi')
+                    time.sleep(0.05)
+                    link_conn.sendall(b'ng\n\n')
+                    time.sleep(0.3)
+                    with proxy.lock:
+                        gets_after = proxy.transcript_gets
+                    assert gets_after == gets_before, (
+                        f'LINK : ping heartbeat triggered spurious transcript refresh ({gets_before} -> {gets_after})'
+                    )
+                    assert b'Attempting to reconnect' not in tty.screen[mark:], 'LINK ping caused reconnect'
+
+                    # 3. LINK EOF silently re-links without full reconnect_road when server is reachable.
+                    with proxy.lock:
+                        links_before = proxy.link_count
+                    link_stop.set()
+                    try:
+                        link_conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        with proxy.lock:
+                            if proxy.link_count > links_before:
+                                break
+                        time.sleep(0.05)
+                    with proxy.lock:
+                        assert proxy.link_count > links_before, 'client did not silently re-link after LINK EOF'
+                    time.sleep(0.2)
+                    assert b'Attempting to reconnect' not in tty.screen[mark:], 'LINK EOF triggered full reconnect_road'
+                    assert b'Reconnected to Road session.' not in tty.screen[mark:], 'LINK EOF flashed reconnect notice'
+
+                    # Verify session remains fully interactive after silent re-link.
+                    tty.send(b'after-silent-relink\r')
+                    tty.expect(b'echo:after-silent-relink', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+                    assert b'Stream interrupted' not in tty.screen[mark:], 'unexpected Stream interrupted after silent re-link'
+                    assert b'Reconnected to Road session.' not in tty.screen[mark:], 'unexpected reconnect notice after silent re-link'
+
+                    tty.send(b'/exit\r')
+                    tty.expect(b'\x1b[?1049l', timeout=5)
+                    assert tty.proc.wait(timeout=5) == 0
+                finally:
+                    tty.close()
+
+                proxy.shutdown()
+        finally:
+            owner.close()
+            subprocess.run([*cmd, 'server', 'stop'],
+                           env=dict(HOME=str(host_home), PATH=os.environ['PATH']),
+                           timeout=10, check=False)
+            provider.shutdown()
+    print('PASS active-tab drop at done + LINK : ping ignored + silent LINK EOF re-link')
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     if args and args[0] == '--in-netns':
@@ -512,6 +765,7 @@ if __name__ == '__main__':
         test_json_and_legacy_and_cache(cmd)
         test_shortcuts_and_draft_reconnect(cmd)
         test_multi_tab_reconnect_and_pre_stream_switch(cmd)
+        test_post_turn_drop_and_link_resilience(cmd)
     else:
         cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
         subprocess.run([

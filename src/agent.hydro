@@ -48,6 +48,7 @@ export struct SessionTab
 	remote_id:  buf.Buf
 	server_options: buf.Buf
 	link_fd: i64
+	link_line_state: u8 // 0=line start, 1=comment (':'), 2=event/data line
 	cwd:        buf.Buf
 	model_spec: buf.Buf
 	messages:   buf.Buf
@@ -329,6 +330,7 @@ function unlink_tab(t: *SessionTab)
 	release_queue(t)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = 0
+	t.link_line_state = 0
 	t.flags = t.flags & (~1 as u32)
 	buf.buf_clear(&t.remote_id)
 end
@@ -10147,10 +10149,12 @@ function on_road_reconnect(ctx: u64): bool
 				local other = tab_at(a, ti)
 				if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
 				other.link_fd = 0
+				other.link_line_state = 0
 				if other.history_loaded then other.refresh_needed = true end
 			end
 			ti += 1
 		end
+		t.link_line_state = 0
 		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
 		if t.link_fd > 0 and refresh_transcript(a, t) then
 			a.tui_st.update_fd = t.link_fd
@@ -10330,31 +10334,84 @@ function on_session_update(ctx: u64): bool
 	local bytes: [4096]u8
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
-	if n > 0 and a.shared then
-		// Link events can straddle reads. Retain only the matched prefix.
-		local marker = "event: pairing\n"
-		local pending = false
+	if n > 0 then
+		// Ignore SSE comment lines (e.g. `: ping\n\n` heartbeats) and blank lines,
+		// preserving line-start state across chunk boundaries.
+		local has_event = false
 		local i: usize = 0
 		while i < n as usize do
-			if bytes[i] ~= marker[a.pairing_match] then a.pairing_match = 0 end
-			if bytes[i] == marker[a.pairing_match] then a.pairing_match += 1 end
-			if marker[a.pairing_match] == 0 then pending = true; a.pairing_match = 0 end
+			local ch = bytes[i]
+			if t.link_line_state == 0 then
+				if ch == 10 or ch == 13 then
+					t.link_line_state = 0
+				elseif ch == 58 then
+					t.link_line_state = 1
+				else
+					t.link_line_state = 2
+					has_event = true
+				end
+			elseif ch == 10 then
+				t.link_line_state = 0
+			end
 			i += 1
 		end
-		if pending and not road_admin(a, false, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.") end
-	end
-	if n > 0 and a.remote_cli.road then
-		if a.page_read.stack.base ~= 0 then
-			t.refresh_needed = true
-			return false
+		if a.shared then
+			// Link events can straddle reads. Retain only the matched prefix.
+			local marker = "event: pairing\n"
+			local pending = false
+			local j: usize = 0
+			while j < n as usize do
+				if bytes[j] ~= marker[a.pairing_match] then a.pairing_match = 0 end
+				if bytes[j] == marker[a.pairing_match] then a.pairing_match += 1 end
+				if marker[a.pairing_match] == 0 then pending = true; a.pairing_match = 0 end
+				j += 1
+			end
+			if pending and not road_admin(a, false, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.") end
 		end
-		if start_refresh(a, t) then return false end
+		if not has_event then return false end
+		if a.remote_cli.road then
+			if a.page_read.stack.base ~= 0 then
+				t.refresh_needed = true
+				return false
+			end
+			if start_refresh(a, t) then return false end
+		end
 	end
-	if n <= 0 or not refresh_transcript(a, t) then
+	if n <= 0 then
+		if a.remote_cli.road then
+			if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
+			t.link_fd = -1
+			t.link_line_state = 0
+			t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
+			if t.link_fd > 0 then
+				a.tui_st.update_fd = t.link_fd
+				if a.page_read.stack.base ~= 0 then
+					t.refresh_needed = true
+					return false
+				end
+				if start_refresh(a, t) then return false end
+				if refresh_transcript(a, t) then
+					a.tui_st.follow_ready = (t.flags & 1) ~= 0
+					return true
+				end
+			end
+			reconnect_road(a, t)
+		elseif a.browse then
+			local _close = host.net_close(t.link_fd as i32)
+			t.link_fd = -1
+			t.link_line_state = 0
+			a.tui_st.update_fd = 0
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session disconnected. Reopen the browser to reconnect.")
+		else reconnect_shared(a, false) end
+		a.tui_st.follow_ready = (t.flags & 1) ~= 0
+		return true
+	end
+	if not refresh_transcript(a, t) then
 		if a.remote_cli.road then reconnect_road(a, t)
 		elseif a.browse then
 			local _close = host.net_close(t.link_fd as i32)
 			t.link_fd = -1
+			t.link_line_state = 0
 			a.tui_st.update_fd = 0
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session disconnected. Reopen the browser to reconnect.")
 		else reconnect_shared(a, false) end
@@ -10776,6 +10833,14 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return 0
 	end
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
+		if a.remote_cli.road and disconnected and not a.following and not a.ui_progress.cancelled and rctx.saw_error == 0 then
+			if refresh_transcript(a, t) and (t.flags & 1) == 0 then
+				if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
+				sync_tui_status(a)
+				tabs_sync_tui(a)
+				return 0
+			end
+		end
 		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
 		if a.ui_progress.cancelled then
 			if rctx.saw_done == 0 then
