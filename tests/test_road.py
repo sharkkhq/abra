@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""End-to-end tests for Phase 3A Silph Road JSON integration and redesigned /road UX."""
+
+import http.server
+import json
+import os
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_steering import Terminal
+
+
+def api(base, token, path, body=None, method=None, status=200):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {'Authorization': 'Bearer ' + token} if token else {}
+    if data is not None:
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(f'{base}/v1/{path}', data=data, headers=headers,
+                                 method=method or ('POST' if body is not None else 'GET'))
+    with urllib.request.urlopen(req, timeout=10) as res:
+        assert res.status == status, (res.status, status)
+        raw = res.read()
+        return json.loads(raw) if raw else {}
+
+
+class CutProxy(socketserver.StreamRequestHandler):
+    """TCP proxy that can drop active SSE links and temporarily refuse connections."""
+
+    def handle(self):
+        if self.server.blocked.is_set():
+            return
+        try:
+            up = socket.create_connection(self.server.target, timeout=5)
+        except OSError:
+            return
+        with up:
+            self.connection.settimeout(0.1)
+            up.settimeout(0.1)
+            stop = threading.Event()
+
+            def pump(src, dst):
+                try:
+                    while not stop.is_set():
+                        if self.server.cut_links.is_set():
+                            stop.set()
+                            break
+                        try:
+                            chunk = src.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            stop.set()
+                            break
+                        dst.sendall(chunk)
+                except OSError:
+                    stop.set()
+
+            t1 = threading.Thread(target=pump, args=(self.connection, up), daemon=True)
+            t2 = threading.Thread(target=pump, args=(up, self.connection), daemon=True)
+            t1.start()
+            t2.start()
+            while not stop.is_set():
+                time.sleep(0.02)
+            try:
+                up.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            t1.join(timeout=1)
+            t2.join(timeout=1)
+
+
+class MockProvider(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+    def __init__(self):
+        super().__init__(('127.0.0.1', 0), MockProviderHandler)
+        self.prompts = []
+
+
+class MockProviderHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', '0'))
+        body = json.loads(self.rfile.read(n).decode())
+        msgs = body.get('messages', [])
+        user_text = msgs[-1].get('content', '').splitlines()[-1] if msgs else ''
+        self.server.prompts.append(user_text)
+        reply = 'echo:' + user_text
+        chunk = json.dumps({'choices': [{'delta': {'content': reply}, 'finish_reason': None}]})
+        done = json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})
+        payload = f'data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n'.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def test_json_and_legacy_and_cache(cmd):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tools = root / 'bin'
+        tools.mkdir()
+        sr = tools / 'silphroad'
+        path = str(tools) + ':' + os.environ['PATH']
+
+        # 1. Native status --json + services --json on arbitrary subnet 10.42.1.x
+        sr.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+            '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":8,"jitter_ms":2},{"slot":9,"address":"10.42.1.9","name":"buildbox","path":"relay","rtt_ms":41}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+            '  echo \'{"available":true,"services":[{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":8842}]}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo "Address: 10.42.1.1"\n'
+            'echo "workstation  10.42.1.5  Direct"\n'
+        )
+        sr.chmod(0o700)
+
+        tty = Terminal([*cmd, '--no-plugins'], root, path)
+        try:
+            tty.expect(b'What would you like')
+            tty.send(b'/road\r')
+            out = tty.expect(b'Silph Road / Machines')
+            out += tty.expect(b'Esc cancel')
+            assert b'workstation' in out, out
+            assert b'10.42.1.5' in out, out
+            assert 'Direct · 8 ms'.encode() in out, out
+            assert 'Relay · 41 ms'.encode() in out, out
+            assert b'Abra' in out, out
+
+            # Toggle favorite with '*' on selected machine (buildbox sorts alphabetically first)
+            tty.send(b'*')
+            tty.expect('★'.encode())
+            tty.send(b'\x1b')
+            tty.expect(b'What would you like')
+
+            # Verify ~/.abra/road.json persisted cache & favorite
+            road_json = json.loads((root / '.abra/road.json').read_text())
+            assert 'cache' in road_json and len(road_json['cache']) == 2
+            favs = [e for e in road_json['cache'] if e.get('favorite')]
+            assert len(favs) == 1
+            ws = next(e for e in road_json['cache'] if e['address'] == '10.42.1.5')
+            assert ws['port'] == 8842 and ws['rtt_ms'] == 8 and ws['path'] == 'direct'
+
+            # 2. Cached /road picker opens in <50 ms even when silphroad is slow (600 ms)
+            sr.write_text(
+                '#!/bin/sh\n'
+                'sleep 0.6\n'
+                'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":5}]}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                '  echo \'{"available":true,"services":[{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":8842}]}\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'echo "Address: 10.42.1.1"\n'
+            )
+            sr.chmod(0o700)
+            t0 = time.monotonic()
+            tty.send(b'/road\r')
+            cached_out = tty.expect(b'Silph Road / Machines', timeout=1)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert elapsed_ms < 50.0, f'Cached /road took {elapsed_ms:.1f} ms (limit 50 ms)'
+            cached_out += tty.expect(b'Esc cancel', timeout=1)
+            assert '★'.encode() in cached_out or b'workstation' in cached_out
+            # Wait for live background refresh to update RTT to 5 ms and mark buildbox Offline
+            tty.expect('5 ms'.encode(), timeout=3)
+            tty.send(b'\x1b')
+            tty.expect(b'What would you like')
+        finally:
+            tty.close()
+
+        # 3. Legacy text fallback when `silphroad status --json` exits non-zero
+        with tempfile.TemporaryDirectory() as leg_home:
+            sr.write_text(
+                '#!/bin/sh\n'
+                'if [ "$2" = "--json" ]; then exit 1; fi\n'
+                'echo "Address: 10.42.1.1"\n'
+                'echo "legacybox  10.42.1.7  Direct"\n'
+            )
+            sr.chmod(0o700)
+            tty2 = Terminal([*cmd, '--no-plugins'], Path(leg_home), path)
+            try:
+                tty2.expect(b'What would you like')
+                tty2.send(b'/road\r')
+                out2 = tty2.expect(b'Silph Road / Machines')
+                out2 += tty2.expect(b'Esc cancel')
+                assert b'legacybox' in out2 and b'10.42.1.7' in out2 and b'Direct' in out2
+                tty2.send(b'\x1b')
+                tty2.expect(b'What would you like')
+            finally:
+                tty2.close()
+    print('PASS native JSON + services correlation + legacy fallback + <50ms cache + favorites')
+
+
+def test_shortcuts_and_draft_reconnect(cmd):
+    os.environ['no_proxy'] = '*'
+    token = os.urandom(32).hex()
+    with MockProvider() as provider, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        host_home = Path(tmp) / 'host'
+        client_home = Path(tmp) / 'client'
+        tools = Path(tmp) / 'bin'
+        host_home.mkdir()
+        client_home.mkdir()
+        tools.mkdir()
+
+        # Host listens on arbitrary Road subnet IP 10.42.1.5
+        host_cfg = host_home / '.abra/road.json'
+        host_cfg.parent.mkdir()
+        host_cfg.write_text(json.dumps({'interface': 'lo', 'listen': {'address': '10.42.1.5', 'token': token}}))
+        host_cfg.chmod(0o600)
+
+        owner = Terminal([
+            *cmd, '--no-plugins', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_address[1]}/v1',
+            '--api-key', 'fake-key'
+        ], host_home, os.environ['PATH'])
+        try:
+            owner.expect(b'What would you like')
+            info = json.loads((host_home / '.abra/server.json').read_text())
+            url = f'http://127.0.0.1:{info["port"]}'
+            sess = api(url, info['token'], 'sessions')[0]
+            owner.send(b'hello remote\r')
+            owner.expect(b'echo:hello remote')
+            owner.expect(b'Follow up')
+
+            with socketserver.ThreadingTCPServer(('10.42.1.5', 0), CutProxy) as proxy:
+                proxy.daemon_threads = True
+                proxy.target = ('10.42.1.5', 7742)
+                proxy.cut_links = threading.Event()
+                proxy.blocked = threading.Event()
+                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+                sr = tools / 'silphroad'
+                sr.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":6}]}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                    f'  echo \'{{"available":true,"services":[{{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":{proxy.server_address[1]}}}]}}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'echo "Address: 10.42.1.1"\n'
+                )
+                sr.chmod(0o700)
+                c_path = str(tools) + ':' + os.environ['PATH']
+
+                c_cfg = client_home / '.abra/road.json'
+                c_cfg.parent.mkdir()
+                c_cfg.write_text(json.dumps({
+                    'interface': 'lo',
+                    'peers': {'10.42.1.5': {'token': token, 'port': proxy.server_address[1]}}
+                }))
+                c_cfg.chmod(0o600)
+
+                # 1. `/road WORKSTATION` in TUI connects directly without picker
+                tty = Terminal([*cmd, '--no-plugins'], client_home, c_path)
+                try:
+                    tty.expect(b'What would you like')
+                    tty.send(b'/road WORKSTATION\r')
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess['id'].encode() + b'\r')
+                    tty.expect(b'workstation', timeout=8)
+                    tty.expect(b'10.42.1.5', timeout=8)
+                    tty.expect(b'hello remote', timeout=8)
+
+                    # 2. Draft preservation across disconnect + typing during non-blocking reconnect
+                    tty.send(b'unsent-before-')
+                    tty.expect(b'unsent-before-')
+                    proxy.blocked.set()
+                    proxy.cut_links.set()
+                    tty.expect(b'Attempting to reconnect', timeout=8)
+                    # Type more text WHILE reconnecting (non-blocking!)
+                    tty.send(b'and-during-')
+                    tty.expect(b'and-during-', timeout=5)
+                    # Restore connection
+                    proxy.cut_links.clear()
+                    proxy.blocked.clear()
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+                    tty.send(b'reconnect\r')
+                    tty.expect(b'echo:unsent-before-and-during-reconnect', timeout=10)
+                    assert 'unsent-before-and-during-reconnect' in provider.prompts
+                    tty.send(b'/exit\r')
+                    assert tty.proc.wait(timeout=5) == 0
+                finally:
+                    tty.close()
+
+                # 3. `abra road workstation` CLI subcommand jumps straight to remote machine
+                cli_tty = Terminal([*cmd, 'road', 'workstation'], client_home, c_path)
+                try:
+                    cli_tty.expect(b'Shared sessions', timeout=8)
+                    cli_tty.send(sess['id'].encode() + b'\r')
+                    cli_tty.expect(b'echo:unsent-before-and-during-reconnect', timeout=8)
+                    cli_tty.send(b'/exit\r')
+                    assert cli_tty.proc.wait(timeout=5) == 0
+                finally:
+                    cli_tty.close()
+
+                proxy.shutdown()
+        finally:
+            owner.close()
+            subprocess.run([*cmd, 'server', 'stop'],
+                           env=dict(HOME=str(host_home), PATH=os.environ['PATH']),
+                           timeout=10, check=False)
+            provider.shutdown()
+    print('PASS /road <peer> + abra road <peer> + non-blocking reconnect draft preservation')
+
+
+if __name__ == '__main__':
+    args = sys.argv[1:]
+    if args and args[0] == '--in-netns':
+        cmd = args[1:]
+        test_json_and_legacy_and_cache(cmd)
+        test_shortcuts_and_draft_reconnect(cmd)
+    else:
+        cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
+        subprocess.run([
+            'unshare', '-Urnm', 'sh', '-ec',
+            'mount -t sysfs sysfs /sys; ip link set lo up; ip addr add 10.42.1.5/32 dev lo; exec "$@"',
+            'road-test', sys.executable, __file__, '--in-netns', *cmd
+        ], check=True)

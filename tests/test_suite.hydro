@@ -25,6 +25,7 @@ import "abra/server.asm" as srv
 import "abra/client.asm" as cli
 import "abra/acp.asm" as acp
 import "abra/identity.asm" as identity
+import "abra/road.asm" as road
 
 region text
 
@@ -4052,6 +4053,114 @@ function test_identity(test_dir: *const u8, test_dir_len: usize): i64
 end
 
 // ============================================================================
+// Suite 22: Silph Road JSON consumer, service correlation, legacy fallback, cache
+// ============================================================================
+
+function test_road(dir_ptr: *const u8, dir_len: usize): i64
+	local name = "road"
+
+	// 1. Arbitrary IPv4 subnet validation
+	if not road.address_ok("10.10.0.3", 9) then return fail(name, "10.10.0.3 rejected") end
+	if not road.address_ok("10.42.1.5", 9) then return fail(name, "10.42.1.5 rejected") end
+	if not road.address_ok("100.64.0.9", 10) then return fail(name, "100.64.0.9 rejected") end
+	if not road.address_ok("192.168.50.2", 12) then return fail(name, "192.168.50.2 rejected") end
+	if road.address_ok("10.10.0.300", 11) then return fail(name, "10.10.0.300 accepted") end
+	if road.address_ok("127.0.0.1", 9) then return fail(name, "127.0.0.1 accepted") end
+	if road.address_ok("0.0.0.0", 7) then return fail(name, "0.0.0.0 accepted") end
+	if road.address_ok("10.10.0.01", 10) then return fail(name, "leading zero accepted") end
+
+	// 2. Native status --json + services --json parsing & slot/address correlation
+	local snap: road.RoadSnapshot
+	if not road.snapshot_init(&snap) then return fail(name, "snapshot_init failed") end
+	defer road.snapshot_free(&snap)
+
+	local status_j = "{\"software_version\":\"0.9.0\",\"protocol\":2,\"hub_connected\":true,\"presence_fresh\":true,\"peers\":[{\"slot\":4,\"address\":\"10.42.1.5\",\"name\":\"workstation\",\"path\":\"direct\",\"rtt_ms\":8,\"jitter_ms\":2},{\"slot\":9,\"address\":\"100.64.0.9\",\"name\":\"laptop\",\"path\":\"relay\",\"rtt_ms\":41},{\"slot\":12,\"address\":\"172.20.0.14\",\"name\":null,\"path\":\"direct\"}],\"telemetry\":{\"direct_tx\":10}}"
+	if not road.parse_status_json(status_j, buf.cstr_len(status_j), &snap) then return fail(name, "parse_status_json failed") end
+	if not snap.from_json or not snap.hub_connected or not snap.presence_fresh then return fail(name, "status_json flags wrong") end
+	if snap.count ~= 3 then return fail(name, "expected 3 peers from status_json") end
+
+	local p0 = road.snapshot_at(&snap, 0)
+	if p0.slot ~= 4 or p0.path ~= road.PATH_DIRECT or not p0.has_rtt or p0.rtt_ms ~= 8 or not p0.has_jitter or p0.jitter_ms ~= 2 then
+		return fail(name, "peer 0 fields mismatch")
+	end
+	if not buf.bytes_eq(&p0.name[0], p0.name_len, "workstation", 11) then return fail(name, "peer 0 name mismatch") end
+
+	local p1 = road.snapshot_at(&snap, 1)
+	if p1.slot ~= 9 or p1.path ~= road.PATH_RELAY or not p1.has_rtt or p1.rtt_ms ~= 41 then
+		return fail(name, "peer 1 fields mismatch")
+	end
+
+	local svcs_j = "{\"available\":true,\"services\":[{\"slot\":4,\"address\":\"10.42.1.5\",\"name\":\"abra\",\"protocol\":\"tcp\",\"port\":8842},{\"slot\":99,\"address\":\"100.64.0.9\",\"name\":\"abra\",\"protocol\":\"tcp\",\"port\":7742},{\"slot\":12,\"address\":\"172.20.0.14\",\"name\":\"sync\",\"protocol\":\"udp\",\"port\":53317}]}"
+	if not road.apply_services_json(svcs_j, buf.cstr_len(svcs_j), &snap) then return fail(name, "apply_services_json failed") end
+	if not snap.services_available then return fail(name, "services_available not set") end
+	if p0.service_state ~= road.SERVICE_ABRA or p0.abra_port ~= 8842 then return fail(name, "slot correlation failed") end
+	if p1.service_state ~= road.SERVICE_ABRA or p1.abra_port ~= 7742 then return fail(name, "address fallback correlation failed") end
+	local p2 = road.snapshot_at(&snap, 2)
+	if p2.service_state == road.SERVICE_ABRA then return fail(name, "non-abra udp service matched") end
+
+	// 3. Case-insensitive name & IP lookup
+	if road.snapshot_find_peer(&snap, "WORKSTATION", 11) ~= 0 then return fail(name, "case-insensitive name lookup failed") end
+	if road.snapshot_find_peer(&snap, "100.64.0.9", 10) ~= 1 then return fail(name, "address lookup failed") end
+
+	// 4. Legacy text fallback parser (with arbitrary subnet + bad IP rejection)
+	local legacy: road.RoadSnapshot
+	if not road.snapshot_init(&legacy) then return fail(name, "legacy init failed") end
+	defer road.snapshot_free(&legacy)
+	local txt = "Address: 10.42.1.1\nHub: Connected\n10.42.1.300  Direct\n10.42.1.2  Direct\nstudio  10.42.1.5   Relay \n"
+	if not road.parse_status_text(txt, buf.cstr_len(txt), &legacy) then return fail(name, "parse_status_text failed") end
+	if legacy.from_json or legacy.count ~= 2 then return fail(name, "legacy peer count mismatch") end
+	local lp1 = road.snapshot_at(&legacy, 1)
+	if not buf.bytes_eq(&lp1.name[0], lp1.name_len, "studio", 6) or lp1.path ~= road.PATH_RELAY then
+		return fail(name, "legacy named peer mismatch")
+	end
+
+	// 5. Cache save/load preserving manual road.json fields + favorite/recent sorting
+	local rpath: buf.Buf
+	if not buf.buf_init(&rpath, 128) then return fail(name, "rpath init failed") end
+	defer buf.buf_free(&rpath)
+	local _rp = buf.buf_push_bytes(&rpath, dir_ptr, dir_len) and buf.buf_push_cstr(&rpath, "/road.json") and buf.buf_ensure_nul(&rpath)
+	local manual = "{\"interface\":\"sr0\",\"peers\":{\"10.42.1.5\":{\"token\":\"0123456789abcdef0123456789abcdef\",\"port\":8842}}}\n"
+	local wfd = host.fs_open_excl_temp(rpath.ptr)
+	if wfd < 0 then return fail(name, "create road.json failed") end
+	local _wr = host.fd_write_all(wfd, manual, buf.cstr_len(manual))
+	local _cl = host.fs_close(wfd)
+
+	p1.favorite = true
+	p0.last_used = 1700000000
+	p0.session_count = 3
+	road.snapshot_sort(&snap)
+	if not buf.bytes_eq(&road.snapshot_at(&snap, 0).name[0], road.snapshot_at(&snap, 0).name_len, "laptop", 6) then
+		return fail(name, "favorite should sort first")
+	end
+	if not road.cache_save(rpath.ptr, &snap) then return fail(name, "cache_save failed") end
+
+	// Verify manual fields preserved intact as valid JSON
+	local saved_raw: buf.Buf
+	if not buf.buf_init(&saved_raw, 0) then return fail(name, "saved_raw init") end
+	defer buf.buf_free(&saved_raw)
+	if buf.read_file_status(rpath.ptr, &saved_raw) ~= 0 then return fail(name, "read saved road.json failed") end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, saved_raw.ptr, saved_raw.len) then return fail(name, "saved road.json invalid JSON") end
+	if json.json_obj_get(&doc, 0, "interface", 9) < 0 or json.json_obj_get(&doc, 0, "peers", 5) < 0 or json.json_obj_get(&doc, 0, "cache", 5) < 0 then
+		return fail(name, "saved road.json missing preserved fields")
+	end
+
+	local reloaded: road.RoadSnapshot
+	if not road.snapshot_init(&reloaded) then return fail(name, "reloaded init failed") end
+	defer road.snapshot_free(&reloaded)
+	if not road.cache_load(rpath.ptr, &reloaded) or reloaded.count ~= 3 then return fail(name, "cache_load failed") end
+	local r0 = road.snapshot_at(&reloaded, 0)
+	local r1 = road.snapshot_at(&reloaded, 1)
+	if not r0.favorite or not buf.bytes_eq(&r0.name[0], r0.name_len, "laptop", 6) then return fail(name, "reloaded favorite mismatch") end
+	if r1.session_count ~= 3 or r1.last_used ~= 1700000000 or r1.abra_port ~= 8842 then return fail(name, "reloaded metadata mismatch") end
+
+	pass(name)
+	return 0
+end
+
+// ============================================================================
 // Entry Point
 // ============================================================================
 
@@ -4098,11 +4207,12 @@ export function test_main(argc: i64, argv: *const u64, envp: *const u64): i64
 	if rc == 0 then rc = test_extensions(envp) end
 	if rc == 0 then rc = test_tabs_server_client(envp) end
 	if rc == 0 then rc = test_subagents_settings(envp) end
+	if rc == 0 then rc = test_road(dir.ptr as *const u8, dir.len) end
 
 	cleanup_dir(dir.ptr as *const u8, dir.len, envp)
 
 	if rc == 0 then
-		print_cstr("ALL 21 ABRA TEST SUITES PASSED\n")
+		print_cstr("ALL 22 ABRA TEST SUITES PASSED\n")
 	end
 	return rc
 end
