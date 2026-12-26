@@ -38,6 +38,21 @@ export struct _ReqArgs
 	body_len:   usize
 end
 
+export const CTRL_NONE: u8 = 0
+export const CTRL_ABORT: u8 = 1
+export const CTRL_STEER: u8 = 2
+export const CTRL_UNSTEER: u8 = 3
+
+export struct ControlJob
+	worker: thread.Thread
+	stack: thread.ThreadStack
+	done: i64
+	notify: i64
+	req: _ReqArgs
+	kind: u8
+	ok: bool
+end
+
 export struct PageRead
 	worker: thread.Thread
 	stack: thread.ThreadStack
@@ -424,7 +439,7 @@ export function client_list_sessions(c: *RemoteClient, out_json: *buf.Buf): bool
 	if not _req_url_root(&r, "/v1/sessions" as *const u8, 12) then
 		return false
 	end
-	return read_json(c, &r, &c.sessions, out_json)
+	return read_progress(c, &r, &c.sessions, out_json, c.progress)
 end
 
 export function client_directories(c: *RemoteClient, path: *const buf.Buf, out_json: *buf.Buf): bool
@@ -434,7 +449,22 @@ export function client_directories(c: *RemoteClient, path: *const buf.Buf, out_j
 	if path.len == 0 then
 		if not buf.buf_push_cstr(&body, "{}") then return false end
 	elseif not buf.buf_push_cstr(&body, "{\"path\":") or not buf.buf_push_json_str(&body, path.ptr, path.len) or not buf.buf_push_byte(&body, 125) then return false end
-	return road_request(c, "/v1/directories", &body, out_json)
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST", 4, 0) then return false end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/directories", 15) then return false end
+	r.body = body.ptr
+	r.body_len = body.len
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local opts: http.HttpReqOpts
+	_req_make_opts(&r, &opts)
+	opts.progress = c.progress
+	local rc: i32 = 0
+	if c.road then rc = http.request_on_interface(&opts, &resp, 0, 0, &c.device[0])
+	else rc = http.http_request(&opts, &resp) end
+	return rc == 0 and _resp_ok(&resp) and _copy_resp_body(&resp, out_json)
 end
 
 function _build_session_body(body: *buf.Buf, title_ptr: *const u8, title_len: usize, model_ptr: *const u8, model_len: usize, cwd: *const buf.Buf, ephemeral: bool): bool
@@ -517,6 +547,97 @@ export function control(c: *const RemoteClient, id: *const buf.Buf, action: *con
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp)
+end
+
+function control_cancelled(ctx: u64): bool
+	local job = ctx as *ControlJob
+	local ready: u32 = 0
+	return host.poll_fds(&job.notify, 1, 0, &ready) > 0
+end
+
+function control_worker(arg: *u8)
+	local job = arg as *ControlJob
+	local ui: progress.Progress
+	host.mem_zero(&ui as *u8, sizeof(progress.Progress))
+	ui.ctx = job as u64
+	ui.on_tick = control_cancelled
+	ui.cancel_fd = job.notify as i32
+	local opts: http.HttpReqOpts
+	_req_make_opts(&job.req, &opts)
+	opts.progress = &ui
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc: i32 = 0
+	if job.req.c.road then rc = http.request_on_interface(&opts, &resp, 0, 0, &job.req.c.device[0])
+	else rc = http.http_request(&opts, &resp) end
+	job.ok = rc == 0 and _resp_ok(&resp)
+	local _done = host.fs_close(job.notify)
+end
+
+export function control_active(job: *const ControlJob): bool
+	return job.stack.base ~= 0
+end
+
+export function control_start(job: *ControlJob, c: *const RemoteClient, id: *const buf.Buf, action: *const u8, kind: u8): bool
+	if job.stack.base ~= 0 then return false end
+	job.kind = kind
+	job.ok = false
+	if not _req_init(&job.req, c, "POST", 4, 0) then return false end
+	local started = false
+	defer do if not started then _req_free(&job.req); job.kind = CTRL_NONE end end
+	if (id as u64) == 0 then
+		if not _req_url_root(&job.req, action, buf.cstr_len(action)) then return false end
+	elseif not _req_url_session(&job.req, id.ptr, id.len, action) then return false end
+	if (c.cursor as u64) ~= 0 then
+		if c.cursor[0] == 0 or not cursor_header(&job.req, c.cursor[0]) then return false end
+	elseif c.road then return false end
+	job.req.body = "{}"
+	job.req.body_len = 2
+	local pipe: [2]i32
+	if host.local_pair(&pipe[0]) < 0 then return false end
+	job.done = pipe[0] as i64
+	job.notify = pipe[1] as i64
+	job.stack.size = 1048576
+	job.stack.base = host.vm_alloc(job.stack.size as usize) as u64
+	if job.stack.base ~= 0 then
+		started = thread.spawn(&job.worker, control_worker as *const u8, job as *u8, &job.stack) >= 0
+		if not started then
+			local _free = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+			job.stack.base = 0
+		end
+	end
+	if not started then
+		local _rd = host.fs_close(job.done)
+		local _wr = host.fs_close(job.notify)
+	end
+	return started
+end
+
+export function control_poll(job: *ControlJob, out_kind: *u8, out_ok: *bool): bool
+	if job.stack.base == 0 then return false end
+	local ready: u32 = 0
+	if host.poll_fds(&job.done, 1, 0, &ready) <= 0 or ready == 0 then return false end
+	while thread.join(&job.worker) ~= 0 do local _wait = host.sleep_ns(1000000) end
+	local _stack = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+	job.stack.base = 0
+	local _rd = host.fs_close(job.done)
+	_req_free(&job.req)
+	out_kind[0] = job.kind
+	out_ok[0] = job.ok
+	job.kind = CTRL_NONE
+	return true
+end
+
+export function control_cancel(job: *ControlJob)
+	if job.stack.base == 0 then return end
+	local _stop = host.net_shutdown(job.done as i32, 1)
+	while thread.join(&job.worker) ~= 0 do local _wait = host.sleep_ns(1000000) end
+	local _stack = host.vm_free(job.stack.base as *u8, job.stack.size as usize)
+	job.stack.base = 0
+	local _rd = host.fs_close(job.done)
+	_req_free(&job.req)
+	job.kind = CTRL_NONE
 end
 
 export function session_shell(c: *const RemoteClient, id: *const buf.Buf, line: *const buf.Buf, callback: u64, ctx: u64): bool

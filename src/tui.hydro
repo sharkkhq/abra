@@ -238,6 +238,8 @@ export struct TuiState
 	paste_match: u32
 	paste_saw_cr: u32
 	paste_pending: buf.Buf
+	typeahead: buf.Buf
+	typeahead_pos: usize
 	paste_bytes: usize
 	paste_end: usize
 	has_files: bool
@@ -1334,6 +1336,7 @@ export function tui_free(t: *TuiState)
 	buf.buf_free(&t.queue_pool)
 	buf.buf_free(&t.queue_offs)
 	buf.buf_free(&t.paste_pending)
+	buf.buf_free(&t.typeahead)
 	buf.buf_free(&t.paste_prefix)
 	buf.buf_free(&t.paste_wrap)
 	frame_free(&t.scratch_vis)
@@ -3222,6 +3225,17 @@ function decode_esc_seq(t: *TuiState, ev: *KeyEvent)
 	end
 end
 
+function take_typeahead(t: *TuiState, out: *u8): bool
+	if t.typeahead_pos >= t.typeahead.len then return false end
+	out[0] = t.typeahead.ptr[t.typeahead_pos]
+	t.typeahead_pos += 1
+	if t.typeahead_pos >= t.typeahead.len then
+		buf.buf_clear(&t.typeahead)
+		t.typeahead_pos = 0
+	end
+	return true
+end
+
 function read_key_event(t: *TuiState, ev: *KeyEvent)
 	read_key(t, ev, true)
 end
@@ -3245,53 +3259,55 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 			return
 		end
 
-		local timeout: i64 = 0
-		if wait then
-			local now_ns = host.time_mono_ns()
-			timeout = tui_idle_timeout_ms(t as *const TuiState, now_ns)
-			if timeout == 0 and t.copied_ns > 0 then
-				t.copied_ns = 0
+		local ch: u8 = 0
+		if not take_typeahead(t, &ch) then
+			local timeout: i64 = 0
+			if wait then
+				local now_ns = host.time_mono_ns()
+				timeout = tui_idle_timeout_ms(t as *const TuiState, now_ns)
+				if timeout == 0 and t.copied_ns > 0 then
+					t.copied_ns = 0
+					ev.kind = KEY_RESIZE
+					return
+				end
+			end
+
+			rdy[0] = 0
+			local count: u64 = 1
+			if wait and t.update_fd > 0 then fds[1] = t.update_fd; count = 2 end
+			local pr = host.poll_fds(&fds[0], count, timeout, &rdy[0])
+			if pr > 0 and count == 2 and rdy[1] ~= 0 and t.on_update(t.update_ctx) then
 				ev.kind = KEY_RESIZE
 				return
 			end
-		end
-
-		rdy[0] = 0
-		local count: u64 = 1
-		if wait and t.update_fd > 0 then fds[1] = t.update_fd; count = 2 end
-		local pr = host.poll_fds(&fds[0], count, timeout, &rdy[0])
-		if pr > 0 and count == 2 and rdy[1] ~= 0 and t.on_update(t.update_ctx) then
-			ev.kind = KEY_RESIZE
-			return
-		end
-		if handle_sigcont_if_needed(t) then
-			ev.kind = KEY_RESIZE
-			return
-		end
-		if host.term_take_winch() ~= 0 then
-			ev.kind = KEY_RESIZE
-			return
-		end
-		if pr == -4 then
-			continue
-		end
-		if pr <= 0 or rdy[0] == 0 then
-			if t.paste_active ~= 0 and t.paste_pending.len > buf.utf8_incomplete_tail(t.paste_pending.ptr, t.paste_pending.len) then
-				ev.kind = KEY_PASTE
+			if handle_sigcont_if_needed(t) then
+				ev.kind = KEY_RESIZE
 				return
 			end
-			if not wait then return end
-			continue
-		end
+			if host.term_take_winch() ~= 0 then
+				ev.kind = KEY_RESIZE
+				return
+			end
+			if pr == -4 then
+				continue
+			end
+			if pr <= 0 or rdy[0] == 0 then
+				if t.paste_active ~= 0 and t.paste_pending.len > buf.utf8_incomplete_tail(t.paste_pending.ptr, t.paste_pending.len) then
+					ev.kind = KEY_PASTE
+					return
+				end
+				if not wait then return end
+				continue
+			end
 
-		local ch: u8 = 0
-		local nr = host.fd_read(host.STDIN_FD, &ch, 1)
-		if nr == -4 then
-			continue
-		end
-		if nr <= 0 then
-			ev.kind = KEY_EOF
-			return
+			local nr = host.fd_read(host.STDIN_FD, &ch, 1)
+			if nr == -4 then
+				continue
+			end
+			if nr <= 0 then
+				ev.kind = KEY_EOF
+				return
+			end
 		end
 
 		if t.paste_active ~= 0 then
@@ -8509,6 +8525,35 @@ export function update_busy_commands(t: *TuiState)
 	if t.literal_draft or t.paste_end > 0 then comp_clear(&t.busy_commands)
 	else comp_update(&t.busy_draft, t.busy_cursor, &t.busy_commands, false) end
 	if t.busy_commands.count == 0 then t.busy_first = 0 end
+end
+
+export function tui_poll_cancel(t: *TuiState): bool
+	local _sc = handle_sigcont_if_needed(t)
+	if t.raw_active == 0 then
+		return false
+	end
+	if host.term_take_winch() ~= 0 then
+		local _ws = host.term_winsize(&t.cols, &t.rows)
+		t.force_full_redraw = 1
+	end
+	local fd: i64 = host.STDIN_FD
+	while true do
+		local rdy: u32 = 0
+		local pr = host.poll_fds(&fd, 1, 0, &rdy)
+		if pr == -4 then continue end
+		if pr <= 0 or rdy == 0 then break end
+		local ch: u8 = 0
+		local nr = host.fd_read(host.STDIN_FD, &ch, 1)
+		if nr == -4 then continue end
+		if nr <= 0 then return true end
+		if ch == 3 then return true end
+		if ch == 27 then
+			local more: u32 = 0
+			if host.poll_fds(&fd, 1, 0, &more) <= 0 or more == 0 then return true end
+		end
+		local _keep = buf.buf_push_byte(&t.typeahead, ch)
+	end
+	return false
 end
 
 export function tui_poll_abort(t: *TuiState): bool
