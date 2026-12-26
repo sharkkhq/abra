@@ -10138,6 +10138,19 @@ function on_road_reconnect(ctx: u64): bool
 			end
 		end
 		if t.link_fd > 0 then local _cl = host.net_close(t.link_fd as i32) end
+		// Reset inactive tabs' stale link sockets so switching tabs after a Road
+		// reconnect cleanly re-links on the active lease instead of hitting EOF
+		// and triggering a ping-pong reconnect loop.
+		local ti: usize = 0
+		while ti < a.tab_count do
+			if ti ~= a.active_tab then
+				local other = tab_at(a, ti)
+				if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
+				other.link_fd = 0
+				if other.history_loaded then other.refresh_needed = true end
+			end
+			ti += 1
+		end
 		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
 		if t.link_fd > 0 and refresh_transcript(a, t) then
 			a.tui_st.update_fd = t.link_fd
@@ -10160,6 +10173,10 @@ end
 // Non-blocking background reconnect: keeps the composer live and preserves the user's draft.
 function start_road_reconnect(a: *AgentState, t: *SessionTab)
 	stop_road_reconnect(a)
+	stop_page(a)
+	client.prefetch_cancel(&a.prefetch_sessions)
+	client.prefetch_cancel(&a.prefetch_models)
+	client.control_cancel(&a.ctrl_job)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = -1
 	local was_retrying = a.tui_st.remote_status == tui.REMOTE_RETRY
@@ -10326,7 +10343,13 @@ function on_session_update(ctx: u64): bool
 		end
 		if pending and not road_admin(a, false, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.") end
 	end
-	if n > 0 and a.remote_cli.road and start_refresh(a, t) then return false end
+	if n > 0 and a.remote_cli.road then
+		if a.page_read.stack.base ~= 0 then
+			t.refresh_needed = true
+			return false
+		end
+		if start_refresh(a, t) then return false end
+	end
 	if n <= 0 or not refresh_transcript(a, t) then
 		if a.remote_cli.road then reconnect_road(a, t)
 		elseif a.browse then
@@ -10601,7 +10624,9 @@ function _server_tick(ctx: u64): bool
 		end
 	end
 	local pending_abort = a.aborting and a.stream_ready
-	if pending_abort or (a.tui_st.busy_action == 0 and tui.tui_poll_abort(&a.tui_st)) then
+	local polled_abort = tui.tui_poll_abort(&a.tui_st)
+	if pending_abort or polled_abort then
+		a.tui_st.busy_action = 0
 		if a.aborting and not pending_abort then return true end
 		a.aborting = true
 		if not a.stream_ready then
@@ -10617,7 +10642,7 @@ function _server_tick(ctx: u64): bool
 		return not client.control_start(&a.ctrl_job, &a.remote_cli, &active.remote_id, "/abort", client.CTRL_ABORT)
 	end
 	if a.aborting then return false end
-	if a.tui_st.busy_action ~= 0 and a.stream_ready then return true end
+	if a.tui_st.busy_action ~= 0 and (a.stream_ready or a.following) then return true end
 	if not a.stream_ready then return false end
 	local pending = tui.tui_queue_has_steer(&a.tui_st)
 	if a.steering ~= pending and not client.control_active(&a.ctrl_job) then
@@ -10737,11 +10762,19 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.aborting then a.ui_progress.cancelled = true end
 	t.flags = t.flags & (~1 as u32) // clear busy
 	t.rebuilt = false
-	if a.following and not refresh_transcript(a, t) then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh background turn.")
+	local follow_refreshed = false
+	if a.following then
+		follow_refreshed = refresh_transcript(a, t)
+		if not follow_refreshed then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh background turn.")
+		end
 	end
 	sync_tui_status(a)
 	tabs_sync_tui(a)
+	if a.following and follow_refreshed and not a.ui_progress.cancelled and rctx.saw_error == 0 and (t.flags & 1) == 0 then
+		if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
+		return 0
+	end
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
 		if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
 		if a.ui_progress.cancelled then
@@ -11589,16 +11622,21 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 				a.tui_st.on_cancel_reconnect = cancel_road_reconnect
 			else
 				if a.shared then local _sync = shared_session(a, active)
-				elseif active.link_fd == 0 and active.remote_id.len > 0 then
+				elseif active.link_fd <= 0 and active.remote_id.len > 0 then
 					active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
-					if active.link_fd < 0 or not refresh_transcript(a, active) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+					if active.link_fd < 0 or not refresh_transcript(a, active) then
+						if a.remote_cli.road then reconnect_road(a, active)
+						else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+					end
 				end
-				if a.remote_cli.road then
-					a.tui_st.remote_status = tui.REMOTE_OFFLINE
-					if active.link_fd > 0 then a.tui_st.remote_status = tui.REMOTE_ONLINE end
+				if a.road_reconnect_pid == 0 then
+					if a.remote_cli.road then
+						a.tui_st.remote_status = tui.REMOTE_OFFLINE
+						if active.link_fd > 0 then a.tui_st.remote_status = tui.REMOTE_ONLINE end
+					end
+					a.tui_st.update_fd = active.link_fd
+					a.tui_st.on_update = on_session_update
 				end
-				a.tui_st.update_fd = active.link_fd
-				a.tui_st.on_update = on_session_update
 			end
 		end
 		if active.remote_id.len > 0 and not active.queue_checked and a.no_session == 0 then

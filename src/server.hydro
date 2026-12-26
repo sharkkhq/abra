@@ -123,6 +123,7 @@ export struct AbraServer
 	road_next: u64
 	road_pid: i64
 	road_pipe: i64
+	road_fail_count: u32
 	access: pairing.State
 	port:         u16
 	require_auth: u16
@@ -740,6 +741,20 @@ function set_tunnel(srv: *AbraServer, address: *buf.Buf, device: *buf.Buf): bool
 	return pairing.init(s, &srv.home) and _buf_assign(&s.address, address.ptr, address.len) and buf.buf_ensure_nul(&s.address) and _buf_assign(&s.device, device.ptr, device.len) and _buf_assign(&s.index, index.ptr, index.len) and server_listen_road(srv, address.ptr, 7742, &srv.road_token, device.ptr)
 end
 
+function tunnel_ifindex_matches(srv: *AbraServer): bool
+	local s = &srv.access
+	if srv.road_fd < 0 or s.device.len == 0 or s.index.len == 0 then return false end
+	local path: buf.Buf
+	local index: buf.Buf
+	local _init = buf.buf_init(&path, 0) and buf.buf_init(&index, 0)
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&index)
+	return buf.buf_push_cstr(&path, "/sys/class/net/") and buf.buf_push_bytes(&path, s.device.ptr, s.device.len) and
+		buf.buf_push_cstr(&path, "/ifindex") and buf.buf_ensure_nul(&path) and
+		buf.read_file_all(path.ptr, &index) and index.len > 0 and
+		buf.bytes_eq(s.index.ptr, s.index.len, index.ptr, index.len)
+end
+
 // Run periodic CLI discovery outside the HTTP loop; even a stalled helper
 // must not stall local turns. The result fits in a single pipe write.
 export function refresh_road(srv: *AbraServer): bool
@@ -757,10 +772,25 @@ export function refresh_road(srv: *AbraServer): bool
 		local n: isize = 0
 		if rc == 0 then n = host.fd_read(srv.road_pipe, &data[0], 32) end
 		local _close = host.fs_close(srv.road_pipe)
+		srv.road_pipe = -1
+		local got_tunnel = false
 		if n == 32 and data[15] == 0 and data[31] == 0 then
 			if not buf.buf_push_cstr(&addr, &data[0]) or not buf.buf_ensure_nul(&addr) or not buf.buf_push_cstr(&dev, &data[16]) or not buf.buf_ensure_nul(&dev) then return false end
+			got_tunnel = true
 		end
 		srv.road_next = now + 5000000000
+		if got_tunnel then
+			srv.road_fail_count = 0
+			return set_tunnel(srv, &addr, &dev)
+		end
+		// Never tear down an active Road listener and wipe all client leases
+		// on a transient `silphroad`/`ip` subprocess error while the bound
+		// kernel tunnel interface still has the exact same ifindex.
+		if srv.road_fd >= 0 and tunnel_ifindex_matches(srv) then
+			srv.road_fail_count += 1
+			if srv.road_fail_count < 3 then return true end
+		end
+		srv.road_fail_count = 0
 		return set_tunnel(srv, &addr, &dev)
 	end
 	local exe: [4096]u8
@@ -2935,6 +2965,7 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 	end
 	local _ls = host.fs_close(srv.listen_fd)
 	if srv.road_fd >= 0 then local _lrs = host.fs_close(srv.road_fd) end
+	if srv.road_pid > 0 and srv.road_pipe >= 0 then local _lrp = host.fs_close(srv.road_pipe) end
 	local _poll = poll.close(&srv.loop)
 	if srv.lock_fd >= 0 then local _lock = host.fs_close(srv.lock_fd) end
 	if srv.manifest_lock >= 0 then local _index = host.fs_close(srv.manifest_lock) end

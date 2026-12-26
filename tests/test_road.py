@@ -95,6 +95,8 @@ class MockProviderHandler(http.server.BaseHTTPRequestHandler):
         msgs = body.get('messages', [])
         user_text = msgs[-1].get('content', '').splitlines()[-1] if msgs else ''
         self.server.prompts.append(user_text)
+        if user_text.startswith('slow:'):
+            time.sleep(1.2)
         reply = 'echo:' + user_text
         chunk = json.dumps({'choices': [{'delta': {'content': reply}, 'finish_reason': None}]})
         done = json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})
@@ -355,12 +357,161 @@ def test_shortcuts_and_draft_reconnect(cmd):
     print('PASS /road <peer> + abra road <peer> + non-blocking reconnect draft preservation')
 
 
+def test_multi_tab_reconnect_and_pre_stream_switch(cmd):
+    """Two remote tabs: no ping-pong reconnect notices after disconnect, and no freeze on pre-stream tab switch."""
+    token = 'multi-tab-road-secret-token-0123456789abcdef'
+    with MockProvider() as provider, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        host_home = Path(tmp) / 'host'
+        client_home = Path(tmp) / 'client'
+        tools = Path(tmp) / 'bin'
+        host_home.mkdir()
+        client_home.mkdir()
+        tools.mkdir()
+
+        host_cfg = host_home / '.abra/road.json'
+        host_cfg.parent.mkdir()
+        host_cfg.write_text(json.dumps({'interface': 'lo', 'listen': {'address': '10.42.1.5', 'token': token}}))
+        host_cfg.chmod(0o600)
+
+        owner = Terminal([
+            *cmd, '--no-plugins', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_address[1]}/v1',
+            '--api-key', 'fake-key'
+        ], host_home, os.environ['PATH'])
+        try:
+            owner.expect(b'What would you like')
+            info = json.loads((host_home / '.abra/server.json').read_text())
+            url = f'http://127.0.0.1:{info["port"]}'
+            sess1 = api(url, info['token'], 'sessions')[0]
+            owner.send(b'seed-tab-one\r')
+            owner.expect(b'echo:seed-tab-one')
+            owner.expect(b'Follow up')
+            owner.send(b'/new Second Remote\r')
+            owner.expect(b'What would you like')
+            owner.send(b'seed-tab-two\r')
+            owner.expect(b'echo:seed-tab-two')
+            owner.expect(b'Follow up')
+            sessions_now = api(url, info['token'], 'sessions')
+            sess2 = [s for s in sessions_now if s['id'] != sess1['id']][0]
+
+            with socketserver.ThreadingTCPServer(('10.42.1.5', 0), CutProxy) as proxy:
+                proxy.daemon_threads = True
+                proxy.target = ('10.42.1.5', 7742)
+                proxy.cut_links = threading.Event()
+                proxy.blocked = threading.Event()
+                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+                sr = tools / 'silphroad'
+                sr.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":6}]}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                    f'  echo \'{{"available":true,"services":[{{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":{proxy.server_address[1]}}}]}}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'echo "Address: 10.42.1.1"\n'
+                )
+                sr.chmod(0o700)
+                c_path = str(tools) + ':' + os.environ['PATH']
+
+                c_cfg = client_home / '.abra/road.json'
+                c_cfg.parent.mkdir()
+                c_cfg.write_text(json.dumps({
+                    'interface': 'lo',
+                    'peers': {'10.42.1.5': {'token': token, 'port': proxy.server_address[1]}}
+                }))
+                c_cfg.chmod(0o600)
+
+                tty = Terminal([*cmd, 'road', 'workstation'], client_home, c_path)
+                try:
+                    # Open Tab 1 (sess1)
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess1['id'].encode() + b'\r')
+                    tty.expect(b'echo:seed-tab-one', timeout=8)
+
+                    # Open Tab 2 (sess2) via /resume and verify Tab 2 is attached before cutting links
+                    tty.send(b'/resume\r')
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess2['id'].encode() + b'\r')
+                    tty.expect(b'echo:seed-tab-two', timeout=8)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # Cut all links once, then restore -> Tab 2 reconnects ONCE
+                    proxy.blocked.set()
+                    proxy.cut_links.set()
+                    tty.expect(b'Attempting to reconnect', timeout=8)
+                    proxy.cut_links.clear()
+                    proxy.blocked.clear()
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+                    reconn_mark = len(tty.screen)
+
+                    # Switch to Tab 1 and send a prompt: must NOT trigger a second reconnect notice
+                    tty.send(b'/tab 1\r')
+                    tty.expect(b'echo:seed-tab-one', timeout=8)
+                    tty.send(b'after-reconn-tab1\r')
+                    tty.expect(b'echo:after-reconn-tab1', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # Switch back to Tab 2 and send a prompt: must NOT trigger a second reconnect notice
+                    tty.send(b'/tab 2\r')
+                    tty.expect(b'echo:seed-tab-two', timeout=8)
+                    tty.send(b'after-reconn-tab2\r')
+                    tty.expect(b'echo:after-reconn-tab2', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    assert b'Reconnected to Road session.' not in tty.screen[reconn_mark:], (
+                        'unexpected ping-pong reconnect notice after switching between two remote tabs'
+                    )
+
+                    # Pre-stream_ready tab switch must NOT freeze the TUI:
+                    # Start a slow turn on Tab 2, immediately request /tab 1 while waiting,
+                    # and verify Tab 1 becomes active & interactive without freezing.
+                    tty.send(b'slow:tab2-wait\r')
+                    time.sleep(0.15)
+                    tty.send(b'/tab 1\r')
+                    tty.expect(b'echo:after-reconn-tab1', timeout=8)
+                    tty.send(b'tab1-still-live\r')
+                    tty.expect(b'echo:tab1-still-live', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # Switch back to Tab 2 after its background slow turn finished:
+                    # must NOT report "Stream interrupted" or trigger reconnect_road.
+                    time.sleep(1.3)
+                    tty.send(b'/tab 2\r')
+                    tty.expect(b'echo:slow:tab2-wait', timeout=10)
+                    assert b'Stream interrupted' not in tty.screen[reconn_mark:], (
+                        'false Stream interrupted when returning to finished background remote tab'
+                    )
+                    assert b'Reconnected to Road session.' not in tty.screen[reconn_mark:], (
+                        'false reconnect notice when returning to finished background remote tab'
+                    )
+
+                    tty.send(b'/exit\r')
+                    assert tty.proc.wait(timeout=5) == 0
+                finally:
+                    tty.close()
+
+                proxy.shutdown()
+        finally:
+            owner.close()
+            subprocess.run([*cmd, 'server', 'stop'],
+                           env=dict(HOME=str(host_home), PATH=os.environ['PATH']),
+                           timeout=10, check=False)
+            provider.shutdown()
+    print('PASS two remote tabs: no ping-pong reconnect, no pre-stream freeze, clean background finish')
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     if args and args[0] == '--in-netns':
         cmd = args[1:]
         test_json_and_legacy_and_cache(cmd)
         test_shortcuts_and_draft_reconnect(cmd)
+        test_multi_tab_reconnect_and_pre_stream_switch(cmd)
     else:
         cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
         subprocess.run([
