@@ -259,6 +259,7 @@ export struct AgentState
 	in_serve:           u32
 	acp_reverse:        u32
 	acp_cli:            acp.AcpClient
+	saved_acp_session:  buf.Buf
 	mcp_servers:           mcp.Registry
 	no_mcp:                bool
 	mcp_invalid:           bool
@@ -449,6 +450,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	a.plugins_rt.model_ctx = a as u64
 	a.plugins_rt.pick_model = role_model
 	acp.acp_client_init(&a.acp_cli, a.safe_envp.ptr as *const u64)
+	if not buf.buf_init(&a.saved_acp_session, 0) then return false end
 	return true
 end
 
@@ -507,6 +509,7 @@ function agent_free(a: *AgentState)
 	cm.codemode_ctx_free(&a.cm_ctx)
 	mcp.registry_free(&a.mcp_servers)
 	acp.acp_client_free(&a.acp_cli)
+	buf.buf_free(&a.saved_acp_session)
 	pstore.provider_store_free(&a.prov_store)
 	buf.buf_free(&a.prov_store_path)
 	buf.buf_free(&a.model_pool)
@@ -630,6 +633,17 @@ function sync_acp_client(a: *AgentState): bool
 		if not acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len) then
 			return false
 		end
+		local resume_set = false
+		if a.saved_acp_session.len > 0 then
+			local pfx: *const u8 = "agy\t"
+			local pfx_len: usize = 4
+			if copilot then pfx = "copilot\t"; pfx_len = 8 end
+			if a.saved_acp_session.len > pfx_len and buf.bytes_eq(a.saved_acp_session.ptr, pfx_len, pfx, pfx_len) then
+				local _rs = acp.acp_client_set_resume_id(&a.acp_cli, ((a.saved_acp_session.ptr as u64) + (pfx_len as u64)) as *const u8, a.saved_acp_session.len - pfx_len)
+				resume_set = true
+			end
+		end
+		if not resume_set then local _rc = acp.acp_client_set_resume_id(&a.acp_cli, 0 as *const u8, 0) end
 		local recall_end = a.view.consumed
 		if a.acp_cli.session_active ~= 0 and a.acp_cli.recall_boundary > recall_end then
 			recall_end = a.acp_cli.recall_boundary
@@ -871,6 +885,10 @@ function open_history(a: *AgentState, path: *const u8): bool
 	mcp.disconnect(&a.mcp_servers)
 	a.session = next
 	a.has_session = 1
+	buf.buf_clear(&a.saved_acp_session)
+	if stats.acp_session_id ~= 0 then
+		local _rp = sess.session_read_payload(&a.session, stats.acp_session_id, &a.saved_acp_session)
+	end
 	accepted = true
 	local old = a.messages
 	a.messages = messages
@@ -2257,18 +2275,55 @@ function dispatch_tool(
 		end
 		local input = json.json_obj_get(&doc, 0, "arguments", 9)
 		local tool = json.json_obj_get(&doc, 0, "tool", 4)
-		if input < 0 and tool < 0 and json.json_obj_get(&doc, 0, "server", 6) < 0 then
+		local act = json.json_obj_get(&doc, 0, "action", 6)
+		local res = json.json_obj_get(&doc, 0, "resource", 8)
+		local prm = json.json_obj_get(&doc, 0, "prompt", 6)
+		if input < 0 and tool < 0 and act < 0 and res < 0 and prm < 0 and json.json_obj_get(&doc, 0, "server", 6) < 0 then
 			local _list = buf.buf_push_bytes(&out.text, a.mcp_servers.names.ptr, a.mcp_servers.names.len)
 			return
 		end
-		if not extract_str_arg(&doc, 0, "server", 6, &s1) or (tool >= 0 and not json.json_unescape(&doc, tool, &s2)) or
+		if not extract_str_arg(&doc, 0, "server", 6, &s1) then
+			out.is_error = 1
+			local _bad = buf.buf_push_cstr(&out.text, "Expected {server}, {server, tool, arguments}, {server, action:'resources'|'prompts'}, {server, resource}, or {server, prompt}")
+			return
+		end
+		out.failure = 0
+		if act >= 0 then
+			if not json.json_unescape(&doc, act, &s2) then out.is_error = 1; return end
+			if buf.bytes_eq(s2.ptr, s2.len, "resources", 9) then
+				if not mcp.list_resources(&a.mcp_servers, &s1, &out.text, out.progress) then out.is_error = 1 end
+			elseif buf.bytes_eq(s2.ptr, s2.len, "prompts", 7) then
+				if not mcp.list_prompts(&a.mcp_servers, &s1, &out.text, out.progress) then out.is_error = 1 end
+			else
+				out.is_error = 1
+				local _ba = buf.buf_push_cstr(&out.text, "Unknown mcp action; expected 'resources' or 'prompts'")
+			end
+			return
+		elseif res >= 0 then
+			if not json.json_unescape(&doc, res, &s2) or s2.len == 0 then
+				out.is_error = 1
+				local _br = buf.buf_push_cstr(&out.text, "Expected non-empty resource URI")
+				return
+			end
+			if not mcp.read_resource(&a.mcp_servers, &s1, &s2, &out.text, out.progress) then out.is_error = 1 end
+			return
+		elseif prm >= 0 then
+			if not json.json_unescape(&doc, prm, &s2) or s2.len == 0 or (input >= 0 and doc.toks[input as usize].kind ~= json.JSON_OBJ) then
+				out.is_error = 1
+				local _bp = buf.buf_push_cstr(&out.text, "Expected {server, prompt, arguments?: {...}}")
+				return
+			end
+			local p, n = json.json_raw_slice(&doc, input)
+			if not buf.buf_push_bytes(&s3, p, n) or not mcp.get_prompt(&a.mcp_servers, &s1, &s2, &s3, &out.text, out.progress) then out.is_error = 1 end
+			return
+		end
+		if (tool >= 0 and not json.json_unescape(&doc, tool, &s2)) or
 			(input >= 0 and (doc.toks[input as usize].kind ~= json.JSON_OBJ or s2.len == 0)) then
 			out.is_error = 1
 			local _bad = buf.buf_push_cstr(&out.text, "Expected {server} or {server, tool, arguments: {...}}")
 			return
 		end
 		local p, n = json.json_raw_slice(&doc, input)
-		out.failure = 0
 		if not buf.buf_push_bytes(&s3, p, n) or not mcp.invoke(&a.mcp_servers, &s1, &s2, &s3, &out.text, out.progress) then out.is_error = 1 end
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "read", 4) then
@@ -4115,7 +4170,14 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ptr, len) or not buf.buf_push_byte(&msg_arr, 93) then return -1 end
 		elseif peer and previous_len > 0 then
 			local recall_end: usize = 0
-			if not context.render_acp_handoff(&a.view, &a.messages, context.ACP_HANDOFF_MAX_BYTES, &msg_arr, &recall_end) then return -1 end
+			local max_handoff = context.ACP_HANDOFF_MAX_BYTES
+			local overhead = acp.acp_client_first_prompt_overhead(&a.acp_cli)
+			if overhead == 0 and a.acp_cli.copilot and a.acp_cli.session_active == 0 and a.sys_prompt.len > 0 then
+				overhead = a.sys_prompt.len + 256
+			end
+			if overhead + 4096 < max_handoff then max_handoff = max_handoff - overhead
+			elseif overhead > 0 and max_handoff > 4096 then max_handoff = 4096 end
+			if not context.render_acp_handoff(&a.view, &a.messages, max_handoff, &msg_arr, &recall_end) then return -1 end
 			if recall_end > a.view.consumed and not acp.acp_client_set_recall(&a.acp_cli, &a.messages, recall_end) then return -1 end
 		end
 		local t0 = host.time_mono_ns()
@@ -4230,6 +4292,23 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			return -1
 		end
 
+		if peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
+			local rec: buf.Buf
+			if buf.buf_init(&rec, a.acp_cli.session_id.len + 16) then
+				local pfx: *const u8 = "agy\t"
+				local pfx_len: usize = 4
+				if a.acp_cli.copilot then pfx = "copilot\t"; pfx_len = 8 end
+				if buf.buf_push_bytes(&rec, pfx, pfx_len) and buf.buf_push_bytes(&rec, a.acp_cli.session_id.ptr, a.acp_cli.session_id.len) then
+					if not buf.bytes_eq(a.saved_acp_session.ptr, a.saved_acp_session.len, rec.ptr, rec.len) then
+						if save_record(a, sess.REC_SESSION_INFO, journal.ACP_SESSION, rec.ptr, rec.len) then
+							buf.buf_clear(&a.saved_acp_session)
+							local _cp = buf.buf_push_bytes(&a.saved_acp_session, rec.ptr, rec.len)
+						end
+					end
+				end
+				buf.buf_free(&rec)
+			end
+		end
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
 		a.view.window = window_size(a)
 		// ACP usage sums every model request inside the peer's tool loop.
@@ -8054,6 +8133,7 @@ end
 
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	agent_reset_acp_session(a)
+	buf.buf_clear(&a.saved_acp_session)
 	mcp.disconnect(&a.mcp_servers)
 	if idx >= a.tab_count then
 		return
@@ -8181,6 +8261,7 @@ function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usiz
 	context.free(&a.view)
 	a.tui_st.literal_draft = false
 	agent_reset_acp_session(a)
+	buf.buf_clear(&a.saved_acp_session)
 	mcp.disconnect(&a.mcp_servers)
 	buf.buf_clear(&a.messages)
 	buf.buf_clear(&a.cards)
@@ -10994,6 +11075,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	clear_pending_calls(a)
 	tui.tui_jobs_finish(&a.tui_st)
 	agent_reset_acp_session(a)
+	buf.buf_clear(&a.saved_acp_session)
 	mcp.disconnect(&a.mcp_servers)
 	tabs_sync_tui(a)
 	return true

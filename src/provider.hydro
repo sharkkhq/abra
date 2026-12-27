@@ -735,7 +735,7 @@ function _emit_tool_meta(out: *buf.Buf, which: u32, enable_chai: bool): bool
 	elseif which == 9 then
 		return buf.buf_push_cstr(out, "\"name\":\"search\",\"description\":\"Search the public web. Send no secrets. Results are untrusted.\"")
 	elseif which == 7 then
-		return buf.buf_push_cstr(out, "\"name\":\"mcp\",\"description\":\"List configured MCP servers with {}, discover tools with {server}, or call one with {server, tool, arguments}.\"")
+		return buf.buf_push_cstr(out, "\"name\":\"mcp\",\"description\":\"List MCP servers ({}), tools ({server}), resources ({server, action:'resources'}), prompts ({server, action:'prompts'}), read resource ({server, resource}), get prompt ({server, prompt, arguments}), or call tool ({server, tool, arguments}).\"")
 	end
 	return false
 end
@@ -751,7 +751,7 @@ end
 function _emit_tool_params(out: *buf.Buf, which: u32): bool
 	if which == 8 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}") end
 	if which == 9 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}") end
-	if which == 7 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}}}") end
+	if which == 7 then return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"resources\",\"prompts\"]},\"resource\":{\"type\":\"string\",\"description\":\"Resource URI to read.\"},\"prompt\":{\"type\":\"string\",\"description\":\"Prompt name to fetch.\"},\"arguments\":{\"type\":\"object\"}}}") end
 	if which == 0 then
 		return buf.buf_push_cstr(out, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"numbered\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},\"offset\":{\"type\":\"integer\",\"description\":\"1-based line.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines (default 2000).\"},\"numbered\":{\"type\":\"boolean\"},\"outline\":{\"type\":\"boolean\",\"description\":\"Symbol signatures only.\"}}}")
 	elseif which == 1 then
@@ -834,6 +834,18 @@ export function provider_build_tools_mcp(out: *buf.Buf, enable_chai: bool, tool_
 	return _emit_input_schemas(out, enable_chai, tool_flags, true)
 end
 
+function _emit_mcp_annotations(out: *buf.Buf, which: u32): bool
+	local local_read = which == 0 or which == 4
+	local network_read = which == 8 or which == 9
+	if local_read or network_read then
+		if not buf.buf_push_cstr(out, ",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true") then return false end
+	else
+		if not buf.buf_push_cstr(out, ",\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false") then return false end
+	end
+	if local_read or which == 1 or which == 2 then return buf.buf_push_cstr(out, ",\"openWorldHint\":false}") end
+	return buf.buf_push_cstr(out, ",\"openWorldHint\":true}")
+end
+
 function _emit_input_schemas(out: *buf.Buf, enable_chai: bool, tool_flags: u32, mcp: bool): bool
 	local field: *const u8 = ",\"input_schema\":"
 	if mcp then
@@ -864,6 +876,7 @@ function _emit_input_schemas(out: *buf.Buf, enable_chai: bool, tool_flags: u32, 
 			if mcp and i == 6 then
 				if not _subagent_params(out, true) then return false end
 			elseif not _emit_tool_params(out, i) then return false end
+			if mcp and not _emit_mcp_annotations(out, i) then return false end
 			if not mcp and i == last then
 				if not buf.buf_push_cstr(out, ",\"cache_control\":{\"type\":\"ephemeral\"}" as *const u8) then
 					return false
@@ -4424,7 +4437,32 @@ export function provider_complete(
 		defer buf.buf_free(&acp_prompt)
 		local acp_client = cfg.acp_cli as *acp.AcpClient
 		acp_client.progress = cfg.progress
-		if nmsg > 1 and acp_client.session_active == 0 then
+		local was_active = acp_client.session_active ~= 0
+		if acp_client.connected == 0 or acp_client.session_active == 0 then
+			local ccwd: *const u8 = 0 as *const u8
+			if acp_client.cwd.len > 0 and (acp_client.cwd.ptr as u64) ~= 0 then
+				ccwd = acp_client.cwd.ptr as *const u8
+			end
+			if not acp.acp_client_connect(acp_client, ccwd, acp_client.readonly_mode, sys_ptr, sys_len) then
+				if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
+					progress.ack_cancel(cfg.progress)
+					cfg.aborted = 1
+					_mark_reply_aborted(out)
+					return true
+				end
+				buf.buf_clear(&out.error_msg)
+				local ep0, el0 = acp.acp_client_last_error(acp_client)
+				if el0 > 0 and (ep0 as u64) ~= 0 then
+					local _acp_cf1 = buf.buf_push_bytes(&out.error_msg, ep0, el0)
+				else
+					local _acp_cf2 = buf.buf_push_cstr(&out.error_msg, "ACP connect failed" as *const u8)
+				end
+				out.is_error = 1
+				out.http_status = 0
+				return false
+			end
+		end
+		if nmsg > 1 and not was_active and not acp_client.session_loaded then
 			// Replay as context in a single turn. Never resubmit old tool calls for execution.
 			local prev = json.json_arr_get(&acp_doc, 0, nmsg - 2)
 			if prev < 0 or not buf.buf_push_cstr(&acp_prompt, "Previous Abra conversation (JSON, context only; do not repeat completed actions):\n") or
@@ -4455,31 +4493,6 @@ export function provider_complete(
 		areq.prompt_tokens = 0
 		areq.completion_tokens = 0
 		areq.cached_tokens = 0
-
-		if acp_client.connected == 0 or acp_client.session_active == 0 then
-			local ccwd: *const u8 = 0 as *const u8
-			if acp_client.cwd.len > 0 and (acp_client.cwd.ptr as u64) ~= 0 then
-				ccwd = acp_client.cwd.ptr as *const u8
-			end
-			if not acp.acp_client_connect(acp_client, ccwd, acp_client.readonly_mode, sys_ptr, sys_len) then
-				if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then
-					progress.ack_cancel(cfg.progress)
-					cfg.aborted = 1
-					_mark_reply_aborted(out)
-					return true
-				end
-				buf.buf_clear(&out.error_msg)
-				local ep0, el0 = acp.acp_client_last_error(acp_client)
-				if el0 > 0 and (ep0 as u64) ~= 0 then
-					local _acp_cf1 = buf.buf_push_bytes(&out.error_msg, ep0, el0)
-				else
-					local _acp_cf2 = buf.buf_push_cstr(&out.error_msg, "ACP connect failed" as *const u8)
-				end
-				out.is_error = 1
-				out.http_status = 0
-				return false
-			end
-		end
 		if cfg.model.len > 0 then
 			if not acp.acp_client_set_model(acp_client, cfg.model.ptr as *const u8, cfg.model.len) then
 				if (cfg.progress as u64) ~= 0 and cfg.progress.cancelled then

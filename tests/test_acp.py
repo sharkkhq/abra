@@ -18,15 +18,18 @@ def send(**fields):
     print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
 
 
-def permission(sid, tool, allowed, server='abra', name='call_mcp_tool', raw=None):
+def permission(sid, tool, allowed, server='abra', name='call_mcp_tool', raw=None, always_only=False):
     raw_input = dict(ServerName=server, ToolName=tool) if raw is None else raw
     call = dict(name=name, rawInput=raw_input)
     options = [dict(kind='allow_always', optionId='always'), dict(kind='allow_once', optionId='just-once')]
+    if always_only:
+        options.pop()
     send(id='"grant"', method='session/request_permission',
          params=dict(sessionId=sid, toolCall=call, options=options))
     response = json.loads(sys.stdin.readline())
     assert response['id'] == '"grant"'
-    expected = dict(outcome='selected', optionId='just-once') if allowed else dict(outcome='cancelled')
+    choice = 'always' if always_only else 'just-once'
+    expected = dict(outcome='selected', optionId=choice) if allowed else dict(outcome='cancelled')
     assert response['result']['outcome'] == expected, response
 
 
@@ -89,6 +92,40 @@ def recall_mcp(server, text):
     results = {str(ref): replies[i + 1]['result'] for i, ref in enumerate(refs)}
     with open(os.environ['ABRA_TEST_MCP_RESULTS'], 'a') as f:
         print(json.dumps({'refs': refs, 'results': results}), file=f)
+
+
+def resume_peer():
+    init = json.loads(sys.stdin.readline())
+    assert init['method'] == 'initialize'
+    send(id=init['id'], result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
+    load = json.loads(sys.stdin.readline())
+    assert load['method'] == 'session/load'
+    params = load['params']
+    assert params['cwd'] == '.' and params['mcpServers'][0]['name'] == 'abra'
+    sid = params['sessionId']
+    send(method='session/update', params=dict(sessionId=sid, update=dict(
+        sessionUpdate='agent_message_chunk', content=dict(type='text', text='replay'))))
+    send(id=91, method='ping', params={})
+    assert json.loads(sys.stdin.readline())['result'] == {}
+    permission(sid, 'read', True)
+    if sid == 'saved':
+        send(id=load['id'], result={})
+    else:
+        assert sid == 'missing'
+        send(id=load['id'], error=dict(code=-32001, message='session not found'))
+        new = json.loads(sys.stdin.readline())
+        assert new['method'] == 'session/new' and new['id'] != load['id']
+        assert 'sessionId' not in new['params'] and new['params']['mcpServers'] == params['mcpServers']
+        sid = 'fresh'
+        send(id=new['id'], result=dict(sessionId=sid))
+    prompt = json.loads(sys.stdin.readline())
+    assert prompt['method'] == 'session/prompt' and prompt['params']['sessionId'] == sid
+    blocks = prompt['params']['prompt']
+    overhead = sum(len(block['text'].encode()) for block in blocks[:-1])
+    assert (overhead > 6) == (sid == 'saved')
+    send(method='session/update', params=dict(sessionId=sid, update=dict(
+        sessionUpdate='agent_message_chunk', content=dict(type='text', text=str(overhead)))))
+    send(id=prompt['id'], result=dict(stopReason='max_tokens'))
 
 
 def peer():
@@ -159,9 +196,18 @@ def peer():
             if text.endswith('terminals'):
                 assert reverse
                 terminals(sid, readonly)
-            if text.endswith('truncated'):
-                send(id=req['id'], result=dict(stopReason='max_tokens'))
-                continue
+            if text.endswith('crash peer'):
+                sys.stderr.write('dropped prefix' + 'x' * 262144 + ' final diagnostic\n')
+                sys.stderr.flush()
+                sys.exit(7)
+            if text.endswith('mixed blocks'):
+                permission(sid, 'read', True, always_only=True)
+                permission(sid, 'unknown', False, always_only=True)
+                for content in [dict(type='text', text='before '), dict(type='image', data='AA=='),
+                                dict(type='resource_link', uri='file:///sample.txt'), dict(type='text'),
+                                dict(type='resource'), dict(type='audio')]:
+                    send(method='session/update', params=dict(sessionId=sid, update=dict(
+                        sessionUpdate='agent_message_chunk', content=content)))
             if text.endswith('routine MCP error'):
                 raw = dict(ServerName='abra', ToolName='bash', Arguments=dict(command='exit 2'))
                 call = dict(sessionUpdate='tool_call', toolCallId='probe', name='call_mcp_tool',
@@ -264,14 +310,17 @@ def peer():
             with open('requests', 'a') as f:
                 print(json.dumps([sid, text]), file=f)
             recall_turn = re.search(r'recall-([A-Za-z0-9_]+)-(\d+)\s*$', text)
-            if recall_turn:
+            stop = 'end_turn'
+            if text in ('max_tokens', 'refusal', 'max_turn_requests'):
+                answer, stop = 'partial ' + text, text
+            elif recall_turn:
                 tag, num = recall_turn.group(1), int(recall_turn.group(2))
                 answer = (f'summary {tag} {num}\nFOLDED_SOURCE_{tag}_{num}\n' + ('detail line\n' * 180))
             else:
                 answer = 'SECOND_ANSWER' if text.rsplit('\nCurrent request:\n', 1)[-1] == 'queued correction' else 'ack'
             send(method='session/update', params=dict(sessionId=sid, update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text=answer))))
-            result = {'stopReason': 'end_turn'}
+            result = {'stopReason': stop}
         elif method == 'session/set_model':
             with open('models', 'a') as f:
                 print(params['modelId'], file=f)
@@ -305,6 +354,12 @@ def native_tools(cmd, work, env):
             assert 'error' in fetch and 'error' in search
         else:
             assert fetch['result']['isError'] and search['result']['isError']
+        for tool in listing['result']['tools']:
+            name = tool['name']
+            readonly = name in {'read', 'grep', 'tool_list', 'search', 'fetch'}
+            network = name in {'search', 'fetch', 'bash', 'chai', 'mcp', 'subagent'}
+            assert tool['annotations'] == dict(readOnlyHint=readonly, destructiveHint=not readonly,
+                                               idempotentHint=readonly, openWorldHint=network), tool
         schema = next(t['inputSchema'] for t in listing['result']['tools'] if t['name'] == 'read')
         assert 'ranges' in schema['properties']
         text = batch['result']['content'][0]['text']
@@ -324,6 +379,67 @@ def native_tools(cmd, work, env):
             (work / 'output').unlink()
 
 
+def resume_acp(cmd, work, env):
+    # Exercise the public client API independently of the agent's persistence policy.
+    root = Path(__file__).resolve().parents[1]
+    sapphire = Path.home() / 'Sharkk' / 'sapphire'
+    source = work / 'resume.hydro'
+    source.write_text('''module_version 1, 0, 0
+import "asm/host.asm" as host
+import "abra/acp.asm" as acp
+import "abra/buf.asm" as buf
+region text
+export function abra_main(argc: u64, argv: **const u8, envp: **const u8): i64
+    local c: acp.AcpClient
+    acp.acp_client_init(&c, envp as *const u64)
+    defer acp.acp_client_free(&c)
+    local id = argv[1]
+    c.copilot = argc > 3
+    c.native_tasks = true
+    c.subagents = 1
+    if not acp.acp_client_set_resume_id(&c, id, buf.cstr_len(id)) then return 1 end
+    if not acp.acp_client_connect(&c, ".", 0, "system", 6) then return 2 end
+    if not c.can_load_session or c.session_active == 0 or c.err_msg.len > 0 then return 3 end
+    if c.session_loaded ~= buf.bytes_eq(id, buf.cstr_len(id), argv[2], buf.cstr_len(argv[2])) then return 4 end
+    if not buf.bytes_eq(c.session_id.ptr, c.session_id.len, argv[2], buf.cstr_len(argv[2])) then return 5 end
+    local req: acp.AcpPromptReq
+    host.mem_zero(&req as *u8, sizeof(acp.AcpPromptReq))
+    local files: buf.Buf
+    local answer: buf.Buf
+    local expected: buf.Buf
+    if not buf.buf_init(&files, 0) or not buf.buf_init(&answer, 0) or not buf.buf_init(&expected, 0) then return 6 end
+    defer buf.buf_free(&answer)
+    defer buf.buf_free(&expected)
+    req.files = &files
+    req.out_text = &answer
+    req.user_ptr = "hello"
+    req.user_len = 5
+    if not buf.buf_push_u64(&expected, acp.acp_client_first_prompt_overhead(&c) as u64) then return 7 end
+    if not acp.acp_client_prompt(&c, &req) or acp.acp_client_first_prompt_overhead(&c) ~= 0 then return 8 end
+    if not buf.bytes_eq(answer.ptr, answer.len, expected.ptr, expected.len) then return 9 end
+    if not buf.bytes_eq(c.last_stop_reason.ptr, c.last_stop_reason.len, "max_tokens", 10) then return 10 end
+    return 0
+end
+end
+''')
+    driver = work / 'resume'
+    target = 'aapcs64' if len(cmd) > 1 else 'sysv_x64'
+    module = work / 'resume.asm'
+    subprocess.run([os.environ.get('HYDRO', sapphire / 'hydro'), 'compile', source, '-t', 'portable',
+                    '-I', '.', '-I', 'abra', '-S', os.environ.get('SAPPHIRE_STD', sapphire / 'std'),
+                    '-o', module], cwd=root, check=True)
+    entry = work / 'driver.asm'
+    cli = (root / 'cli/abra.asm').read_text()
+    entry.write_text(cli.replace('"abra/agent.asm"', f'"{module}"'))
+    subprocess.run([os.environ.get('SAPPHIRE', sapphire / 'sapphire'), 'build', entry,
+                    '-t', target, '-o', driver], cwd=root, check=True)
+    driver.chmod(0o700)
+    (work / 'copilot').symlink_to(env['ABRA_ACP_CMD'])
+    for args in [('saved', 'saved', 'copilot'), ('missing', 'fresh')]:
+        subprocess.run([*cmd[:-1], driver, *args], cwd=work, timeout=10,
+                       env=dict(env, ABRA_TEST_RESUME='1', PATH=f"{work}:{env['PATH']}"), check=True)
+
+
 def history(cmd, work, env):
     proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test',
                              '--provider', 'acp', '--no-plugins'], cwd=work, env=env,
@@ -331,12 +447,15 @@ def history(cmd, work, env):
     try:
         url = proc.stderr.readline().strip().split()[-1] + '/v1/sessions'
 
-        def post(suffix='', method='POST', **fields):
-            req = urllib.request.Request(url + suffix, json.dumps(fields).encode(),
+        def post(suffix='', method='POST', stream=False, **fields):
+            data = None if method == 'GET' else json.dumps(fields).encode()
+            req = urllib.request.Request(url + suffix, data,
                                          {'Authorization': 'Bearer local-test',
                                           'Content-Type': 'application/json'}, method=method)
+            if stream:
+                req.add_header('Accept', 'text/event-stream')
             with urllib.request.urlopen(req, timeout=10) as response:
-                return json.load(response)
+                return response.read().decode() if stream else json.load(response)
 
         a, b = post()['id'], post(model='acp/gemini-4-hydrogen-high')['id']
         for owner, text in [(a, 'first A'), (a, 'second A'), (b, 'first B'), (a, 'third A')]:
@@ -375,6 +494,16 @@ def history(cmd, work, env):
         post(f'/{a}/prompt', message='after pivot')
         fresh = json.loads((work / 'requests').read_text().splitlines()[-1])
         assert fresh[0] != turns[-1][0] and 'first A' not in fresh[1]
+        for message, answer in [('mixed blocks', 'before ack'), ('max_tokens', 'partial max_tokens'),
+                                ('refusal', 'partial refusal'), ('max_turn_requests', 'partial max_turn_requests'),
+                                ('still warm', 'ack')]:
+            if answer.startswith('partial '):
+                events = post(f'/{a}/prompt', message=message, stream=True)
+                assert answer in events and events.count('event: message_end\n') == 1, events
+                assert post(f'/{a}', method='GET')['messages'][-1] == dict(role='assistant', content=answer)
+            else:
+                assert post(f'/{a}/prompt', message=message)['text'] == answer
+            assert json.loads((work / 'requests').read_text().splitlines()[-1]) == [fresh[0], message]
     finally:
         proc.terminate()
         proc.wait(timeout=5)
@@ -650,6 +779,8 @@ def main():
         work = Path(tmp)
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         native_tools(cmd, work, env)
+        with tempfile.TemporaryDirectory() as driver_dir:
+            resume_acp(cmd, Path(driver_dir), env)
         history(cmd, work, env)
         native_delegation(cmd, work, env)
         recall_acp(cmd, work, env)
@@ -720,9 +851,11 @@ def main():
                                timeout=15, check=True, capture_output=True, text=True)
         result, = [e for e in map(json.loads, probe.stdout.splitlines()) if e['type'] == 'tool_result']
         assert result['isError'] and result['outcome'] == 'command_failed' and '[exit 2 |' in result['output'], result
-        short = subprocess.run([*cmd, '--provider', 'acp', '-p', 'truncated'], cwd=work,
+        crash = subprocess.run([*cmd, '--provider', 'acp', '-p', 'crash peer'], cwd=work,
                                env=env, timeout=10, capture_output=True, text=True)
-        assert short.returncode and 'max_tokens' in short.stderr
+        assert crash.returncode and 'ACP process closed stdout' in crash.stderr, crash.stderr
+        assert 'final diagnostic' in crash.stderr and 'dropped prefix' not in crash.stderr
+        assert 'x' * 4096 not in crash.stderr
         for flags in [[], ['--readonly']]:
             proc = subprocess.run([*cmd, *flags, '--acp-reverse', '--provider', 'acp', '-p', 'terminals'], cwd=work,
                                   env=env, timeout=10, capture_output=True, text=True)
@@ -731,7 +864,9 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == 'acp':
+    if sys.argv[1] in ('acp', '--acp') and os.environ.get('ABRA_TEST_RESUME'):
+        resume_peer()
+    elif sys.argv[1] == 'acp':
         peer()
     else:
         main()
