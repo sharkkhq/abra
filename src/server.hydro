@@ -2283,7 +2283,7 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 				if buf.bytes_eq(prev.file.ptr, prev.file.len, sess.file.ptr, sess.file.len) then
 					// Reuse the live writer, including the interval between creation and /link.
 					if not prev.writing and (prev.links > 0 or prev.lease >= 0 or prev.busy ~= 0 or prev.worker ~= 0) then
-						local allowed = not sess.readonly or prev.readonly_floor
+						local allowed = not sess.readonly or prev.readonly_floor or prev.readonly
 						_remove_session(srv, idx as usize)
 						if not allowed then local _denied = _send_error(fd, 409, "session permits writes"); return end
 						_session_response(fd, prev, 200)
@@ -3673,8 +3673,8 @@ function _cancel(s: *ServerSession)
 end
 
 function _cancel_unobserved(s: *ServerSession)
-	// The owner can have its own link in addition to its prompt socket.
-	if s.listeners == 0 and s.links <= 1 then _cancel(s) end
+	// Cancel only if no watchers remain and either no links exist or the sole link belongs to this owner turn.
+	if s.listeners == 0 and (s.links == 0 or (s.owner_turn and s.links == 1)) then _cancel(s) end
 end
 
 // Peer allocations are stable even when the session table grows or moves.

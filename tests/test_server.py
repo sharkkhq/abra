@@ -873,11 +873,14 @@ def multi_client_swarm(cmd, root, provider):
             tty.expect(b'reply from-c2', timeout=10)
             tty.expect(b'reply from-c3', timeout=10)
             assert b'Remote prompt failed' not in tty.screen
+            assert b'Prompt failed' not in tty.screen
+            assert b'Shared server unavailable' not in tty.screen
 
         # 3. Detached-while-busy session: owner exits while turn is running, new `--continue` attaches cleanly.
         for tty in peers:
             tty.close()
         peers.clear()
+        before_msgs = request(path)['msg_count']
         provider.started.clear()
         provider.release.clear()
         c1.send(b'hold\r')
@@ -890,9 +893,12 @@ def multi_client_swarm(cmd, root, provider):
         reattach = Terminal([*args, '--continue'], root)
         peers.append(reattach)
         reattach.expect(b'Queue a message', timeout=8)
+        reattach.screen = b''
         provider.release.set()
         reattach.expect(b'reply hold', timeout=10)
+        assert request(path)['msg_count'] == before_msgs + 2
         assert b'Remote prompt failed' not in reattach.screen
+        assert b'Prompt failed' not in reattach.screen
     finally:
         provider.release.set()
         c1.close()

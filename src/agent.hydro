@@ -11099,6 +11099,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	t.history_offset = pending.history_offset
 	t.history_loaded = pending.history_loaded
 	t.history_epoch = pending.history_epoch
+	t.applied_revision = pending.applied_revision
 	t.displayed_from = 0; t.displayed_end = 0
 	t.compact_tools = pending.compact_tools
 	t.cursor = 0; t.saw_delta = 0
@@ -11107,7 +11108,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	old = t.title; t.title = pending.title; pending.title = old
 	local fd = t.link_fd; t.link_fd = pending.link_fd; pending.link_fd = fd
 	buf.buf_clear(&t.link_buf)
-	t.flags = 0
+	t.flags = pending.flags
 	clear_pending_calls(a)
 	tui.tui_jobs_finish(&a.tui_st)
 	agent_reset_acp_session(a)
@@ -11143,9 +11144,7 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 	local public_len = body.len
 	if t.remote_id.len > 0 then
 		if buf.bytes_eq(t.server_options.ptr, t.server_options.len, body.ptr, body.len) then return true end
-		if not buf.buf_push_byte(&body, 125) then return false end
-		if not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then
-			if remote_session_busy(a) then return true end
+		if not buf.buf_push_byte(&body, 125) or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then
 			return false
 		end
 	else
@@ -11186,6 +11185,44 @@ end
 
 function remote_session_busy(a: *AgentState): bool
 	return a.remote_cli.last_status == 409 and buf.bytes_eq(a.remote_cli.last_error.ptr, a.remote_cli.last_error.len, "session busy", 12)
+end
+
+// Recover from a 409 "session busy" race without dropping prompts or spin-looping.
+// Only auto-queues when a live streaming turn is confirmed so interactive() blocks
+// in follow mode instead of tight-looping on a non-streaming busy/writing state.
+function recover_busy_prompt(a: *AgentState, t: *SessionTab, prompt_ptr: *const u8, prompt_len: usize): i32
+	buf.buf_clear(&t.pending_request_id)
+	local rt_ok = refresh_transcript(a, t)
+	if rt_ok and not t.rebuilt then replay_from(a, t.history_offset) end
+	sync_tui_status(a)
+	tabs_sync_tui(a)
+	if rt_ok and (t.flags & 1) ~= 0 then
+		if a.queue_dispatch_id ~= 0 then
+			local _rel = tui.tui_queue_release(&a.tui_st, a.queue_dispatch_id)
+			a.queue_dispatch_id = 0
+		elseif prompt_len > 0 then
+			local qid = tui.tui_queue_next_id(&a.tui_st)
+			if tui.tui_queue_add_raw(&a.tui_st, qid, tui.TUI_QUEUE_FOLLOW_UP, tui.TUI_QUEUE_PENDING, prompt_ptr, prompt_len) then
+				local _qs = pending_save(a)
+			elseif tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
+				a.tui_st.busy_cursor = prompt_len
+				a.tui_st.busy_wrap_width = 0
+				a.tui_st.literal_draft = true
+			end
+		end
+		return 0
+	end
+	if a.queue_dispatch_id ~= 0 then
+		local _rel2 = tui.tui_queue_release(&a.tui_st, a.queue_dispatch_id)
+		a.queue_dispatch_id = 0
+		tui.tui_queue_restore(&a.tui_st)
+	elseif prompt_len > 0 and tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
+		a.tui_st.busy_cursor = prompt_len
+		a.tui_st.busy_wrap_width = 0
+		a.tui_st.literal_draft = true
+	end
+	tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Session is busy. Try again once the current operation finishes.")
+	return -1
 end
 
 function append_prompt_failed_notice(a: *AgentState)
@@ -11427,6 +11464,12 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		if not resume and t.saw_delta ~= 0 then replay_history(a) end
 	elseif a.shared then
 		if not shared_session(a, t) then
+			if remote_session_busy(a) and a.tui_st.raw_active ~= 0 and (skill as u64) == 0 then
+				return recover_busy_prompt(a, t, prompt_ptr, prompt_len)
+			elseif remote_session_busy(a) then
+				append_prompt_failed_notice(a)
+				return -1
+			end
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Shared server unavailable. Use /restart to reconnect.")
 			return -1
 		end
@@ -11561,27 +11604,8 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return 0
 	end
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
-		if not a.following and not ok and not a.ui_progress.cancelled and rctx.saw_error == 0 and remote_session_busy(a) then
-			buf.buf_clear(&t.pending_request_id)
-			if a.tui_st.raw_active ~= 0 then
-				if a.queue_dispatch_id ~= 0 then
-					local _rel = tui.tui_queue_release(&a.tui_st, a.queue_dispatch_id)
-					a.queue_dispatch_id = 0
-				elseif prompt_len > 0 and (skill as u64) == 0 then
-					local qid = tui.tui_queue_next_id(&a.tui_st)
-					if tui.tui_queue_add_raw(&a.tui_st, qid, tui.TUI_QUEUE_FOLLOW_UP, tui.TUI_QUEUE_PENDING, prompt_ptr, prompt_len) then
-						local _qs = pending_save(a)
-					elseif tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
-						a.tui_st.busy_cursor = prompt_len
-						a.tui_st.busy_wrap_width = 0
-						a.tui_st.literal_draft = true
-					end
-				end
-				local _rt_busy = refresh_transcript(a, t)
-				sync_tui_status(a)
-				tabs_sync_tui(a)
-				return 0
-			end
+		if not a.following and not ok and not a.ui_progress.cancelled and rctx.saw_error == 0 and (skill as u64) == 0 and remote_session_busy(a) and a.tui_st.raw_active ~= 0 then
+			return recover_busy_prompt(a, t, prompt_ptr, prompt_len)
 		end
 		// Authoritative request-identity lookup on disconnect (never infer from history length).
 		if disconnected and not a.following and not a.ui_progress.cancelled and rctx.saw_error == 0 and t.pending_request_id.len > 0 then
