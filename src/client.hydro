@@ -20,14 +20,16 @@ export struct RemoteClient
 	incompatible: bool
 	cursor_expired: bool
 	device: [16]u8
+	last_status: i32
 	cursor: *u64
 	reads: http.HttpConn
 	controls: http.HttpConn
 	models: buf.Buf
 	sessions: buf.Buf
 	capabilities: buf.Buf
+	last_error: buf.Buf
 end
-const assert(sizeof(RemoteClient) == 344)
+const assert(sizeof(RemoteClient) == 368)
 
 export struct _ReqArgs
 	c:          *const RemoteClient
@@ -188,6 +190,11 @@ export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize
 			return false
 		end
 	end
+	c.last_status = 0
+	if not buf.buf_init(&c.last_error, 0) then
+		client_free(c)
+		return false
+	end
 	return true
 end
 
@@ -202,6 +209,7 @@ export function client_free(c: *RemoteClient)
 	buf.buf_free(&c.models)
 	buf.buf_free(&c.sessions)
 	buf.buf_free(&c.capabilities)
+	buf.buf_free(&c.last_error)
 	c.insecure = 0
 	c.include_messages = 0
 	c.road = false
@@ -365,6 +373,21 @@ function _extract_str(body_ptr: *const u8, body_len: usize, key_ptr: *const u8, 
 		return false
 	end
 	return json.json_unescape(&doc, vidx, out)
+end
+
+function _record_http_error(c: *RemoteClient, resp: *const http.HttpResp)
+	c.last_status = resp.status_code as i32
+	buf.buf_clear(&c.last_error)
+	local body = resp.body.ptr as *const u8
+	local stop = resp.body.len
+	if stop == 0 or _extract_str(body, stop, "error", 5, &c.last_error) then return end
+	buf.buf_clear(&c.last_error)
+	local start: usize = 0
+	while start < stop and body[start] <= 32 do start = start + 1 end
+	while stop > start and body[stop - 1] <= 32 do stop = stop - 1 end
+	local n = stop - start
+	if n > 256 then n = 256 end
+	if n > 0 and not buf.buf_push_bytes(&c.last_error, &body[start], n) then buf.buf_clear(&c.last_error) end
 end
 
 // ============================================================================
@@ -976,7 +999,7 @@ export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *con
 	if not _req_init(&r, c, "GET", 3, 1) then return -1 end
 	defer _req_free(&r)
 	buf.buf_clear(&r.url)
-	if c.road and not buf.buf_push_cstr(&r.headers, "Abra-Catchup: 1\r\n") then return -1 end
+	if not buf.buf_push_cstr(&r.headers, "Abra-Catchup: 1\r\n") then return -1 end
 	if (page as u64) ~= 0 then
 		buf.buf_clear(page)
 		if not buf.buf_push_cstr(&r.headers, "Abra-Snapshot: recent\r\n") or (c.road and not buf.buf_push_cstr(&r.headers, "Abra-Compact: tools\r\n")) then return -1 end
@@ -1213,8 +1236,11 @@ export function finish_attach(
 	return ok
 end
 
-export function client_patch_session(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, body_json_ptr: *const u8, body_json_len: usize): bool
-	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
+export function client_patch_session(c: *RemoteClient, id_ptr: *const u8, id_len: usize, body_json_ptr: *const u8, body_json_len: usize): bool
+	if (c as u64) == 0 then return false end
+	c.last_status = 0
+	buf.buf_clear(&c.last_error)
+	if (id_ptr as u64) == 0 or id_len == 0 then
 		return false
 	end
 	local r: _ReqArgs
@@ -1231,7 +1257,10 @@ export function client_patch_session(c: *const RemoteClient, id_ptr: *const u8, 
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
 	local rc = _req_exec(&r, &resp)
-	return rc == 0 and _resp_ok(&resp)
+	if rc ~= 0 then return false end
+	if _resp_ok(&resp) then return true end
+	_record_http_error(c, &resp)
+	return false
 end
 
 export function client_delete_session(c: *const RemoteClient, id_ptr: *const u8, id_len: usize): bool
@@ -1607,6 +1636,9 @@ function _sse_flush_eof(st: *_SseState, road: bool): bool
 end
 
 function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool, expired: *bool): bool
+	local c = (r.c as u64) as *RemoteClient
+	c.last_status = 0
+	buf.buf_clear(&c.last_error)
 	local st: _SseState
 	if not _sse_state_init(&st, sse_cb_fn, sse_ctx, r.c.cursor) then
 		return false
@@ -1619,6 +1651,7 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 	local st_ptr: *_SseState = &st
 	local st_u = st_ptr as u64
 	local rc = _req_exec_stream(r, &resp, _client_sse_chunk as u64, st_u)
+	if rc == 0 and not _resp_ok(&resp) then _record_http_error(c, &resp) end
 	if (expired as u64) ~= 0 and resp.status_code == 409 then expired[0] = true; return false end
 	if rc == http.HTTP_STREAM_DONE and _resp_ok(&resp) and st.saw_done then
 		return true
@@ -1671,6 +1704,7 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 		http.http_resp_init(&reply)
 		local result = _req_exec_stream(&next, &reply, _client_sse_chunk as u64, st_u)
 		local accepted = _resp_ok(&reply)
+		if result == 0 and not accepted then _record_http_error(c, &reply) end
 		local is_409 = reply.status_code == 409
 		http.http_resp_free(&reply)
 		_req_free(&next)
