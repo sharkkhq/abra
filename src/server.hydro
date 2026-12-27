@@ -621,27 +621,37 @@ function _requests_sidecar_path(s: *const ServerSession, out: *buf.Buf): bool
 	return buf.buf_push_bytes(out, s.file.ptr, s.file.len) and buf.buf_push_cstr(out, ".req") and buf.buf_ensure_nul(out)
 end
 
-function _requests_load(s: *ServerSession)
-	if s.requests_loaded then return end
-	s.requests_loaded = true
-	if s.file.len == 0 then return end
+function _requests_load(s: *ServerSession): bool
+	if s.requests_loaded then return true end
+	if s.file.len == 0 then
+		s.requests_loaded = true
+		return true
+	end
 	local path: buf.Buf
 	local raw: buf.Buf
 	if not buf.buf_init(&path, s.file.len + 8) or not buf.buf_init(&raw, 0) then
-		buf.buf_free(&path); buf.buf_free(&raw); return
+		buf.buf_free(&path); buf.buf_free(&raw); return false
 	end
 	defer buf.buf_free(&path)
 	defer buf.buf_free(&raw)
-	if not _requests_sidecar_path(s, &path) then return end
+	if not _requests_sidecar_path(s, &path) then return false end
 	local fd = host.fs_open_ro(path.ptr)
-	if fd < 0 then return end
+	if fd < 0 then
+		if fd == -2 then
+			// ENOENT: no durable request sidecar yet.
+			s.requests_loaded = true
+			return true
+		end
+		return false
+	end
 	defer do local _cl = host.fs_close(fd) end
 	local tmp: [4096]u8
 	while true do
 		local n = host.fd_read(fd, &tmp[0], 4096)
 		if n == -4 then continue end
-		if n <= 0 then break end
-		if not buf.buf_push_bytes(&raw, &tmp[0], n as usize) then break end
+		if n < 0 then return false end
+		if n == 0 then break end
+		if not buf.buf_push_bytes(&raw, &tmp[0], n as usize) then return false end
 	end
 	local p: usize = 0
 	while p < raw.len do
@@ -674,13 +684,16 @@ function _requests_load(s: *ServerSession)
 			local stv, ok3 = buf.parse_u64(&raw.ptr[p + t3 + 1], t4 - t3 - 1)
 			local rev, ok4 = buf.parse_u64(&raw.ptr[p + t4 + 1], line_len - t4 - 1)
 			if ok1 and ok2 and ok3 and ok4 then
-				local _u = _request_upsert(s, &raw.ptr[p], t1, tid, hsh, stv as u8, rev)
+				local u = _request_upsert(s, &raw.ptr[p], t1, tid, hsh, stv as u8, rev)
+				if (u as u64) == 0 then return false end
 				if tid > s.turn_seq then s.turn_seq = tid end
 				if rev > s.revision then s.revision = rev end
 			end
 		end
 		p = nl + 1
 	end
+	s.requests_loaded = true
+	return true
 end
 
 function _request_persist(s: *const ServerSession, rec: *const RequestReceipt): bool
@@ -2682,7 +2695,17 @@ function _handle_prompt(r: *const _PromptReq)
 		local sraw, slen = json.json_raw_slice(&doc, skill)
 		payload_hash = payload_hash ^ (_fnv1a(sraw, slen) * 1099511628211)
 	end
-	_requests_load(sess)
+	if envelope >= 0 then
+		local fidx = json.json_obj_get(&doc, envelope, "files", 5)
+		if fidx >= 0 then
+			local fraw, flen = json.json_raw_slice(&doc, fidx)
+			payload_hash = payload_hash ^ (_fnv1a(fraw, flen) * 1099511628211)
+		end
+	end
+	if not _requests_load(sess) then
+		local _lerr = _send_error(fd, 500, "failed to load request receipts")
+		return
+	end
 	if req_id_b.len > 0 then
 		local dup = _request_find(sess, req_id_b.ptr, req_id_b.len)
 		if (dup as u64) ~= 0 then
@@ -2690,7 +2713,7 @@ function _handle_prompt(r: *const _PromptReq)
 				local _conf = _send_error(fd, 409, "requestId reused with different payload")
 				return
 			end
-			if (dup.status == REQ_ACCEPTED or dup.status == REQ_RUNNING) and sess.busy ~= 0 then
+			if (dup.status == REQ_ACCEPTED or dup.status == REQ_RUNNING) and sess.busy ~= 0 and dup.turn_id == sess.active_turn_id then
 				if (stream_req or r.accept_sse ~= 0) and not detached then
 					if not _send_sse_headers(fd) or not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then fd.closing = true; return end
 					fd.state = WATCH
@@ -2751,6 +2774,7 @@ function _handle_prompt(r: *const _PromptReq)
 	if msg_b.len == 0 then local _empty = _send_error(fd, 400, "empty message"); return end
 	if sess.rebind then local _bind = _send_error(fd, 409, "restore the original client provider settings before continuing"); return end
 	if not _buf_assign(&fd.sid, sess.id.ptr, sess.id.len) then local _oom = _send_error(fd, 500, "oom"); return end
+	local prev_req_len = sess.requests.len
 	sess.turn_seq += 1
 	sess.active_turn_id = sess.turn_seq
 	buf.buf_clear(&sess.active_request_id)
@@ -2758,13 +2782,27 @@ function _handle_prompt(r: *const _PromptReq)
 		if not buf.buf_push_bytes(&sess.active_request_id, req_id_b.ptr, req_id_b.len) then local _oom2 = _send_error(fd, 500, "oom"); return end
 		local rec = _request_upsert(sess, req_id_b.ptr, req_id_b.len, sess.active_turn_id, payload_hash, REQ_ACCEPTED, sess.revision)
 		if (rec as u64) == 0 or not _request_persist(sess, rec) then
+			sess.requests.len = prev_req_len
+			buf.buf_clear(&sess.active_request_id)
+			sess.active_turn_id = 0
 			local _perr = _send_error(fd, 500, "failed to persist request acceptance")
 			return
 		end
 	end
 	sess.owner_turn = local_turn and fd.include_messages and srv.managed and not detached and sess.links == 1
 	sess.auto_title = auto_title and sess.title.len == 0
-	if not _start_turn(srv, sess, &msg_b) then local _err = _send_error(fd, 503, "worker unavailable"); return end
+	if not _start_turn(srv, sess, &msg_b) then
+		if req_id_b.len > 0 then
+			local frec = _request_find(sess, req_id_b.ptr, req_id_b.len)
+			if (frec as u64) ~= 0 then
+				frec.status = REQ_FAILED
+				local _fp = _request_persist(sess, frec)
+			end
+			buf.buf_clear(&sess.active_request_id)
+		end
+		sess.active_turn_id = 0
+		local _err = _send_error(fd, 503, "worker unavailable"); return
+	end
 	if detached then
 		fd.state = ACCEPT
 		sess.accept_peer = fd as u64
@@ -3075,7 +3113,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			local rptr = ((suffix_ptr as u64) + 9) as *const u8
 			local rlen = suffix_len - 9
 			if not _valid_request_id(rptr, rlen) then local _badr = _send_error(fd, 400, "invalid requestId"); return end
-			_requests_load(s)
+			if not _requests_load(s) then local _lerr = _send_error(fd, 500, "failed to load request receipts"); return end
 			local rec = _request_find(s, rptr, rlen)
 			local rb: buf.Buf
 			if not buf.buf_init(&rb, 160) then local _oom = _send_error(fd, 500, "oom"); return end
@@ -3734,6 +3772,7 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 	end
 	s.updated_ms = host.time_real_ns() / 1000000
 	s.revision += 1
+	local persist_ok = true
 	if s.active_request_id.len > 0 then
 		local term_st = REQ_FAILED
 		if ok then term_st = REQ_COMPLETED
@@ -3742,9 +3781,13 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 		if (rec as u64) ~= 0 then
 			rec.status = term_st
 			rec.revision = s.revision
-			local _rp = _request_persist(s, rec)
+			if not _request_persist(s, rec) then
+				persist_ok = false
+				rec.status = REQ_FAILED
+			end
 		end
 	end
+	if not persist_ok then ok = false end
 	local result: buf.Buf
 	local _init = buf.buf_init(&result, 0)
 	defer buf.buf_free(&result)

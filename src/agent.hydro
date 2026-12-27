@@ -10669,16 +10669,34 @@ function on_session_update(ctx: u64): bool
 		end
 		if not has_event then return false end
 		if a.remote_cli.road then
-			// P1.1: LINK is a revision hint. If SSE already applied this revision, skip redundant refresh.
-			local rpos, rfound = buf.bytes_find(&bytes[0], n as usize, "\"sessionRevision\":", 18, 0)
-			if rfound and t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
-				local rstart = rpos + 18
-				local rend = rstart
-				while rend < n as usize and bytes[rend] >= 48 and bytes[rend] <= 57 do rend += 1 end
-				if rend > rstart then
-					local adv_rev, rok = buf.parse_u64(&bytes[rstart], rend - rstart)
-					local bpos, bfound = buf.bytes_find(&bytes[0], n as usize, "\"busy\":true", 11, 0)
-					if rok and adv_rev > 0 and adv_rev <= t.applied_revision and not bfound then
+			// P1.1: LINK is a revision hint. Only skip refresh when EVERY event in this read
+			// has a complete, delimited sessionRevision <= t.applied_revision and none is busy.
+			if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
+				local bpos, bfound = buf.bytes_find(&bytes[0], n as usize, "\"busy\":true", 11, 0)
+				if not bfound then
+					local all_covered = true
+					local saw_any_rev = false
+					local scan: usize = 0
+					while scan < n as usize do
+						local rpos, rfound = buf.bytes_find(&bytes[0], n as usize, "\"sessionRevision\":", 18, scan)
+						if not rfound then break end
+						local rstart = rpos + 18
+						local rend = rstart
+						while rend < n as usize and bytes[rend] >= 48 and bytes[rend] <= 57 do rend += 1 end
+						// Require a closing delimiter (',' or '}') so a split number is never trusted.
+						if rend == rstart or rend >= n as usize or (bytes[rend] ~= 44 and bytes[rend] ~= 125) then
+							all_covered = false
+							break
+						end
+						local adv_rev, rok = buf.parse_u64(&bytes[rstart], rend - rstart)
+						if not rok or adv_rev == 0 or adv_rev > t.applied_revision then
+							all_covered = false
+							break
+						end
+						saw_any_rev = true
+						scan = rend + 1
+					end
+					if saw_any_rev and all_covered then
 						return false
 					end
 				end

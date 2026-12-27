@@ -1597,6 +1597,10 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 			if (disconnected as u64) ~= 0 then disconnected[0] = true end
 			return false
 		end
+		if not st.saw_done then
+			if (disconnected as u64) ~= 0 then disconnected[0] = true end
+			return false
+		end
 		return true
 	end
 	if rc == http.HTTP_ERR_ABORTED or ((r.c.progress as u64) ~= 0 and r.c.progress.cancelled) then
@@ -1628,8 +1632,10 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 		http.http_resp_init(&reply)
 		local result = _req_exec_stream(&next, &reply, _client_sse_chunk as u64, st_u)
 		local accepted = _resp_ok(&reply)
+		local is_409 = reply.status_code == 409
 		http.http_resp_free(&reply)
 		_req_free(&next)
+		if (expired as u64) ~= 0 and is_409 then expired[0] = true; return false end
 		if result == http.HTTP_STREAM_DONE and accepted and st.saw_done then return true end
 		if st.aborted ~= 0 or result == http.HTTP_ERR_ABORTED then
 			if st.aborted ~= 0 and (disconnected as u64) ~= 0 then disconnected[0] = true end
