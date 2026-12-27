@@ -204,7 +204,6 @@ end
 const LISTEN_LOCAL: u64 = 0
 const LISTEN_ROAD: u64 = 1
 const LISTEN_ROAD_EVENTS: u64 = 2
-const MAX_ROAD_PEERS: usize = 128
 
 const READING: u32 = 0
 const REPLY: u32 = 1
@@ -2283,14 +2282,14 @@ function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8
 				local prev = server_session_at(srv, i)
 				if buf.bytes_eq(prev.file.ptr, prev.file.len, sess.file.ptr, sess.file.len) then
 					// Reuse the live writer, including the interval between creation and /link.
-					if prev.local_client and (prev.links > 0 or prev.lease >= 0) then
+					if not prev.writing and (prev.links > 0 or prev.lease >= 0 or prev.busy ~= 0 or prev.worker ~= 0) then
 						local allowed = not sess.readonly or prev.readonly_floor
 						_remove_session(srv, idx as usize)
 						if not allowed then local _denied = _send_error(fd, 409, "session permits writes"); return end
 						_session_response(fd, prev, 200)
 						return
 					end
-					if prev.writing or prev.busy ~= 0 or prev.worker ~= 0 or (prev.readonly_floor and not sess.readonly) then
+					if prev.writing or (prev.readonly_floor and not sess.readonly) then
 						_remove_session(srv, idx as usize)
 						local _busy = _send_error(fd, 409, "history in use"); return
 					end
@@ -3316,7 +3315,7 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 					not buf.buf_push_u64(&fd.output, page.len as u64) or not buf.buf_push_cstr(&fd.output, "\r\n\r\n") or not buf.buf_push_bytes(&fd.output, page.ptr, page.len) then fd.closing = true end
 			elseif not _send_sse_headers(fd) then fd.closing = true end
 			fd.state = LINK
-			fd.follow_starts = fd.road and meta.catchup
+			fd.follow_starts = meta.catchup
 			// A link joining mid-turn needs the final snapshot even if the sender leaves.
 			if s.busy ~= 0 then s.owner_turn = false end
 			if s.links == 1 then _notify(srv, s, "attached", false) end
@@ -3673,6 +3672,11 @@ function _cancel(s: *ServerSession)
 	local _signal = host.net_shutdown(w.fd as i32, 1)
 end
 
+function _cancel_unobserved(s: *ServerSession)
+	// The owner can have its own link in addition to its prompt socket.
+	if s.listeners == 0 and s.links <= 1 then _cancel(s) end
+end
+
 // Peer allocations are stable even when the session table grows or moves.
 // Walk only this turn's listeners on the per-token streaming path.
 function _subscribe(s: *ServerSession, p: *Peer)
@@ -3810,7 +3814,7 @@ function _drop(srv: *AbraServer, p: *Peer)
 		local s = _session(srv, p)
 		if (s as u64) ~= 0 then
 			_unsubscribe(s, p)
-			if p.owner then _cancel(s) end
+			if p.owner then _cancel_unobserved(s) end
 		end
 	end
 	local _rm = poll.remove(&srv.loop, p.fd)
@@ -4428,7 +4432,7 @@ function _storage_complete(srv: *AbraServer, job: *Peer, status: i64)
 				if (fd as u64) ~= 0 then local _ab = _send_error(fd, 409, "request cancelled") end
 			else
 				_resume_prompt(srv, s, fd, &job.private)
-				if (fd as u64) == 0 and job.owner then _cancel(s) end
+				if (fd as u64) == 0 and job.owner then _cancel_unobserved(s) end
 			end
 		else _reject_admission(s, fd) end
 	elseif s.settling then
@@ -4608,7 +4612,7 @@ export function server_serve_one(srv: *AbraServer, timeout_ms: i64): i32
 			if road then listen_fd = srv.road_fd end
 			local fd = host.net_tcp_accept(listen_fd, 1)
 			if fd >= 0 then
-				if road and (srv.road_peers >= MAX_ROAD_PEERS or osnet.set_sockopt(fd, 6, 1, 1) ~= 0 or
+				if road and (osnet.set_sockopt(fd, 6, 1, 1) ~= 0 or
 					osnet.set_sockopt(fd, 1, 9, 1) ~= 0 or osnet.set_sockopt(fd, 6, 4, 15) ~= 0 or
 					osnet.set_sockopt(fd, 6, 5, 5) ~= 0 or osnet.set_sockopt(fd, 6, 6, 3) ~= 0) then
 					local _close = host.net_close(fd as i32)
