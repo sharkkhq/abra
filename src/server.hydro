@@ -3527,13 +3527,13 @@ function _storage(srv: *AbraServer, s: *ServerSession, client: *Peer, kind: u8):
 	return job
 end
 
-function _write_result(stats: *session.Session, ok: bool, uncertain: bool)
+function _write_result(stats: *session.Session, ok: bool, uncertain: bool): i64
 	local result: StorageResult
 	host.mem_zero(&result as *u8, sizeof(StorageResult))
 	result.last_sync_ns = stats.last_sync_ns; result.max_sync_ns = stats.max_sync_ns
-	if host.fd_write_all(1, &result as *const u8, sizeof(StorageResult)) ~= sizeof(StorageResult) as i64 or uncertain then host.proc_exit(2) end
-	if not ok then host.proc_exit(1) end
-	host.proc_exit(0)
+	if host.fd_write_all(1, &result as *const u8, sizeof(StorageResult)) ~= sizeof(StorageResult) as i64 or uncertain then return 2 end
+	if not ok then return 1 end
+	return 0
 end
 
 function _receipt_job(srv: *AbraServer, s: *ServerSession, fd: *Peer, rec: *const RequestReceipt, kind: u8): *Peer
@@ -3542,7 +3542,7 @@ function _receipt_job(srv: *AbraServer, s: *ServerSession, fd: *Peer, rec: *cons
 		local stats: session.Session
 		host.mem_zero(&stats as *u8, sizeof(session.Session))
 		local ok = _request_persist(s, rec, &stats)
-		_write_result(&stats, ok, false)
+		host.proc_exit(_write_result(&stats, ok, false))
 	end
 	return job
 end
@@ -3575,7 +3575,7 @@ function _catalog_job(srv: *AbraServer, fd: *Peer, s: *ServerSession, exclude: *
 			stats.last_sync_ns = file.last_sync_ns
 			if not ok then srv.stop_flag = 1 end
 		end
-		_write_result(&stats, ok, srv.stop_flag ~= 0)
+		host.proc_exit(_write_result(&stats, ok, srv.stop_flag ~= 0))
 	end
 	return job
 end
