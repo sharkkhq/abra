@@ -114,6 +114,25 @@ export function main(): i64
 	check(st.rate == 256 and st.used == 1000 and st.cached == 900, "ignore aggregate usage for calibration")
 
 	buf.buf_clear(&msgs)
+	// Long session with large write tool_calls arguments: must fold old tool_calls args
+	// cleanly while keeping recent turn & all user prompts intact.
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"write module alpha\"},{\"role\":\"assistant\",\"content\":\"Writing alpha now.\",\"tool_calls\":[{\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"src/alpha.hydro\\\",\\\"content\\\":\\\""), "write tc head")
+	local wi: usize = 0
+	while wi < 12 do
+		check(buf.buf_push_cstr(&msgs, "function alpha_body_line_padding_text_0123456789abcdef() end\\n"), "write tc pad")
+		wi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, "\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"w1\",\"content\":\"Wrote src/alpha.hydro\"},{\"role\":\"user\",\"content\":\"keep this latest user prompt verbatim\"},{\"role\":\"assistant\",\"content\":\"fresh recent reply preserved\"}"), "write tc tail")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 400, false, &out), "long write tool_calls fold")
+	check(valid_array(&out), "folded write tool_calls valid json")
+	check(has(&out, "write module alpha") and has(&out, "keep this latest user prompt verbatim"), "all user prompts preserved")
+	check(has(&out, "fresh recent reply preserved"), "recent reply preserved before advancing cut")
+	check(has(&out, "src/alpha.hydro") and has(&out, "_ref") and has(&out, "session:2"), "folded tool_call preserves path and session ref")
+	check(has(&out, "\"id\":\"w1\"") and has(&out, "\"tool_call_id\":\"w1\""), "tool call pairing preserved")
+
+	buf.buf_clear(&msgs)
 	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"irreducible newest instruction\"}"), "tight input")
 	context.free(&st)
 	zero_state(&st)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from test_server import api
 from test_steering import Terminal
 
@@ -139,6 +140,53 @@ def exercise(cmd, root, mock):
         tty.expect(b'Checked.')
     finally:
         tty.close()
+
+    # Verify live SSE compaction event is emitted and persisted in session toolCards for replay
+    with tempfile.TemporaryDirectory() as ctmp:
+        croot = Path(ctmp)
+        (croot / 'fixture.py').write_text((root / 'fixture.py').read_text())
+        p2 = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'fixture', *args],
+                              cwd=croot, env=dict(HOME=str(croot), PATH=os.environ['PATH']), stderr=subprocess.PIPE, text=True)
+        try:
+            url2 = p2.stderr.readline().split()[-1]
+            cid = api(url2, 'fixture', 'sessions', {'title': 'CompactVis', 'contextWindow': 8000}, status=201)['id']
+            cpath = 'sessions/' + cid
+            saw_compaction = False
+            for i in range(6):
+                stream = api(url2, 'fixture', cpath + '/prompt', {'message': f'compact-vis {i}', 'stream': True}, stream=True)
+                if 'event: compaction\n' in stream and '"savedTokens":' in stream:
+                    saw_compaction = True
+                    break
+            assert saw_compaction, 'Expected live SSE event: compaction on pressure'
+            sess_view = api(url2, 'fixture', cpath)
+            assert any(c.get('compaction') for c in sess_view.get('toolCards', [])), sess_view.get('toolCards')
+            # Verify live TUI displays compaction event from server SSE and preserves it on --continue replay
+            tty2 = Terminal([*cmd, *args, '--context-window', '8000'], croot)
+            try:
+                tty2.expect(b'What would you like')
+                saw_live_notice = False
+                for i in range(6):
+                    before_calls = len(mock.sizes)
+                    tty2.screen = b''
+                    tty2.send(f'live-compact {i}\r'.encode())
+                    deadline = time.monotonic() + 8.0
+                    while len(mock.sizes) < before_calls + 2 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    tty2.expect(b'Follow up')
+                    if b'Compacted context:' in tty2.screen:
+                        saw_live_notice = True
+                        break
+                assert saw_live_notice, tty2.screen[-800:]
+            finally:
+                tty2.close()
+            tty3 = Terminal([*cmd, *args, '--context-window', '8000', '--continue'], croot)
+            try:
+                tty3.expect(b'Compacted context:')
+            finally:
+                tty3.close()
+        finally:
+            p2.terminate()
+            p2.wait(timeout=5)
 
 
 if __name__ == '__main__':

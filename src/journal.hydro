@@ -238,6 +238,8 @@ function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: 
 				elseif flags == DIRECT_END and direct > 0 then direct -= 1 end
 				continue
 			elseif kind == sess.REC_CONTEXT_EDIT then
+				local folds_n: u64 = 0
+				local saved_n: u64 = 0
 				local n, ok = buf.parse_u64(pay.ptr, pay.len)
 				if ok then stats.boundary = n
 				else
@@ -246,8 +248,24 @@ function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: 
 					defer json.json_doc_free(&doc)
 					if not json.json_parse(&doc, pay.ptr, pay.len) then return false end
 					stats.boundary = counter(&doc, 0); stats.allowance = counter(&doc, 1); stats.rate = counter(&doc, 2)
+					folds_n = counter(&doc, 3); saved_n = counter(&doc, 4)
 				end
 				stats.coarse = (flags & 4) ~= 0
+				if (cards as u64) ~= 0 and stats.boundary > 0 then
+					local cc: buf.Buf
+					if buf.buf_init(&cc, 128) then
+						local cmode: *const u8 = "excerpt"
+						if stats.coarse then cmode = "coarse" end
+						local cok = buf.buf_push_cstr(&cc, "{\"compaction\":true,\"message\":") and buf.buf_push_u64(&cc, position as u64) and
+							buf.buf_push_cstr(&cc, ",\"boundary\":") and buf.buf_push_u64(&cc, stats.boundary) and
+							buf.buf_push_cstr(&cc, ",\"folds\":") and buf.buf_push_u64(&cc, folds_n) and
+							buf.buf_push_cstr(&cc, ",\"savedTokens\":") and buf.buf_push_u64(&cc, saved_n) and
+							buf.buf_push_cstr(&cc, ",\"mode\":\"") and buf.buf_push_cstr(&cc, cmode) and
+							buf.buf_push_cstr(&cc, "\"}")
+						if cok then local _ca = append(cards, cc.ptr, cc.len) end
+						buf.buf_free(&cc)
+					end
+				end
 				continue
 			elseif kind == sess.REC_USAGE then
 				local doc: json.JsonDoc

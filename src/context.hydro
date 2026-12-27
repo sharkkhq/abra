@@ -9,6 +9,7 @@ import "json.hydro" as json
 export const FOLD_TOOL: u32 = 1
 export const FOLD_ASSISTANT: u32 = 2
 export const FOLD_OBSERVATION: u32 = 3
+export const FOLD_TOOL_CALL: u32 = 4
 
 export struct Fold
 	start_ord:  u64
@@ -208,6 +209,77 @@ function push_fold(folds: *buf.Buf, start_ord: u64, end_ord: u64, orig_bytes: us
 	return buf.buf_push_bytes(folds, &f as *const u8, sizeof(Fold))
 end
 
+function fold_tool_call_args(doc: *const json.JsonDoc, obj: i32, ord: u64, out: *buf.Buf): bool
+	local calls = json.json_obj_get(doc, obj, "tool_calls", 10)
+	if calls < 0 or doc.toks[calls as usize].kind ~= json.JSON_ARR then return false end
+	local p, n = json.json_raw_slice(doc, obj)
+	local base = p as u64
+	local cursor: usize = 0
+	local changed = false
+	local arg_raw: buf.Buf
+	local arg_val: buf.Buf
+	local compact_arg: buf.Buf
+	if not buf.buf_init(&arg_raw, 0) or not buf.buf_init(&arg_val, 0) or not buf.buf_init(&compact_arg, 128) then
+		buf.buf_free(&arg_raw); buf.buf_free(&arg_val); buf.buf_free(&compact_arg); return false
+	end
+	defer buf.buf_free(&arg_raw)
+	defer buf.buf_free(&arg_val)
+	defer buf.buf_free(&compact_arg)
+	local start_len = out.len
+	local call = json.json_arr_get(doc, calls, 0)
+	while call >= 0 do
+		local fn = json.json_obj_get(doc, call, "function", 8)
+		local args_tok = json.json_obj_get(doc, fn, "arguments", 9)
+		if args_tok >= 0 and doc.toks[args_tok as usize].kind == json.JSON_STR then
+			local raw, size = json.json_raw_slice(doc, args_tok)
+			if size > 256 then
+				buf.buf_clear(&arg_raw)
+				buf.buf_clear(&arg_val)
+				buf.buf_clear(&compact_arg)
+				local ok_arg = buf.buf_push_cstr(&compact_arg, "{\"_ref\":\"session:") and buf.buf_push_u64(&compact_arg, ord) and buf.buf_push_byte(&compact_arg, 34)
+				if ok_arg and json.json_unescape(doc, args_tok, &arg_raw) then
+					local adoc: json.JsonDoc
+					json.json_doc_init(&adoc)
+					if json.json_parse(&adoc, arg_raw.ptr, arg_raw.len) and adoc.count > 0 and adoc.toks[0].kind == json.JSON_OBJ then
+						local pt = json.json_obj_get(&adoc, 0, "path", 4)
+						if pt >= 0 and adoc.toks[pt as usize].kind == json.JSON_STR and json.json_unescape(&adoc, pt, &arg_val) and arg_val.len > 0 then
+							local take = arg_val.len
+							if take > 120 then take = buf.utf8_safe_len(arg_val.ptr, arg_val.len, 120) end
+							ok_arg = ok_arg and buf.buf_push_cstr(&compact_arg, ",\"path\":") and buf.buf_push_json_str(&compact_arg, arg_val.ptr, take)
+						else
+							local ct = json.json_obj_get(&adoc, 0, "command", 7)
+							if ct >= 0 and adoc.toks[ct as usize].kind == json.JSON_STR and json.json_unescape(&adoc, ct, &arg_val) and arg_val.len > 0 then
+								local take = arg_val.len
+								if take > 80 then take = buf.utf8_safe_len(arg_val.ptr, arg_val.len, 80) end
+								ok_arg = ok_arg and buf.buf_push_cstr(&compact_arg, ",\"command\":") and buf.buf_push_json_str(&compact_arg, arg_val.ptr, take)
+							end
+						end
+					end
+					json.json_doc_free(&adoc)
+				end
+				ok_arg = ok_arg and buf.buf_push_byte(&compact_arg, 125)
+				local prefix = ((raw as u64) - base - 1) as usize
+				local suffix = prefix + size + 2
+				if ok_arg and compact_arg.len + 16 < size and prefix >= cursor and suffix <= n then
+					if not buf.buf_push_bytes(out, ((base + (cursor as u64)) as *const u8), prefix - cursor) or
+						not buf.buf_push_json_str(out, compact_arg.ptr, compact_arg.len) then
+						out.len = start_len; return false
+					end
+					cursor = suffix
+					changed = true
+				end
+			end
+		end
+		call = doc.toks[call as usize].next_sib
+	end
+	if not changed then out.len = start_len; return false end
+	if cursor < n and not buf.buf_push_bytes(out, ((base + (cursor as u64)) as *const u8), n - cursor) then
+		out.len = start_len; return false
+	end
+	if out.len - start_len >= n then out.len = start_len; return false end
+	return true
+end
+
 function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *buf.Buf, out_folds: *buf.Buf, st: *const State, reuse: bool): bool
 	local text: buf.Buf
 	local note: buf.Buf
@@ -259,6 +331,11 @@ function project(doc: *const json.JsonDoc, through: u64, budget: usize, out: *bu
 				i += results; obj = after
 				continue
 			end
+		end
+		if (st.coarse or budget <= 256) and role(doc, obj, "assistant", 9) and fold_tool_call_args(doc, obj, i, out) then
+			if not push_fold(out_folds, i, i, n, out.len - before, FOLD_TOOL_CALL) then return false end
+			obj = doc.toks[obj as usize].next_sib
+			continue
 		end
 		local c = json.json_obj_get(doc, obj, "content", 7)
 		local is_tool = role(doc, obj, "tool", 4)
@@ -396,10 +473,11 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 			end
 			break
 		end
-		if cut < count then cut = count; off = messages.len
-		elseif reuse then reuse = false
+		// Escalate compaction on older history (0..cut) BEFORE touching recent turns.
+		if reuse then reuse = false
 		elseif allowance > 1 then allowance = 1 + (allowance - 1) / 2
 		elseif not st.coarse then st.coarse = true; allowance = 0
+		elseif cut < count then cut = count; off = messages.len; reuse = false; allowance = 0
 		else return false end
 	end
 	if not deliver(st, messages, system_len, out) or st.used > limit then buf.buf_clear(out); return false end
@@ -420,6 +498,7 @@ end
 function fold_kind_name(kind: u32): *const u8
 	if kind == FOLD_TOOL then return "tool" end
 	if kind == FOLD_OBSERVATION then return "observation" end
+	if kind == FOLD_TOOL_CALL then return "tool_call" end
 	return "assistant"
 end
 

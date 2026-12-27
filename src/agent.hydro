@@ -937,6 +937,39 @@ function replay_from(a: *AgentState, pos: u64)
 	if json.json_parse(&doc, data.ptr, data.len) then replay_page(a, pos, &doc, true) end
 end
 
+function format_compaction_notice(out: *buf.Buf, folds: u64, saved: u64, boundary: u64, mode_ptr: *const u8, mode_len: usize): bool
+	local ok = buf.buf_push_cstr(out, "Compacted context: ")
+	if folds > 0 then
+		ok = ok and buf.buf_push_cstr(out, "folded ") and buf.buf_push_u64(out, folds) and buf.buf_push_cstr(out, " spans")
+		if saved > 0 then
+			ok = ok and buf.buf_push_cstr(out, " (~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " tokens saved)")
+		end
+		ok = ok and buf.buf_push_cstr(out, ", ")
+	end
+	ok = ok and buf.buf_push_cstr(out, "boundary #") and buf.buf_push_u64(out, boundary)
+	if (mode_ptr as u64) ~= 0 and mode_len > 0 then
+		ok = ok and buf.buf_push_cstr(out, " (") and buf.buf_push_bytes(out, mode_ptr, mode_len) and buf.buf_push_byte(out, 41)
+	end
+	return ok and buf.buf_push_cstr(out, ". Use /context folds to inspect.")
+end
+
+function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, obj: i32)
+	local notice: buf.Buf
+	local mode: buf.Buf
+	if not buf.buf_init(&notice, 128) or not buf.buf_init(&mode, 16) then
+		buf.buf_free(&notice); buf.buf_free(&mode); return
+	end
+	defer buf.buf_free(&notice)
+	defer buf.buf_free(&mode)
+	local _m = extract_str_arg(doc, obj, "mode", 4, &mode)
+	local folds = positive_field(doc, obj, "folds", 0)
+	local saved = positive_field(doc, obj, "savedTokens", 0)
+	local boundary = positive_field(doc, obj, "boundary", 0)
+	if format_compaction_notice(&notice, folds, saved, boundary, mode.ptr, mode.len) then
+		tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+	end
+end
+
 function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace: bool)
 	local t = &a.tui_st
 	if t.raw_active == 0 then return end
@@ -978,6 +1011,11 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 		while saved >= 0 and (i < 0 or positive_field(doc, saved, "message", 0) <= pos) do
 			if json.json_obj_get(doc, saved, "responseModel", 13) >= 0 then
 				if positive_field(doc, saved, "message", 0) == pos then response = saved end
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 then
+				replay_compaction_notice(t, doc, saved)
 				saved = doc.toks[saved as usize].next_sib
 				continue
 			end
@@ -3587,6 +3625,7 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 		return false
 	end
 	if a.view.boundary ~= prior or a.view.coarse ~= coarse or a.view.allowance ~= allowance then
+		local fcnt = context.fold_count(&a.view) as u64
 		if a.has_session ~= 0 then
 			local marker: buf.Buf
 			local _init = buf.buf_init(&marker, 0)
@@ -3595,16 +3634,41 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 			if a.view.coarse then flags = 4 end
 			if not buf.buf_push_byte(&marker, 91) or not buf.buf_push_u64(&marker, a.view.boundary) or not buf.buf_push_byte(&marker, 44) or
 				not buf.buf_push_u64(&marker, a.view.allowance) or not buf.buf_push_byte(&marker, 44) or not buf.buf_push_u64(&marker, a.view.rate) or
+				not buf.buf_push_byte(&marker, 44) or not buf.buf_push_u64(&marker, fcnt) or not buf.buf_push_byte(&marker, 44) or
+				not buf.buf_push_u64(&marker, a.view.folded) or
 				not buf.buf_push_byte(&marker, 93) or not save_record(a, sess.REC_CONTEXT_EDIT, flags, marker.ptr, marker.len) then return false end
 		end
-		if not force and a.tui_st.raw_active ~= 0 and context.fold_count(&a.view) > 0 then
+		local cmode: *const u8 = "excerpt"
+		if a.view.coarse then cmode = "coarse" end
+		local cevt: buf.Buf
+		if buf.buf_init(&cevt, 192) then
+			local cok = buf.buf_push_cstr(&cevt, "{\"type\":\"compaction\",\"compaction\":true,\"message\":") and
+				buf.buf_push_u64(&cevt, a.msg_count) and
+				buf.buf_push_cstr(&cevt, ",\"boundary\":") and buf.buf_push_u64(&cevt, a.view.boundary) and
+				buf.buf_push_cstr(&cevt, ",\"folds\":") and buf.buf_push_u64(&cevt, fcnt) and
+				buf.buf_push_cstr(&cevt, ",\"savedTokens\":") and buf.buf_push_u64(&cevt, a.view.folded) and
+				buf.buf_push_cstr(&cevt, ",\"usedTokens\":") and buf.buf_push_u64(&cevt, a.view.used) and
+				buf.buf_push_cstr(&cevt, ",\"windowTokens\":") and buf.buf_push_u64(&cevt, a.view.window) and
+				buf.buf_push_cstr(&cevt, ",\"mode\":\"") and buf.buf_push_cstr(&cevt, cmode) and
+				buf.buf_push_cstr(&cevt, "\",\"forced\":") and json_switch(&cevt, "", force) and buf.buf_push_byte(&cevt, 125)
+			if cok then
+				local _ca = journal.append(&a.cards, cevt.ptr, cevt.len)
+				if a.sse_out_fd >= 0 then
+					local _cs = server.server_sse_send(a.sse_out_fd, "compaction", cevt.ptr, cevt.len)
+				elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+					local _cr = rpc.rpc_emit_line(cevt.ptr, cevt.len)
+				elseif a.mode == MODE_PRINT and a.verbose ~= 0 and not a.live_child then
+					if buf.buf_push_byte(&cevt, 10) then local _cv = host.fd_write_all(2, cevt.ptr, cevt.len) end
+				end
+			end
+			buf.buf_free(&cevt)
+		end
+		if a.tui_st.raw_active ~= 0 and (fcnt > 0 or a.view.boundary > 0) then
 			local notice: buf.Buf
 			if buf.buf_init(&notice, 128) then
-				local ok_n = buf.buf_push_cstr(&notice, "Folded ") and buf.buf_push_u64(&notice, context.fold_count(&a.view) as u64) and
-					buf.buf_push_cstr(&notice, " spans (~") and buf.buf_push_u64(&notice, a.view.folded) and
-					buf.buf_push_cstr(&notice, " tokens saved, boundary #") and buf.buf_push_u64(&notice, a.view.boundary) and
-					buf.buf_push_cstr(&notice, "). Use /context folds to inspect.")
-				if ok_n then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len) end
+				if format_compaction_notice(&notice, fcnt, a.view.folded, a.view.boundary, cmode, buf.cstr_len(cmode)) then
+					tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+				end
 				buf.buf_free(&notice)
 			end
 		end
@@ -9581,6 +9645,12 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	local appended = json.json_obj_get(doc, 0, "append", 6)
 	if appended >= 0 and ctx.a.shared then
 		if not mirror_turn(ctx.a, doc, json.json_arr_get(doc, appended, 0)) or not mirror_cards(ctx.a, doc) then ctx.saw_error = 1 end
+		return 0
+	end
+	if json.json_obj_get(doc, 0, "compaction", 10) >= 0 then
+		if ctx.to_tui ~= 0 then
+			replay_compaction_notice(&ctx.a.tui_st, doc, 0)
+		end
 		return 0
 	end
 	if json.json_obj_get(doc, 0, "phase", 5) >= 0 then
