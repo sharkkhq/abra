@@ -197,11 +197,11 @@ def composer(cmd, work):
     tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work)
     try:
         initial = tty.expect(b'\x1b[?25h')
-        assert b'\x1b[?1006h' in initial and b'\x1b[20;20H' in initial
+        assert b'\x1b[?1006h' in initial and b'\x1b[20;19H' in initial
         assert b'100;97m' not in initial and b'ctx 0' not in initial and b'turn 0' not in initial
         home = tty.redraw(108)
         assert all('██' in row for row in home[9:14]) and work.name in home[15] and not home[0], home
-        assert home[19].startswith(' ' * 16 + '│  What would you like') and len(home[19]) == 92, home
+        assert home[19].startswith(' ' * 16 + '│ What would you like') and len(home[19]) == 92, home
         assert home[18].strip() == '╭' + '─' * 74 + '╮' and home[20].strip() == '╰' + '─' * 74 + '╯'
         assert initial.count('│'.encode()) == 2 and b'22;92m' + '│'.encode() in initial
         assert not home[21].strip(), home
@@ -215,7 +215,7 @@ def composer(cmd, work):
         tty.send(b'\x03first\x0asecond')
         tty.expect(b'second')
         enlarged = tty.redraw(108)
-        assert '│  first' in enlarged[18] and enlarged[19].strip(' │') == 'second' and enlarged[19].endswith('│'), enlarged
+        assert '│ first' in enlarged[18] and enlarged[19].strip(' │') == 'second' and enlarged[19].endswith('│'), enlarged
         small = tty.redraw(24, 8)
         assert all(len(row) < 24 for row in small) and any('second' in row for row in small), small
         assert tty.redraw(108) == enlarged
@@ -236,7 +236,7 @@ def composer(cmd, work):
         tty.expect(b'Select Model')
         tty.expect(b'\x1b[3;7H\x1b[?25h')
         tty.send(b'\x1b')
-        tty.expect(b'Message')
+        tty.expect(b'What would you like')
         assert tty.redraw(108) == home
         tty.send(b'/')
         tty.expect(b'\x1b[?1003h')
@@ -1250,9 +1250,9 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert chat[6] == '     A short response.' and '⧉  GPT-5 · ' in chat[8], chat
             assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
             assert not chat[29].strip() and 'GPT-5' in chat[30], chat
-            assert chat[2] == ' ' * 93 + '╭' + '─' * 11 + '╮', chat
-            assert chat[4] == ' ' * 93 + '╰' + '─' * 11 + '╯', chat
-            assert chat[3] == ' ' * 93 + '│  original │', chat
+            assert chat[2] == ' ' * 94 + '╭' + '─' * 10 + '╮', chat
+            assert chat[4] == ' ' * 94 + '╰' + '─' * 10 + '╯', chat
+            assert chat[3] == ' ' * 94 + '│ original │', chat
             assert not any('What would you like' in row for row in chat)
             assert '\x1b[22;92moriginal' in tty.redraw(108, raw=True)[3]
             tty.send(b'\x1b[<0;1;3M\x1b[<32;107;5M\x1b[<0;107;5m')
@@ -1280,8 +1280,8 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'Abra is ready.')
             rendered = tty.redraw(108)
             top = rendered.index(' ' * 20 + '╭' + '─' * 84 + '╮')
-            for row, text, cells in zip(rendered[top + 1:top + 5], ['named prompt', '東京', 'x' * 81, 'xxx'], [12, 4, 81, 3]):
-                assert row == ' ' * 20 + '│  ' + text + ' ' * (82 - cells) + '│', rendered
+            for row, text, cells in zip(rendered[top + 1:top + 5], ['named prompt', '東京', 'x' * 82, 'xx'], [12, 4, 82, 2]):
+                assert row == ' ' * 20 + '│ ' + text + ' ' * (83 - cells) + '│', rendered
             raw = tty.redraw(108, raw=True)
             assert '\x1b[1mnamed prompt' in raw[top + 1] and '\x1b[3m東京' in raw[top + 2], raw
             bar = rendered[0]
