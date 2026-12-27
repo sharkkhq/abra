@@ -114,6 +114,7 @@ export struct ServerSession
 	code_mode: bool
 	subagents: bool
 	cancelling: bool
+	cancel_pending: bool
 	requests_loaded: bool
 	writing: bool
 	settling: bool
@@ -235,6 +236,7 @@ struct StorageResult
 	header: session.AbraHdr
 end
 const MAX_LISTENER_BACKLOG: usize = 1048576
+const MAX_REPLAY_BYTES: usize = 16777216
 
 struct RoadResult
 	address: [16]u8
@@ -695,9 +697,11 @@ function _requests_load(s: *ServerSession): bool
 		if not buf.buf_push_bytes(&raw, &tmp[0], n as usize) then return false end
 	end
 	local p: usize = 0
+	local valid_end: usize = 0
 	while p < raw.len do
 		local nl = p
 		while nl < raw.len and raw.ptr[nl] ~= 10 do nl += 1 end
+		if nl >= raw.len then break end
 		local line_len = nl - p
 		// Format: <req_id>\t<turn_id>\t<hash>\t<status>\t<rev>
 		local t1, f1 = buf.bytes_find(&raw.ptr[p], line_len, "\t", 1, 0)
@@ -732,6 +736,26 @@ function _requests_load(s: *ServerSession): bool
 			end
 		end
 		p = nl + 1
+		valid_end = p
+	end
+	if valid_end < raw.len then
+		// Recover from a torn trailing write so future appends start on a clean line boundary.
+		local tfd = host.fs_open_rw_create(path.ptr)
+		if tfd >= 0 then
+			local _tr = host.fs_ftruncate(tfd, valid_end as u64)
+			local _sy = host.fs_fsync(tfd)
+			local _tc = host.fs_close(tfd)
+		end
+	end
+	// Any receipt left in REQ_ACCEPTED across a restart has no live worker in this process.
+	local rcnt = s.requests.len / sizeof(RequestReceipt)
+	local recs = s.requests.ptr as *RequestReceipt
+	local ri: usize = 0
+	while ri < rcnt do
+		if recs[ri].status == REQ_ACCEPTED then
+			recs[ri].status = REQ_FAILED
+		end
+		ri += 1
 	end
 	s.requests_loaded = true
 	return true
@@ -855,6 +879,15 @@ export function server_free(srv: *AbraServer)
 	_stop_road_events(srv)
 	if srv.loop.handle >= 0 then local _close = poll.close(&srv.loop) end
 	buf.buf_free(&srv.peers)
+	local children = srv.children.ptr as *i64
+	local ci: usize = 0
+	while ci < srv.children.len / 8 do
+		if children[ci] > 0 then
+			local _kill = host.proc_kill(children[ci], 15)
+			local _wait = host.proc_wait(children[ci], 0)
+		end
+		ci += 1
+	end
 	buf.buf_free(&srv.children)
 	buf.buf_free(&srv.default_cwd)
 	buf.buf_free(&srv.home)
@@ -2905,6 +2938,7 @@ function _handle_prompt(r: *const _PromptReq)
 			local job = _receipt_job(srv, sess, fd, rec, ADMIT)
 			if (job as u64) == 0 then _reject_admission(sess, fd); return end
 			local empty = job.private; job.private = msg_b; msg_b = empty
+			sess.cancel_pending = false
 			sess.writing = true
 			return
 		end
@@ -2915,6 +2949,7 @@ end
 function _reject_admission(s: *ServerSession, fd: *Peer)
 	buf.buf_clear(&s.active_request_id); buf.buf_clear(&s.prompt_frame)
 	s.active_turn_id = 0
+	s.cancel_pending = false
 	if (fd as u64) ~= 0 then local _err = _send_error(fd, 500, "failed to persist request acceptance") end
 end
 
@@ -3345,6 +3380,9 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 						if s.cancelling then cancel_state = "requested"
 						else cancel_state = "unconfirmed" end
 					end
+				elseif s.writing and s.active_turn_id ~= 0 then
+					s.cancel_pending = true
+					cancel_state = "requested"
 				end
 				fd.persistent = meta.persistent and fd.need == reqbuf.len
 				local ab: buf.Buf
@@ -4007,6 +4045,29 @@ function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: us
 		buf.buf_clear(&s.events)
 		buf.buf_clear(&s.event_ends)
 		s.replay_first = s.event_serial + 1
+	elseif s.events.len > MAX_REPLAY_BYTES then
+		local nframes = s.event_ends.len / sizeof(usize)
+		if nframes > 1 then
+			local ends = s.event_ends.ptr as *usize
+			local target = s.events.len - (MAX_REPLAY_BYTES / 2)
+			local drop_cnt: usize = 0
+			while drop_cnt + 1 < nframes and ends[drop_cnt] < target do drop_cnt += 1 end
+			drop_cnt += 1
+			if drop_cnt < nframes then
+				local cut = ends[drop_cnt - 1]
+				local rem_bytes = s.events.len - cut
+				if rem_bytes > 0 then host.mem_copy(s.events.ptr, ((s.events.ptr as u64) + (cut as u64)) as *const u8, rem_bytes) end
+				s.events.len = rem_bytes
+				local rem_frames = nframes - drop_cnt
+				local fi: usize = 0
+				while fi < rem_frames do
+					ends[fi] = ends[fi + drop_cnt] - cut
+					fi += 1
+				end
+				s.event_ends.len = rem_frames * sizeof(usize)
+				s.replay_first += drop_cnt as u64
+			end
+		end
 	end
 	local p = s.listeners as *Peer
 	while (p as u64) ~= 0 do
@@ -4347,10 +4408,28 @@ function _storage_complete(srv: *AbraServer, job: *Peer, status: i64)
 		end
 	elseif job.storage == ADMIT then
 		s.writing = false
+		local cancel_admit = s.cancel_pending
+		s.cancel_pending = false
 		if ok then
 			s.requests.len += sizeof(RequestReceipt)
-			_resume_prompt(srv, s, fd, &job.private)
-			if (fd as u64) == 0 and job.owner then _cancel(s) end
+			if cancel_admit then
+				local rec = _request_find(s, s.active_request_id.ptr, s.active_request_id.len)
+				if (rec as u64) ~= 0 then
+					rec.status = REQ_CANCELLED
+					if s.file.len > 0 then
+						local sjob = _receipt_job(srv, s, 0 as *Peer, rec, SETTLE)
+						if (sjob as u64) ~= 0 then s.writing = true
+						else srv.stop_flag = 1 end
+					end
+				end
+				buf.buf_clear(&s.active_request_id)
+				buf.buf_clear(&s.prompt_frame)
+				s.active_turn_id = 0
+				if (fd as u64) ~= 0 then local _ab = _send_error(fd, 409, "request cancelled") end
+			else
+				_resume_prompt(srv, s, fd, &job.private)
+				if (fd as u64) == 0 and job.owner then _cancel(s) end
+			end
 		else _reject_admission(s, fd) end
 	elseif s.settling then
 		s.settling = false

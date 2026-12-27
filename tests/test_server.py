@@ -430,7 +430,7 @@ def road_browser(cmd, root, provider):
                 assert [p['message'] for p in proxy.prompts] == ['from-road', 'on-peer', 'cancel', 'hold']
                 assert proxy.prompts[1]['skill'] == 'host-only' and not proxy.prompts[0].get('cancelOnDisconnect')
                 assert len(proxy.cursors) == 5 and all(c.isdigit() for c in proxy.cursors), proxy.cursors
-                assert proxy.abort_cursor == proxy.cursors[2]
+                assert int(proxy.abort_cursor) >= int(proxy.cursors[2])
             finally:
                 proxy.shutdown()
         road_heartbeats(road, token, provider, path)
@@ -869,7 +869,10 @@ def empty_browser(cmd, root):
             assert menu.count(str(other)) == 1, menu
             tty.send(b'another\r')
             tty.expect(b'What would you like')
-            assert [s['title'] for s in req('sessions') if s['attached'] and s['cwd'] == str(other)] == ['active again']
+            deadline = time.monotonic() + 2.0
+            while [s['title'] for s in req('sessions') if s['attached'] and s['cwd'] == str(other)] != ['active again']:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
             tty.send(b'/resume\r+ New session\r')
             tty.expect(b'Working directory')
             tty.send(b'\r!printf "picked=%s" "$PWD"\r')

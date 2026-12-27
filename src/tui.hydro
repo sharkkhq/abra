@@ -9107,8 +9107,26 @@ function select_term_score(menu: *const TuiMenu, idx: usize, term: *const u8, tl
 	local best: i32 = -1
 	local lp, ll = menu_get_label(menu, idx)
 	if ll > 0 then
-		local ls = tui_fuzzy_score(lp, ll, term, tlen)
-		if ls >= 0 then best = ls * 2 + 16 end
+		if menu.group_separator ~= 0 then
+			local sep: usize = 0
+			while sep < ll and lp[sep] ~= menu.group_separator do sep += 1 end
+			if sep < ll then
+				local ip = ((lp as u64) + ((sep + 1) as u64)) as *const u8
+				local il = ll - sep - 1
+				if il > 0 then
+					local isc = tui_fuzzy_score(ip, il, term, tlen)
+					if isc >= 0 then best = isc * 2 + 20 end
+				end
+				if sep > 0 then
+					local gsc = tui_fuzzy_score(lp, sep, term, tlen)
+					if gsc >= 0 and gsc * 2 + 16 > best then best = gsc * 2 + 16 end
+				end
+			end
+		end
+		if best < 0 then
+			local ls = tui_fuzzy_score(lp, ll, term, tlen)
+			if ls >= 0 then best = ls * 2 + 16 end
+		end
 	end
 	local dp, dl = menu_get_desc(menu, idx)
 	local rec = menu.entries.ptr as *const u64

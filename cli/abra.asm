@@ -5,6 +5,7 @@
 import "std/host_exe.asm" as host_exe
 import "std/net/mcp.asm" as mcp_std
 import "std/parse/code_scan.asm" as code_scan
+import "std/scan.asm" as scan_std
 import "std/toml.asm" as toml_std
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as cb
@@ -67,11 +68,10 @@ main:
 		ret
 	end
 
+emit_once scan_std.text
+emit_once scan_std.rodata
 emit_once host.text
 emit_once cb.text
-emit_once mcp_std.text
-emit_once code_scan.text
-emit_once toml_std.text
 emit_once buf.text
 emit_once progress.text
 emit_once metrics.text
@@ -109,6 +109,9 @@ emit_once pairing.text
 emit_once server.text
 emit_once client.text
 emit_once agent.text
+emit_once mcp_std.text
+emit_once code_scan.text
+emit_once toml_std.text
 
 emit_once host.rodata
 emit_once progress.rodata
