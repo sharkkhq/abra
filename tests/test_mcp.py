@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -11,44 +12,177 @@ import time
 
 
 def serve():
-    assert sys.argv[2:] == ['one argument', '', 'a"b']
+    assert sys.argv[2:5] == ['one argument', '', 'a"b']
     assert Path.cwd() == Path.home() / 'server dir'
     assert 'TEST_API_KEY' not in os.environ
     with open('starts', 'a') as f:
         print(os.getpid(), file=f)
+    if sys.argv[5:] == ['--startup-crash']:
+        print('startup diagnostic', file=sys.stderr, flush=True)
+        return
+    pending = b''
+
+    def read(timeout=None):
+        nonlocal pending
+        while b'\n' not in pending:
+            if timeout is not None and not select.select([0], [], [], timeout)[0]:
+                return None
+            chunk = os.read(0, 4096)
+            if not chunk:
+                return None
+            pending += chunk
+        line, pending = pending.split(b'\n', 1)
+        return json.loads(line)
+
+    def emit(req, **kw):
+        print(json.dumps(dict(jsonrpc='2.0', id=req['id'], **kw)), flush=True)
+
     ready = False
-    for line in sys.stdin:
-        req = json.loads(line)
+    while (req := read()) is not None:
         method = req['method']
         if method == 'notifications/initialized':
             ready = True
+            continue
+        if method == 'notifications/cancelled':
+            if Path('grace').exists():
+                ident = req['params']['requestId']
+                with open('cancelled', 'a') as f:
+                    print(json.dumps(req), file=f)
+                emit(dict(id=ident), error=dict(code=-32800, message='cancelled cleanly'))
+                Path('grace').unlink()
             continue
         if method == 'initialize':
             result = dict(protocolVersion='2025-11-25', capabilities=dict(tools={}),
                           serverInfo=dict(name='fixture', version='1'))
         elif method == 'tools/list':
             assert ready
-            print(json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')))
-            result = dict(tools=[dict(name='echo', inputSchema={'type': 'object'})])
+            print(json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')), flush=True)
+            if req.get('params', {}).get('cursor') == 'page-two':
+                result = dict(tools=[dict(name='second', inputSchema={'type': 'object'})])
+            elif req.get('params', {}).get('cursor'):
+                raise AssertionError(req)
+            else:
+                result = dict(tools=[dict(name='echo', inputSchema={'type': 'object'})], nextCursor='page-two')
         else:
             assert ready and method == 'tools/call'
             name = req['params']['name']
             if name == 'slow':
                 Path('waiting').touch()
                 while not Path('release').exists():
-                    print('{"jsonrpc":"2.0","method":"notifications/progress"}', flush=True)
-                    time.sleep(.03)
+                    read(.03)
                 name = 'echo'
+            if name == 'grace':
+                Path('grace').touch()
+                while Path('grace').exists():
+                    item = read(.03)
+                    if item and item['method'] == 'notifications/cancelled':
+                        with open('cancelled', 'a') as f:
+                            print(json.dumps(item), file=f)
+                        emit(dict(id=item['params']['requestId']), error=dict(code=-32800, message='cancelled cleanly'))
+                        Path('grace').unlink()
+                continue
+            if name == 'ping':
+                print(json.dumps(dict(jsonrpc='2.0', method='ping', id='server-ping')), flush=True)
+                item = read(2)
+                assert item == dict(jsonrpc='2.0', id='server-ping', result={}), item
+                name = 'echo'
+            if name == 'progress':
+                for i in range(10):
+                    time.sleep(.08)
+                    print(json.dumps(dict(jsonrpc='2.0', method='notifications/progress', params={'progress': i})), flush=True)
+                name = 'echo'
+            if name == 'rich':
+                result = dict(content=[dict(type='text', text='plain'), dict(type='image', mimeType='image/png', data='aGVsbG8='),
+                                       dict(type='resource', resource=dict(uri='file:///text', text='inside')),
+                                       dict(type='resource', resource=dict(uri='file:///blob', blob='AAE=')),
+                                       dict(type='resource_link', uri='file:///link', name='link', description='description')],
+                              structuredContent={'answer': 42})
+                emit(req, result=result)
+                continue
+            if name == 'stderr':
+                print('first-diagnostic-' + 'x' * 9000 + '-last-diagnostic', file=sys.stderr, flush=True)
+                return
             if name == 'crash':
+                print('runtime diagnostic', file=sys.stderr, flush=True)
                 return
             if name == 'rpc-error':
                 print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='bad input'))), flush=True)
                 continue
-            assert name in ('echo', 'fail')
+            assert name in ('echo', 'fail', 'second', 'env')
+            if name == 'env':
+                result = dict(content=[dict(type='text', text=json.dumps({k: os.getenv(k) for k in ('MCP_TEST', 'MCP_OVERRIDE', 'PATH', 'HOME')}))])
+                emit(req, result=result)
+                continue
             args = req['params']['arguments']
             result = dict(content=[dict(type='text', text='reply'), dict(type='text', text=json.dumps(args))],
                           isError=name == 'fail')
         print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
+
+
+class Streamable(http.server.BaseHTTPRequestHandler):
+    requests = []
+    ping_seen = threading.Event()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data=None, sse=False):
+        body = b'' if data is None else data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(status)
+        if data is not None:
+            self.send_header('Content-Type', 'text/event-stream' if sse else 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        if not Streamable.requests or Streamable.requests[-1].get('method') == 'initialize':
+            self.send_header('mCp-SeSsIoN-iD', 'session-42')
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        Streamable.requests.append(req)
+        assert self.headers.get('MCP-Protocol-Version') == '2025-11-25'
+        assert self.headers.get_all('Accept') == ['application/json, text/event-stream'], self.headers.get_all('Accept')
+        assert self.headers.get('X-Configured') == 'yes'
+        assert self.headers.get('Authorization') == 'Bearer secret'
+        method = req.get('method')
+        if method == 'initialize':
+            assert not self.headers.get('Mcp-Session-Id')
+            self.reply(200, dict(jsonrpc='2.0', id=req['id'], result={'capabilities': {}}))
+        elif method == 'notifications/initialized':
+            assert self.headers.get('Mcp-Session-Id') == 'session-42'
+            assert 'id' not in req
+            self.reply(204)
+        elif method == 'tools/list':
+            assert self.headers.get('Mcp-Session-Id') == 'session-42'
+            if req['params'].get('cursor') == 'http-next':
+                self.reply(200, dict(jsonrpc='2.0', id=req['id'], result={'tools': [{'name': 'http-second'}]}))
+            else:
+                self.reply(200, dict(jsonrpc='2.0', id=req['id'], result={'tools': [{'name': 'http-first'}], 'nextCursor': 'http-next'}))
+        elif method == 'tools/call':
+            assert self.headers.get('Mcp-Session-Id') == 'session-42'
+            messages = [dict(jsonrpc='2.0', method='notifications/progress', params={'progress': 1}),
+                        dict(jsonrpc='2.0', method='ping', id='http-ping'),
+                        dict(jsonrpc='2.0', id=9999, result={'wrong': True}),
+                        dict(jsonrpc='2.0', id=req['id'], result={'content': [{'type': 'text', 'text': 'sse'}]})]
+            data = ['event: message\ndata: ' + json.dumps(msg) + '\n\n' for msg in messages]
+            body = ''.join(data).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(''.join(data[:2]).encode())
+            self.wfile.flush()
+            assert Streamable.ping_seen.wait(2), 'HTTP ping was not answered while streaming'
+            self.wfile.write(''.join(data[2:]).encode())
+            self.wfile.flush()
+        elif 'id' in req and 'method' not in req:
+            assert req == dict(jsonrpc='2.0', id='http-ping', result={}), req
+            self.reply(202)
+            Streamable.ping_seen.set()
+        else:
+            raise AssertionError(req)
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -110,7 +244,7 @@ exposure = "hidden"
 [servers.disabled]
 enabled = false
 ''')
-    env = dict(HOME=str(work), PATH=os.environ['PATH'], TEST_API_KEY='dummy')
+    env = dict(HOME=str(work), PATH=os.environ['PATH'], TEST_API_KEY='dummy', MCP_OVERRIDE='base')
 
     def run(*args, wire='', ok=True):
         proc = subprocess.run([*cmd, *args], env=env, cwd=work, input=wire, text=True,
@@ -144,8 +278,28 @@ enabled = false
     assert [r['result']['isError'] for r in replies] == [True, True, True, True, False, False], replies
     text = [r['result']['content'][0]['text'] for r in replies]
     assert 'bad input' in text[1] and 'timed out' in text[2], text
+    assert 'runtime diagnostic' in text[3], text
     assert 'inputSchema' in text[-1] and 'reply\n{"x": 42}' in text[-1], text
     assert len(starts.read_text().splitlines()) == 4
+    assert [tool['name'] for tool in json.loads(run('mcp', 'tools', 'fixture'))['tools']] == ['echo', 'second']
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='ping')),
+                        ('mcp', dict(server='fixture', tool='progress')),
+                        ('mcp', dict(server='fixture', tool='rich')),
+                        ('mcp', dict(server='fixture', tool='grace')),
+                        ('mcp', dict(server='fixture', tool='echo')))
+    text = [r['result']['content'][0]['text'] for r in replies]
+    assert text[0] == 'reply\n{}' and text[1] == 'reply\n{}', text
+    assert '[image: image/png, 5 bytes]' in text[2] and 'file:///text: inside' in text[2], text
+    assert 'file:///blob: [2 bytes]' in text[2] and 'file:///link: link: description' in text[2], text
+    assert 'plain' in text[2] and '{"answer": 42}' in text[2], text
+    assert 'timed out' in text[3] and text[4] == 'reply\n{}', text
+    notice = json.loads((cwd / 'cancelled').read_text())
+    assert notice['method'] == 'notifications/cancelled' and notice['params']['reason'] == 'request timed out', notice
+    assert notice['params']['requestId'] > 0
+    assert len(starts.read_text().splitlines()) == 6
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='stderr')))
+    diagnostic = replies[0]['result']['content'][0]['text']
+    assert 'last-diagnostic' in diagnostic and 'first-diagnostic' not in diagnostic and len(diagnostic) <= 4200, diagnostic
 
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
@@ -155,7 +309,7 @@ enabled = false
             assert answer == 'verified', answer
         finally:
             provider.shutdown()
-    assert len(starts.read_text().splitlines()) == 5
+    assert len(starts.read_text().splitlines()) == 8
     for pid in starts.read_text().splitlines():
         assert not Path(f'/proc/{pid}').exists(), pid
     config.write_text(config.read_text().replace('timeout_ms = 500', 'timeout_ms = 0'))
@@ -180,6 +334,38 @@ enabled = false
         finally:
             tty.close()
             provider.shutdown()
+    env_config = config.read_text().replace('timeout_ms = 0', 'timeout_ms = 500')
+    config.write_text(env_config + '\n[servers.fixture.env]\nMCP_TEST = "table-value"\n')
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='env')))
+    assert json.loads(replies[0]['result']['content'][0]['text']) == {'MCP_TEST': 'table-value', 'MCP_OVERRIDE': 'base', 'PATH': env['PATH'], 'HOME': str(work)}
+    config.write_text(env_config.replace('timeout_ms = 500', 'timeout_ms = 500\nenv = { MCP_TEST = "inline-value", MCP_OVERRIDE = "override" }'))
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='env')))
+    assert json.loads(replies[0]['result']['content'][0]['text']) == {'MCP_TEST': 'inline-value', 'MCP_OVERRIDE': 'override', 'PATH': env['PATH'], 'HOME': str(work)}
+    config.write_text(env_config.replace('"a\\"b",', '"a\\"b", "--startup-crash",'))
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='echo')))
+    assert 'startup diagnostic' in replies[0]['result']['content'][0]['text'], replies
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Streamable) as web:
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        try:
+            config.write_text(f'''[servers.web]
+url = "http://127.0.0.1:{web.server_port}/mcp"
+headers = {{ X-Configured = "yes", Authorization = "Bearer secret" }}
+''')
+            assert [t['name'] for t in json.loads(run('mcp', 'tools', 'web'))['tools']] == ['http-first', 'http-second']
+            _, replies = bridge([], ('mcp', dict(server='web', tool='http-test')))
+            assert replies[0]['result']['content'][0]['text'] == 'sse', replies
+            assert [r.get('method') for r in Streamable.requests].count('notifications/initialized') == 2
+            assert any(r.get('id') == 'http-ping' and 'method' not in r for r in Streamable.requests)
+            config.write_text(f'''[servers.web]
+url = "http://127.0.0.1:{web.server_port}/mcp"
+auth = "secret"
+[servers.web.headers]
+X-Configured = "yes"
+''')
+            assert [t['name'] for t in json.loads(run('mcp', 'tools', 'web'))['tools']] == ['http-first', 'http-second']
+            assert [r.get('method') for r in Streamable.requests].count('notifications/initialized') == 3
+        finally:
+            web.shutdown()
     config.write_text('[servers.bad]\ncommand = "broken"\nargs = [true]\n')
     run('mcp', 'list', ok=False)
 
