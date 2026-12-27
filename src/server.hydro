@@ -3336,9 +3336,10 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				local cancel_state: *const u8 = "settled"
 				if s.busy ~= 0 then
 					if s.settling then
-						cancel_state = "unconfirmed"
+						if s.cancelling then cancel_state = "unconfirmed"
+						else cancel_state = "settled" end
 					elseif s.cancelling then
-						cancel_state = "acknowledged"
+						cancel_state = "requested"
 					else
 						_cancel(s)
 						if s.cancelling then cancel_state = "requested"
@@ -3455,7 +3456,7 @@ function _storage(srv: *AbraServer, s: *ServerSession, client: *Peer, kind: u8):
 	if host.pipe_create(&fds[0]) < 0 then return none end
 	defer do local _close = host.fs_close(fds[1] as i64) end
 	local job = _peer(srv, fds[0] as i64, STORAGE_JOB)
-	if (job as u64) == 0 then return none end
+	if (job as u64) == 0 then local _c0 = host.fs_close(fds[0] as i64); return none end
 	job.deadline = 0
 	if (s as u64) ~= 0 then
 		if not _buf_assign(&job.sid, s.id.ptr, s.id.len) then _drop(srv, job); return none end
@@ -3523,9 +3524,11 @@ function _catalog_job(srv: *AbraServer, fd: *Peer, s: *ServerSession, exclude: *
 		host.mem_zero(&stats as *u8, sizeof(session.Session))
 		local ok = false
 		if kind == CREATE or kind == REGISTER then ok = register(srv, s, &stats)
-		elseif kind == BIND and s.explicit_file and s.lease < 0 then
+		elseif kind == BIND and s.explicit_file and s.cold and s.lease < 0 then
 			local project: [8]u8
-			ok = session.project_id(&s.cwd, &project[0]) and session.session_create_new(&stats, s.file.ptr, &project[0]) and catalog_save(srv, exclude, &stats)
+			ok = session.project_id(&s.cwd, &project[0]) and session.session_create_new(&stats, s.file.ptr, &project[0])
+			session.session_close(&stats)
+			ok = ok and catalog_save(srv, exclude, &stats)
 		else ok = catalog_save(srv, exclude, &stats) end
 		if ok and reset then
 			local file: session.Session
@@ -4375,8 +4378,7 @@ function _drain_storage(srv: *AbraServer, job: *Peer): bool
 		return true
 	end
 	if n < 0 then job.closing = true end
-	local status = host.proc_wait(job.pid, 1)
-	if status == -2 then return true end
+	local status = host.proc_wait(job.pid, 0)
 	job.pid = 0
 	_storage_complete(srv, job, status)
 	return false

@@ -3939,6 +3939,19 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	a.ui_progress.phase = progress.PHASE_IDLE
 	a.ui_progress.cancel_state = progress.CANCEL_NONE
 	local settled = false
+	local terminal_phase_emitted = false
+	defer do
+		if not terminal_phase_emitted and a.ui_progress.phase ~= progress.PHASE_IDLE then
+			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
+				a.ui_progress.cancel_state = progress.CANCEL_SETTLED
+				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
+			elseif a.uncertain then
+				progress.set_phase(&a.ui_progress, progress.PHASE_UNCERTAIN)
+			else
+				progress.set_phase(&a.ui_progress, progress.PHASE_FAILED)
+			end
+		end
+	end
 	local started_ns = host.time_mono_ns()
 	metrics.turn_init(&a.turn_metrics, 0 as *const u8, 0, 0 as *const u8, 0, a.turn_count + 1, false)
 	a.turn_metrics.submit_ns = started_ns
@@ -4219,13 +4232,14 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 			emit_turn_metrics_log(a)
 			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
-				progress.settle_cancel(&a.ui_progress, true)
+				a.ui_progress.cancel_state = progress.CANCEL_SETTLED
 				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
 			elseif a.uncertain then
 				progress.set_phase(&a.ui_progress, progress.PHASE_UNCERTAIN)
 			else
 				progress.set_phase(&a.ui_progress, progress.PHASE_COMPLETED)
 			end
+			terminal_phase_emitted = true
 			buf.buf_clear(out_final)
 			if final_len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, final_ptr, final_len)
@@ -8920,7 +8934,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			a.ui_progress.cancelled = false
 			a.ui_progress.on_tick = _client_disconnected
 			a.ui_progress.on_activity = job_event
-			a.ui_progress.on_phase = phase_event
+			a.ui_progress.on_phase = nil
 			a.ui_progress.ctx = a as u64
 			a.ui_progress.has_input_fd = false
 		end
