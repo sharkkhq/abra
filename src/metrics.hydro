@@ -1,0 +1,296 @@
+// Caller-owned latency, reconnect and runtime metrics. No user content is retained.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+
+export const SAMPLE_CAP: usize = 64
+
+export struct SampleRing
+	samples: [64]u64
+	count: usize
+	head: usize
+	total: u64
+end
+
+export struct TurnMetrics
+	session_id: [64]u8
+	session_id_len: u8
+	request_id: [64]u8
+	request_id_len: u8
+	turn_id: u64
+	is_road: bool
+	submit_ns: u64
+	send_ns: u64
+	accepted_ns: u64
+	provider_req_ns: u64
+	provider_first_byte_ns: u64
+	server_first_delta_ns: u64
+	client_first_delta_ns: u64
+	first_visible_frame_ns: u64
+	last_visible_delta_ns: u64
+	durable_complete_ns: u64
+	done_received_ns: u64
+	composer_ready_ns: u64
+	sync_ns: u64
+	render_ns: u64
+	refresh_ns: u64
+	replay_bytes: u64
+	queue_depth: u64
+end
+
+export struct RuntimeMetrics
+	reconnect_count: u64
+	replay_bytes_total: u64
+	sync_count: u64
+	sync_total_ns: u64
+	sync_max_ns: u64
+	event_loop_lag_max_ns: u64
+	event_loop_lag_last_ns: u64
+	render_count: u64
+	render_max_ns: u64
+	storage_jobs_total: u64
+	storage_jobs_failed: u64
+	last_reconnect_reason: [32]u8
+	last_reconnect_reason_len: u8
+	keystroke_us_loopback: SampleRing
+	keystroke_us_road: SampleRing
+	delta_to_frame_us_loopback: SampleRing
+	delta_to_frame_us_road: SampleRing
+	done_to_ready_us_loopback: SampleRing
+	done_to_ready_us_road: SampleRing
+	tab_activate_us: SampleRing
+	sync_us: SampleRing
+	loop_lag_us: SampleRing
+end
+
+region text
+
+function copy_text(dst: *u8, ptr: *const u8, len: usize, cap: usize): u8
+	if (ptr as u64) == 0 then return 0 end
+	if len > cap then len = cap end
+	if len > 0 then host.mem_copy(dst, ptr, len) end
+	return len as u8
+end
+
+function bounded_cstr_len(ptr: *const u8, cap: usize): usize
+	local len: usize = 0
+	while len < cap and ptr[len] ~= 0 do len += 1 end
+	return len
+end
+
+export function turn_init(m: *TurnMetrics, sid_ptr: *const u8, sid_len: usize, rid_ptr: *const u8, rid_len: usize, turn_id: u64, is_road: bool)
+	if (m as u64) == 0 then return end
+	host.mem_zero(m as *u8, sizeof(TurnMetrics))
+	m.session_id_len = copy_text(&m.session_id[0], sid_ptr, sid_len, 64)
+	m.request_id_len = copy_text(&m.request_id[0], rid_ptr, rid_len, 64)
+	m.turn_id = turn_id
+	m.is_road = is_road
+end
+
+export function runtime_init(r: *RuntimeMetrics)
+	if (r as u64) == 0 then return end
+	host.mem_zero(r as *u8, sizeof(RuntimeMetrics))
+end
+
+export function record_reconnect(r: *RuntimeMetrics, reason_cstr: *const u8)
+	r.reconnect_count += 1
+	host.mem_zero(&r.last_reconnect_reason[0], 32)
+	if (reason_cstr as u64) == 0 then
+		r.last_reconnect_reason_len = 0
+	else
+		r.last_reconnect_reason_len = copy_text(&r.last_reconnect_reason[0], reason_cstr, bounded_cstr_len(reason_cstr, 32), 32)
+	end
+end
+
+export function record_sync(r: *RuntimeMetrics, dur_ns: u64)
+	r.sync_count += 1
+	r.sync_total_ns += dur_ns
+	if dur_ns > r.sync_max_ns then r.sync_max_ns = dur_ns end
+	record_sample(&r.sync_us, dur_ns / 1000)
+end
+
+export function record_loop_lag(r: *RuntimeMetrics, lag_ns: u64)
+	r.event_loop_lag_last_ns = lag_ns
+	if lag_ns > r.event_loop_lag_max_ns then r.event_loop_lag_max_ns = lag_ns end
+	record_sample(&r.loop_lag_us, lag_ns / 1000)
+end
+
+export function record_render(r: *RuntimeMetrics, dur_ns: u64)
+	r.render_count += 1
+	if dur_ns > r.render_max_ns then r.render_max_ns = dur_ns end
+end
+
+export function record_sample(ring: *SampleRing, val_us: u64)
+	ring.samples[ring.head] = val_us
+	ring.head += 1
+	if ring.head == SAMPLE_CAP then ring.head = 0 end
+	if ring.count < SAMPLE_CAP then ring.count += 1 end
+	ring.total += 1
+end
+
+// Nearest rank, including for a single sample; empty rings report zero.
+export function sample_p95(ring: *const SampleRing): u64
+	if (ring as u64) == 0 then return 0 end
+	local n = ring.count
+	if n == 0 then return 0 end
+	if n > SAMPLE_CAP then n = SAMPLE_CAP end
+	local sorted: [64]u64
+	local i: usize = 0
+	while i < n do
+		sorted[i] = ring.samples[i]
+		i += 1
+	end
+	i = 1
+	while i < n do
+		local v = sorted[i]
+		local j = i
+		while j > 0 and sorted[j - 1] > v do
+			sorted[j] = sorted[j - 1]
+			j -= 1
+		end
+		sorted[j] = v
+		i += 1
+	end
+	local rank = n - (n / 20)
+	return sorted[rank - 1]
+end
+
+function key(out: *buf.Buf, name: *const u8): bool
+	return buf.buf_push_cstr(out, name) and buf.buf_push_byte(out, 58)
+end
+
+function u64_value(out: *buf.Buf, name: *const u8, value: u64): bool
+	return key(out, name) and buf.buf_push_u64(out, value)
+end
+
+function str_value(out: *buf.Buf, name: *const u8, ptr: *const u8, len: usize): bool
+	return key(out, name) and buf.buf_push_json_str(out, ptr, len)
+end
+
+function bool_value(out: *buf.Buf, name: *const u8, value: bool): bool
+	if not key(out, name) then return false end
+	if value then return buf.buf_push_cstr(out, "true") end
+	return buf.buf_push_cstr(out, "false")
+end
+
+// Write fractional milliseconds without a float conversion or precision loss.
+function ms_value(out: *buf.Buf, value: u64): bool
+	if not buf.buf_push_u64(out, value / 1000000) then return false end
+	local rem = value % 1000000
+	if rem == 0 then return true end
+	if not buf.buf_push_byte(out, 46) then return false end
+	local divisor: u64 = 100000
+	while divisor > 0 do
+		if not buf.buf_push_byte(out, (48 + (rem / divisor)) as u8) then return false end
+		rem = rem % divisor
+		divisor /= 10
+		if rem == 0 then break end
+	end
+	return true
+end
+
+function interval(out: *buf.Buf, name: *const u8, start: u64, finish: u64, ms: bool): bool
+	if not key(out, name) then return false end
+	if start == 0 or finish == 0 or finish < start then return buf.buf_push_cstr(out, "null") end
+	local d = finish - start
+	if ms then return ms_value(out, d) end
+	return buf.buf_push_u64(out, d / 1000)
+end
+
+// Road peers have independent monotonic clocks; only same-process intervals are comparable.
+function cross_interval(out: *buf.Buf, name: *const u8, start: u64, finish: u64, ms: bool, is_road: bool): bool
+	if is_road then
+		return key(out, name) and buf.buf_push_cstr(out, "null")
+	end
+	return interval(out, name, start, finish, ms)
+end
+
+function duration(out: *buf.Buf, name: *const u8, value: u64): bool
+	if not key(out, name) then return false end
+	if value == 0 then return buf.buf_push_cstr(out, "null") end
+	return buf.buf_push_u64(out, value / 1000)
+end
+
+export function turn_to_json(m: *const TurnMetrics, out: *buf.Buf): bool
+	if (m as u64) == 0 or (out as u64) == 0 then return false end
+	if not buf.buf_push_cstr(out, "{\"session_id\":") or not buf.buf_push_json_str(out, &m.session_id[0], m.session_id_len as usize) or
+		not str_value(out, ",\"request_id\"", &m.request_id[0], m.request_id_len as usize) or
+		not u64_value(out, ",\"turn_id\"", m.turn_id) or not bool_value(out, ",\"is_road\"", m.is_road) or
+		not interval(out, ",\"submit_to_send_ms\"", m.submit_ns, m.send_ns, true) or
+		not cross_interval(out, ",\"send_to_accepted_ms\"", m.send_ns, m.accepted_ns, true, m.is_road) or
+		not cross_interval(out, ",\"submit_to_accepted_ms\"", m.submit_ns, m.accepted_ns, true, m.is_road) or
+		not interval(out, ",\"accepted_to_provider_req_ms\"", m.accepted_ns, m.provider_req_ns, true) or
+		not interval(out, ",\"provider_req_to_first_byte_ms\"", m.provider_req_ns, m.provider_first_byte_ns, true) or
+		not interval(out, ",\"provider_first_byte_to_server_first_delta_ms\"", m.provider_first_byte_ns, m.server_first_delta_ns, true) or
+		not cross_interval(out, ",\"server_first_delta_to_client_first_delta_ms\"", m.server_first_delta_ns, m.client_first_delta_ns, true, m.is_road) or
+		not interval(out, ",\"client_first_delta_to_first_visible_frame_us\"", m.client_first_delta_ns, m.first_visible_frame_ns, false) or
+		not cross_interval(out, ",\"server_first_delta_to_first_visible_frame_ms\"", m.server_first_delta_ns, m.first_visible_frame_ns, true, m.is_road) or
+		not interval(out, ",\"submit_to_first_visible_frame_ms\"", m.submit_ns, m.first_visible_frame_ns, true) or
+		not interval(out, ",\"first_visible_frame_to_last_visible_delta_ms\"", m.first_visible_frame_ns, m.last_visible_delta_ns, true) or
+		not cross_interval(out, ",\"last_visible_delta_to_durable_complete_ms\"", m.last_visible_delta_ns, m.durable_complete_ns, true, m.is_road) or
+		not cross_interval(out, ",\"durable_complete_to_done_received_ms\"", m.durable_complete_ns, m.done_received_ns, true, m.is_road) or
+		not interval(out, ",\"done_received_to_composer_ready_us\"", m.done_received_ns, m.composer_ready_ns, false) or
+		not interval(out, ",\"submit_to_composer_ready_ms\"", m.submit_ns, m.composer_ready_ns, true) or
+		not duration(out, ",\"sync_us\"", m.sync_ns) or not duration(out, ",\"render_us\"", m.render_ns) or
+		not duration(out, ",\"refresh_us\"", m.refresh_ns) or not u64_value(out, ",\"replay_bytes\"", m.replay_bytes) or
+		not u64_value(out, ",\"queue_depth\"", m.queue_depth) then return false end
+	return buf.buf_push_byte(out, 125)
+end
+
+function ring_value(out: *buf.Buf, name: *const u8, ring: *const SampleRing): bool
+	return key(out, name) and buf.buf_push_cstr(out, "{\"count\":") and buf.buf_push_u64(out, ring.count as u64) and
+		buf.buf_push_cstr(out, ",\"total\":") and buf.buf_push_u64(out, ring.total) and
+		buf.buf_push_cstr(out, ",\"p95_us\":") and buf.buf_push_u64(out, sample_p95(ring)) and buf.buf_push_byte(out, 125)
+end
+
+export function runtime_to_json(r: *const RuntimeMetrics, out: *buf.Buf): bool
+	if (r as u64) == 0 or (out as u64) == 0 then return false end
+	if not buf.buf_push_cstr(out, "{\"reconnect_count\":") or not buf.buf_push_u64(out, r.reconnect_count) or
+		not u64_value(out, ",\"replay_bytes_total\"", r.replay_bytes_total) or not u64_value(out, ",\"sync_count\"", r.sync_count) or
+		not u64_value(out, ",\"sync_total_ns\"", r.sync_total_ns) or not u64_value(out, ",\"sync_max_ns\"", r.sync_max_ns) or
+		not u64_value(out, ",\"event_loop_lag_max_ns\"", r.event_loop_lag_max_ns) or
+		not u64_value(out, ",\"event_loop_lag_last_ns\"", r.event_loop_lag_last_ns) or
+		not u64_value(out, ",\"render_count\"", r.render_count) or not u64_value(out, ",\"render_max_ns\"", r.render_max_ns) or
+		not u64_value(out, ",\"storage_jobs_total\"", r.storage_jobs_total) or not u64_value(out, ",\"storage_jobs_failed\"", r.storage_jobs_failed) or
+		not str_value(out, ",\"last_reconnect_reason\"", &r.last_reconnect_reason[0], r.last_reconnect_reason_len as usize) or
+		not ring_value(out, ",\"keystroke_us_loopback\"", &r.keystroke_us_loopback) or
+		not ring_value(out, ",\"keystroke_us_road\"", &r.keystroke_us_road) or
+		not ring_value(out, ",\"delta_to_frame_us_loopback\"", &r.delta_to_frame_us_loopback) or
+		not ring_value(out, ",\"delta_to_frame_us_road\"", &r.delta_to_frame_us_road) or
+		not ring_value(out, ",\"done_to_ready_us_loopback\"", &r.done_to_ready_us_loopback) or
+		not ring_value(out, ",\"done_to_ready_us_road\"", &r.done_to_ready_us_road) or
+		not ring_value(out, ",\"tab_activate_us\"", &r.tab_activate_us) or
+		not ring_value(out, ",\"sync_us\"", &r.sync_us) or not ring_value(out, ",\"loop_lag_us\"", &r.loop_lag_us) then return false end
+	return buf.buf_push_byte(out, 125)
+end
+
+export function emit_jsonl(path_cstr: *const u8, json_ptr: *const u8, json_len: usize): bool
+	if (path_cstr as u64) == 0 or path_cstr[0] == 0 then return true end
+	if (json_ptr as u64) == 0 or json_len == 0 then return false end
+	local i: usize = 0
+	while i + 1 < json_len do
+		if json_ptr[i] == 10 then return false end
+		i += 1
+	end
+	local fd = host.fs_open_existing(-100, path_cstr, 4) as i64
+	if fd == -38 then
+		fd = host.fs_open_rw_create(path_cstr)
+		if fd >= 0 and host.fs_seek(fd, 0, host.SEEK_END) < 0 then
+			local _c = host.fs_close(fd)
+			return false
+		end
+	end
+	if fd < 0 then return false end
+	defer do local _c = host.fs_close(fd) end
+	if json_ptr[json_len - 1] == 10 then
+		return host.fd_write_all(fd, json_ptr, json_len) == json_len as i64
+	end
+	local line: buf.Buf
+	if not buf.buf_init(&line, 0) then return false end
+	defer buf.buf_free(&line)
+	if not buf.buf_push_bytes(&line, json_ptr, json_len) or not buf.buf_push_byte(&line, 10) then return false end
+	return host.fd_write_all(fd, line.ptr, line.len) == line.len as i64
+end
+
+end

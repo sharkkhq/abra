@@ -9,6 +9,7 @@ import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as chai_bridge
 import "abra/buf.asm" as abuf
 import "abra/progress.asm" as progress
+import "abra/metrics.asm" as metrics
 import "abra/json.asm" as ajson
 import "abra/attachments.asm" as attachments
 import "abra/tools.asm" as atools
@@ -48,7 +49,82 @@ org exe.ORG_BASE
 emit exe.header(entry=exe._start, text_end=text_end, data_start=data_start, data_end=data_end, mem_end=mem_end)
 emit exe.start_main(entry_fn=main)
 
-alias main = tsuite.test_main
+contract main
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+align 16
+main:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, t0 @ abi.t0, i @ abi.s0
+		let argc @ abi.s1, argv @ abi.s2, envp @ abi.s3
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(ring: u8[536]), align 16
+			argc := a0
+			argv := a1
+			envp := a2
+			addr_stack @a0, frame.ring
+			a1 = metrics.SampleRing.SIZE
+			invoke host.mem_zero
+			addr_stack @a0, frame.ring
+			invoke metrics.sample_p95
+			if r0 ~= 0 then
+				goto .failed
+			end
+			i = 64
+		.loop:
+			addr_stack @a0, frame.ring
+			a1 := i
+			invoke metrics.record_sample
+			i -= 1
+			if i ~= 0 then
+				goto .loop
+			end
+			addr_stack @a0, frame.ring
+			invoke metrics.sample_p95
+			if r0 ~= 61 then
+				goto .failed
+			end
+			addr_stack @a0, frame.ring
+			a1 = 0
+			invoke metrics.record_sample
+			addr_stack @a0, frame.ring
+			invoke metrics.sample_p95
+			if r0 ~= 60 then
+				goto .failed
+			end
+			addr_stack @t0, frame.ring
+			t0 = mem64[t0 + metrics.SampleRing.count]
+			if t0 ~= 64 then
+				goto .failed
+			end
+			addr_stack @t0, frame.ring
+			t0 = mem64[t0 + metrics.SampleRing.total]
+			if t0 ~= 65 then
+				goto .failed
+			end
+			a0 = 1
+			addr @a1, metrics_pass
+			a2 = 15
+			invoke host.fd_write_all
+			a0 := argc
+			a1 := argv
+			a2 := envp
+			invoke tsuite.test_main
+			goto .done
+		.failed:
+			a0 = 2
+			addr @a1, metrics_fail
+			a2 = 28
+			invoke host.fd_write_all
+			r0 = 1
+		.done:
+		end
+		ret
+	end
 
 emit_once host.text
 emit_once chai_bridge.text
@@ -57,6 +133,7 @@ emit_once code_scan.text
 emit_once toml_std.text
 emit_once abuf.text
 emit_once progress.text
+emit_once metrics.text
 emit_once ajson.text
 emit_once attachments.text
 emit_once atools.text
@@ -88,6 +165,10 @@ emit_once aacp.text
 emit_once tsuite.text
 
 emit_once host.rodata
+emit_once metrics.rodata
+align 1
+metrics_pass: byte "[PASS] metrics", 10
+metrics_fail: byte "[FAIL] metrics ring samples", 10
 emit_once attachments.rodata
 emit_once chai_bridge.rodata
 emit_once mcp.rodata

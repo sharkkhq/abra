@@ -16,6 +16,7 @@ HYDRO_MODS := \
 	abra/bundled.asm \
 	abra/version.asm \
 	abra/progress.asm \
+	abra/metrics.asm \
 	abra/markdown.asm \
 	abra/shades.asm \
 	abra/json.asm \
@@ -83,6 +84,9 @@ abra/buf.asm: src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/progress.asm: src/progress.hydro asm/host.asm | abra
+	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
+
+abra/metrics.asm: src/metrics.hydro src/buf.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 abra/http.asm abra/provider.asm abra/tools.asm abra/codemode.asm abra/client.asm abra/acp.asm abra/tui.asm abra/agent.asm: src/progress.hydro
