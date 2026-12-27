@@ -260,6 +260,7 @@ export struct AgentState
 	acp_reverse:        u32
 	acp_cli:            acp.AcpClient
 	saved_acp_session:  buf.Buf
+	acp_prefix_count:   u64
 	mcp_servers:           mcp.Registry
 	no_mcp:                bool
 	mcp_invalid:           bool
@@ -607,6 +608,7 @@ function sync_acp_client(a: *AgentState): bool
 		if a.acp_cli.current_model.len > 0 and not buf.bytes_eq(a.acp_cli.current_model.ptr, a.acp_cli.current_model.len, a.p_cfg.model.ptr, a.p_cfg.model.len) then
 			if subagents ~= 0 or acp.effort_change(copilot, a.acp_cli.current_model.ptr, a.acp_cli.current_model.len, a.p_cfg.model.ptr, a.p_cfg.model.len) == 0 then
 				agent_reset_acp_session(a)
+				buf.buf_clear(&a.saved_acp_session)
 			end
 		end
 		// Native tasks run outside Abra's child-process policy.
@@ -639,8 +641,17 @@ function sync_acp_client(a: *AgentState): bool
 			local pfx_len: usize = 4
 			if copilot then pfx = "copilot\t"; pfx_len = 8 end
 			if a.saved_acp_session.len > pfx_len and buf.bytes_eq(a.saved_acp_session.ptr, pfx_len, pfx, pfx_len) then
-				local _rs = acp.acp_client_set_resume_id(&a.acp_cli, ((a.saved_acp_session.ptr as u64) + (pfx_len as u64)) as *const u8, a.saved_acp_session.len - pfx_len)
-				resume_set = true
+				local rest_ptr = ((a.saved_acp_session.ptr as u64) + (pfx_len as u64)) as *const u8
+				local rest_len = a.saved_acp_session.len - pfx_len
+				local tab: usize = 0
+				while tab < rest_len and rest_ptr[tab] ~= 9 do tab += 1 end
+				if tab > 0 and tab + 1 < rest_len then
+					local saved_cnt, ok_cnt = buf.parse_u64(rest_ptr, tab)
+					if ok_cnt and saved_cnt == a.acp_prefix_count then
+						local _rs = acp.acp_client_set_resume_id(&a.acp_cli, ((rest_ptr as u64) + ((tab + 1) as u64)) as *const u8, rest_len - tab - 1)
+						resume_set = true
+					end
+				end
 			end
 		end
 		if not resume_set then local _rc = acp.acp_client_set_resume_id(&a.acp_cli, 0 as *const u8, 0) end
@@ -895,6 +906,7 @@ function open_history(a: *AgentState, path: *const u8): bool
 	messages = old
 	old = a.cards; a.cards = cards; cards = old
 	a.msg_count = count
+	a.acp_prefix_count = count
 	context.free(&a.view)
 	a.view.boundary = stats.boundary
 	a.view.coarse = stats.coarse
@@ -2287,9 +2299,28 @@ function dispatch_tool(
 			local _bad = buf.buf_push_cstr(&out.text, "Expected {server}, {server, tool, arguments}, {server, action:'resources'|'prompts'}, {server, resource}, or {server, prompt}")
 			return
 		end
+		local selectors: u32 = 0
+		if tool >= 0 then selectors += 1 end
+		if act >= 0 then selectors += 1 end
+		if res >= 0 then selectors += 1 end
+		if prm >= 0 then selectors += 1 end
+		if selectors > 1 then
+			out.is_error = 1
+			local _bm = buf.buf_push_cstr(&out.text, "Specify at most one of tool, action, resource, or prompt")
+			return
+		end
 		out.failure = 0
 		if act >= 0 then
-			if not json.json_unescape(&doc, act, &s2) then out.is_error = 1; return end
+			if input >= 0 then
+				out.is_error = 1
+				local _bi = buf.buf_push_cstr(&out.text, "arguments is not supported with action")
+				return
+			end
+			if doc.toks[act as usize].kind ~= json.JSON_STR or not json.json_unescape(&doc, act, &s2) then
+				out.is_error = 1
+				local _ba0 = buf.buf_push_cstr(&out.text, "action must be 'resources' or 'prompts'")
+				return
+			end
 			if buf.bytes_eq(s2.ptr, s2.len, "resources", 9) then
 				if not mcp.list_resources(&a.mcp_servers, &s1, &out.text, out.progress) then out.is_error = 1 end
 			elseif buf.bytes_eq(s2.ptr, s2.len, "prompts", 7) then
@@ -2300,7 +2331,12 @@ function dispatch_tool(
 			end
 			return
 		elseif res >= 0 then
-			if not json.json_unescape(&doc, res, &s2) or s2.len == 0 then
+			if input >= 0 then
+				out.is_error = 1
+				local _bri = buf.buf_push_cstr(&out.text, "arguments is not supported with resource")
+				return
+			end
+			if doc.toks[res as usize].kind ~= json.JSON_STR or not json.json_unescape(&doc, res, &s2) or s2.len == 0 then
 				out.is_error = 1
 				local _br = buf.buf_push_cstr(&out.text, "Expected non-empty resource URI")
 				return
@@ -2308,7 +2344,7 @@ function dispatch_tool(
 			if not mcp.read_resource(&a.mcp_servers, &s1, &s2, &out.text, out.progress) then out.is_error = 1 end
 			return
 		elseif prm >= 0 then
-			if not json.json_unescape(&doc, prm, &s2) or s2.len == 0 or (input >= 0 and doc.toks[input as usize].kind ~= json.JSON_OBJ) then
+			if doc.toks[prm as usize].kind ~= json.JSON_STR or not json.json_unescape(&doc, prm, &s2) or s2.len == 0 or (input >= 0 and doc.toks[input as usize].kind ~= json.JSON_OBJ) then
 				out.is_error = 1
 				local _bp = buf.buf_push_cstr(&out.text, "Expected {server, prompt, arguments?: {...}}")
 				return
@@ -4113,6 +4149,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		return -1
 	end
 	local previous_len = a.messages.len
+	a.acp_prefix_count = a.msg_count
 	if not agent_append_user_msg(a, prompt_ptr, prompt_len) then
 		return -1
 	end
@@ -4173,7 +4210,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			local max_handoff = context.ACP_HANDOFF_MAX_BYTES
 			local overhead = acp.acp_client_first_prompt_overhead(&a.acp_cli)
 			if overhead == 0 and a.acp_cli.copilot and a.acp_cli.session_active == 0 and a.sys_prompt.len > 0 then
-				overhead = a.sys_prompt.len + 256
+				overhead = a.sys_prompt.len + 512
 			end
 			if overhead + 4096 < max_handoff then max_handoff = max_handoff - overhead
 			elseif overhead > 0 and max_handoff > 4096 then max_handoff = 4096 end
@@ -4292,23 +4329,6 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			return -1
 		end
 
-		if peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
-			local rec: buf.Buf
-			if buf.buf_init(&rec, a.acp_cli.session_id.len + 16) then
-				local pfx: *const u8 = "agy\t"
-				local pfx_len: usize = 4
-				if a.acp_cli.copilot then pfx = "copilot\t"; pfx_len = 8 end
-				if buf.buf_push_bytes(&rec, pfx, pfx_len) and buf.buf_push_bytes(&rec, a.acp_cli.session_id.ptr, a.acp_cli.session_id.len) then
-					if not buf.bytes_eq(a.saved_acp_session.ptr, a.saved_acp_session.len, rec.ptr, rec.len) then
-						if save_record(a, sess.REC_SESSION_INFO, journal.ACP_SESSION, rec.ptr, rec.len) then
-							buf.buf_clear(&a.saved_acp_session)
-							local _cp = buf.buf_push_bytes(&a.saved_acp_session, rec.ptr, rec.len)
-						end
-					end
-				end
-				buf.buf_free(&rec)
-			end
-		end
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
 		a.view.window = window_size(a)
 		// ACP usage sums every model request inside the peer's tool loop.
@@ -4339,6 +4359,24 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				if external then a.uncertain = true end
 				prov.llm_reply_free(&reply)
 				return -1
+			end
+		end
+		if peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
+			local rec: buf.Buf
+			if buf.buf_init(&rec, a.acp_cli.session_id.len + 32) then
+				local pfx: *const u8 = "agy\t"
+				local pfx_len: usize = 4
+				if a.acp_cli.copilot then pfx = "copilot\t"; pfx_len = 8 end
+				if buf.buf_push_bytes(&rec, pfx, pfx_len) and buf.buf_push_u64(&rec, a.msg_count) and
+					buf.buf_push_byte(&rec, 9) and buf.buf_push_bytes(&rec, a.acp_cli.session_id.ptr, a.acp_cli.session_id.len) then
+					if not buf.bytes_eq(a.saved_acp_session.ptr, a.saved_acp_session.len, rec.ptr, rec.len) then
+						if save_record(a, sess.REC_SESSION_INFO, journal.ACP_SESSION, rec.ptr, rec.len) then
+							buf.buf_clear(&a.saved_acp_session)
+							local _cp = buf.buf_push_bytes(&a.saved_acp_session, rec.ptr, rec.len)
+						end
+					end
+				end
+				buf.buf_free(&rec)
 			end
 		end
 		if peer then

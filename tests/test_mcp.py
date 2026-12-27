@@ -11,6 +11,9 @@ import threading
 import time
 
 
+PING_ID = 'ping"\\\nend'
+
+
 def serve():
     assert sys.argv[2:5] == ['one argument', '', 'a"b']
     assert Path.cwd() == Path.home() / 'server dir'
@@ -42,6 +45,10 @@ def serve():
         method = req['method']
         if method == 'notifications/initialized':
             ready = True
+            if '--chatty' in sys.argv:
+                os.write(2, b'x' * 262144)
+            if '--blocked' in sys.argv:
+                time.sleep(20)
             continue
         if method == 'notifications/cancelled':
             if Path('grace').exists():
@@ -54,6 +61,17 @@ def serve():
         if method == 'initialize':
             result = dict(protocolVersion='2025-11-25', capabilities=dict(tools={}),
                           serverInfo=dict(name='fixture', version='1'))
+        elif method == 'resources/list':
+            page = int(req['params'].get('cursor', '0'))
+            result = dict(resources=[dict(uri=str(page))])
+            if page < 64:
+                result['nextCursor'] = str(page + 1)
+        elif method == 'prompts/list':
+            result = dict(prompts=[dict(name='partial')], nextCursor=123)
+        elif method == 'resources/read':
+            result = dict(contents=[] if req['params']['uri'] == 'ok' else 'invalid')
+        elif method == 'prompts/get':
+            result = dict(messages=[]) if req['params']['name'] == 'ok' else []
         elif method == 'tools/list':
             assert ready
             print(json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')), flush=True)
@@ -82,9 +100,10 @@ def serve():
                         Path('grace').unlink()
                 continue
             if name == 'ping':
-                print(json.dumps(dict(jsonrpc='2.0', method='ping', id='server-ping')), flush=True)
+                print(json.dumps(dict(jsonrpc='2.0', method='ping', id=None)), flush=True)
+                print(json.dumps(dict(jsonrpc='2.0', method='ping', id=PING_ID)), flush=True)
                 item = read(2)
-                assert item == dict(jsonrpc='2.0', id='server-ping', result={}), item
+                assert item == dict(jsonrpc='2.0', id=PING_ID, result={}), item
                 name = 'echo'
             if name == 'progress':
                 for i in range(10):
@@ -94,7 +113,8 @@ def serve():
             if name == 'rich':
                 result = dict(content=[dict(type='text', text='plain'), dict(type='image', mimeType='image/png', data='aGVsbG8='),
                                        dict(type='resource', resource=dict(uri='file:///text', text='inside')),
-                                       dict(type='resource', resource=dict(uri='file:///blob', blob='AAE=')),
+                                       dict(type='resource', resource=dict(uri='file:///blob', blob='AAE= \r\n')),
+                                       dict(type='resource', resource=dict(text='no uri')),
                                        dict(type='resource_link', uri='file:///link', name='link', description='description')],
                               structuredContent={'answer': 42})
                 emit(req, result=result)
@@ -131,7 +151,11 @@ class Streamable(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         if data is not None:
             self.send_header('Content-Type', 'text/event-stream' if sse else 'application/json')
-        self.send_header('Content-Length', str(len(body)))
+        if Streamable.requests[-1].get('method') == 'tools/list':
+            self.send_header('Transfer-Encoding', 'identity, ChUnKeD')
+            body = b'%x\r\n' % len(body) + body + b'\r\n0\r\n\r\n'
+        else:
+            self.send_header('Content-Length', str(len(body)))
         if not Streamable.requests or Streamable.requests[-1].get('method') == 'initialize':
             self.send_header('mCp-SeSsIoN-iD', 'session-42')
         self.end_headers()
@@ -142,14 +166,15 @@ class Streamable(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         Streamable.requests.append(req)
-        assert self.headers.get('MCP-Protocol-Version') == '2025-11-25'
+        expected = None if req.get('method') == 'initialize' else '2025-06-18'
+        assert self.headers.get('MCP-Protocol-Version') == expected
         assert self.headers.get_all('Accept') == ['application/json, text/event-stream'], self.headers.get_all('Accept')
         assert self.headers.get('X-Configured') == 'yes'
         assert self.headers.get('Authorization') == 'Bearer secret'
         method = req.get('method')
         if method == 'initialize':
             assert not self.headers.get('Mcp-Session-Id')
-            self.reply(200, dict(jsonrpc='2.0', id=req['id'], result={'capabilities': {}}))
+            self.reply(200, dict(jsonrpc='2.0', id=req['id'], result={'capabilities': {}, 'protocolVersion': '2025-06-18'}))
         elif method == 'notifications/initialized':
             assert self.headers.get('Mcp-Session-Id') == 'session-42'
             assert 'id' not in req
@@ -163,7 +188,7 @@ class Streamable(http.server.BaseHTTPRequestHandler):
         elif method == 'tools/call':
             assert self.headers.get('Mcp-Session-Id') == 'session-42'
             messages = [dict(jsonrpc='2.0', method='notifications/progress', params={'progress': 1}),
-                        dict(jsonrpc='2.0', method='ping', id='http-ping'),
+                        dict(jsonrpc='2.0', method='ping', id=PING_ID),
                         dict(jsonrpc='2.0', id=9999, result={'wrong': True}),
                         dict(jsonrpc='2.0', id=req['id'], result={'content': [{'type': 'text', 'text': 'sse'}]})]
             data = ['event: message\ndata: ' + json.dumps(msg) + '\n\n' for msg in messages]
@@ -178,7 +203,7 @@ class Streamable(http.server.BaseHTTPRequestHandler):
             self.wfile.write(''.join(data[2:]).encode())
             self.wfile.flush()
         elif 'id' in req and 'method' not in req:
-            assert req == dict(jsonrpc='2.0', id='http-ping', result={}), req
+            assert req == dict(jsonrpc='2.0', id=PING_ID, result={}), req
             self.reply(202)
             Streamable.ping_seen.set()
         else:
@@ -291,6 +316,7 @@ enabled = false
     assert text[0] == 'reply\n{}' and text[1] == 'reply\n{}', text
     assert '[image: image/png, 5 bytes]' in text[2] and 'file:///text: inside' in text[2], text
     assert 'file:///blob: [2 bytes]' in text[2] and 'file:///link: link: description' in text[2], text
+    assert '[resource: no uri]' in text[2], text
     assert 'plain' in text[2] and '{"answer": 42}' in text[2], text
     assert 'timed out' in text[3] and text[4] == 'reply\n{}', text
     notice = json.loads((cwd / 'cancelled').read_text())
@@ -335,6 +361,23 @@ enabled = false
             tty.close()
             provider.shutdown()
     env_config = config.read_text().replace('timeout_ms = 0', 'timeout_ms = 500')
+    config.write_text(env_config)
+    _, replies = bridge([], *(('mcp', dict(server='fixture', **args)) for args in (
+        dict(action='resources'), dict(action='prompts'), dict(resource='bad'),
+        dict(prompt='bad'), dict(resource='ok'), dict(prompt='ok'))))
+    text = [r['result']['content'][0]['text'] for r in replies]
+    assert len(json.loads(text[0])['resources']) == 65, text
+    assert 'nextCursor' in text[1] and 'partial' not in text[1], text
+    assert 'contents array' in text[2] and 'messages array' in text[3], text
+    assert json.loads(text[4]) == {'contents': []} and json.loads(text[5]) == {'messages': []}, text
+    for mode in ('--chatty', '--blocked'):
+        config.write_text(env_config.replace(']\ncwd', f'    "{mode}",\n]\ncwd'))
+        _, replies = bridge([], ('mcp', dict(server='fixture', tool='env', arguments={'data': 'x' * 262144})))
+        reply = replies[0]['result']
+        if mode == '--blocked':
+            assert reply['isError'] and 'timed out' in reply['content'][0]['text'], reply
+        else:
+            assert not reply['isError'], reply
     config.write_text(env_config + '\n[servers.fixture.env]\nMCP_TEST = "table-value"\n')
     _, replies = bridge([], ('mcp', dict(server='fixture', tool='env')))
     assert json.loads(replies[0]['result']['content'][0]['text']) == {'MCP_TEST': 'table-value', 'MCP_OVERRIDE': 'base', 'PATH': env['PATH'], 'HOME': str(work)}
@@ -355,7 +398,7 @@ headers = {{ X-Configured = "yes", Authorization = "Bearer secret" }}
             _, replies = bridge([], ('mcp', dict(server='web', tool='http-test')))
             assert replies[0]['result']['content'][0]['text'] == 'sse', replies
             assert [r.get('method') for r in Streamable.requests].count('notifications/initialized') == 2
-            assert any(r.get('id') == 'http-ping' and 'method' not in r for r in Streamable.requests)
+            assert any(r.get('id') == PING_ID and 'method' not in r for r in Streamable.requests)
             config.write_text(f'''[servers.web]
 url = "http://127.0.0.1:{web.server_port}/mcp"
 auth = "secret"
@@ -366,6 +409,9 @@ X-Configured = "yes"
             assert [r.get('method') for r in Streamable.requests].count('notifications/initialized') == 3
         finally:
             web.shutdown()
+    for escape in (r'\r', r'\n', r'\u0000'):
+        config.write_text(f'[servers.bad]\nurl = "http://localhost/{escape}bad"\n')
+        run('mcp', 'list', ok=False)
     config.write_text('[servers.bad]\ncommand = "broken"\nargs = [true]\n')
     run('mcp', 'list', ok=False)
 

@@ -96,23 +96,25 @@ export struct CopilotSessionOpts
 end
 
 export struct CopilotClient
-	transport:       u32
-	perm_policy:     u32
-	proto_ver:       u32
-	connected:       u32
-	rd_fd:           i64
-	wr_fd:           i64
-	stderr_fd:       i64
-	child_pid:       i64
-	next_id:         i64
-	idle_timeout_ms: i64
-	progress:        *progress.Progress
-	on_tool_call:    function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool
-	tool_call_ctx:   u64
-	rx:              buf.Buf
-	tx:              buf.Buf
-	last_err:        buf.Buf
-	stderr_tail:     buf.Buf
+	transport:        u32
+	perm_policy:      u32
+	proto_ver:        u32
+	connected:        u32
+	rd_fd:            i64
+	wr_fd:            i64
+	stderr_fd:        i64
+	child_pid:        i64
+	next_id:          i64
+	idle_timeout_ms:  i64
+	progress:         *progress.Progress
+	on_tool_call:     function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool
+	tool_call_ctx:    u64
+	transport_broken: bool
+	rx:               buf.Buf
+	tx:               buf.Buf
+	last_err:         buf.Buf
+	stderr_tail:      buf.Buf
+	unsettled_sid:    buf.Buf
 end
 
 region text
@@ -170,16 +172,18 @@ function drain_stderr(c: *CopilotClient)
 		return
 	end
 	local tmp: [1024]u8
-	while c.stderr_fd >= 0 do
+	local iters: usize = 0
+	while c.stderr_fd >= 0 and iters < 16 do
 		local n = host.fd_read(c.stderr_fd, &tmp[0], 1024)
 		if n > 0 then
 			append_stderr_tail(c, &tmp[0] as *const u8, n as usize)
+			iters = iters + 1
 			continue
 		end
 		if n == -4 then
 			continue // EINTR
 		end
-		if n == -11 then
+		if n == -11 or n == -35 then
 			break // EAGAIN / EWOULDBLOCK
 		end
 		// EOF (0) or fatal read error
@@ -212,6 +216,9 @@ export function copilot_client_stderr(c: *const CopilotClient): (*const u8, usiz
 end
 
 function write_all_fd(c: *CopilotClient, fd: i64, ptr: *const u8, len: usize, prog: *progress.Progress, timeout_ms: i64): i32
+	if c.transport_broken then
+		return STATUS_ERR
+	end
 	local off: usize = 0
 	local deadline: u64 = 0
 	if timeout_ms > 0 then
@@ -219,6 +226,7 @@ function write_all_fd(c: *CopilotClient, fd: i64, ptr: *const u8, len: usize, pr
 	end
 	while off < len do
 		if check_cancelled(prog) then
+			if off > 0 then c.transport_broken = true end
 			return STATUS_CANCELLED
 		end
 		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
@@ -230,16 +238,18 @@ function write_all_fd(c: *CopilotClient, fd: i64, ptr: *const u8, len: usize, pr
 		if n == -4 then
 			continue // retry -EINTR
 		end
-		if n == -11 then
+		if n == -11 or n == -35 then
 			// Non-blocking EAGAIN: drain stderr to avoid pipe deadlock and poll POLLOUT.
 			drain_stderr(c)
 			if check_cancelled(prog) then
+				if off > 0 then c.transport_broken = true end
 				return STATUS_CANCELLED
 			end
 			local wait_ms: i64 = progress.WAIT_MS as i64
 			if deadline ~= 0 then
 				local now = host.time_mono_ns()
 				if now >= deadline then
+					if off > 0 then c.transport_broken = true end
 					return STATUS_TIMEOUT
 				end
 				local rem = ((deadline - now + 999999) / 1000000) as i64
@@ -249,22 +259,28 @@ function write_all_fd(c: *CopilotClient, fd: i64, ptr: *const u8, len: usize, pr
 			if (prog as u64) ~= 0 then
 				local pw = progress.wait_ms(prog as *const progress.Progress, deadline)
 				if pw < 0 then
+					if off > 0 then c.transport_broken = true end
 					return STATUS_TIMEOUT
 				end
 				if pw < wait_ms then wait_ms = pw end
 			end
 			local pr = host.poll_fd_write(fd, wait_ms)
 			if pr < 0 and pr ~= -4 then
+				if off > 0 then c.transport_broken = true end
 				return STATUS_ERR
 			end
 			continue
 		end
+		if off > 0 then c.transport_broken = true end
 		return STATUS_ERR
 	end
 	return STATUS_OK
 end
 
 function send_framed_ex(c: *CopilotClient, json_ptr: *const u8, json_len: usize, prog: *progress.Progress, timeout_ms: i64): i32
+	if c.transport_broken then
+		return STATUS_ERR
+	end
 	buf.buf_clear(&c.tx)
 	local cap_need = json_len + 64
 	if not buf.buf_reserve(&c.tx, cap_need) then
@@ -705,15 +721,36 @@ function handle_v3_permission_doc(
 	return send_framed_ex(c, out_req.ptr as *const u8, n as usize, prog, 30000) == STATUS_OK
 end
 
+function mark_session_unsettled(c: *CopilotClient, session_id: *const u8, session_id_len: usize)
+	buf.buf_clear(&c.unsettled_sid)
+	if session_id_len > 0 and (session_id as u64) ~= 0 then
+		local _ = buf.buf_push_bytes(&c.unsettled_sid, session_id, session_id_len)
+	end
+end
+
+function is_session_unsettled(c: *const CopilotClient, session_id: *const u8, session_id_len: usize): bool
+	if c.unsettled_sid.len == 0 then
+		return false
+	end
+	return buf.bytes_eq(c.unsettled_sid.ptr as *const u8, c.unsettled_sid.len, session_id, session_id_len)
+end
+
 function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len: usize, prog: *progress.Progress)
 	progress.ack_cancel(prog)
+	if c.transport_broken then
+		mark_session_unsettled(c, session_id, session_id_len)
+		progress.settle_cancel(prog, false)
+		return
+	end
 	local params: buf.Buf
 	if not buf.buf_init(&params, session_id_len + 32) then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
 	defer buf.buf_free(&params)
 	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) or not buf.buf_push_byte(&params, 125) then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
@@ -733,23 +770,27 @@ function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len:
 
 	local enc_buf: buf.Buf
 	if not buf.buf_init(&enc_buf, params.len + 128) then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
 	defer buf.buf_free(&enc_buf)
 	local enc_n = mcp.encode_request(&req, enc_buf.ptr, enc_buf.cap as u64)
 	if enc_n <= 0 then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
 	// Send with prog=nil and bounded write timeout so cancellation flag doesn't block abort transmission.
 	if send_framed_ex(c, enc_buf.ptr as *const u8, enc_n as usize, 0 as *progress.Progress, ABORT_WRITE_TIMEOUT_MS) ~= STATUS_OK then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
 
 	local frame: buf.Buf
 	if not buf.buf_init(&frame, 2048) then
+		mark_session_unsettled(c, session_id, session_id_len)
 		progress.settle_cancel(prog, false)
 		return
 	end
@@ -765,9 +806,7 @@ function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len:
 			break
 		end
 		local rem_ms = ((grace_deadline - now + 999999) / 1000000) as i64
-		if abort_acked and rem_ms > 50 then
-			rem_ms = 50
-		end
+		if rem_ms < 1 then rem_ms = 1 end
 		local r = recv_frame(c, rem_ms, &frame, 0 as *progress.Progress)
 		if r <= 0 then
 			break
@@ -775,7 +814,7 @@ function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len:
 		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
 			continue
 		end
-		if (msg.kind == mcp.RESULT or msg.kind == mcp.ERROR) and msg.id_kind == mcp.ID_INT and msg.id_int == abort_id then
+		if msg.kind == mcp.RESULT and msg.id_kind == mcp.ID_INT and msg.id_int == abort_id then
 			abort_acked = true
 		elseif msg.kind == mcp.REQUEST then
 			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8, 0 as *const CopilotStreamCallbacks, 0 as *progress.Progress)
@@ -789,10 +828,19 @@ function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len:
 				if ev_idx < 0 then ev_idx = 0 end
 				local etype: buf.Buf
 				if buf.buf_init(&etype, 64) then
-					if json_str_field(&pdoc, ev_idx, "type", 4, &etype) then
-						if buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.idle", 12) or buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.error", 13) then
-							turn_settled = true
+					local sid_b: buf.Buf
+					if buf.buf_init(&sid_b, 64) then
+						local has_sid = json_str_field(&pdoc, 0, "sessionId", 9, &sid_b)
+						if not has_sid then
+							has_sid = json_str_field(&pdoc, ev_idx, "sessionId", 9, &sid_b)
 						end
+						local match_sid = has_sid and buf.bytes_eq(sid_b.ptr as *const u8, sid_b.len, session_id, session_id_len)
+						if match_sid and json_str_field(&pdoc, ev_idx, "type", 4, &etype) then
+							if buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.idle", 12) or buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.error", 13) then
+								turn_settled = true
+							end
+						end
+						buf.buf_free(&sid_b)
 					end
 					buf.buf_free(&etype)
 				end
@@ -803,8 +851,12 @@ function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len:
 			end
 		end
 	end
+	local _unused_ack = abort_acked
+	if not turn_settled then
+		mark_session_unsettled(c, session_id, session_id_len)
+	end
 	drain_stderr(c)
-	progress.settle_cancel(prog, abort_acked or turn_settled)
+	progress.settle_cancel(prog, turn_settled)
 end
 
 // ============================================================================
@@ -839,6 +891,14 @@ export function copilot_client_init(c: *CopilotClient, opts: *const CopilotOpts)
 		buf.buf_free(&c.last_err)
 		return false
 	end
+	if not buf.buf_init(&c.unsettled_sid, 64) then
+		buf.buf_free(&c.rx)
+		buf.buf_free(&c.tx)
+		buf.buf_free(&c.last_err)
+		buf.buf_free(&c.stderr_tail)
+		return false
+	end
+	c.transport_broken = false
 	if opts.transport == TRANSPORT_FDS then
 		c.rd_fd = opts.rd_fd
 		c.wr_fd = opts.wr_fd
@@ -911,6 +971,8 @@ export function copilot_client_start(c: *CopilotClient, opts: *const CopilotOpts
 		c.rd_fd = fds[1]
 		c.stderr_fd = fds[2]
 	end
+	c.transport_broken = false
+	buf.buf_clear(&c.unsettled_sid)
 	c.connected = 1
 	return true
 end
@@ -941,6 +1003,7 @@ export function copilot_client_stop(c: *CopilotClient)
 			end
 		end
 		c.connected = 0
+		c.transport_broken = false
 		c.rd_fd = -1
 		c.wr_fd = -1
 		c.stderr_fd = -1
@@ -950,6 +1013,7 @@ export function copilot_client_stop(c: *CopilotClient)
 	buf.buf_free(&c.tx)
 	buf.buf_free(&c.last_err)
 	buf.buf_free(&c.stderr_tail)
+	buf.buf_free(&c.unsettled_sid)
 end
 
 function call_raw_prog(
@@ -961,7 +1025,7 @@ function call_raw_prog(
 	out_result: *buf.Buf,
 	prog: *progress.Progress
 ): i32
-	if c.connected == 0 then
+	if c.connected == 0 or c.transport_broken then
 		return STATUS_ERR
 	end
 	c.next_id = c.next_id + 1
@@ -1138,10 +1202,6 @@ export function copilot_session_create_ex(
 				return STATUS_ERR
 			end
 		end
-		if opts.on_tool_call ~= nil then
-			c.on_tool_call = opts.on_tool_call
-			c.tool_call_ctx = opts.tool_call_ctx
-		end
 	end
 	if not buf.buf_push_byte(&params, 125) then
 		return STATUS_ERR
@@ -1159,6 +1219,16 @@ export function copilot_session_create_ex(
 	end
 	if not json_str_field(&rdoc, 0, "sessionId", 9, out_session_id) then
 		return STATUS_ERR
+	end
+	if (opts as u64) ~= 0 and opts.on_tool_call ~= nil then
+		c.on_tool_call = opts.on_tool_call
+		c.tool_call_ctx = opts.tool_call_ctx
+	else
+		c.on_tool_call = nil
+		c.tool_call_ctx = 0
+	end
+	if is_session_unsettled(c, out_session_id.ptr as *const u8, out_session_id.len) then
+		buf.buf_clear(&c.unsettled_sid)
 	end
 	return STATUS_OK
 end
@@ -1207,6 +1277,15 @@ export function copilot_session_send(
 	end
 	local prog = effective_prog(c, opt_prog)
 
+	if c.connected == 0 or c.transport_broken then
+		record_err_with_stderr(c, "copilot transport broken")
+		return STATUS_ERR
+	end
+	if is_session_unsettled(c, session_id, session_id_len) then
+		buf.buf_clear(&c.last_err)
+		record_err_with_stderr(c, "copilot session unsettled after abort")
+		return STATUS_ERR
+	end
 	if check_cancelled(prog) then
 		progress.ack_cancel(prog)
 		progress.settle_cancel(prog, true)
@@ -1214,15 +1293,10 @@ export function copilot_session_send(
 	end
 
 	local params: buf.Buf
-	local res: buf.Buf
 	if not buf.buf_init(&params, prompt_len + session_id_len + 128) then
 		return STATUS_ERR
 	end
 	defer buf.buf_free(&params)
-	if not buf.buf_init(&res, 256) then
-		return STATUS_ERR
-	end
-	defer buf.buf_free(&res)
 
 	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) then
 		return STATUS_ERR
@@ -1231,14 +1305,44 @@ export function copilot_session_send(
 		return STATUS_ERR
 	end
 
+	c.next_id = c.next_id + 1
+	local send_req_id = c.next_id
+	local send_req: mcp.RequestDesc
+	send_req.id_kind = mcp.ID_INT
+	send_req._pad = 0
+	send_req.id_int = send_req_id
+	send_req.id_str = 0 as *const u8
+	send_req.id_str_len = 0
+	send_req.method = "session.send"
+	send_req.method_len = 12
+	send_req.params_json = params.ptr as *const u8
+	send_req.params_len = params.len as u64
+
+	local enc_buf: buf.Buf
+	if not buf.buf_init(&enc_buf, params.len + 160) then
+		return STATUS_ERR
+	end
+	defer buf.buf_free(&enc_buf)
+	local enc_n = mcp.encode_request(&send_req, enc_buf.ptr, enc_buf.cap as u64)
+	if enc_n <= 0 then
+		return STATUS_ERR
+	end
+
 	progress.set_phase(prog, progress.PHASE_WAITING_PROVIDER)
-	local send_rc = call_raw_prog(c, "session.send", 12, params.ptr as *const u8, params.len, &res, prog)
-	if send_rc == STATUS_CANCELLED then
-		abort_session(c, session_id, session_id_len, prog)
+	local wr_st = send_framed_ex(c, enc_buf.ptr as *const u8, enc_n as usize, prog, 30000)
+	if wr_st == STATUS_CANCELLED then
+		progress.ack_cancel(prog)
+		if c.transport_broken then
+			mark_session_unsettled(c, session_id, session_id_len)
+			progress.settle_cancel(prog, false)
+		else
+			progress.settle_cancel(prog, true)
+		end
 		return STATUS_CANCELLED
 	end
-	if send_rc ~= STATUS_OK then
-		return send_rc
+	if wr_st ~= STATUS_OK then
+		record_err_with_stderr(c, "copilot write failed")
+		return wr_st
 	end
 
 	local frame: buf.Buf
@@ -1258,11 +1362,22 @@ export function copilot_session_send(
 	defer buf.buf_free(&detail)
 
 	local msg: mcp.RpcMessage
+	local send_reply_seen = false
+	local turn_done = false
+	local turn_done_deadline: u64 = 0
 	local got_deltas = false
 	local last_activity_ns = host.time_mono_ns()
 	while true do
 		local wait_ms: i64 = -1
-		if idle_ms > 0 then
+		if turn_done then
+			local now = host.time_mono_ns()
+			if now >= turn_done_deadline then
+				drain_stderr(c)
+				return STATUS_OK
+			end
+			wait_ms = ((turn_done_deadline - now + 999999) / 1000000) as i64
+			if wait_ms < 1 then wait_ms = 1 end
+		elseif idle_ms > 0 then
 			local now = host.time_mono_ns()
 			local idle_ns = (idle_ms as u64) * 1000000
 			if now >= last_activity_ns + idle_ns then
@@ -1277,10 +1392,24 @@ export function copilot_session_send(
 
 		local r = recv_frame(c, wait_ms, &frame, prog)
 		if r == STATUS_CANCELLED then
-			abort_session(c, session_id, session_id_len, prog)
+			if turn_done then
+				drain_stderr(c)
+				return STATUS_OK
+			end
+			if c.transport_broken then
+				mark_session_unsettled(c, session_id, session_id_len)
+				progress.ack_cancel(prog)
+				progress.settle_cancel(prog, false)
+			else
+				abort_session(c, session_id, session_id_len, prog)
+			end
 			return STATUS_CANCELLED
 		end
 		if r == 0 then
+			if turn_done then
+				drain_stderr(c)
+				return STATUS_OK
+			end
 			if idle_ms > 0 and host.time_mono_ns() >= last_activity_ns + (idle_ms as u64) * 1000000 then
 				buf.buf_clear(&c.last_err)
 				record_err_with_stderr(c, "copilot idle timeout")
@@ -1289,13 +1418,31 @@ export function copilot_session_send(
 			continue
 		end
 		if r < 0 then
+			if turn_done then
+				drain_stderr(c)
+				return STATUS_OK
+			end
 			record_err_with_stderr(c, "copilot stream read failed")
 			return STATUS_ERR
 		end
 		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
 			continue
 		end
-		if msg.kind == mcp.REQUEST then
+		if msg.kind == mcp.RESULT and msg.id_kind == mcp.ID_INT and msg.id_int == send_req_id then
+			last_activity_ns = host.time_mono_ns()
+			progress.mark_progress(prog)
+			send_reply_seen = true
+			if turn_done then
+				drain_stderr(c)
+				return STATUS_OK
+			end
+		elseif msg.kind == mcp.ERROR and msg.id_kind == mcp.ID_INT and msg.id_int == send_req_id then
+			buf.buf_clear(&c.last_err)
+			local eptr = ((frame.ptr as u64) + msg.error_msg.off) as *const u8
+			local _ = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
+			record_err_with_stderr(c, "copilot session.send error")
+			return STATUS_ERR
+		elseif msg.kind == mcp.REQUEST then
 			last_activity_ns = host.time_mono_ns()
 			progress.mark_progress(prog)
 			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8, cb_ptr, prog)
@@ -1407,11 +1554,15 @@ export function copilot_session_send(
 							if (usage as u64) ~= 0 and usage.total_tokens == 0 and (usage.input_tokens > 0 or usage.output_tokens > 0) then
 								usage.total_tokens = usage.input_tokens + usage.output_tokens
 							end
-							buf.buf_free(&etype)
-							buf.buf_free(&sid_b)
-							json.json_doc_free(&pdoc)
-							drain_stderr(c)
-							return STATUS_OK
+							if send_reply_seen then
+								buf.buf_free(&etype)
+								buf.buf_free(&sid_b)
+								json.json_doc_free(&pdoc)
+								drain_stderr(c)
+								return STATUS_OK
+							end
+							turn_done = true
+							turn_done_deadline = host.time_mono_ns() + ABORT_GRACE_NS
 						elseif buf.bytes_eq(et_p, et_l, "session.error", 13) then
 							buf.buf_clear(&c.last_err)
 							local _em = json_str_field(&pdoc, data_idx, "message", 7, &c.last_err)
@@ -1458,7 +1609,13 @@ export function copilot_session_destroy(c: *CopilotClient, session_id: *const u8
 	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) or not buf.buf_push_byte(&params, 125) then
 		return STATUS_ERR
 	end
-	return copilot_call_raw(c, "session.destroy", 15, params.ptr as *const u8, params.len, &res)
+	local rc = copilot_call_raw(c, "session.destroy", 15, params.ptr as *const u8, params.len, &res)
+	c.on_tool_call = nil
+	c.tool_call_ctx = 0
+	if is_session_unsettled(c, session_id, session_id_len) then
+		buf.buf_clear(&c.unsettled_sid)
+	end
+	return rc
 end
 
 end
