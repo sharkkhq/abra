@@ -630,7 +630,11 @@ function sync_acp_client(a: *AgentState): bool
 		if not acp.acp_client_configure(&a.acp_cli, a.cwd.ptr as *const u8, a.readonly_mode, a.sys_prompt.ptr as *const u8, a.sys_prompt.len) then
 			return false
 		end
-		return acp.acp_client_set_recall(&a.acp_cli, &a.messages, a.view.consumed)
+		local recall_end = a.view.consumed
+		if a.acp_cli.session_active ~= 0 and a.acp_cli.recall_boundary > recall_end then
+			recall_end = a.acp_cli.recall_boundary
+		end
+		return acp.acp_client_set_recall(&a.acp_cli, &a.messages, recall_end)
 	end
 	a.p_cfg.acp_cli = 0 as *u8
 	agent_reset_acp_session(a)
@@ -4092,6 +4096,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 			return -1
 		end
+		local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
 		// A live ACP conversation already has the prefix. A fresh one needs Abra's transcript.
 		local warm = a.acp_cli.session_active ~= 0 and previous_len > 0
 		if not warm or context.pressure(&a.view, a.messages.len, fixed_context(a), window_size(a)) then
@@ -4108,6 +4113,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				if size > 0 then ptr = wire; len = size end
 			end
 			if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ptr, len) or not buf.buf_push_byte(&msg_arr, 93) then return -1 end
+		elseif peer and previous_len > 0 then
+			local recall_end: usize = 0
+			if not context.render_acp_handoff(&a.view, &a.messages, context.ACP_HANDOFF_MAX_BYTES, &msg_arr, &recall_end) then return -1 end
+			if recall_end > a.view.consumed and not acp.acp_client_set_recall(&a.acp_cli, &a.messages, recall_end) then return -1 end
 		end
 		local t0 = host.time_mono_ns()
 		local reply: prov.LlmReply
@@ -4131,7 +4140,6 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		// An external ACP loop may invoke tools outside the native dispatcher.
 		// Bracket its effectful interval so a killed peer cannot appear settled.
-		local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
 		local external = a.has_session ~= 0 and a.readonly_mode == 0 and peer
 		if external and not save_record(a, sess.REC_CUSTOM, journal.DIRECT_START, "acp", 3) then
 			prov.llm_reply_free(&reply); return -1

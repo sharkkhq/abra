@@ -11,6 +11,19 @@ export const FOLD_ASSISTANT: u32 = 2
 export const FOLD_OBSERVATION: u32 = 3
 export const FOLD_TOOL_CALL: u32 = 4
 
+// Conservative single-prompt byte budget for cold ACP conversation handoffs.
+// Keeps `Current request:` safely below per-user-message truncation limits on
+// ACP peers (e.g. Antigravity) while exposing the full canonical transcript via
+// `--recall` (`read(path="session:<ord>")` / `grep(path="session:")`).
+export const ACP_HANDOFF_MAX_BYTES: usize = 32768
+const ACP_HANDOFF_OVERHEAD: usize = 128
+
+struct HandoffSpan
+	start: usize
+	len: usize
+	is_tool: u32
+end
+
 export struct Fold
 	start_ord:  u64
 	end_ord:    u64
@@ -594,6 +607,212 @@ export function inspect_message(messages: *const buf.Buf, ordinal: u64, out: *bu
 		return json.json_unescape(&doc, c, out)
 	end
 	return buf.buf_push_bytes(out, raw_obj, raw_len)
+end
+
+function slice_with_inputs(st: *const State, src: *const buf.Buf, start: usize, stop: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if start >= stop then return true end
+	local pos = start
+	local i: usize = 0
+	local edits = st.inputs.ptr as *const Input
+	while i < st.inputs.len / sizeof(Input) do
+		local e = &edits[i]
+		if e.start >= pos and e.stop <= stop then
+			if not buf.buf_push_bytes(out, ((src.ptr as u64) + (pos as u64)) as *const u8, e.start - pos) or
+				not buf.buf_push_bytes(out, e.wire.ptr, e.wire.len) then return false end
+			pos = e.stop
+		end
+		i += 1
+	end
+	return buf.buf_push_bytes(out, ((src.ptr as u64) + (pos as u64)) as *const u8, stop - pos)
+end
+
+function emit_handoff_array(out: *buf.Buf, prefix: *const buf.Buf, tail: *const buf.Buf, cur_ptr: *const u8, cur_len: usize): bool
+	buf.buf_clear(out)
+	if not buf.buf_push_byte(out, 91) then return false end
+	local has_prev = false
+	if (prefix as u64) ~= 0 and prefix.len > 0 then
+		if not buf.buf_push_bytes(out, prefix.ptr, prefix.len) then return false end
+		has_prev = true
+	end
+	if (tail as u64) ~= 0 and tail.len > 0 then
+		if has_prev and not buf.buf_push_byte(out, 44) then return false end
+		if not buf.buf_push_bytes(out, tail.ptr, tail.len) then return false end
+		has_prev = true
+	end
+	if has_prev and not buf.buf_push_byte(out, 44) then return false end
+	return buf.buf_push_bytes(out, cur_ptr, cur_len) and buf.buf_push_byte(out, 93)
+end
+
+// Bound a cold ACP handoff (`out`) to `max_bytes` so the peer never tail-truncates
+// the user's `Current request:`. Never mutates `st`. When compaction/omission is
+// needed, sets `*out_recall` to the canonical byte boundary of all prior messages
+// so the caller can expose them verbatim via `--recall` (`session:<ord>`).
+export function render_acp_handoff(st: *const State, messages: *const buf.Buf, max_bytes: usize, out: *buf.Buf, out_recall: *usize): bool
+	if (out_recall as u64) ~= 0 then out_recall[0] = 0 end
+	if (st as u64) == 0 or (messages as u64) == 0 or (out as u64) == 0 or messages.len == 0 then return true end
+	if max_bytes > ACP_HANDOFF_OVERHEAD and out.len + ACP_HANDOFF_OVERHEAD <= max_bytes then return true end
+
+	local wrapped: buf.Buf
+	if not buf.buf_init(&wrapped, messages.len + 2) then return false end
+	defer buf.buf_free(&wrapped)
+	if not buf.buf_push_byte(&wrapped, 91) or not buf.buf_push_bytes(&wrapped, messages.ptr, messages.len) or not buf.buf_push_byte(&wrapped, 93) then
+		return false
+	end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, wrapped.ptr, wrapped.len) or doc.count == 0 or doc.toks[0].kind ~= json.JSON_ARR then return false end
+	local count = doc.toks[0].size as u64
+	if count <= 1 then return true end
+	local prev_count = count - 1
+	local prev_obj = json.json_arr_get(&doc, 0, (prev_count - 1) as u32)
+	local last_obj = json.json_arr_get(&doc, 0, (count - 1) as u32)
+	if prev_obj < 0 or last_obj < 0 then return false end
+	local prev_end = (doc.toks[prev_obj as usize].end_off as usize) - 1
+	local last_start = (doc.toks[last_obj as usize].start as usize) - 1
+	if prev_end > messages.len or last_start >= messages.len then return false end
+
+	local cur_ptr = ((messages.ptr as u64) + (last_start as u64)) as *const u8
+	local cur_len = messages.len - last_start
+	if st.inputs.len > 0 then
+		local wire, size = latest(st, last_start)
+		if size > 0 then cur_ptr = wire; cur_len = size end
+	end
+
+	local reserved = ACP_HANDOFF_OVERHEAD + cur_len
+	local history_budget: usize = 0
+	if max_bytes > reserved then history_budget = max_bytes - reserved end
+	if (out_recall as u64) ~= 0 then out_recall[0] = prev_end end
+
+	local tmp: State
+	host.mem_zero(&tmp as *u8, sizeof(State))
+	tmp.inputs = st.inputs
+	defer do host.mem_zero(&tmp.inputs as *u8, sizeof(buf.Buf)) end
+
+	local prefix: buf.Buf
+	local tail_buf: buf.Buf
+	if not buf.buf_init(&prefix, 0) or not buf.buf_init(&tail_buf, 0) then
+		buf.buf_free(&prefix)
+		buf.buf_free(&tail_buf)
+		return false
+	end
+	defer buf.buf_free(&prefix)
+	defer buf.buf_free(&tail_buf)
+
+	// Stage 1: Keep recent prior turns verbatim (~1/3 budget) and fold older turns.
+	if history_budget >= 512 then
+		local cut: u64 = 0
+		local off: usize = 0
+		local previous: usize = 0
+		local i: u64 = 0
+		local obj = json.json_arr_get(&doc, 0, 0)
+		while i < prev_count and obj >= 0 do
+			if not role(&doc, obj, "tool", 4) then
+				if prev_end - previous <= history_budget / 3 then cut = i; off = previous; break end
+				cut = i; off = previous
+			end
+			previous = (doc.toks[obj as usize].end_off as usize) - 1
+			obj = doc.toks[obj as usize].next_sib
+			i += 1
+		end
+		if cut > 0 and cut < prev_count and off + 1 < prev_end then
+			if not slice_with_inputs(st, messages, off + 1, prev_end, &tail_buf) then return false end
+			if tail_buf.len < history_budget then
+				local allowance = history_budget / (cut as usize)
+				if allowance == 0 then allowance = 1 end
+				while true do
+					if not project(&doc, cut, allowance, &prefix, 0 as *buf.Buf, &tmp, false) then return false end
+					local need = prefix.len + tail_buf.len
+					if prefix.len > 0 and tail_buf.len > 0 then need += 1 end
+					if need <= history_budget then
+						return emit_handoff_array(out, &prefix, &tail_buf, cur_ptr, cur_len)
+					end
+					if allowance > 0 then
+						allowance = allowance / 2
+					elseif not tmp.coarse then
+						tmp.coarse = true
+					else
+						break
+					end
+				end
+			end
+		end
+	end
+
+	// Stage 2: Coarse-fold all prior messages (keeps user prompts verbatim).
+	tmp.coarse = true
+	if not project(&doc, prev_count, 0, &prefix, 0 as *buf.Buf, &tmp, false) then return false end
+	if history_budget > 0 and prefix.len <= history_budget then
+		return emit_handoff_array(out, &prefix, 0 as *const buf.Buf, cur_ptr, cur_len)
+	end
+
+	// Stage 3: Drop oldest coarse messages cleanly at JSON message boundaries,
+	// preserving newest turns and pointing to full recall via `session:1-N`.
+	local marker: buf.Buf
+	if not buf.buf_init(&marker, 192) then return false end
+	defer buf.buf_free(&marker)
+	local mok = buf.buf_push_cstr(&marker, "{\"role\":\"system\",\"content\":\"[Earlier messages omitted from ACP handoff to fit prompt size limit; inspect with read(path=\\\"session:1-") and
+		buf.buf_push_u64(&marker, prev_count) and
+		buf.buf_push_cstr(&marker, "\\\") or grep(path=\\\"session:\\\").]\"}")
+	if not mok then return false end
+
+	if history_budget <= marker.len + 2 then
+		return emit_handoff_array(out, &marker, 0 as *const buf.Buf, cur_ptr, cur_len)
+	end
+
+	local cwrap: buf.Buf
+	if not buf.buf_init(&cwrap, prefix.len + 2) then return false end
+	defer buf.buf_free(&cwrap)
+	if not buf.buf_push_byte(&cwrap, 91) or not buf.buf_push_bytes(&cwrap, prefix.ptr, prefix.len) or not buf.buf_push_byte(&cwrap, 93) then
+		return false
+	end
+	local cdoc: json.JsonDoc
+	json.json_doc_init(&cdoc)
+	defer json.json_doc_free(&cdoc)
+	if not json.json_parse(&cdoc, cwrap.ptr, cwrap.len) or cdoc.count == 0 or cdoc.toks[0].kind ~= json.JSON_ARR then
+		return emit_handoff_array(out, &marker, 0 as *const buf.Buf, cur_ptr, cur_len)
+	end
+
+	local spans: buf.Buf
+	if not buf.buf_init(&spans, 0) then return false end
+	defer buf.buf_free(&spans)
+	local cobj = json.json_arr_get(&cdoc, 0, 0)
+	while cobj >= 0 do
+		local sp: HandoffSpan
+		sp.start = (cdoc.toks[cobj as usize].start as usize) - 1
+		sp.len = (cdoc.toks[cobj as usize].end_off as usize) - (cdoc.toks[cobj as usize].start as usize)
+		sp.is_tool = 0
+		if role(&cdoc, cobj, "tool", 4) then sp.is_tool = 1 end
+		if not buf.buf_push_bytes(&spans, &sp as *const u8, sizeof(HandoffSpan)) then return false end
+		cobj = cdoc.toks[cobj as usize].next_sib
+	end
+
+	local nc = spans.len / sizeof(HandoffSpan)
+	local sarr = spans.ptr as *const HandoffSpan
+	local keep_start = nc
+	local kept_bytes: usize = 0
+	local idx = nc
+	while idx > 0 do
+		idx -= 1
+		local add = sarr[idx].len
+		if keep_start < nc then add += 1 end
+		if marker.len + 1 + kept_bytes + add > history_budget then break end
+		kept_bytes += add
+		keep_start = idx
+	end
+	while keep_start < nc and sarr[keep_start].is_tool ~= 0 do
+		keep_start += 1
+	end
+
+	buf.buf_clear(&tail_buf)
+	local j = keep_start
+	while j < nc do
+		if tail_buf.len > 0 and not buf.buf_push_byte(&tail_buf, 44) then return false end
+		if not buf.buf_push_bytes(&tail_buf, ((prefix.ptr as u64) + (sarr[j].start as u64)) as *const u8, sarr[j].len) then return false end
+		j += 1
+	end
+	return emit_handoff_array(out, &marker, &tail_buf, cur_ptr, cur_len)
 end
 
 end

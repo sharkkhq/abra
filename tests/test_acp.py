@@ -588,6 +588,62 @@ def native_delegation(cmd, work, env):
     assert r.returncode == 0 and r.stdout.strip() == 'ack', (r.returncode, r.stdout, r.stderr)
 
 
+def handoff_acp(cmd, work, env):
+    """Cold ACP handoff on a long (>32 KiB) session stays bounded, preserves Current request, and attaches recall."""
+    root = work / 'handoff'
+    root.mkdir()
+    (root / '.git').mkdir()
+    henv = dict(env,
+                ABRA_TEST_LOG=str(root / 'requests'),
+                ABRA_TEST_MCP_LOG=str(root / 'mcp_configs'),
+                ABRA_TEST_MCP_RESULTS=str(root / 'mcp_results'),
+                ABRA_TEST_MCP_RUNNER=json.dumps(cmd[:-1]),
+                ABRA_TEST_ABRA=cmd[-1],
+                ABRA_TEST_RECALL='1')
+    proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'handoff-test',
+                             '--provider', 'acp', '--no-plugins'], cwd=root, env=henv,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        base = proc.stderr.readline().strip().split()[-1] + '/v1/sessions'
+        headers = {'Authorization': 'Bearer handoff-test', 'Content-Type': 'application/json'}
+
+        def call(suffix='', method='POST', **fields):
+            data = None if method == 'GET' else json.dumps(fields).encode()
+            req = urllib.request.Request(base + suffix, data, headers, method=method)
+            with urllib.request.urlopen(req, timeout=20) as response:
+                return json.load(response)
+
+        sid = call()['id']
+        # Build >40 KiB of history in the warm ACP session.
+        big = 'X' * 3600
+        for i in range(12):
+            reply = call(f'/{sid}/prompt', message=f'handoff-turn-{i} {big}')
+            assert reply['text'] == 'ack', reply
+        # Force a cold ACP handoff by switching model (retires warm worker).
+        call(f'/{sid}', method='PATCH', model='acp/gemini-4-hydrogen-high')
+        final_msg = 'LATEST_USER_REQUEST_MUST_NOT_BE_TRUNCATED'
+        reply = call(f'/{sid}/prompt', message=final_msg)
+        assert reply['text'] == 'ack', reply
+
+        turns = [json.loads(s) for s in (root / 'requests').read_text().splitlines()]
+        handoff_text = turns[-1][1]
+        assert len(handoff_text.encode()) <= 32768, f'handoff exceeded 32 KiB: {len(handoff_text.encode())}'
+        ctx, cur = handoff_text.split('\nCurrent request:\n')
+        assert cur == final_msg, cur
+        prior = json.loads(ctx.split('\n', 1)[1])
+        assert any('session:' in m.get('content', '') for m in prior), prior
+
+        # Verify --recall was attached to the cold-handoff ACP session and stays readable.
+        configs = [json.loads(s) for s in (root / 'mcp_configs').read_text().splitlines()]
+        assert '--recall' in configs[-1]['args'], configs[-1]
+        # Next warm turn must keep the recall fd alive (sync_acp_client must not clear it).
+        reply2 = call(f'/{sid}/prompt', message='warm-after-handoff')
+        assert reply2['text'] == 'ack', reply2
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
@@ -597,6 +653,7 @@ def main():
         history(cmd, work, env)
         native_delegation(cmd, work, env)
         recall_acp(cmd, work, env)
+        handoff_acp(cmd, work, env)
         interactive(cmd, work, env)
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
                                 env=env, timeout=10, check=True, capture_output=True, text=True)

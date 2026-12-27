@@ -139,6 +139,70 @@ export function main(): i64
 	check(not context.render(&st, &msgs, 2000, 300, true, &out), "irreducible false")
 	check(out.len == 0, "irreducible output clear")
 
+	// ACP cold handoff: small history untouched, recall == 0
+	buf.buf_clear(&msgs)
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"hello\"},{\"role\":\"user\",\"content\":\"next step\"}"), "handoff small")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 100000, false, &out), "handoff small render")
+	local recall_end: usize = 999
+	check(context.render_acp_handoff(&st, &msgs, 4096, &out, &recall_end), "handoff small call")
+	check(recall_end == 0 and has(&out, "next step") and has(&out, "hello"), "handoff small untouched")
+
+	// ACP cold handoff Stage 1/2: long bulky assistant replies fold while keeping recent turn & current request intact
+	buf.buf_clear(&msgs)
+	local hi: usize = 0
+	while hi < 6 do
+		if hi > 0 then check(buf.buf_push_byte(&msgs, 44), "handoff comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"turn prompt "), "handoff u")
+		check(buf.buf_push_u64(&msgs, hi as u64), "handoff u num")
+		check(buf.buf_push_cstr(&msgs, "\"},{\"role\":\"assistant\",\"content\":\"reply "), "handoff a")
+		check(buf.buf_push_u64(&msgs, hi as u64), "handoff a num")
+		check(buf.buf_push_byte(&msgs, 32), "handoff sp")
+		local pj: usize = 0
+		while pj < 16 do
+			check(buf.buf_push_cstr(&msgs, "verbose_assistant_payload_0123456789abcdef_"), "handoff pad")
+			pj += 1
+		end
+		check(buf.buf_push_cstr(&msgs, "\"}"), "handoff a end")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"CURRENT_ACP_REQUEST_MUST_SURVIVE\"}"), "handoff cur")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "handoff bulky render")
+	check(out.len > 2048, "handoff bulky exceeds budget")
+	check(context.render_acp_handoff(&st, &msgs, 2048, &out, &recall_end), "handoff bulky compact")
+	check(valid_array(&out), "handoff bulky valid json")
+	check(out.len + 128 <= 2048, "handoff bulky within budget")
+	check(recall_end > 0 and recall_end < msgs.len, "handoff bulky sets recall boundary")
+	check(has(&out, "CURRENT_ACP_REQUEST_MUST_SURVIVE"), "handoff bulky preserves current request")
+	check(has(&out, "session:"), "handoff bulky includes session recall refs")
+	check(st.boundary == 0 and st.consumed == 0, "handoff does not mutate view state")
+
+	// ACP cold handoff Stage 3: even coarse user-only history exceeding budget drops oldest turns cleanly
+	buf.buf_clear(&msgs)
+	hi = 0
+	while hi < 24 do
+		if hi > 0 then check(buf.buf_push_byte(&msgs, 44), "handoff3 comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"long_user_prompt_number_"), "handoff3 u")
+		check(buf.buf_push_u64(&msgs, hi as u64), "handoff3 num")
+		check(buf.buf_push_cstr(&msgs, "_abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijklmnopqrstuvwxyz\"}"), "handoff3 u end")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"FINAL_STAGE3_PROMPT\"}"), "handoff3 cur")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "handoff3 render")
+	check(context.render_acp_handoff(&st, &msgs, 1024, &out, &recall_end), "handoff3 compact")
+	check(valid_array(&out), "handoff3 valid json")
+	check(out.len + 128 <= 1024, "handoff3 within budget")
+	check(recall_end > 0, "handoff3 sets recall")
+	check(has(&out, "FINAL_STAGE3_PROMPT"), "handoff3 preserves current request")
+	check(has(&out, "session:1-24"), "handoff3 emits recall range")
+	check(has(&out, "long_user_prompt_number_23"), "handoff3 keeps newest prior turn")
+	check(not has(&out, "long_user_prompt_number_0_"), "handoff3 omits oldest turn")
+
 	context.free(&st)
 	buf.buf_free(&msgs)
 	buf.buf_free(&out)
