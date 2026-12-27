@@ -925,10 +925,10 @@ export function link_session(c: *const RemoteClient, port: u16, id: *const buf.B
 end
 
 export function link_snapshot(c: *const RemoteClient, port: u16, id: *const buf.Buf, page: *buf.Buf): i64
-	return link_snapshot_cancel(c, port, id, page, 0 as *progress.Progress)
+	return link_snapshot_cancel(c, port, id, page, 0 as *progress.Progress, 0 as *i32)
 end
 
-export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *const buf.Buf, page: *buf.Buf, ui: *progress.Progress): i64
+export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *const buf.Buf, page: *buf.Buf, ui: *progress.Progress, out_status: *i32): i64
 	if (c as u64) == 0 or (id as u64) == 0 then return -1 end
 	// Both managed endpoints have the form http://IPv4:port.
 	local url = &c.base_url
@@ -966,6 +966,10 @@ export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *con
 		if n <= 0 or not buf.buf_push_bytes(&r.headers, &bytes[0], n as usize) then return -1 end
 		local last, done = buf.bytes_find(r.headers.ptr, r.headers.len, "\r\n\r\n", 4, 0)
 		if done then
+			if last >= 12 and (out_status as u64) ~= 0 and buf.bytes_eq(r.headers.ptr, 9, "HTTP/1.1 ", 9) then
+				local sc, sc_ok = buf.parse_u64(&r.headers.ptr[9], 3)
+				if sc_ok then out_status[0] = sc as i32 end
+			end
 			if last < 12 or not buf.bytes_eq(r.headers.ptr, 12, "HTTP/1.1 200", 12) then return -1 end
 			local at, found = buf.bytes_find(r.headers.ptr, last, "\r\nAbra-Snapshot: ", 17, 0)
 			if found and (page as u64) ~= 0 then
@@ -1009,9 +1013,9 @@ function attach_worker(arg: *u8)
 	ui.on_tick = attach_cancelled
 	ui.cancel_fd = job.notify as i32
 	job.cli.progress = &ui
-	job.link_fd = link_snapshot_cancel(&job.cli, job.port, &job.session_id, 0 as *buf.Buf, &ui)
-	job.ok = false
 	job.status_code = 0
+	job.link_fd = link_snapshot_cancel(&job.cli, job.port, &job.session_id, 0 as *buf.Buf, &ui, &job.status_code)
+	job.ok = false
 	if job.link_fd > 0 then
 		if not job.fetch_page then
 			job.ok = true
@@ -1296,13 +1300,13 @@ function _sse_valid_done(data: *const buf.Buf): bool
 	defer json.json_doc_free(&doc)
 	local ok_idx = json.json_obj_get(&doc, 0, "ok", 2)
 	if ok_idx >= 0 then
-		local _val, is_bool = json.json_as_bool_loose(&doc, ok_idx)
-		return is_bool
+		local tok = json.json_tok_get(&doc, ok_idx)
+		return (tok as u64) ~= 0 and tok.kind == json.JSON_BOOL
 	end
 	local err_idx = json.json_obj_get(&doc, 0, "isError", 7)
 	if err_idx >= 0 then
-		local _eval, is_ebool = json.json_as_bool_loose(&doc, err_idx)
-		return is_ebool
+		local etok = json.json_tok_get(&doc, err_idx)
+		return (etok as u64) ~= 0 and etok.kind == json.JSON_BOOL
 	end
 	return false
 end
@@ -1400,10 +1404,12 @@ function _sse_process(st: *_SseState): i32
 					end
 				end
 				st.seen_data = 1
-			elseif (st.cursor as u64) ~= 0 and buf.bytes_starts_with(&st.rx.ptr[p], llen, "id: ", 4) then
-				local id, valid = buf.parse_u64(&st.rx.ptr[p + 4], llen - 4)
+			elseif (st.cursor as u64) ~= 0 and buf.bytes_starts_with(&st.rx.ptr[p], llen, "id:", 3) then
+				local id_off: usize = 3
+				if id_off < llen and st.rx.ptr[p + id_off] == 32 then id_off += 1 end
+				local id, valid = buf.parse_u64(&st.rx.ptr[p + id_off], llen - id_off)
 				if valid then st.frame_id = id end
-			elseif buf.bytes_eq(&st.rx.ptr[p], llen, "event: done", 11) then
+			elseif buf.bytes_eq(&st.rx.ptr[p], llen, "event: done", 11) or buf.bytes_eq(&st.rx.ptr[p], llen, "event:done", 10) then
 				st.frame_is_done = true
 			end
 			p = nl + 1
@@ -1441,6 +1447,10 @@ function _client_sse_chunk(ctx_u: u64, ptr: *const u8, len: usize): i32
 end
 
 export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, skill: *const buf.Buf, files: *const buf.Buf, auto_title: bool, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
+	return client_send_prompt_sse_req(c, id_ptr, id_len, msg_ptr, msg_len, skill, files, auto_title, 0 as *const buf.Buf, sse_cb_fn, sse_ctx, disconnected)
+end
+
+export function client_send_prompt_sse_req(c: *const RemoteClient, id_ptr: *const u8, id_len: usize, msg_ptr: *const u8, msg_len: usize, skill: *const buf.Buf, files: *const buf.Buf, auto_title: bool, req_id: *const buf.Buf, sse_cb_fn: u64, sse_ctx: u64, disconnected: *bool): bool
 	if (c as u64) == 0 or (id_ptr as u64) == 0 or id_len == 0 then
 		return false
 	end
@@ -1448,7 +1458,7 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 		return false
 	end
 	local body: buf.Buf
-	if not buf.buf_init(&body, msg_len + 96) then
+	if not buf.buf_init(&body, msg_len + 160) then
 		return false
 	end
 	defer buf.buf_free(&body)
@@ -1459,6 +1469,9 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	else ok = ok and buf.buf_push_json_str(&body, msg_ptr, msg_len) end
 	if (skill as u64) ~= 0 then
 		ok = ok and buf.buf_push_cstr(&body, ",\"skill\":") and buf.buf_push_json_str(&body, skill.ptr, skill.len)
+	end
+	if (req_id as u64) ~= 0 and req_id.len > 0 then
+		ok = ok and buf.buf_push_cstr(&body, ",\"requestId\":") and buf.buf_push_json_str(&body, req_id.ptr, req_id.len)
 	end
 	if auto_title then ok = ok and buf.buf_push_cstr(&body, ",\"autoTitle\":true") end
 	if c.include_messages ~= 0 then ok = ok and buf.buf_push_cstr(&body, ",\"includeMessages\":true,\"localTurn\":true") end
@@ -1478,6 +1491,24 @@ export function client_send_prompt_sse(c: *const RemoteClient, id_ptr: *const u8
 	r.body_len = body.len
 
 	return receive_events(&r, id_ptr, id_len, sse_cb_fn, sse_ctx, disconnected, 0 as *bool)
+end
+
+export function client_get_request(c: *const RemoteClient, sess_id: *const buf.Buf, req_id: *const buf.Buf, out_body: *buf.Buf, out_status: *i32): bool
+	if (c as u64) == 0 or (sess_id as u64) == 0 or (req_id as u64) == 0 or req_id.len == 0 then return false end
+	if (out_status as u64) ~= 0 then out_status[0] = 0 end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "GET", 3, 0) then return false end
+	defer _req_free(&r)
+	if not _req_url_session(&r, sess_id.ptr, sess_id.len, "/requests/") then return false end
+	if not buf.buf_push_bytes(&r.url, req_id.ptr, req_id.len) then return false end
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local rc = _req_exec(&r, &resp)
+	if (out_status as u64) ~= 0 then out_status[0] = resp.status_code as i32 end
+	if rc ~= 0 or not _resp_ok(&resp) then return false end
+	if (out_body as u64) ~= 0 then return _copy_resp_body(&resp, out_body) end
+	return true
 end
 
 export function follow_turn(c: *RemoteClient, id: *const buf.Buf, cb: u64, ctx: u64, disconnected: *bool): bool

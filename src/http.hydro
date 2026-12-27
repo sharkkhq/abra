@@ -1775,8 +1775,14 @@ function _http_request_impl(
 	local road_handshake = (device as u64) ~= 0 and buf.bytes_starts_with(path_ptr, path_len, "/road/", 6)
 	local cap_body = safe_mode or road_handshake
 	local read_deadline = safe_deadline_ns
+	local road_sse_idle_ns: u64 = 0
 	if road_handshake then read_deadline = host.time_mono_ns() + _SAFE_IDLE_MS * 1000000
-	elseif (device as u64) ~= 0 and chunk_cb_fn == 0 then read_deadline = host.time_mono_ns() + 15000000000 end
+	elseif (device as u64) ~= 0 and chunk_cb_fn == 0 then read_deadline = host.time_mono_ns() + 15000000000
+	elseif (device as u64) ~= 0 and chunk_cb_fn ~= 0 then
+		// Road SSE streams emit `: ping` every 15s; 45s without any bytes indicates a half-open stream.
+		road_sse_idle_ns = 45000000000
+		read_deadline = host.time_mono_ns() + road_sse_idle_ns
+	end
 	local tmp: [8192]u8
 	local dec: [3]u64
 	local attempt: i32 = 0
@@ -2004,6 +2010,7 @@ function _http_request_impl(
 				saw_eof = true
 				break
 			end
+			if road_sse_idle_ns ~= 0 then read_deadline = host.time_mono_ns() + road_sse_idle_ns end
 			if out.first_byte_ns == 0 then out.first_byte_ns = host.time_mono_ns() end
 			if cap_body and recv_buf.len > _SAFE_MAX_BODY + _SAFE_MAX_HEADER_BLOCK then return HTTP_ERR_LIMIT end
 			if not buf.buf_push_bytes(&recv_buf, &tmp[0] as *const u8, n as usize) then
