@@ -103,16 +103,19 @@ struct ServerContext
 end
 
 struct _RemoteSseCtx
-	a:         *AgentState
-	to_tui:    u32
-	saw_delta: u32
-	saw_done:  u32
-	saw_error: u32
-	reported:  bool
-	model: buf.Buf
-	agent: buf.Buf
-	wall_ms: u64
-	out_final: *buf.Buf
+	a:             *AgentState
+	to_tui:        u32
+	saw_delta:     u32
+	saw_msg_delta: u32
+	saw_done:      u32
+	saw_error:     u32
+	reported:      bool
+	model:         buf.Buf
+	agent:         buf.Buf
+	msg_text:      buf.Buf
+	wall_ms:       u64
+	started_ns:    u64
+	out_final:     *buf.Buf
 end
 
 struct _SubTaskMeta
@@ -164,6 +167,7 @@ export struct AgentState
 	messages:         buf.Buf // comma-separated JSON objects (no outer [])
 	cards:            buf.Buf // display-only completions, separate from provider history
 	peer_text:        *const buf.Buf
+	peer_msg_started_ns: u64
 	journal_failed: bool
 	uncertain: bool
 	view: context.State
@@ -928,14 +932,17 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 	local name: buf.Buf
 	local args: buf.Buf
 	local target: buf.Buf
+	local deferred: buf.Buf
 	local _text = buf.buf_init(&text, 0)
 	local _name = buf.buf_init(&name, 0)
 	local _args = buf.buf_init(&args, 0)
 	local _target = buf.buf_init(&target, 0)
+	local _def = buf.buf_init(&deferred, 0)
 	defer buf.buf_free(&text)
 	defer buf.buf_free(&name)
 	defer buf.buf_free(&args)
 	defer buf.buf_free(&target)
+	defer buf.buf_free(&deferred)
 	local call: i32 = -1
 	if replace and pos > 0 then tui.tui_append_notice_cstr(t, tui.TUI_NOTIFY_INFO, "Scroll up for earlier messages.") end
 	local reply = json.json_arr_get(doc, json.json_obj_get(doc, 0, "responses", 9), 0)
@@ -946,16 +953,16 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 		local _body = extract_str_arg(doc, i, "content", 7, &text)
 		local assistant = buf.bytes_eq(role, n, "assistant", 9)
 		if assistant then tui.tui_stream_begin(t) end
-		local start: usize = 0
 		local native: i32 = -1
 		local response: i32 = -1
+		buf.buf_clear(&deferred)
 		while reply >= 0 and positive_field(doc, reply, "message", 0) <= pos do
-			response = reply
+			if positive_field(doc, reply, "message", 0) == pos then response = reply end
 			reply = doc.toks[reply as usize].next_sib
 		end
 		while saved >= 0 and (i < 0 or positive_field(doc, saved, "message", 0) <= pos) do
 			if json.json_obj_get(doc, saved, "responseModel", 13) >= 0 then
-				response = saved
+				if positive_field(doc, saved, "message", 0) == pos then response = saved end
 				saved = doc.toks[saved as usize].next_sib
 				continue
 			end
@@ -965,14 +972,14 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 				continue
 			end
 			local offset = positive_field(doc, saved, "offset", 0) as usize
-			if assistant and offset > start and offset <= text.len then
-				tui.tui_stream_delta(t, &text.ptr[start], offset - start)
-				start = offset
+			if assistant and offset > 0 then
+				local _push = buf.buf_push_bytes(&deferred, &saved as *const u8, 4)
+			else
+				local _name_ok = extract_str_arg(doc, saved, "name", 4, &name)
+				local _target_ok = extract_str_arg(doc, saved, "target", 6, &target)
+				local _output = extract_str_arg(doc, saved, "output", 6, &args)
+				replay_tool_card(t, doc, saved, saved, &name, &target, &args)
 			end
-			local _name_ok = extract_str_arg(doc, saved, "name", 4, &name)
-			local _target_ok = extract_str_arg(doc, saved, "target", 6, &target)
-			local _output = extract_str_arg(doc, saved, "output", 6, &args)
-			replay_tool_card(t, doc, saved, saved, &name, &target, &args)
 			saved = doc.toks[saved as usize].next_sib
 		end
 		if i < 0 then break end
@@ -980,13 +987,27 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 		if buf.bytes_eq(role, n, "user", 4) then
 			tui.commit_prompt_to_transcript(t, &text)
 		elseif assistant then
-			if start < text.len then tui.tui_stream_delta(t, &text.ptr[start], text.len - start) end
+			if text.len > 0 then tui.tui_stream_delta(t, text.ptr, text.len) end
 			tui.tui_stream_end(t)
 			call = json.json_arr_get(doc, json.json_obj_get(doc, i, "tool_calls", 10), 0)
-			if call < 0 and text.len > 0 then
+			if text.len > 0 then
+				buf.buf_clear(&name)
+				buf.buf_clear(&args)
 				local _model = extract_str_arg(doc, response, "responseModel", 13, &name)
 				local _agent = extract_str_arg(doc, response, "agent", 5, &args)
 				tui.tui_response_meta(t, &text, &args, &name, positive_field(doc, response, "wall_ms", 0))
+			end
+			tui.tui_flush_pending_tools(t)
+			local di: usize = 0
+			local dcnt = deferred.len / 4
+			local dptr = deferred.ptr as *const i32
+			while di < dcnt do
+				local card = dptr[di]
+				local _name_ok = extract_str_arg(doc, card, "name", 4, &name)
+				local _target_ok = extract_str_arg(doc, card, "target", 6, &target)
+				local _output = extract_str_arg(doc, card, "output", 6, &args)
+				replay_tool_card(t, doc, card, card, &name, &target, &args)
+				di += 1
 			end
 		elseif call >= 0 and buf.bytes_eq(role, n, "tool", 4) then
 			local fn = json.json_obj_get(doc, call, "function", 8)
@@ -1437,6 +1458,17 @@ function agent_append_assistant_msg(a: *AgentState, reply: *const prov.LlmReply)
 	elseif reply.text.len > 0 then
 		if not save_record(a, sess.REC_ASSISTANT, 0, reply.text.ptr, reply.text.len) then return false end
 	end
+	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
+end
+
+function agent_append_assistant_text(a: *AgentState, ptr: *const u8, len: usize): bool
+	if len == 0 then return true end
+	local obj: buf.Buf
+	if not buf.buf_init(&obj, len + 64) then return false end
+	defer buf.buf_free(&obj)
+	if not buf.buf_push_cstr(&obj, "{\"role\":\"assistant\",\"content\":") or
+		not buf.buf_push_json_str(&obj, ptr, len) or not buf.buf_push_byte(&obj, 125) then return false end
+	if not save_record(a, sess.REC_ASSISTANT, 0, ptr, len) then return false end
 	return agent_append_msg_raw(a, obj.ptr as *const u8, obj.len)
 end
 
@@ -3003,7 +3035,7 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 	return 0
 end
 
-function save_response_meta(a: *AgentState, started_ns: u64): bool
+function save_response_meta(a: *AgentState, started_ns: u64, out_card: *buf.Buf): bool
 	local ms = (host.time_mono_ns() - started_ns) / 1000000
 	local card: buf.Buf
 	local spec: buf.Buf
@@ -3014,12 +3046,28 @@ function save_response_meta(a: *AgentState, started_ns: u64): bool
 	defer buf.buf_free(&spec)
 	if not buf.buf_init(&label, 0) then return false end
 	defer buf.buf_free(&label)
-	return append_model_spec(a, &spec, a.p_cfg.model.len) and display_spec(&label, spec.ptr, spec.len, false) and
+	local ok = append_model_spec(a, &spec, a.p_cfg.model.len) and display_spec(&label, spec.ptr, spec.len, false) and
 		buf.buf_push_cstr(&card, "{\"responseModel\":") and buf.buf_push_json_str(&card, label.ptr, label.len) and
 		buf.buf_push_cstr(&card, ",\"agent\":") and buf.buf_push_json_str(&card, a.active_agent_name.ptr, a.active_agent_name.len) and
 		buf.buf_push_cstr(&card, ",\"message\":") and buf.buf_push_u64(&card, a.msg_count - 1) and
 		buf.buf_push_cstr(&card, ",\"wall_ms\":") and buf.buf_push_u64(&card, ms) and buf.buf_push_byte(&card, 125) and
 		save_record(a, sess.REC_CUSTOM, journal.RESPONSE_META, card.ptr, card.len) and journal.append(&a.cards, card.ptr, card.len)
+	if ok and (out_card as u64) ~= 0 then ok = tab_buf_copy(out_card, card.ptr, card.len) end
+	return ok
+end
+
+function send_message_end(a: *AgentState, card: *const buf.Buf): bool
+	if a.sse_out_fd < 0 then return true end
+	if (card as u64) == 0 or card.len == 0 then
+		local boundary = "{\"messageEnd\":true}"
+		return server.server_sse_send(a.sse_out_fd, "message_end", boundary, buf.cstr_len(boundary))
+	end
+	local b: buf.Buf
+	if not buf.buf_init(&b, card.len + 36) then return false end
+	defer buf.buf_free(&b)
+	return buf.buf_push_cstr(&b, "{\"messageEnd\":true,\"response\":") and
+		buf.buf_push_bytes(&b, card.ptr, card.len) and buf.buf_push_byte(&b, 125) and
+		server.server_sse_send(a.sse_out_fd, "message_end", b.ptr, b.len)
 end
 
 // A peer can interleave tools with chunks of a single assistant message.
@@ -3027,8 +3075,10 @@ function save_peer_card(a: *AgentState, name: *const buf.Buf, target: *const buf
 	local card: buf.Buf
 	if not buf.buf_init(&card, 0) then return false end
 	defer buf.buf_free(&card)
+	local offset: usize = 0
+	if a.peer_text.len > a.acp_cli.msg_start then offset = a.peer_text.len - a.acp_cli.msg_start end
 	return buf.buf_push_cstr(&card, "{\"message\":") and buf.buf_push_u64(&card, a.msg_count) and
-		buf.buf_push_cstr(&card, ",\"offset\":") and buf.buf_push_u64(&card, a.peer_text.len as u64) and
+		buf.buf_push_cstr(&card, ",\"offset\":") and buf.buf_push_u64(&card, offset as u64) and
 		buf.buf_push_cstr(&card, ",\"name\":") and buf.buf_push_json_str(&card, name.ptr, name.len) and
 		buf.buf_push_cstr(&card, ",\"target\":") and buf.buf_push_json_str(&card, target.ptr, target.len) and
 		buf.buf_push_cstr(&card, ",\"output\":") and buf.buf_push_json_str(&card, out.text.ptr, out.text.len) and
@@ -3050,6 +3100,29 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local _ki = buf.buf_init(&kind, 0)
 	defer buf.buf_free(&kind)
 	if not extract_str_arg(doc, idx, "sessionUpdate", 13, &kind) then return end
+	if buf.bytes_eq(kind.ptr, kind.len, "message_end", 11) then
+		if (a.peer_text as u64) == 0 then return end
+		if (a.title_text as u64) ~= 0 then
+			if a.peer_text.len > 0 and _title_stream_cb(a as u64, a.peer_text.ptr, 0) ~= 0 then a.p_cfg.aborted = 1 end
+			a.title_text = 0 as *buf.Buf
+		end
+		local start = a.acp_cli.msg_start
+		if start > a.peer_text.len then start = a.peer_text.len end
+		local len = a.peer_text.len - start
+		if len > 0 then
+			local card: buf.Buf
+			if not buf.buf_init(&card, 0) then a.p_cfg.aborted = 1; return end
+			defer buf.buf_free(&card)
+			if not agent_append_assistant_text(a, &a.peer_text.ptr[start], len) or
+				not save_response_meta(a, a.peer_msg_started_ns, &card) then
+				a.p_cfg.aborted = 1
+				return
+			end
+			a.peer_msg_started_ns = host.time_mono_ns()
+			if a.sse_out_fd >= 0 and not send_message_end(a, &card) then a.p_cfg.aborted = 1 end
+		end
+		return
+	end
 	if a.naming and buf.bytes_eq(kind.ptr, kind.len, "session_info_update", 19) then
 		// Session metadata is a fallback, never a replacement for the reply header.
 		if extract_str_arg(doc, idx, "title", 5, &kind) and kind.len > 0 and not tab_buf_copy(&a.peer_title, kind.ptr, kind.len) then a.p_cfg.aborted = 1 end
@@ -3920,7 +3993,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			a.title_text = &reply.text
 			a.p_cfg.stream_cb_fn = _title_stream_cb as u64
 		end
-		if peer and (a.has_session ~= 0 or a.sse_out_fd >= 0) then a.peer_text = &reply.text end
+		if peer and (a.has_session ~= 0 or a.sse_out_fd >= 0) then
+			a.peer_text = &reply.text
+			a.peer_msg_started_ns = t0
+		end
 		a.yield_on_steer = true
 		local ok = prov.provider_complete(
 			&a.p_cfg,
@@ -4010,8 +4086,21 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if not a.child_streamed then job_event(a as u64, host.proc_getpid(), progress.OUTPUT, reply.text.ptr, reply.text.len) end
 			if tc_cnt > 0 then job_event(a as u64, host.proc_getpid(), progress.OUTPUT, "\n", 1) end
 		end
+		local peer_tail_start: usize = 0
+		local peer_tail_len = reply.text.len
+		if peer then
+			peer_tail_start = a.acp_cli.msg_start
+			if peer_tail_start > reply.text.len then peer_tail_start = reply.text.len end
+			peer_tail_len = reply.text.len - peer_tail_start
+		end
 		if a.p_cfg.aborted == 0 or reply.text.len > 0 or tc_cnt > 0 then
-			if not agent_append_assistant_msg(a, &reply) then
+			local appended_ok = true
+			if peer then
+				if peer_tail_len > 0 then appended_ok = agent_append_assistant_text(a, &reply.text.ptr[peer_tail_start], peer_tail_len) end
+			else
+				appended_ok = agent_append_assistant_msg(a, &reply)
+			end
+			if not appended_ok then
 				if external then a.uncertain = true end
 				prov.llm_reply_free(&reply)
 				return -1
@@ -4043,13 +4132,25 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 
 		if tc_cnt == 0 then
 			settled = a.p_cfg.aborted == 0 or a.ui_progress.steered
-			if a.p_cfg.aborted == 0 and reply.text.len > 0 and not save_response_meta(a, started_ns) then
+			local final_ptr = reply.text.ptr as *const u8
+			local final_len = reply.text.len
+			local meta_start = t0
+			if peer then
+				meta_start = a.peer_msg_started_ns
+				if a.sse_out_fd >= 0 then
+					final_ptr = &reply.text.ptr[peer_tail_start]
+					final_len = peer_tail_len
+				end
+			end
+			local has_final_msg = reply.text.len > 0
+			if peer then has_final_msg = peer_tail_len > 0 end
+			if a.p_cfg.aborted == 0 and has_final_msg and not save_response_meta(a, meta_start, 0 as *buf.Buf) then
 				prov.llm_reply_free(&reply)
 				return -1
 			end
 			buf.buf_clear(out_final)
-			if reply.text.len > 0 then
-				local _fp = buf.buf_push_bytes(out_final, reply.text.ptr as *const u8, reply.text.len)
+			if final_len > 0 then
+				local _fp = buf.buf_push_bytes(out_final, final_ptr, final_len)
 			end
 			prov.llm_reply_free(&reply)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
@@ -4058,9 +4159,15 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			return 0
 		end
 
-		if a.sse_out_fd >= 0 and reply.text.len > 0 then
-			local boundary = "{\"messageEnd\":true}"
-			if not server.server_sse_send(a.sse_out_fd, "message_end", boundary, buf.cstr_len(boundary)) then a.p_cfg.aborted = 1 end
+		if a.p_cfg.aborted == 0 and reply.text.len > 0 then
+			local meta_card: buf.Buf
+			if not buf.buf_init(&meta_card, 0) then prov.llm_reply_free(&reply); return -1 end
+			local meta_ok = save_response_meta(a, t0, &meta_card)
+			if meta_ok and a.sse_out_fd >= 0 and not send_message_end(a, &meta_card) then a.p_cfg.aborted = 1 end
+			buf.buf_free(&meta_card)
+			if not meta_ok then prov.llm_reply_free(&reply); return -1 end
+		elseif a.sse_out_fd >= 0 and reply.text.len > 0 then
+			if not send_message_end(a, 0 as *const buf.Buf) then a.p_cfg.aborted = 1 end
 		end
 
 		// Execute tool calls in order, batching contiguous runs of >=2 bash/shell calls
@@ -9330,7 +9437,33 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	if json.json_obj_get(doc, 0, "messageEnd", 10) >= 0 then
 		if ctx.to_tui ~= 0 then
 			tui.tui_stream_end(&ctx.a.tui_st)
+			if ctx.msg_text.len > 0 then
+				local m_model: buf.Buf
+				local m_agent: buf.Buf
+				local _mi = buf.buf_init(&m_model, 0)
+				local _ai = buf.buf_init(&m_agent, 0)
+				defer buf.buf_free(&m_model)
+				defer buf.buf_free(&m_agent)
+				local m_wall: u64 = 0
+				local meta = json.json_obj_get(doc, 0, "response", 8)
+				if meta >= 0 and extract_str_arg(doc, meta, "responseModel", 13, &m_model) then
+					local _ag = extract_str_arg(doc, meta, "agent", 5, &m_agent)
+					m_wall = positive_field(doc, meta, "wall_ms", 0)
+				else
+					local _dm = display_spec(&m_model, ctx.a.tui_st.model_label.ptr, ctx.a.tui_st.model_label.len, false)
+					local _da = tab_buf_copy(&m_agent, ctx.a.active_agent_name.ptr, ctx.a.active_agent_name.len)
+					if ctx.started_ns > 0 then m_wall = (host.time_mono_ns() - ctx.started_ns) / 1000000 end
+				end
+				tui.tui_response_meta(&ctx.a.tui_st, &ctx.msg_text, &m_agent, &m_model, m_wall)
+			else
+				tui.tui_flush_pending_tools(&ctx.a.tui_st)
+			end
+			buf.buf_clear(&ctx.msg_text)
+			if (ctx.out_final as u64) ~= 0 then buf.buf_clear(ctx.out_final) end
+			ctx.saw_msg_delta = 0
+			ctx.started_ns = host.time_mono_ns()
 			tui.tui_stream_begin(&ctx.a.tui_st)
+			if not ctx.a.tui_st.replaying then tui.redraw_tab(&ctx.a.tui_st) end
 		end
 		return 0
 	end
@@ -9386,8 +9519,8 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			end
 		end
 		// Deltas may include progress before tool calls. Copy only the final answer.
-		if (ctx.to_tui ~= 0 or ctx.saw_delta == 0) and extract_str_arg(doc, 0, "text", 4, tmp) and tmp.len > 0 then
-			if ctx.saw_delta == 0 then
+		if (ctx.to_tui ~= 0 or ctx.saw_msg_delta == 0) and extract_str_arg(doc, 0, "text", 4, tmp) and tmp.len > 0 then
+			if ctx.saw_msg_delta == 0 then
 				if ctx.to_tui ~= 0 then tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr, tmp.len)
 				else local _w1 = host.fd_write_all(host.STDOUT_FD, tmp.ptr, tmp.len) end
 			end
@@ -9412,10 +9545,12 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 
 	if extract_str_arg(doc as *const json.JsonDoc, 0, "text", 4, tmp) and tmp.len > 0 then
 		ctx.saw_delta = 1
+		ctx.saw_msg_delta = 1
 		if ctx.to_tui ~= 0 then
 			if not ctx.a.tui_st.replaying and progress.tick(ctx.a.remote_cli.progress) then
 				return 1
 			end
+			local _mt = buf.buf_push_bytes(&ctx.msg_text, tmp.ptr as *const u8, tmp.len)
 			tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr as *const u8, tmp.len)
 		else
 			local _w2 = host.fd_write_all(host.STDOUT_FD, tmp.ptr as *const u8, tmp.len)
@@ -9816,6 +9951,7 @@ function apply_turn_snapshot(a: *AgentState, t: *SessionTab, doc: *const json.Js
 	ctx.a = a; ctx.to_tui = 1
 	defer buf.buf_free(&ctx.agent)
 	defer buf.buf_free(&ctx.model)
+	defer buf.buf_free(&ctx.msg_text)
 	a.following = true; a.tui_st.replaying = true
 	defer do a.following = false; a.tui_st.replaying = false end
 	tui.tui_stream_begin(&a.tui_st)
@@ -10736,7 +10872,11 @@ end
 function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, skill: *const buf.Buf, out_final: *buf.Buf): i32
 	local suspended = false
 	defer do
-		if not suspended then clear_pending_calls(a); tui.tui_jobs_finish(&a.tui_st) end
+		if not suspended then
+			tui.tui_flush_pending_tools(&a.tui_st)
+			clear_pending_calls(a)
+			tui.tui_jobs_finish(&a.tui_st)
+		end
 	end
 	a.ui_progress.cancelled = false
 	local t = tab_at(a, a.active_tab)
@@ -10792,10 +10932,12 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	host.mem_zero(&rctx as *u8, sizeof(_RemoteSseCtx))
 	defer buf.buf_free(&rctx.model)
 	defer buf.buf_free(&rctx.agent)
+	defer buf.buf_free(&rctx.msg_text)
 	rctx.a = a
 	rctx.to_tui = 1
+	rctx.started_ns = started_ns
 	rctx.out_final = out_final
-	if resume then rctx.saw_delta = t.saw_delta end
+	if resume then rctx.saw_delta = t.saw_delta; rctx.saw_msg_delta = t.saw_delta end
 	t.saw_delta = 0
 	local prior_total = t.history_offset + a.msg_count
 	local prior_turns = a.turn_count
@@ -10876,9 +11018,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		if rctx.model.len == 0 then
 			local _model = display_spec(&rctx.model, a.tui_st.model_label.ptr, a.tui_st.model_label.len, false)
 			local _agent = tab_buf_copy(&rctx.agent, a.active_agent_name.ptr, a.active_agent_name.len)
-			rctx.wall_ms = (host.time_mono_ns() - started_ns) / 1000000
+			rctx.wall_ms = (host.time_mono_ns() - rctx.started_ns) / 1000000
 		end
 		tui.tui_response_meta(&a.tui_st, out_final, &rctx.agent, &rctx.model, rctx.wall_ms)
+	else
+		tui.tui_flush_pending_tools(&a.tui_st)
 	end
 	if a.view.folded > prior_folded then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Earlier context folded. Use /context folds to inspect.") end
 	return 0

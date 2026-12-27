@@ -612,8 +612,15 @@ def main():
             tty.expect(b'uninterrupted')
             tty.expect(b'print(42)')
             tty.expect('╰──'.encode())
-            tty.expect('+ 1 grep · 1 read'.encode())
             tty.expect(b'ack')
+            tty.expect('+ 1 grep · 1 read'.encode())
+            rows = tty.redraw(108)
+            before_row = next(i for i, r in enumerate(rows) if 'Before tools.' in r)
+            unint_row = next(i for i, r in enumerate(rows) if 'uninterrupted' in r)
+            ack_row = next(i for i, r in enumerate(rows) if 'ack' in r)
+            tools_row = next(i for i, r in enumerate(rows) if '+ 1 grep · 1 read' in r)
+            footers = [i for i, r in enumerate(rows) if '⧉' in r]
+            assert len(footers) == 2 and before_row < footers[0] < unint_row < ack_row < footers[1] < tools_row, rows
             tty.send(b'\x0f')
             tty.expect(b'matched line')
             tty.expect(b'sample.txt')

@@ -23,9 +23,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
         msgs = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
         self.server.turns.append([m for m in msgs if m['role'] != 'system'])
         last = msgs[-1]
-        if last['role'] == 'user' and last['content'].endswith('inspect notes'):
+        if last['role'] == 'user' and last['content'].endswith(('inspect notes', 'inspect with preface')):
             delta = dict(tool_calls=[dict(index=0, id='read-note', type='function',
                          function=dict(name='read', arguments='{"path":"notes.txt"}'))])
+            if last['content'].endswith('inspect with preface'):
+                delta['content'] = '**PREFACE**'
             reason = 'tool_calls'
         else:
             title = 'Abra-Title: Active branch\n' if last['content'].endswith('keep this') else ''
@@ -316,6 +318,43 @@ def exercise(cmd, work, srv):
         tty.send(f'\x1b[<0;60;{pick_row}M\x1b[<0;60;{pick_row}m'.encode())
         tty.expect(b'Session topic 05')
         tty.expect(b'Follow up')
+    finally:
+        tty.close()
+
+    # Multi-message turn with tool calls: each assistant message gets its own
+    # footer and copy payload, with tool calls cleanly between messages, both
+    # live and on replay.
+    preface_answer = f'ANSWER_{len(srv.turns) + 2}'
+    tty = Terminal(base, work)
+    try:
+        tty.expect(b'What would you like')
+        tty.send(b'inspect with preface\r')
+        tty.expect(b'PREFACE')
+        tty.expect(b'+ 1 read')
+        tty.expect(preface_answer.encode())
+        tty.expect(' example · '.encode())
+        rows = tty.redraw(108)
+        preface_row = next(i for i, r in enumerate(rows) if 'PREFACE' in r)
+        tools_row = next(i for i, r in enumerate(rows) if '+ 1 read' in r)
+        answer_row = next(i for i, r in enumerate(rows) if preface_answer in r)
+        footers = [i for i, r in enumerate(rows) if '⧉' in r]
+        assert len(footers) == 2 and preface_row < footers[0] < tools_row < answer_row < footers[1], rows
+        copy_response(tty, 'PREFACE', 108)
+        copy_response(tty, preface_answer, 108)
+    finally:
+        tty.close()
+
+    tty = Terminal([*base, '--continue'], work)
+    try:
+        tty.expect(preface_answer.encode())
+        rows = tty.redraw(108)
+        preface_row = next(i for i, r in enumerate(rows) if 'PREFACE' in r)
+        tools_row = next(i for i, r in enumerate(rows) if '+ 1 read' in r)
+        answer_row = next(i for i, r in enumerate(rows) if preface_answer in r)
+        footers = [i for i, r in enumerate(rows) if '⧉' in r]
+        assert len(footers) == 2 and preface_row < footers[0] < tools_row < answer_row < footers[1], rows
+        copy_response(tty, 'PREFACE', 108)
+        copy_response(tty, preface_answer, 108)
     finally:
         tty.close()
 

@@ -93,6 +93,7 @@ export struct AcpClient
 	recall_fd:       i64
 	recall_boundary: usize
 	recall_path:     buf.Buf
+	msg_start:       usize
 end
 
 region text
@@ -2253,6 +2254,20 @@ end
 struct MessageStream
 	id: buf.Buf
 	between: bool
+	has_text: bool
+end
+
+function _emit_message_end(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
+	if not stream.has_text then return end
+	stream.has_text = false
+	if c.on_update ~= nil then
+		local ev: json.JsonDoc
+		json.json_doc_init(&ev)
+		defer json.json_doc_free(&ev)
+		local raw = "{\"sessionUpdate\":\"message_end\"}" as *const u8
+		if json.json_parse(&ev, raw, 31) then c.on_update(c.update_ctx, &ev, 0) end
+	end
+	c.msg_start = req.out_text.len
 end
 
 function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf, want: u64, stream: *MessageStream): i32
@@ -2313,6 +2328,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		// never asynchronous completions, to separate successive replies.
 		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
 			stream.between = true
+			if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
 			if used > 0 then c.context_used = used end
@@ -2339,6 +2355,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				c.tool_bytes += n
 			elseif _str_eq_tok(&doc, kind, "tool_call", 9) and not _str_eq_tok(&doc, status, "cancelled", 9) then
 				stream.between = true
+				if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
 			end
 			_activity_drain(c)
 			if _mirror(c, &doc, update, false) then return 0 end
@@ -2367,16 +2384,23 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if not buf.buf_push_bytes(&stream.id, id, size) then _set_error_cstr(c, "out of memory"); return -1 end
 	end
 	if (c.timing as u64) ~= 0 and c.timing.first_text == 0 then c.timing.first_text = host.time_mono_ns() end
-	// Join distinct messages once, identically for streaming, copying and replay.
+	// Separate distinct messages with a boundary for interactive streaming/replay,
+	// while keeping a blank line between them in out_text for print mode.
 	local out = req.out_text
+	if stream.between and stream.has_text then _emit_message_end(c, req, stream) end
 	if stream.between and out.len > 0 then
 		local breaks: usize = 0
 		while breaks < 2 and breaks < out.len and out.ptr[out.len - breaks - 1] == 10 do breaks += 1 end
 		local i: usize = 0
 		while breaks < 2 and i < tmp.len and tmp.ptr[i] == 10 do i += 1; breaks += 1 end
-		if breaks < 2 and _emit_text(c, req, "\n\n", 2 - breaks) ~= 0 then return -1 end
+		if breaks < 2 and not buf.buf_push_bytes(out, "\n\n", 2 - breaks) then
+			_set_error_cstr(c, "out of memory" as *const u8)
+			return -1
+		end
+		c.msg_start = out.len
 	end
 	stream.between = false
+	stream.has_text = true
 	return _emit_text(c, req, tmp.ptr, tmp.len)
 end
 
@@ -2468,6 +2492,8 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	local _id = buf.buf_init(&stream.id, 0)
 	defer buf.buf_free(&stream.id)
 	stream.between = false
+	stream.has_text = false
+	c.msg_start = 0
 	local cancel_until: u64 = 0
 	while true do
 		_activity_drain(c)
