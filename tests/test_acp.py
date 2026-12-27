@@ -227,6 +227,15 @@ def peer():
                         assert time.monotonic() < deadline
                         time.sleep(.01)
 
+                if text.endswith('usage-boundary events'):
+                    update('agent_message_chunk', messageId='m1', content=dict(type='text', text='Waiting for workers.'))
+                    update('usage_update', used=24, _meta={'antigravity': {'turnUsage': {'inputTokens': 12, 'outputTokens': 12}}})
+                    wait_for('usage-footer-visible')
+                    update('tool_call', name='schedule', rawInput=dict(prompt='poll'), toolCallId='sched1', status='completed', rawOutput='done')
+                    update('agent_message_chunk', messageId='m2', content=dict(type='text', text='\n\nFollow-up after tools.'))
+                    result = {'stopReason': 'end_turn'}
+                    send(id=req['id'], result=result)
+                    continue
                 split = text.endswith(('split events', 'tail events'))
                 identified = text.endswith('identified events')
                 if identified:
@@ -624,6 +633,29 @@ def main():
             tty.send(b'\x0f')
             tty.expect(b'matched line')
             tty.expect(b'sample.txt')
+        finally:
+            tty.close()
+        tty = Terminal([*cmd, '--no-plugins', '--provider', 'acp'], work, path=env['PATH'])
+        try:
+            tty.expect(b'What would you like')
+            tty.send(b'usage-boundary events\r')
+            tty.expect(b'Waiting for workers.')
+            # Footer must appear immediately on usage_update while the turn is still waiting.
+            tty.expect(b'copy')
+            (work / 'usage-footer-visible').write_text('ok')
+            tty.expect(b'Follow-up after tools.')
+            tty.expect(b'+ 1 schedule')
+            # Wait for the turn to finish and the composer to return to idle.
+            tty.expect(b'24/1.0M tokens')
+            rows = tty.redraw(108)
+            wait_row = next(i for i, r in enumerate(rows) if 'Waiting for workers.' in r)
+            tools_row = next(i for i, r in enumerate(rows) if '+ 1 schedule' in r)
+            follow_row = next(i for i, r in enumerate(rows) if 'Follow-up after tools.' in r)
+            footers = [i for i, r in enumerate(rows) if 'copy · ' in r]
+            assert len(footers) == 2 and wait_row < footers[0] < tools_row < follow_row < footers[1], rows
+            assert follow_row - tools_row == 2, f'expected single blank line after tool bar, got {follow_row - tools_row - 1}: {rows}'
+            assert tools_row - footers[0] == 2, f'expected single blank line before tool bar, got {tools_row - footers[0] - 1}: {rows}'
+            assert footers[0] - wait_row == 2, f'expected single blank line before footer, got {footers[0] - wait_row - 1}: {rows}'
         finally:
             tty.close()
         probe = subprocess.run([*cmd, '--provider', 'acp', '--mode', 'json', '-p', 'routine MCP error'],

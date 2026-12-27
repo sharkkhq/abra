@@ -127,6 +127,7 @@ main:
 	end
 
 emit_once host.text
+emit_once host.rodata
 emit_once chai_bridge.text
 emit_once mcp.text
 emit_once code_scan.text
@@ -164,7 +165,6 @@ emit_once aclient.text
 emit_once aacp.text
 emit_once tsuite.text
 
-emit_once host.rodata
 emit_once progress.rodata
 emit_once metrics.rodata
 align 1

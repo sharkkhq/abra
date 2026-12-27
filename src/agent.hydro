@@ -3207,6 +3207,19 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 				a.p_cfg.aborted = 1
 				return
 			end
+			if a.mode == MODE_TUI and a.sse_out_fd < 0 then
+				local wall = (host.time_mono_ns() - a.peer_msg_started_ns) / 1000000
+				local m_text: buf.Buf
+				m_text.ptr = &a.peer_text.ptr[start]; m_text.len = len; m_text.cap = len
+				local m_model: buf.Buf
+				local _mi = buf.buf_init(&m_model, 0)
+				defer buf.buf_free(&m_model)
+				local _dm = display_spec(&m_model, a.tui_st.model_label.ptr, a.tui_st.model_label.len, false)
+				tui.tui_stream_end(&a.tui_st)
+				tui.tui_response_meta(&a.tui_st, &m_text, &a.active_agent_name, &m_model, wall)
+				tui.tui_stream_begin(&a.tui_st)
+				if not a.tui_st.replaying then tui.redraw_tab(&a.tui_st) end
+			end
 			a.peer_msg_started_ns = host.time_mono_ns()
 			if a.sse_out_fd >= 0 and not send_message_end(a, &card) then a.p_cfg.aborted = 1 end
 		end
@@ -4320,6 +4333,13 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			local meta_card: buf.Buf
 			if not buf.buf_init(&meta_card, 0) then prov.llm_reply_free(&reply); return -1 end
 			local meta_ok = save_response_meta(a, t0, &meta_card)
+			if meta_ok and a.mode == MODE_TUI and a.sse_out_fd < 0 then
+				local m_model: buf.Buf
+				local _mi = buf.buf_init(&m_model, 0)
+				defer buf.buf_free(&m_model)
+				local _dm = display_spec(&m_model, a.tui_st.model_label.ptr, a.tui_st.model_label.len, false)
+				tui.tui_response_meta(&a.tui_st, &reply.text, &a.active_agent_name, &m_model, wall_ms)
+			end
 			if meta_ok and a.sse_out_fd >= 0 and not send_message_end(a, &meta_card) then a.p_cfg.aborted = 1 end
 			buf.buf_free(&meta_card)
 			if not meta_ok then prov.llm_reply_free(&reply); return -1 end

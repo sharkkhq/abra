@@ -71,6 +71,7 @@ main:
 emit_once scan_std.text
 emit_once scan_std.rodata
 emit_once host.text
+emit_once host.rodata
 emit_once cb.text
 emit_once buf.text
 emit_once progress.text
@@ -113,7 +114,6 @@ emit_once mcp_std.text
 emit_once code_scan.text
 emit_once toml_std.text
 
-emit_once host.rodata
 emit_once progress.rodata
 emit_once metrics.rodata
 emit_once attachments.rodata

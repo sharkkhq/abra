@@ -1126,7 +1126,7 @@ function _wait_response(c: *AcpClient, want: u64, timeout_ms: u64, result: *buf.
 			end
 			continue
 		end
-		if event.user_data == 2 then _activity_drain(c) end
+		if event.user_data == 2 then _activity_drain(c, 0 as *AcpPromptReq, 0 as *MessageStream) end
 		if event.user_data ~= 0 then continue end
 		local nread = host.fd_read(c.rd_fd, &chunk[0], 8192)
 		if nread == -4 or nread == -11 or nread == -35 then
@@ -2220,7 +2220,7 @@ function _observe_tool(c: *AcpClient, ready: bool)
 	c.timing.tools += 1
 end
 
-function _activity_drain(c: *AcpClient)
+function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
 	if c.activity_rd < 0 then return end
 	local chunk: [8192]u8
 	while true do
@@ -2241,6 +2241,10 @@ function _activity_drain(c: *AcpClient)
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
 					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then
 						progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
+						if (stream as u64) ~= 0 then
+							stream.between = true
+							if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
+						end
 						local _seen = _mirror(c, &doc, 0, true)
 						_observe_tool(c, true)
 					end
@@ -2333,14 +2337,19 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
 			progress.set_phase(c.progress, progress.PHASE_STREAMING)
 			stream.between = true
-			if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
+			if stream.has_text then _emit_message_end(c, req, stream) end
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
 			if used > 0 then c.context_used = used end
 			local size = _get_num(&doc, update, "size")
 			if size > 0 then c.model_window = size end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
-			_read_usage(req, &doc, _get(&doc, meta, "turnUsage"))
+			local turn_usage = _get(&doc, meta, "turnUsage")
+			_read_usage(req, &doc, turn_usage)
+			if stream.has_text and (turn_usage >= 0 or stream.id.len == 0) then
+				stream.between = true
+				_emit_message_end(c, req, stream)
+			end
 		elseif _str_eq_tok(&doc, kind, "config_option_update", 20) then
 			if c.copilot then _update_tier(c, &doc, update) end
 			local base, _level = effort_parts(c.copilot, c.current_model.ptr, c.current_model.len)
@@ -2349,7 +2358,8 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
 			// Count inputs at start and one output at completion. Progress
 			// snapshots and duplicate representations of a result don't add up.
-			if _str_eq_tok(&doc, kind, "tool_call", 9) then
+			local is_call = _str_eq_tok(&doc, kind, "tool_call", 9)
+			if is_call then
 				local _input, n = json.json_raw_slice(&doc, _get(&doc, update, "rawInput"))
 				c.tool_bytes += n
 			end
@@ -2359,13 +2369,14 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				if output < 0 then output = _get(&doc, update, "content") end
 				local _output, n = json.json_raw_slice(&doc, output)
 				c.tool_bytes += n
-			elseif _str_eq_tok(&doc, kind, "tool_call", 9) and not _str_eq_tok(&doc, status, "cancelled", 9) then
+			end
+			if is_call and not _str_eq_tok(&doc, status, "cancelled", 9) then
 				stream.between = true
 				if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
 			end
-			_activity_drain(c)
+			_activity_drain(c, req, stream)
 			if _mirror(c, &doc, update, false) then return 0 end
-			if _str_eq_tok(&doc, kind, "tool_call", 9) then _observe_tool(c, false) end
+			if is_call then _observe_tool(c, false) end
 		end
 		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end
 		return 0
@@ -2385,7 +2396,13 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	if tmp.len == 0 then return 0 end
 	local id, size = json.json_raw_slice(&doc, _get(&doc, update, "messageId"))
 	if size > 0 then
-		if stream.id.len > 0 then stream.between = not buf.bytes_eq(stream.id.ptr, stream.id.len, id, size) end
+		if stream.id.len > 0 then
+			if not buf.bytes_eq(stream.id.ptr, stream.id.len, id, size) then
+				stream.between = true
+			elseif stream.has_text then
+				stream.between = false
+			end
+		end
 		buf.buf_clear(&stream.id)
 		if not buf.buf_push_bytes(&stream.id, id, size) then _set_error_cstr(c, "out of memory"); return -1 end
 	end
@@ -2504,7 +2521,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	c.msg_start = 0
 	local cancel_until: u64 = 0
 	while true do
-		_activity_drain(c)
+		_activity_drain(c, req, &stream)
 		if not _terminals_pump(c) then
 			_terminate_child(c)
 			return false
