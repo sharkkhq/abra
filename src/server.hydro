@@ -3333,9 +3333,30 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 			if idx < 0 then local _missing = _send_error(fd, 404, "not found"); return end
 			local s = server_session_at(srv, idx as usize)
 			if post then
-				_cancel(s)
+				local cancel_state: *const u8 = "settled"
+				if s.busy ~= 0 then
+					if s.settling then
+						cancel_state = "unconfirmed"
+					elseif s.cancelling then
+						cancel_state = "acknowledged"
+					else
+						_cancel(s)
+						if s.cancelling then cancel_state = "requested"
+						else cancel_state = "unconfirmed" end
+					end
+				end
 				fd.persistent = meta.persistent and fd.need == reqbuf.len
-				local _cancelled = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
+				local ab: buf.Buf
+				if buf.buf_init(&ab, 96) then
+					defer buf.buf_free(&ab)
+					local _ok_ab = buf.buf_push_cstr(&ab, "{\"ok\":true,\"cancelState\":\"") and
+						buf.buf_push_cstr(&ab, cancel_state) and
+						buf.buf_push_cstr(&ab, "\",\"busy\":") and
+						_bool(&ab, s.busy ~= 0) and buf.buf_push_byte(&ab, 125)
+					local _cancelled = _send_json_body(fd, 200, &ab)
+				else
+					local _cancelled = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
+				end
 			else
 				// Replay and subscribe in the same event-loop turn: no race
 				// between retrieving the prefix and following live deltas.

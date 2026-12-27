@@ -7,6 +7,7 @@ import "asm/host.asm" as host
 import "std/enc/codec.asm" as codec
 import "buf.hydro" as buf
 import "progress.hydro" as progress
+import "metrics.hydro" as metrics
 import "json.hydro" as json
 import "attachments.hydro" as attachments
 import "tools.hydro" as tools
@@ -266,6 +267,8 @@ export struct AgentState
 	prompt_hash_valid:     bool
 	prompt_rebuilds:       u64
 	prompt_prefix_changes: u64
+	turn_metrics:          metrics.TurnMetrics
+	rt_metrics:            metrics.RuntimeMetrics
 end
 
 region text
@@ -2694,8 +2697,43 @@ function open_activity_pipe(a: *AgentState, path: *const u8)
 	a.activity.fd = fd as i64
 	a.ui_progress.on_tick = _child_tick
 	a.ui_progress.on_activity = job_event
+	a.ui_progress.on_phase = phase_event
 	a.ui_progress.ctx = a as u64
 	a.ui_progress.has_input_fd = false
+end
+
+function phase_event(ctx: u64, phase: u8, cancel_state: u8)
+	local a = ctx as *AgentState
+	if (a as u64) == 0 or a.sse_out_fd < 0 then return end
+	local b: buf.Buf
+	if not buf.buf_init(&b, 96) then return end
+	defer buf.buf_free(&b)
+	local ps = progress.phase_cstr(phase)
+	local cs = progress.cancel_cstr(cancel_state)
+	if buf.buf_push_cstr(&b, "{\"type\":\"phase\",\"phase\":\"") and
+		buf.buf_push_cstr(&b, ps) and
+		buf.buf_push_cstr(&b, "\",\"cancelState\":\"") and
+		buf.buf_push_cstr(&b, cs) and
+		buf.buf_push_cstr(&b, "\"}") then
+		local _sent = server.server_sse_send(a.sse_out_fd, "phase", b.ptr, b.len)
+	end
+end
+
+function emit_turn_metrics_log(a: *AgentState)
+	if (a as u64) == 0 or (a.envp as u64) == 0 then return end
+	local mp, mn = buf.env_get(a.envp, "ABRA_METRICS_LOG", 16)
+	if (mp as u64) == 0 or mn == 0 then return end
+	local path: buf.Buf
+	local out: buf.Buf
+	if not buf.buf_init(&path, mn + 1) or not buf.buf_init(&out, 256) then
+		buf.buf_free(&path); buf.buf_free(&out); return
+	end
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&out)
+	if not buf.buf_push_bytes(&path, mp, mn) or not buf.buf_ensure_nul(&path) then return end
+	if metrics.turn_to_json(&a.turn_metrics, &out) then
+		local _em = metrics.emit_jsonl(path.ptr, out.ptr, out.len)
+	end
 end
 
 function activity_send(a: *AgentState, kind: *const u8, ptr: *const u8, n: usize): bool
@@ -3898,8 +3936,15 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	defer tui.tui_jobs_finish(&a.tui_st)
 	a.ui_progress.cancelled = false
 	a.ui_progress.steered = false
+	a.ui_progress.phase = progress.PHASE_IDLE
+	a.ui_progress.cancel_state = progress.CANCEL_NONE
+	progress.set_phase(&a.ui_progress, progress.PHASE_PREPARING)
 	local settled = false
 	local started_ns = host.time_mono_ns()
+	metrics.turn_init(&a.turn_metrics, 0 as *const u8, 0, 0 as *const u8, 0, a.turn_count + 1, false)
+	a.turn_metrics.submit_ns = started_ns
+	a.turn_metrics.send_ns = started_ns
+	a.turn_metrics.accepted_ns = started_ns
 	defer do
 		if a.mode == MODE_TUI and not settled and tui.tui_queue_count(&a.tui_st) > 0 then
 			tui.tui_queue_restore(&a.tui_st)
@@ -4143,6 +4188,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 
 		if tc_cnt == 0 then
+			progress.set_phase(&a.ui_progress, progress.PHASE_COMMITTING)
 			settled = a.p_cfg.aborted == 0 or a.ui_progress.steered
 			local final_ptr = reply.text.ptr as *const u8
 			local final_len = reply.text.len
@@ -4157,8 +4203,28 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			local has_final_msg = reply.text.len > 0
 			if peer then has_final_msg = peer_tail_len > 0 end
 			if a.p_cfg.aborted == 0 and has_final_msg and not save_response_meta(a, meta_start, 0 as *buf.Buf) then
+				progress.set_phase(&a.ui_progress, progress.PHASE_FAILED)
 				prov.llm_reply_free(&reply)
 				return -1
+			end
+			local now_done = host.time_mono_ns()
+			a.turn_metrics.provider_req_ns = reply.timing.sent
+			a.turn_metrics.provider_first_byte_ns = reply.timing.first_byte
+			a.turn_metrics.durable_complete_ns = now_done
+			a.turn_metrics.done_received_ns = now_done
+			a.turn_metrics.composer_ready_ns = now_done
+			if a.has_session ~= 0 then
+				a.turn_metrics.sync_ns = a.session.last_sync_ns
+				metrics.record_sync(&a.rt_metrics, a.session.last_sync_ns)
+			end
+			emit_turn_metrics_log(a)
+			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
+				progress.settle_cancel(&a.ui_progress, true)
+				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
+			elseif a.uncertain then
+				progress.set_phase(&a.ui_progress, progress.PHASE_UNCERTAIN)
+			else
+				progress.set_phase(&a.ui_progress, progress.PHASE_COMPLETED)
 			end
 			buf.buf_clear(out_final)
 			if final_len > 0 then
@@ -4184,6 +4250,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 
 		// Execute tool calls in order, batching contiguous runs of >=2 bash/shell calls
 		// concurrently while strictly preserving causality with non-bash tools.
+		progress.set_phase(&a.ui_progress, progress.PHASE_EXECUTING_TOOLS)
 		local i: usize = 0
 		while i < tc_cnt do
 			// Finish a running batch, but don't start stale work after a correction.
@@ -8853,6 +8920,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			a.ui_progress.cancelled = false
 			a.ui_progress.on_tick = _client_disconnected
 			a.ui_progress.on_activity = job_event
+			a.ui_progress.on_phase = phase_event
 			a.ui_progress.ctx = a as u64
 			a.ui_progress.has_input_fd = false
 		end
@@ -8874,9 +8942,14 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 	a.steering = false
 	a.sse_out_fd = sse_fd
 	a.naming = s.auto_title
-	if sse_fd >= 0 and s.cancel_on_disconnect ~= 0 then
-		a.ui_progress.on_tick = _client_disconnected
+	if sse_fd >= 0 then
+		if s.cancel_on_disconnect ~= 0 then
+			a.ui_progress.on_tick = _client_disconnected
+		else
+			a.ui_progress.on_tick = nil
+		end
 		a.ui_progress.on_activity = job_event
+		a.ui_progress.on_phase = phase_event
 		a.ui_progress.ctx = a as u64
 		a.ui_progress.has_input_fd = false
 		a.p_cfg.progress = &a.ui_progress
@@ -9496,6 +9569,9 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if not mirror_turn(ctx.a, doc, json.json_arr_get(doc, appended, 0)) or not mirror_cards(ctx.a, doc) then ctx.saw_error = 1 end
 		return 0
 	end
+	if json.json_obj_get(doc, 0, "phase", 5) >= 0 then
+		return 0
+	end
 	if json.json_obj_get(doc, 0, "sessionUpdate", 13) >= 0 then
 		if ctx.to_tui ~= 0 then acp_update(ctx.a as u64, doc, 0) end
 		return 0
@@ -9503,6 +9579,9 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	local ok_idx = json.json_obj_get(doc as *const json.JsonDoc, 0, "ok", 2)
 	if ok_idx >= 0 then
 		// Final "done" event
+		ctx.a.turn_metrics.done_received_ns = host.time_mono_ns()
+		local tid_done = session_counter(doc, "turnId")
+		if tid_done > 0 then ctx.a.turn_metrics.turn_id = tid_done end
 		read_metrics(ctx.a, doc)
 		ctx.saw_done = 1
 		if ctx.to_tui ~= 0 and json.json_obj_get(doc, 0, "startMessage", 12) >= 0 then
@@ -9565,6 +9644,12 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 
 	if extract_str_arg(doc as *const json.JsonDoc, 0, "text", 4, tmp) and tmp.len > 0 then
+		local delta_now = host.time_mono_ns()
+		if ctx.a.turn_metrics.client_first_delta_ns == 0 then
+			ctx.a.turn_metrics.client_first_delta_ns = delta_now
+		end
+		ctx.a.turn_metrics.last_visible_delta_ns = delta_now
+		ctx.a.turn_metrics.replay_bytes += tmp.len as u64
 		ctx.saw_delta = 1
 		ctx.saw_msg_delta = 1
 		if ctx.to_tui ~= 0 then
@@ -9574,7 +9659,17 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			local mp2 = ctx.msg_text_ptr
 			if (mp2 as u64) == 0 then mp2 = &ctx.msg_text end
 			local _mt = buf.buf_push_bytes(mp2, tmp.ptr as *const u8, tmp.len)
+			local r0 = host.time_mono_ns()
 			tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr as *const u8, tmp.len)
+			local r1 = host.time_mono_ns()
+			ctx.a.turn_metrics.render_ns += r1 - r0
+			metrics.record_render(&ctx.a.rt_metrics, r1 - r0)
+			if ctx.a.turn_metrics.first_visible_frame_ns == 0 then
+				ctx.a.turn_metrics.first_visible_frame_ns = r1
+				local d2f = (r1 - delta_now) / 1000
+				if ctx.a.remote_cli.road then metrics.record_sample(&ctx.a.rt_metrics.delta_to_frame_us_road, d2f)
+				else metrics.record_sample(&ctx.a.rt_metrics.delta_to_frame_us_loopback, d2f) end
+			end
 		else
 			local _w2 = host.fd_write_all(host.STDOUT_FD, tmp.ptr as *const u8, tmp.len)
 		end
@@ -11140,6 +11235,10 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			buf.buf_push_u64(&t.pending_request_id, started_ns) and
 			buf.buf_push_byte(&t.pending_request_id, 45) and
 			buf.buf_push_u64(&t.pending_request_id, a.request_seq)
+		metrics.turn_init(&a.turn_metrics, t.remote_id.ptr, t.remote_id.len, t.pending_request_id.ptr, t.pending_request_id.len, 0, a.remote_cli.road)
+		a.turn_metrics.submit_ns = started_ns
+		a.turn_metrics.send_ns = host.time_mono_ns()
+		a.turn_metrics.queue_depth = tui.tui_queue_count(&a.tui_st) as u64
 		ok = client.client_send_prompt_sse_req(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, prompt_ptr, prompt_len, skill, &files, a.naming,
 			&t.pending_request_id, _remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	end
@@ -11181,6 +11280,14 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	end
 	sync_tui_status(a)
 	tabs_sync_tui(a)
+	local ready_now = host.time_mono_ns()
+	a.turn_metrics.composer_ready_ns = ready_now
+	if a.turn_metrics.done_received_ns > 0 and ready_now >= a.turn_metrics.done_received_ns then
+		local d2r = (ready_now - a.turn_metrics.done_received_ns) / 1000
+		if a.remote_cli.road then metrics.record_sample(&a.rt_metrics.done_to_ready_us_road, d2r)
+		else metrics.record_sample(&a.rt_metrics.done_to_ready_us_loopback, d2r) end
+	end
+	emit_turn_metrics_log(a)
 	if a.following and follow_refreshed and ok and rctx.saw_done ~= 0 and not a.ui_progress.cancelled and rctx.saw_error == 0 and (t.flags & 1) == 0 then
 		buf.buf_clear(&t.pending_request_id)
 		if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
@@ -11628,6 +11735,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			a.ui_progress.on_tick = _child_tick
 			a.ui_progress.ctx = (&a) as u64
 			a.ui_progress.on_activity = job_event
+			a.ui_progress.on_phase = phase_event
 			a.ui_progress.has_input_fd = false
 			a.p_cfg.progress = &a.ui_progress
 		elseif buf.bytes_eq(arg, alen, "-p", 2) or buf.bytes_eq(arg, alen, "--print", 7) then
@@ -12019,6 +12127,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		a.tui_st.busy_commands.plugins = &a.plugins_rt.cmd_pool
 		a.ui_progress.on_tick = _tui_tick
 		a.ui_progress.on_activity = job_event
+		a.ui_progress.on_phase = phase_event
 		a.ui_progress.ctx = a as u64
 		a.ui_progress.input_fd = host.STDIN_FD as i32
 		a.ui_progress.has_input_fd = true

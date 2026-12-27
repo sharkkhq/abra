@@ -111,6 +111,7 @@ emit_once client.text
 emit_once agent.text
 
 emit_once host.rodata
+emit_once progress.rodata
 emit_once metrics.rodata
 emit_once attachments.rodata
 emit_once cb.rodata

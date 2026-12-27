@@ -37,6 +37,7 @@ emit_once aprompts.text
 emit_once test.text
 
 emit_once host.rodata
+emit_once progress.rodata
 emit_once net_mcp.rodata
 emit_once ahttp.rodata
 emit_once version.rodata

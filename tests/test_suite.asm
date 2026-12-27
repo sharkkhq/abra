@@ -165,6 +165,7 @@ emit_once aacp.text
 emit_once tsuite.text
 
 emit_once host.rodata
+emit_once progress.rodata
 emit_once metrics.rodata
 align 1
 metrics_pass: byte "[PASS] metrics", 10

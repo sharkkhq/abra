@@ -28,6 +28,7 @@ emit_once bench.text
 
 text_end:
 emit_once host.rodata
+emit_once progress.rodata
 emit_once md.rodata
 emit_once shade.rodata
 emit_once tui.rodata

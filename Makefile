@@ -189,7 +189,7 @@ abra/server.asm: src/server.hydro src/tools.hydro src/buf.hydro src/json.hydro s
 abra/client.asm: src/client.hydro src/buf.hydro src/json.hydro src/http.hydro src/provider.hydro src/providers_store.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
-abra/agent.asm: src/agent.hydro src/tool_server.hydro src/acp.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/providers_store.hydro src/codemode.hydro src/plugins.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/shades.hydro src/rpc.hydro src/server.hydro src/client.hydro asm/host.asm | abra
+abra/agent.asm: src/agent.hydro src/metrics.hydro src/tool_server.hydro src/acp.hydro src/buf.hydro src/json.hydro src/tools.hydro src/session.hydro src/config.hydro src/provider.hydro src/providers_store.hydro src/codemode.hydro src/plugins.hydro src/compact.hydro src/prompts.hydro src/mcp.hydro src/copilot_sdk.hydro src/tui.hydro src/shades.hydro src/rpc.hydro src/server.hydro src/client.hydro asm/host.asm | abra
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
 check: hydro
