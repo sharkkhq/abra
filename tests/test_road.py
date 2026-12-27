@@ -980,6 +980,7 @@ def test_p01_terminal_frame_and_no_inferred_success(cmd):
                     proxy.split_done.set()
                     tty.send(b'split-done\r')
                     tty.expect(b'echo:split-done', timeout=8)
+                    tty.expect(b'GPT-5 \xc2\xb7 ', timeout=8)
                     proxy.split_done.clear()
                     assert b'Stream interrupted' not in tty.screen, 'split done caused interruption'
 

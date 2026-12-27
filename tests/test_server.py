@@ -1319,8 +1319,9 @@ def exercise(cmd, root, provider):
                         break
                     frame = line + fast.readline() + fast.readline() + fast.readline()
                     prefix.append(sse_frames(frame)[0])
-                assert len(prefix) == 24 and all(frame[0] == 'delta' for frame in prefix)
-                assert ''.join(frame[1]['text'] for frame in prefix) == ''.join(
+                deltas = [frame for frame in prefix if frame[0] == 'delta']
+                assert len(deltas) == 24 and all(frame[0] in ('delta', 'phase') for frame in prefix)
+                assert ''.join(frame[1]['text'] for frame in deltas) == ''.join(
                     f'{i:02}:' + 'l' * 65536 for i in range(24))
                 assert request(live)['busy']
                 provider.replay_release.set()
@@ -1333,9 +1334,10 @@ def exercise(cmd, root, provider):
                     raw += chunk
                 slow_frames = sse_frames(raw)
                 fast_frames = prefix + sse_frames(tail)
+                catchup_end = len(prefix) + 1
                 assert slow_frames[0][0:3] == ('catchup', {'catchup': True}, None)
-                assert slow_frames[25][0:3] == ('catchup', {'catchup': False}, None)
-                assert slow_frames[1:25] + slow_frames[26:] == fast_frames
+                assert slow_frames[catchup_end][0:3] == ('catchup', {'catchup': False}, None)
+                assert slow_frames[1:catchup_end] + slow_frames[catchup_end + 1:] == fast_frames
                 assert [frame[1]['text'] for frame in slow_frames if frame[0] == 'delta'][-2:] == ['LIVE_ONE', 'LIVE_TWO']
                 assert slow_frames[-1][0] == 'done'
                 ids = [frame[2] for frame in slow_frames if frame[2] is not None]
@@ -1393,6 +1395,16 @@ def exercise(cmd, root, provider):
             patched = request(b, {'title': 'rev-check'}, method='PATCH')
             assert patched['sessionRevision'] > rev1
 
+            # P2: Execution phase SSE events, abort cancelState, and authenticated /v1/metrics.
+            metrics_body = request('metrics')
+            assert 'eventLoopLagMaxMs' in metrics_body and 'storageJobsTotal' in metrics_body and 'syncMaxMs' in metrics_body, metrics_body
+            assert 'idempotent-msg' not in json.dumps(metrics_body)
+            phase_stream = request(b + '/prompt', {'message': 'phase-check', 'stream': True}, stream=True)
+            assert 'event: phase\n' in phase_stream and '"phase":"waiting_for_provider"' in phase_stream and '"phase":"streaming"' in phase_stream and '"phase":"completed"' in phase_stream, phase_stream[:1000]
+            # Abort on an idle session returns cancelState="settled" (completion won / already idle)
+            idle_abort = request(b + '/abort', {})
+            assert idle_abort['ok'] and idle_abort['cancelState'] == 'settled' and not idle_abort['busy'], idle_abort
+
             assert request(b, {'reset': True}, method='PATCH')['messages'] == []
             request(b, method='DELETE')
             request(b, status=404)
@@ -1401,6 +1413,57 @@ def exercise(cmd, root, provider):
             provider.replay_release.set()
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def p2_storage_isolation(cmd, root, provider):
+    """P2: Slow sync on session A must not stall unrelated session B / health / metrics; failed commit must not publish."""
+    token = 'p2-tok'
+    base_env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    args = ['serve', '--token', token, '--port', '0', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'k']
+
+    # 1) Slow sync (250 ms) on session A's admission/catalog does not block /v1/health or /v1/metrics
+    slow_env = dict(base_env, ABRA_TEST_SYNC_DELAY_MS='250')
+    proc = subprocess.Popen([*cmd, *args], cwd=root, env=slow_env, stderr=subprocess.PIPE, text=True)
+    try:
+        url = proc.stderr.readline().split()[-1]
+        s_a = api(url, token, 'sessions', {'title': 'slow-a', 'cwd': str(root)}, status=201)['id']
+        s_b = api(url, token, 'sessions', {'title': 'fast-b', 'cwd': str(root)}, status=201)['id']
+        done = {}
+
+        def run_slow_prompt():
+            done['resp'] = api(url, token, f'sessions/{s_a}/prompt', {'message': 'hello-slow', 'requestId': 'req-slow-1'})
+
+        th = threading.Thread(target=run_slow_prompt)
+        th.start()
+        time.sleep(0.05)  # Give admission sync job time to enter the 250ms fsync delay
+        t0 = time.monotonic()
+        h = api(url, token, 'health')
+        m = api(url, token, 'metrics')
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert h['ok'] and m['activeSessions'] >= 2, (h, m)
+        assert elapsed_ms < 120.0, f'Unrelated health+metrics blocked by slow sync: {elapsed_ms:.1f} ms'
+        th.join(timeout=10)
+        assert done.get('resp', {}).get('ok'), done
+        assert api(url, token, f'sessions/{s_b}')['id'] == s_b
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # 2) Failed commit on admission returns 500 and leaves requestId unknown (never publishes false acceptance)
+    fail_env = dict(base_env, ABRA_TEST_FAIL_COMMIT='1')
+    proc2 = subprocess.Popen([*cmd, *args], cwd=root, env=fail_env, stderr=subprocess.PIPE, text=True)
+    try:
+        url2 = proc2.stderr.readline().split()[-1]
+        # Reuse existing session from catalog (or create ephemeral if needed)
+        sessions = api(url2, token, 'sessions')
+        durable_id = next(s['id'] for s in sessions if s['title'] == 'slow-a')
+        api(url2, token, f'sessions/{durable_id}/prompt', {'message': 'should-fail', 'requestId': 'req-fail-commit'}, status=500)
+        unk = api(url2, token, f'sessions/{durable_id}/requests/req-fail-commit', status=404)
+        assert unk['status'] == 'unknown', unk
+    finally:
+        proc2.terminate()
+        proc2.wait(timeout=5)
 
 
 if __name__ == '__main__':
@@ -1429,6 +1492,8 @@ if __name__ == '__main__':
                 sys.exit(0)
             cached_tabs(cmd, Path(tmp))
             exercise(cmd, Path(tmp), server)
+            with tempfile.TemporaryDirectory() as p2tmp:
+                p2_storage_isolation(cmd, Path(p2tmp), server)
             shared_clients(cmd, Path(tmp), server)
             with tempfile.TemporaryDirectory() as remote:
                 reconnect_remote(cmd, Path(remote), server)

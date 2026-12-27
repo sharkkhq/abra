@@ -76,6 +76,14 @@ def test(cmd, root, mock):
     (root / 'sample').write_text('private source\n')
     assert run('-p', 'simple').stdout.strip() == 'text'
     assert 'request_metrics' in run('--verbose', '-p', 'simple').stderr
+    # P2: Correlated TurnMetrics JSONL sink (zero prompt/tool/credential leakage)
+    mlog = root / 'turn_metrics.jsonl'
+    mres = subprocess.run([*cmd, *args, '--no-session', '-p', 'secret-prompt-body'], cwd=root,
+                          env=dict(env, ABRA_METRICS_LOG=str(mlog)), text=True, capture_output=True, check=True, timeout=12)
+    assert mres.stdout.strip() == 'text'
+    lines = [json.loads(line) for line in mlog.read_text().splitlines() if line.strip()]
+    assert len(lines) == 1 and lines[0]['turn_id'] >= 1 and lines[0]['submit_to_composer_ready_ms'] is not None, lines
+    assert 'secret-prompt-body' not in mlog.read_text() and 'fixture-key' not in mlog.read_text()
     proc = subprocess.Popen([*cmd, 'serve', '--token', 'local', '--port', '0', *args], cwd=root, env=env,
                             stderr=subprocess.PIPE, text=True)
     try:
@@ -83,6 +91,7 @@ def test(cmd, root, mock):
         path = 'sessions/' + api(url, 'local', 'sessions', {'ephemeral': True}, status=201)['id']
         stream = api(url, 'local', path + '/prompt', {'message': 'call'}, stream=True)
         assert stream.count('event: request_metrics\n') == 2 and 'event: done' in stream, stream[:500]
+        assert 'event: phase\n' in stream and '"phase":"executing_tools"' in stream and '"phase":"waiting_for_provider"' in stream, stream[:800]
         assert '"outcome":"completed"' in stream
         assert 'request_metrics' not in str(api(url, 'local', path)['messages'])
         for name, args, outcome, failed in [('grep', dict(path='sample', pattern='absent'), 'no_match', False),
