@@ -578,6 +578,7 @@ printf '%s\\n' 'Address: 10.10.0.1' 'Hub: Connected' '10.10.0.300  Direct' '10.1
             tty.send(b'\x1b')
             assert provider.cancelled.wait(5)
             tty.expect(b'[aborted]')
+            owner.expect(b'cancelled')
             tty.send(b'/tab close\r')
             tty.expect(b'What would you like')
             tty.send(b'/quit\r')

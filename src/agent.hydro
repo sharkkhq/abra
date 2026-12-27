@@ -10374,15 +10374,17 @@ function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u
 	local interrupted, has_interrupted = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "interrupted", 11))
 	if has_interrupted then t.interrupted = interrupted else t.interrupted = false end
 	// A background turn may already be committed. Only follow live streams.
-	if a.remote_cli.road then
-		local streaming, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "streaming", 9))
-		if known and streaming then t.flags = t.flags | 1 else t.flags = t.flags & (~1 as u32) end
-		local _agent = extract_str_arg(&doc, 0, "agent", 5, &a.active_agent_name)
-		local code, has_code = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "codeMode", 8))
-		if has_code then a.p_cfg.enable_chai = 0; if code then a.p_cfg.enable_chai = 1 end end
+	local streaming, has_streaming = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "streaming", 9))
+	if has_streaming then
+		if streaming then t.flags = t.flags | 1 else t.flags = t.flags & (~1 as u32) end
 	elseif (t.flags & 1) ~= 0 then
 		local busy, known = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "busy", 4))
 		if known and not busy then t.flags = t.flags & (~1 as u32) end
+	end
+	if a.remote_cli.road then
+		local _agent = extract_str_arg(&doc, 0, "agent", 5, &a.active_agent_name)
+		local code, has_code = json.json_as_bool_loose(&doc, json.json_obj_get(&doc, 0, "codeMode", 8))
+		if has_code then a.p_cfg.enable_chai = 0; if code then a.p_cfg.enable_chai = 1 end end
 	end
 	local offset = session_counter(&doc, "messageOffset")
 	local changed = offset ~= t.history_offset or not buf.bytes_eq(a.messages.ptr, a.messages.len, ptr, len)
@@ -10998,32 +11000,28 @@ function on_session_update(ctx: u64): bool
 				end
 				if buf.bytes_starts_with(lp, llen, "event:", 6) then continue end
 				saw_event = true
-				if a.remote_cli.road then
-					if not needs_refresh then
-						if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
-							local _bp, bfound = buf.bytes_find(lp, llen, "\"busy\":true", 11, 0)
-							local rpos, rfound = buf.bytes_find(lp, llen, "\"sessionRevision\":", 18, 0)
-							if bfound or not rfound then
+				if not needs_refresh then
+					if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
+						local _bp, bfound = buf.bytes_find(lp, llen, "\"busy\":true", 11, 0)
+						local rpos, rfound = buf.bytes_find(lp, llen, "\"sessionRevision\":", 18, 0)
+						if bfound or not rfound then
+							needs_refresh = true
+						else
+							local rstart = rpos + 18
+							local rend = rstart
+							while rend < llen and lp[rend] >= 48 and lp[rend] <= 57 do rend += 1 end
+							if rend == rstart or rend >= llen or (lp[rend] ~= 44 and lp[rend] ~= 125) then
 								needs_refresh = true
 							else
-								local rstart = rpos + 18
-								local rend = rstart
-								while rend < llen and lp[rend] >= 48 and lp[rend] <= 57 do rend += 1 end
-								if rend == rstart or rend >= llen or (lp[rend] ~= 44 and lp[rend] ~= 125) then
+								local adv_rev, rok = buf.parse_u64(&lp[rstart], rend - rstart)
+								if not rok or adv_rev == 0 or adv_rev > t.applied_revision then
 									needs_refresh = true
-								else
-									local adv_rev, rok = buf.parse_u64(&lp[rstart], rend - rstart)
-									if not rok or adv_rev == 0 or adv_rev > t.applied_revision then
-										needs_refresh = true
-									end
 								end
 							end
-						else
-							needs_refresh = true
 						end
+					else
+						needs_refresh = true
 					end
-				else
-					needs_refresh = true
 				end
 			end
 			if pos > 0 then
@@ -11035,8 +11033,8 @@ function on_session_update(ctx: u64): bool
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.")
 			end
 			if not saw_event then return false end
+			if not needs_refresh then return false end
 			if a.remote_cli.road then
-				if not needs_refresh then return false end
 				if a.page_read.stack.base ~= 0 then
 					t.refresh_needed = true
 					return false
@@ -11145,7 +11143,11 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 	local public_len = body.len
 	if t.remote_id.len > 0 then
 		if buf.bytes_eq(t.server_options.ptr, t.server_options.len, body.ptr, body.len) then return true end
-		if not buf.buf_push_byte(&body, 125) or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then return false end
+		if not buf.buf_push_byte(&body, 125) then return false end
+		if not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, body.ptr, body.len) then
+			if remote_session_busy(a) then return true end
+			return false
+		end
 	else
 		ok = buf.buf_push_cstr(&body, ",\"title\":") and buf.buf_push_json_str(&body, t.title.ptr, t.title.len)
 		ok = ok and json_switch(&body, ",\"noPlugins\":", a.no_plugins ~= 0) and json_switch(&body, ",\"noContext\":", a.no_context_files ~= 0)
@@ -11180,6 +11182,28 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 		if from_disk and not refresh_transcript(a, t) then unlink_tab(t); return false end
 	end
 	return tab_buf_copy(&t.server_options, body.ptr, public_len)
+end
+
+function remote_session_busy(a: *AgentState): bool
+	return a.remote_cli.last_status == 409 and buf.bytes_eq(a.remote_cli.last_error.ptr, a.remote_cli.last_error.len, "session busy", 12)
+end
+
+function append_prompt_failed_notice(a: *AgentState)
+	if a.remote_cli.last_error.len > 0 then
+		local msg: buf.Buf
+		if buf.buf_init(&msg, a.remote_cli.last_error.len + 24) then
+			defer buf.buf_free(&msg)
+			local ok = false
+			if a.shared then ok = buf.buf_push_cstr(&msg, "Prompt failed: ")
+			else ok = buf.buf_push_cstr(&msg, "Remote prompt failed: ") end
+			if ok and buf.buf_push_bytes(&msg, a.remote_cli.last_error.ptr, a.remote_cli.last_error.len) then
+				tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_ERR, msg.ptr, msg.len)
+				return
+			end
+		end
+	end
+	if a.shared then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Prompt failed.")
+	else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.") end
 end
 
 function exit_command(line: *const buf.Buf): bool
@@ -11537,6 +11561,29 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return 0
 	end
 	if a.ui_progress.cancelled or not ok or rctx.saw_done == 0 or rctx.saw_error ~= 0 then
+		if not a.following and not ok and not a.ui_progress.cancelled and rctx.saw_error == 0 and remote_session_busy(a) then
+			buf.buf_clear(&t.pending_request_id)
+			if a.tui_st.raw_active ~= 0 then
+				if a.queue_dispatch_id ~= 0 then
+					local _rel = tui.tui_queue_release(&a.tui_st, a.queue_dispatch_id)
+					a.queue_dispatch_id = 0
+					tui.tui_queue_restore(&a.tui_st)
+				elseif prompt_len > 0 and (skill as u64) == 0 then
+					local qid = tui.tui_queue_next_id(&a.tui_st)
+					if tui.tui_queue_add_raw(&a.tui_st, qid, tui.TUI_QUEUE_FOLLOW_UP, tui.TUI_QUEUE_PENDING, prompt_ptr, prompt_len) then
+						local _qs = pending_save(a)
+					elseif tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
+						a.tui_st.busy_cursor = prompt_len
+						a.tui_st.busy_wrap_width = 0
+						a.tui_st.literal_draft = true
+					end
+				end
+				local _rt_busy = refresh_transcript(a, t)
+				sync_tui_status(a)
+				tabs_sync_tui(a)
+				return 0
+			end
+		end
 		// Authoritative request-identity lookup on disconnect (never infer from history length).
 		if disconnected and not a.following and not a.ui_progress.cancelled and rctx.saw_error == 0 and t.pending_request_id.len > 0 then
 			local req_body: buf.Buf
@@ -11567,7 +11614,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 					elseif buf.bytes_eq(req_st.ptr, req_st.len, "failed", 6) or buf.bytes_eq(req_st.ptr, req_st.len, "cancelled", 9) then
 						buf.buf_clear(&t.pending_request_id)
 						if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
-						tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
+						append_prompt_failed_notice(a)
 						return -1
 					end
 				end
@@ -11582,7 +11629,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Stream interrupted. Check the session before retrying.")
 			reconnect_road(a, t)
 		elseif not rctx.reported then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote prompt failed.")
+			append_prompt_failed_notice(a)
 			if not a.shared and (disconnected or (ok and rctx.saw_done == 0)) and a.tui_st.raw_active ~= 0 then reconnect_remote(a, t) end
 		end
 		return -1
@@ -12522,7 +12569,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			end
 			continue
 		end
-		if pending_action == 0 and a.remote_cli.road and (active.flags & 1) ~= 0 and not queued and (a.tui_st.literal_draft or not exit_command(&line)) then
+		if pending_action == 0 and (a.shared or a.browse or a.remote_cli.road) and (active.flags & 1) ~= 0 and not queued and (a.tui_st.literal_draft or not exit_command(&line)) then
 			// A reconnect inside the composer discovered a live turn. Keep the submitted draft while following it.
 			a.tui_st._pad = a.tui_st._pad | 1
 			continue
