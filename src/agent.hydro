@@ -73,6 +73,7 @@ export struct SessionTab
 	queued_next: u64
 	history_offset: u64
 	history_epoch: u64
+	applied_revision: u64
 	displayed_from: u64
 	displayed_end: u64
 	rebuilt: bool
@@ -9509,6 +9510,8 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			local first = session_counter(doc, "startMessage")
 			if tab.displayed_end == 0 or tab.displayed_end ~= first then tab.displayed_from = first end
 			tab.displayed_end = session_counter(doc, "endMessage")
+			local drev = session_counter(doc, "sessionRevision")
+			if drev > tab.applied_revision then tab.applied_revision = drev end
 		end
 		queue_dispatch_commit(ctx.a)
 		local ok_val, ok_b = json.json_as_bool_loose(doc as *const json.JsonDoc, ok_idx)
@@ -10088,6 +10091,8 @@ function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u
 	if opening and (t.flags & 1) ~= 0 and not apply_turn_snapshot(a, t, &doc) then return false end
 	t.history_loaded = true
 	t.history_epoch = epoch
+	local srev = session_counter(&doc, "sessionRevision")
+	if srev > t.applied_revision then t.applied_revision = srev end
 	t.displayed_from = 0; t.displayed_end = 0
 	t.compact_tools = (delta and t.compact_tools) or json.json_obj_get(&doc, 0, "compactTools", 12) >= 0
 	t.refresh_needed = false
@@ -10664,6 +10669,20 @@ function on_session_update(ctx: u64): bool
 		end
 		if not has_event then return false end
 		if a.remote_cli.road then
+			// P1.1: LINK is a revision hint. If SSE already applied this revision, skip redundant refresh.
+			local rpos, rfound = buf.bytes_find(&bytes[0], n as usize, "\"sessionRevision\":", 18, 0)
+			if rfound and t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
+				local rstart = rpos + 18
+				local rend = rstart
+				while rend < n as usize and bytes[rend] >= 48 and bytes[rend] <= 57 do rend += 1 end
+				if rend > rstart then
+					local adv_rev, rok = buf.parse_u64(&bytes[rstart], rend - rstart)
+					local bpos, bfound = buf.bytes_find(&bytes[0], n as usize, "\"busy\":true", 11, 0)
+					if rok and adv_rev > 0 and adv_rev <= t.applied_revision and not bfound then
+						return false
+					end
+				end
+			end
 			if a.page_read.stack.base ~= 0 then
 				t.refresh_needed = true
 				return false

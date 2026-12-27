@@ -1367,6 +1367,32 @@ def exercise(cmd, root, provider):
             assert 'cancelled' in request(b + '/events', stream=True)
             assert not request(b)['busy']
             assert request(b + '/prompt', {'message': 'again'})['text'] == 'reply again'
+
+            # P0.3 + P1.1: Durable requestId admission, dedup, conflict rejection, lookup, and monotonic sessionRevision.
+            rev0 = request(b)['sessionRevision']
+            calls_before = len(provider.last_messages)
+            r1 = request(b + '/prompt', {'message': 'idempotent-msg', 'requestId': 'req-p03-alpha'})
+            assert r1['ok'] and r1['requestId'] == 'req-p03-alpha' and r1['turnId'] >= 1 and r1['sessionRevision'] > rev0
+            calls_after_1 = len(provider.last_messages)
+            assert calls_after_1 > calls_before
+            # Lookup returns authoritative completed receipt
+            lookup1 = request(b + '/requests/req-p03-alpha')
+            assert lookup1['requestId'] == 'req-p03-alpha' and lookup1['status'] == 'completed' and lookup1['turnId'] == r1['turnId']
+            # Unknown requestId returns 404
+            unk = request(b + '/requests/req-does-not-exist', status=404)
+            assert unk['status'] == 'unknown'
+            # Matching duplicate returns settled status WITHOUT invoking provider again
+            dup1 = request(b + '/prompt', {'message': 'idempotent-msg', 'requestId': 'req-p03-alpha'})
+            assert dup1['ok'] and dup1.get('duplicate') and dup1['turnId'] == r1['turnId']
+            assert len(provider.last_messages) == calls_after_1, 'duplicate requestId invoked provider twice!'
+            # Conflicting payload reuse with same requestId returns 409 Conflict WITHOUT invoking provider
+            request(b + '/prompt', {'message': 'DIFFERENT-payload', 'requestId': 'req-p03-alpha'}, status=409)
+            assert len(provider.last_messages) == calls_after_1, 'conflicting requestId invoked provider!'
+            # PATCH increments sessionRevision monotonically
+            rev1 = request(b)['sessionRevision']
+            patched = request(b, {'title': 'rev-check'}, method='PATCH')
+            assert patched['sessionRevision'] > rev1
+
             assert request(b, {'reset': True}, method='PATCH')['messages'] == []
             request(b, method='DELETE')
             request(b, status=404)

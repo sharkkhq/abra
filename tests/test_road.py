@@ -123,6 +123,10 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                     if self.server.drop_events.is_set():
                                         stop.set()
                                         return
+                                elif b'/requests/' in line:
+                                    if getattr(self.server, 'drop_requests', None) and self.server.drop_requests.is_set():
+                                        stop.set()
+                                        return
                                 else:
                                     if getattr(self.server, 'delay_transcript', None) and self.server.delay_transcript.is_set():
                                         time.sleep(0.5)
@@ -751,26 +755,17 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     mark = len(tty.screen)
 
                     # 1. Active-tab SSE disconnect right at event: done (with /events resume also dropped):
-                    #    without durable request identity, client MUST NOT infer success from history length.
+                    #    P0.3: client authoritatively verifies THIS requestId via GET /requests/{id} -> zero Stream interrupted / reconnect!
                     tty.screen = b''
-                    with proxy.lock:
-                        links_before = proxy.link_count
                     proxy.drop_prompt_at_done.set()
                     proxy.drop_events.set()
                     tty.send(b'drop-at-done\r')
-                    tty.expect(b'Stream interrupted', timeout=10)
+                    tty.expect(b'echo:drop-at-done', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
                     proxy.drop_prompt_at_done.clear()
                     proxy.drop_events.clear()
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline:
-                        with proxy.lock:
-                            if proxy.link_count > links_before:
-                                break
-                        time.sleep(0.05)
-                    with proxy.lock:
-                        assert proxy.link_count > links_before, 'drop at done did not trigger reconnect_road'
-                    tty.expect(b'Reconnected to Road session.', timeout=10)
-                    tty.expect(b'Follow up', timeout=8)
+                    assert b'Stream interrupted' not in tty.screen, 'false Stream interrupted on drop at event: done with requestId'
+                    assert b'Reconnected to Road session.' not in tty.screen, 'false reconnect notice on drop at event: done with requestId'
                     tty.screen = b''
 
                     # 1b. Dropped prompt that never reached server MUST NOT falsely succeed.
@@ -803,26 +798,13 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     tty.expect(b'Follow up', timeout=8)
                     tty.screen = b''
 
-                    # 1c. Failed prompt (server marks interrupted=true) dropped at done MUST NOT falsely succeed.
-                    with proxy.lock:
-                        links_before = proxy.link_count
+                    # 1c. Failed prompt (server marks failed) dropped at done MUST NOT falsely succeed.
                     proxy.drop_prompt_at_done.set()
                     proxy.drop_events.set()
                     tty.send(b'fail:boom\r')
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline:
-                        if select.select([tty.fd], [], [], 0.05)[0]:
-                            try:
-                                tty.screen += os.read(tty.fd, 65536)
-                            except OSError:
-                                pass
-                        with proxy.lock:
-                            if proxy.link_count > links_before:
-                                break
+                    tty.expect(b'Remote prompt failed.', timeout=10)
                     proxy.drop_prompt_at_done.clear()
                     proxy.drop_events.clear()
-                    with proxy.lock:
-                        assert proxy.link_count > links_before, 'failed prompt drop falsely succeeded instead of reconnecting'
                     tty.expect(b'Follow up', timeout=10)
                     mark = len(tty.screen)
 
@@ -941,6 +923,7 @@ def test_p01_terminal_frame_and_no_inferred_success(cmd):
                 proxy.delay_eof_after_done = threading.Event()
                 proxy.split_done = threading.Event()
                 proxy.truncate_done = threading.Event()
+                proxy.drop_requests = threading.Event()
                 proxy.delay_link_data = threading.Event()
                 proxy.lock = threading.Lock()
                 proxy.link_count = 0
@@ -1000,14 +983,16 @@ def test_p01_terminal_frame_and_no_inferred_success(cmd):
                     proxy.split_done.clear()
                     assert b'Stream interrupted' not in tty.screen, 'split done caused interruption'
 
-                    # 3. Truncated event: done at EOF -> must NOT succeed.
+                    # 3. Truncated event: done at EOF (with /events and /requests dropped) -> must NOT succeed.
                     tty.screen = b''
                     proxy.truncate_done.set()
                     proxy.drop_events.set()
+                    proxy.drop_requests.set()
                     tty.send(b'trunc-done\r')
                     tty.expect(b'Stream interrupted', timeout=10)
                     proxy.truncate_done.clear()
                     proxy.drop_events.clear()
+                    proxy.drop_requests.clear()
                     tty.expect(b'Reconnected to Road session.', timeout=10)
 
                     # 4. Error followed by done (with delayed EOF) -> reports error and releases composer quickly.
