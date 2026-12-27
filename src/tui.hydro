@@ -70,6 +70,7 @@ const KEY_WHEEL_UP: u32 = 20
 const KEY_WHEEL_DOWN: u32 = 21
 const KEY_HOVER: u32 = 22
 const KEY_SELECT: u32 = 23
+const KEY_UPDATE: u32 = 24
 
 const MOD_SHIFT: u32 = 1
 const MOD_ALT: u32 = 2
@@ -3275,7 +3276,7 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 				timeout = tui_idle_timeout_ms(t as *const TuiState, now_ns)
 				if timeout == 0 and t.copied_ns > 0 then
 					t.copied_ns = 0
-					ev.kind = KEY_RESIZE
+					ev.kind = KEY_UPDATE
 					return
 				end
 			end
@@ -3285,7 +3286,7 @@ function read_key(t: *TuiState, ev: *KeyEvent, wait: bool)
 			if wait and t.update_fd > 0 then fds[1] = t.update_fd; count = 2 end
 			local pr = host.poll_fds(&fds[0], count, timeout, &rdy[0])
 			if pr > 0 and count == 2 and rdy[1] ~= 0 and t.on_update(t.update_ctx) then
-				ev.kind = KEY_RESIZE
+				ev.kind = KEY_UPDATE
 				return
 			end
 			if handle_sigcont_if_needed(t) then
@@ -4969,7 +4970,7 @@ function selection_prefix(p: *const u8, n: usize, boxed: *bool): (u32, bool)
 	if buf.bytes_starts_with(text, left, "╭─", 6) or buf.bytes_starts_with(text, left, "╰─", 6) then return 4294967295, false end
 	if not dim and left > 3 and text[3] == 27 and buf.bytes_eq(text, 3, "│", 3) then
 		boxed[0] = true
-		return pad + 3, false
+		return pad + 2, false
 	end
 	if dim or green then
 		if buf.bytes_starts_with(text, left, "│", 3) then return pad + 2, dim and left > 3 and text[3] == 32 end
@@ -7404,7 +7405,7 @@ function activity_key(t: *TuiState, ev: *const KeyEvent): bool
 		select_job(t, idx)
 		return true
 	end
-	if ev.kind == KEY_RESIZE or ev.kind == KEY_EOF then return false end
+	if ev.kind == KEY_RESIZE or ev.kind == KEY_UPDATE or ev.kind == KEY_EOF then return false end
 	if ev.kind == KEY_PASTE then
 		buf.buf_clear(&t.paste_pending)
 		return true
@@ -8130,6 +8131,9 @@ export function tui_read_composer(t: *TuiState, out: *buf.Buf, plugin_commands: 
 			if t.follow_ready then return TUI_ACT_FOLLOW end
 			local _ws1 = host.term_winsize(&t.cols, &t.rows)
 			t.force_full_redraw = 1
+			continue
+		elseif ev.kind == KEY_UPDATE then
+			if t.follow_ready then return TUI_ACT_FOLLOW end
 			continue
 		elseif ev.kind == KEY_EOF then
 			return TUI_ACT_QUIT

@@ -49,7 +49,7 @@ export struct SessionTab
 	remote_id:  buf.Buf
 	server_options: buf.Buf
 	link_fd: i64
-	link_line_state: u8 // 0=line start, 1=comment (':'), 2=event/data line
+	link_buf:   buf.Buf
 	cwd:        buf.Buf
 	model_spec: buf.Buf
 	messages:   buf.Buf
@@ -347,7 +347,7 @@ function unlink_tab(t: *SessionTab)
 	release_queue(t)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = 0
-	t.link_line_state = 0
+	buf.buf_clear(&t.link_buf)
 	t.flags = t.flags & (~1 as u32)
 	buf.buf_clear(&t.remote_id)
 end
@@ -358,6 +358,7 @@ function tab_free_fields(t: *SessionTab)
 	end
 	buf.buf_free(&t.title)
 	unlink_tab(t)
+	buf.buf_free(&t.link_buf)
 	buf.buf_free(&t.remote_id)
 	buf.buf_free(&t.server_options)
 	buf.buf_free(&t.queued_text)
@@ -5577,7 +5578,11 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 		got = true
 	elseif a.remote_mode ~= 0 then
 		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models, a.remote_cli.progress) end
-		got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
+		if a.remote_cli.models.len > 0 then
+			got = buf.buf_push_bytes(&mjson, a.remote_cli.models.ptr, a.remote_cli.models.len)
+		else
+			got = client.client_list_models(&a.remote_cli, &mjson) and mjson.len > 0
+		end
 	else
 		local _ensure = pstore.provider_store_ensure_acp(&a.prov_store)
 		if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
@@ -8222,7 +8227,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 			release_queue(saved)
 			if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
 			saved.link_fd = 0
-			saved.link_line_state = 0
+			buf.buf_clear(&saved.link_buf)
 		end
 		if saved.saved_path.len > 0 or a.browse then
 			free_tab_stream(saved)
@@ -10025,7 +10030,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 		if buf.bytes_eq(existing.remote_id.ptr, existing.remote_id.len, field.ptr, field.len) then
 			if existing.link_fd <= 0 then
 				existing.history_loaded = false
-				existing.link_line_state = 0
+				buf.buf_clear(&existing.link_buf)
 				existing.link_fd = client.link_session(&a.remote_cli, a.shared_port, &field)
 				if existing.link_fd < 0 then return -1 end
 			end
@@ -10503,7 +10508,7 @@ function on_road_attach(ctx: u64): bool
 	if ok and fd > 0 then
 		if t.link_fd > 0 then local _cl = host.net_close(t.link_fd as i32) end
 		t.link_fd = fd
-		t.link_line_state = 0
+		buf.buf_clear(&t.link_buf)
 		buf.buf_free(&t.initial_page)
 		t.initial_page = page
 		host.mem_zero(&page as *u8, sizeof(buf.Buf))
@@ -10605,7 +10610,7 @@ function on_road_reconnect(ctx: u64): bool
 		end
 		if t.link_fd > 0 then local _cl = host.net_close(t.link_fd as i32) end
 		t.link_fd = -1
-		t.link_line_state = 0
+		buf.buf_clear(&t.link_buf)
 		if not (was_silent and res.ok == 2) then
 			// Reset inactive tabs' stale link sockets only on full reconnect (lease/endpoint change).
 			local ti: usize = 0
@@ -10614,7 +10619,7 @@ function on_road_reconnect(ctx: u64): bool
 					local other = tab_at(a, ti)
 					if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
 					other.link_fd = 0
-					other.link_line_state = 0
+					buf.buf_clear(&other.link_buf)
 					if other.history_loaded then other.refresh_needed = true end
 				end
 				ti += 1
@@ -10641,7 +10646,7 @@ function start_road_reconnect(a: *AgentState, t: *SessionTab, silent: bool)
 	client.control_cancel(&a.ctrl_job)
 	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
 	t.link_fd = -1
-	t.link_line_state = 0
+	buf.buf_clear(&t.link_buf)
 	a.road_silent_relink = silent
 	if not silent then
 		local was_retrying = a.tui_st.remote_status == tui.REMOTE_RETRY
@@ -10813,78 +10818,84 @@ function on_session_update(ctx: u64): bool
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
 	if n > 0 then
-		// Ignore SSE comment lines (e.g. `: ping\n\n` heartbeats) and blank lines,
-		// preserving line-start state across chunk boundaries.
-		local has_event = false
-		local i: usize = 0
-		while i < n as usize do
-			local ch = bytes[i]
-			if t.link_line_state == 0 then
-				if ch == 10 or ch == 13 then
-					t.link_line_state = 0
-				elseif ch == 58 then
-					t.link_line_state = 1
+		// Buffer partial SSE lines across TCP reads so a covered revision followed by a
+		// split newer notification can never suppress the newer revision.
+		local overflow = t.link_buf.len + (n as usize) > 65536
+		if overflow or not buf.buf_push_bytes(&t.link_buf, &bytes[0], n as usize) then
+			buf.buf_clear(&t.link_buf)
+			if a.remote_cli.road then
+				if a.page_read.stack.base ~= 0 then
+					t.refresh_needed = true
+					return false
+				end
+				if start_refresh(a, t) then return false end
+			end
+		else
+			local saw_event = false
+			local needs_refresh = false
+			local pairing_pending = false
+			local pos: usize = 0
+			while pos < t.link_buf.len do
+				local nl = pos
+				while nl < t.link_buf.len and t.link_buf.ptr[nl] ~= 10 do nl += 1 end
+				if nl >= t.link_buf.len then break end
+				local lend = nl
+				if lend > pos and t.link_buf.ptr[lend - 1] == 13 then lend -= 1 end
+				local lp = ((t.link_buf.ptr as u64) + (pos as u64)) as *const u8
+				local llen = lend - pos
+				pos = nl + 1
+				if llen == 0 or lp[0] == 58 then continue end
+				if a.shared and buf.bytes_eq(lp, llen, "event: pairing", 14) then
+					pairing_pending = true
+					continue
+				end
+				if buf.bytes_starts_with(lp, llen, "event:", 6) then continue end
+				saw_event = true
+				if a.remote_cli.road then
+					if not needs_refresh then
+						if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
+							local _bp, bfound = buf.bytes_find(lp, llen, "\"busy\":true", 11, 0)
+							local rpos, rfound = buf.bytes_find(lp, llen, "\"sessionRevision\":", 18, 0)
+							if bfound or not rfound then
+								needs_refresh = true
+							else
+								local rstart = rpos + 18
+								local rend = rstart
+								while rend < llen and lp[rend] >= 48 and lp[rend] <= 57 do rend += 1 end
+								if rend == rstart or rend >= llen or (lp[rend] ~= 44 and lp[rend] ~= 125) then
+									needs_refresh = true
+								else
+									local adv_rev, rok = buf.parse_u64(&lp[rstart], rend - rstart)
+									if not rok or adv_rev == 0 or adv_rev > t.applied_revision then
+										needs_refresh = true
+									end
+								end
+							end
+						else
+							needs_refresh = true
+						end
+					end
 				else
-					t.link_line_state = 2
-					has_event = true
-				end
-			elseif ch == 10 then
-				t.link_line_state = 0
-			end
-			i += 1
-		end
-		if a.shared then
-			// Link events can straddle reads. Retain only the matched prefix.
-			local marker = "event: pairing\n"
-			local pending = false
-			local j: usize = 0
-			while j < n as usize do
-				if bytes[j] ~= marker[a.pairing_match] then a.pairing_match = 0 end
-				if bytes[j] == marker[a.pairing_match] then a.pairing_match += 1 end
-				if marker[a.pairing_match] == 0 then pending = true; a.pairing_match = 0 end
-				j += 1
-			end
-			if pending and not road_admin(a, false, true, 0 as *const u8) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.") end
-		end
-		if not has_event then return false end
-		if a.remote_cli.road then
-			// P1.1: LINK is a revision hint. Only skip refresh when EVERY event in this read
-			// has a complete, delimited sessionRevision <= t.applied_revision and none is busy.
-			if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
-				local bpos, bfound = buf.bytes_find(&bytes[0], n as usize, "\"busy\":true", 11, 0)
-				if not bfound then
-					local all_covered = true
-					local saw_any_rev = false
-					local scan: usize = 0
-					while scan < n as usize do
-						local rpos, rfound = buf.bytes_find(&bytes[0], n as usize, "\"sessionRevision\":", 18, scan)
-						if not rfound then break end
-						local rstart = rpos + 18
-						local rend = rstart
-						while rend < n as usize and bytes[rend] >= 48 and bytes[rend] <= 57 do rend += 1 end
-						// Require a closing delimiter (',' or '}') so a split number is never trusted.
-						if rend == rstart or rend >= n as usize or (bytes[rend] ~= 44 and bytes[rend] ~= 125) then
-							all_covered = false
-							break
-						end
-						local adv_rev, rok = buf.parse_u64(&bytes[rstart], rend - rstart)
-						if not rok or adv_rev == 0 or adv_rev > t.applied_revision then
-							all_covered = false
-							break
-						end
-						saw_any_rev = true
-						scan = rend + 1
-					end
-					if saw_any_rev and all_covered then
-						return false
-					end
+					needs_refresh = true
 				end
 			end
-			if a.page_read.stack.base ~= 0 then
-				t.refresh_needed = true
-				return false
+			if pos > 0 then
+				local rem = t.link_buf.len - pos
+				if rem > 0 then host.mem_copy(t.link_buf.ptr, ((t.link_buf.ptr as u64) + (pos as u64)) as *const u8, rem) end
+				t.link_buf.len = rem
 			end
-			if start_refresh(a, t) then return false end
+			if pairing_pending and not road_admin(a, false, true, 0 as *const u8) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.")
+			end
+			if not saw_event then return false end
+			if a.remote_cli.road then
+				if not needs_refresh then return false end
+				if a.page_read.stack.base ~= 0 then
+					t.refresh_needed = true
+					return false
+				end
+				if start_refresh(a, t) then return false end
+			end
 		end
 	end
 	if n <= 0 then
@@ -10895,7 +10906,7 @@ function on_session_update(ctx: u64): bool
 		elseif a.browse then
 			local _close = host.net_close(t.link_fd as i32)
 			t.link_fd = -1
-			t.link_line_state = 0
+			buf.buf_clear(&t.link_buf)
 			a.tui_st.update_fd = 0
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session disconnected. Reopen the browser to reconnect.")
 		else reconnect_shared(a, false) end
@@ -10907,7 +10918,7 @@ function on_session_update(ctx: u64): bool
 		elseif a.browse then
 			local _close = host.net_close(t.link_fd as i32)
 			t.link_fd = -1
-			t.link_line_state = 0
+			buf.buf_clear(&t.link_buf)
 			a.tui_st.update_fd = 0
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session disconnected. Reopen the browser to reconnect.")
 		else reconnect_shared(a, false) end
@@ -10950,7 +10961,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	old = t.server_options; t.server_options = pending.server_options; pending.server_options = old
 	old = t.title; t.title = pending.title; pending.title = old
 	local fd = t.link_fd; t.link_fd = pending.link_fd; pending.link_fd = fd
-	t.link_line_state = 0
+	buf.buf_clear(&t.link_buf)
 	t.flags = 0
 	clear_pending_calls(a)
 	tui.tui_jobs_finish(&a.tui_st)
@@ -11014,7 +11025,7 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 		if not ok or not buf.buf_push_cstr(&body, "}}") then return false end
 		if not client.create_json(&a.remote_cli, &body, &t.remote_id) then return false end
 		if a.automatic and not from_disk and not journal.filename(&a.home, &a.cwd, &t.remote_id, &a.sess_path, false) then return false end
-		t.link_line_state = 0
+		buf.buf_clear(&t.link_buf)
 		if from_disk then t.link_fd = client.link_snapshot(&a.remote_cli, a.shared_port, &t.remote_id, &t.initial_page)
 		else t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id) end
 		if t.link_fd < 0 then buf.buf_clear(&t.initial_page); unlink_tab(t); return false end
@@ -12275,7 +12286,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 							reconnect_road(a, active)
 						end
 					else
-						active.link_line_state = 0
+						buf.buf_clear(&active.link_buf)
 						active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
 						if active.link_fd < 0 or not refresh_transcript(a, active) then
 							tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.")
@@ -12323,7 +12334,8 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			end
 			a.queue_dispatch_id = qid
 		else
-			if active.refresh_needed and not start_refresh(a, active) and not refresh_transcript(a, active) then
+			if active.refresh_needed and a.road_reconnect_pid == 0 and a.attach_job.stack.base == 0 and
+				not start_refresh(a, active) and not refresh_transcript(a, active) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.")
 			end
 			a.tui_st.follow_ready = false
@@ -12482,6 +12494,8 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "/restart requires the local shared server.") end
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/reload", 7) then
+			client.prefetch_cancel(&a.prefetch_models)
+			buf.buf_clear(&a.remote_cli.models)
 			if a.remote_cli.road then road_patch(a, "{\"reload\":true", 0 as *const u8, 0); continue end
 			local diag: buf.Buf
 			local _di = buf.buf_init(&diag, 128)

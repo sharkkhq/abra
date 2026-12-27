@@ -103,6 +103,7 @@ struct _SseState
 	cb_ctx:        u64
 	rx:            buf.Buf
 	data:          buf.Buf
+	scan_pos:      usize
 	frame_id:      u64
 	cursor:        *u64
 	seen_data:     u32
@@ -928,6 +929,38 @@ export function link_snapshot(c: *const RemoteClient, port: u16, id: *const buf.
 	return link_snapshot_cancel(c, port, id, page, 0 as *progress.Progress, 0 as *i32)
 end
 
+function send_interactive(fd: i64, ptr: *const u8, len: usize, ui: *progress.Progress, deadline_ns: u64): bool
+	local off: usize = 0
+	while off < len do
+		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
+		if n > 0 then
+			off += n as usize
+			continue
+		end
+		if n == -4 then continue end
+		if n ~= -11 then return false end
+		local now = host.time_mono_ns()
+		if deadline_ns > 0 and now >= deadline_ns then return false end
+		if (ui as u64) ~= 0 and progress.tick(ui) then return false end
+		local wait_ms: i64 = 50
+		if deadline_ns > 0 then
+			local rem = ((deadline_ns - now) / 1000000) as i64
+			if rem <= 0 then return false end
+			if rem < wait_ms then wait_ms = rem end
+		end
+		if (ui as u64) ~= 0 and ui.has_input_fd then
+			local fds: [1]i64
+			local rdy: [1]u32
+			fds[0] = ui.input_fd as i64
+			rdy[0] = 0
+			if host.poll_fds(&fds[0], 1, 0, &rdy[0]) > 0 and rdy[0] ~= 0 then return false end
+		end
+		local pr = host.poll_fd_write(fd, wait_ms)
+		if pr < 0 and pr ~= -4 then return false end
+	end
+	return true
+end
+
 export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *const buf.Buf, page: *buf.Buf, ui: *progress.Progress, out_status: *i32): i64
 	if (c as u64) == 0 or (id as u64) == 0 then return -1 end
 	// Both managed endpoints have the form http://IPv4:port.
@@ -958,11 +991,13 @@ export function link_snapshot_cancel(c: *const RemoteClient, port: u16, id: *con
 	if fd < 0 then return -1 end
 	local keep = false
 	defer do if not keep then local _close = host.net_close(fd as i32) end end
-	if host.net_send_all(fd, r.url.ptr, r.url.len) < 0 or host.net_set_nonblock(fd, 1) < 0 then return -1 end
+	if host.net_set_nonblock(fd, 1) < 0 then return -1 end
+	local deadline = host.time_mono_ns() + 5000000000
+	if not send_interactive(fd, r.url.ptr, r.url.len, ui, deadline) then return -1 end
 	buf.buf_clear(&r.headers)
 	local bytes: [1024]u8
 	while r.headers.len < 16384 do
-		local n = http.read_interactive(fd, &bytes[0], 1024, ui, host.time_mono_ns() + 5000000000)
+		local n = http.read_interactive(fd, &bytes[0], 1024, ui, deadline)
 		if n <= 0 or not buf.buf_push_bytes(&r.headers, &bytes[0], n as usize) then return -1 end
 		local last, done = buf.bytes_find(r.headers.ptr, r.headers.len, "\r\n\r\n", 4, 0)
 		if done then
@@ -1266,6 +1301,7 @@ function _sse_state_init(st: *_SseState, cb_fn: u64, cb_ctx: u64, cursor: *u64):
 	end
 	st.cb_fn = cb_fn
 	st.cb_ctx = cb_ctx
+	st.scan_pos = 0
 	st.cursor = cursor
 	st.frame_id = 0
 	st.seen_data = 0
@@ -1358,10 +1394,12 @@ function _sse_process(st: *_SseState): i32
 	local finished = false
 	while p < st.rx.len do
 		local nl = p
+		if st.scan_pos > nl then nl = st.scan_pos end
 		while nl < st.rx.len and st.rx.ptr[nl] ~= 10 do
 			nl = nl + 1
 		end
 		if nl >= st.rx.len then
+			st.scan_pos = st.rx.len
 			break
 		end
 		local line_end = nl
@@ -1421,6 +1459,7 @@ function _sse_process(st: *_SseState): i32
 			host.mem_copy(st.rx.ptr, ((st.rx.ptr as u64) + (p as u64)) as *const u8, rem)
 		end
 		st.rx.len = rem
+		if st.scan_pos > p then st.scan_pos -= p else st.scan_pos = 0 end
 	end
 	if failed then
 		return -1

@@ -377,7 +377,7 @@ def allonsy(cmd, work):
         assigned = tomllib.loads(settings.read_text())['roles']['implementer']
         assert assigned == ['github-copilot/mai-code-2#effort=low', 'github-copilot/other-model'], assigned
         tty.send(b'\x03\x03')
-        tty.expect(b'\x1b[28;6H\x1b[?25h')
+        tty.expect(b'\x1b[28;5H\x1b[?25h')
         assert any('Auto · GitHub Copilot' in r for r in tty.redraw(108))
     finally:
         tty.close()
@@ -440,7 +440,7 @@ def model_picker(cmd, work, remote=False):
         tty.expect('Select effort · Gemini 4 Carbon'.encode())
         assert b'xhigh' not in tty.expect(b'Esc cancel')
         tty.send(b'\x1b')
-        tty.expect(b'\x1b[28;6H\x1b[?25h')
+        tty.expect(b'\x1b[28;5H\x1b[?25h')
         tty.send(b'/model\rneon\rxhigh\r')
         tty.expect('Switched model -> custom/Gemini 4 Neon · xhigh'.encode())
         if not remote:
@@ -470,12 +470,12 @@ def model_picker(cmd, work, remote=False):
             assert 'default_model = "custom/gemini-4-hydrogen-low"' in settings.read_text()
             settings.unlink()
             tty.send(b'\x1b')  # leave settings
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;5H\x1b[?25h')
             tty.send(b'/provider\rremove saved\r\r')
             tty.expect(b'Remove selected provider from ~/.abra/providers.toml?')
             tty.expect(b'[No]')
             tty.send(b'\r')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;5H\x1b[?25h')
             assert 'name = "custom"' in config.read_text()
             tty.send(b'/provider\radd custom\r\rhttp://localhost\r')
             tty.expect(b'API key (masked')
@@ -483,7 +483,7 @@ def model_picker(cmd, work, remote=False):
             masked = tty.expect(('•' * 9).encode())
             assert b'not-a-key' not in masked
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;5H\x1b[?25h')
             assert 'name = "localhost"' not in config.read_text()
     finally:
         tty.close()
@@ -571,7 +571,7 @@ def provider_setup(cmd, work):
             tty.expect(b'Model list unavailable')
             assert calls[-1] == ('/missing/models', None, None)
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;5H\x1b[?25h')
             assert config.read_text() == saved
             tty.send(custom + b'\r' + base + b'/v1/\rlocal-key\r')
             tty.expect(b'Select Model')
@@ -621,6 +621,9 @@ def remote_catalog(cmd, work):
                 calls.append(self.path)
                 rows = [dict(spec=f'remote/catalog-{len(calls)}'), dict(spec='Alpha/org/model'),
                         dict(spec='remote/shared'), dict(spec='Alpha/shared')]
+            elif self.path.endswith('/allonsy'):
+                rows = dict(toml='', models=[dict(spec=f'remote/catalog-{len(calls)}'), dict(spec='Alpha/org/model'),
+                                             dict(spec='remote/shared'), dict(spec='Alpha/shared')])
             else:
                 rows = [dict(id='session', title='main')]
             body = json.dumps(rows).encode()
@@ -839,7 +842,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'[ +1 line pasted ]')
             tty.send(b'\x7ff\r\x1b[200~second\r\nline\x1b[201~\rdiscard one\rdiscard two\r' + 'draft π'.encode() + b'\x03\x03')
             queued = tty.expect(b'queued 2')
-            muted = b'\x1b[22;2m' + '│'.encode() + b'\x1b[0m  '
+            muted = b'\x1b[22;2m' + '│'.encode() + b'\x1b[0m '
             assert muted + b'> second' in queued and muted + b'line    ' in queued, queued
             assert disconnected.wait(3)
             for user in ('wronf', 'second\nline'):
@@ -1077,6 +1080,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'[file: image.png')
             tty.send(b' describe\r')
             tty.expect(b'Attachment unavailable or unsupported')
+            tty.expect(b'\x1b[?1003h')
             tty.send(b'just text\r')
             follow = requests.get(timeout=6)
             assert follow[-1]['content'] == 'just text' and 'image_url' not in str(follow)
@@ -1209,7 +1213,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.send(b'con\x1b[B\t\r')
             tty.expect(b'Insist on Code Mode')
             tty.send(b'\x1b')
-            tty.expect(b'\x1b[28;6H\x1b[?25h')
+            tty.expect(b'\x1b[28;5H\x1b[?25h')
             tty.send(b'/mcp\r')
             tty.expect(b'No local MCP servers enabled.')
             tty.send(b'/mdoel\r')
@@ -1218,7 +1222,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             tty.expect(b'COMMAND_READY')
             # Streaming frames also show the draft cursor. Wait for the idle footer.
             tty.expect('GPT-5 · OpenAI Compatible'.encode())
-            tty.expect(b'\x1b[28;12H\x1b[?25h')
+            tty.expect(b'\x1b[28;11H\x1b[?25h')
             tty.send(b'\r')
             tty.expect(b'Unknown or malformed command')
             tty.send(b'/help unexpected\r')
@@ -1243,6 +1247,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert b'Abra-Title:' not in tty.expect(f'\x1b]0;{name} - Abra\x07'.encode())
             tty.expect(b'A short response.')
             tty.expect(' GPT-5 · '.encode())
+            tty.expect(b'\x1b[?1003h')
             chat = tty.redraw(108)
             short_name = name
             assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
