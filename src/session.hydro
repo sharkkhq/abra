@@ -38,6 +38,8 @@ export const FLAG_MESSAGE_JSON: u16 = 1
 // exposes the public flags (FLAG_MESSAGE_JSON) without this internal bit.
 export const FLAG_DEDUP_REF: u16 = 2
 const PUBLIC_REC_FLAGS_MASK: u16 = 65533
+const FLAG_PAIR_START: u16 = 32768
+export const RESPONSE_META: u16 = 64
 // Header _pad0 holds a CRC32C over the 64-byte header (with _pad0 zeroed).
 // Legacy ABRA1 headers have flags=0 and are accepted as advisory metadata.
 export const ABRA_HDR_FLAG_CHECKSUM: u16 = 1
@@ -143,8 +145,25 @@ export struct Session
 	dedup_slot_cap: u32
 	failed: u32
 	dedup_slots_bytes: usize
+	last_sync_ns: u64
+	max_sync_ns: u64
+	sync_count: u64
+	sync_delay_ns: u64
+	fail_sync_after: u64
+	fail_commit: bool
 end
-const assert(sizeof(Session) == 168)
+const assert(sizeof(Session) == 216)
+
+export struct PairAppendOp
+	k1: u8
+	f1: u16
+	p1: *const u8
+	l1: usize
+	k2: u8
+	f2: u16
+	p2: *const u8
+	l2: usize
+end
 
 struct AppendOp
 	kind: u32
@@ -229,6 +248,41 @@ function rec_crc32c(rec: *const AbraRecHdr, disk_ptr: *const u8, disk_len: usize
 		c = host.crc32c_update(c, disk_ptr, disk_len)
 	end
 	return c
+end
+
+// The freestanding host has no getenv. Read the initial Linux environment
+// once per syncing handle, never on the steady-state append path.
+function sync_options(s: *Session)
+	local env: buf.Buf
+	if not buf.buf_init(&env, 0) then return end
+	defer buf.buf_free(&env)
+	if not buf.read_file_all("/proc/self/environ", &env) then return end
+	local i: usize = 0
+	while i < env.len do
+		local start = i
+		while i < env.len and env.ptr[i] ~= 0 do i += 1 end
+		local p = &env.ptr[start]
+		local n = i - start
+		i += 1
+		if buf.bytes_starts_with(p, n, "ABRA_TEST_SYNC_DELAY_MS=", 24) then
+			local ms, ok = buf.parse_u64(&p[24], n - 24)
+			if ok and ms <= 18446744073709 then s.sync_delay_ns = ms * 1000000 end
+		elseif buf.bytes_starts_with(p, n, "ABRA_TEST_FAIL_SYNC_AFTER=", 26) then
+			local k, ok = buf.parse_u64(&p[26], n - 26)
+			if ok then s.fail_sync_after = k end
+		elseif buf.bytes_eq(p, n, "ABRA_TEST_FAIL_COMMIT=1", 23) then s.fail_commit = true end
+	end
+end
+
+export function fsync_measured(s: *Session, fd: i64): bool
+	if s.sync_count == 0 then sync_options(s) end
+	local start = host.time_mono_ns()
+	if s.sync_delay_ns > 0 then local _sleep = host.sleep_ns(s.sync_delay_ns) end
+	s.sync_count += 1
+	local ok = s.sync_count ~= s.fail_sync_after and fsync_retry(fd)
+	s.last_sync_ns = host.time_mono_ns() - start
+	if s.last_sync_ns > s.max_sync_ns then s.max_sync_ns = s.last_sync_ns end
+	return ok
 end
 
 function fsync_retry(fd: i64): bool
@@ -1269,7 +1323,7 @@ function create_file(s: *Session, path_cstr: *const u8, project_id8: *const u8, 
 	end
 	session_header_seal(&s.hdr)
 
-	if not pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) or not fsync_retry(fd) or not sync_parent(path_cstr) then
+	if not pwrite_exact(fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0) or not fsync_measured(s, fd) or not sync_parent_measured(s, path_cstr) then
 		local _ = host.fs_close(fd)
 		return false
 	end
@@ -1286,6 +1340,12 @@ function create_file(s: *Session, path_cstr: *const u8, project_id8: *const u8, 
 end
 
 export function sync_parent(path: *const u8): bool
+	local stats: Session
+	host.mem_zero(&stats as *u8, sizeof(Session))
+	return sync_parent_measured(&stats, path)
+end
+
+export function sync_parent_measured(s: *Session, path: *const u8): bool
 	local n = buf.cstr_len(path)
 	while n > 0 and path[n - 1] ~= 47 do n -= 1 end
 	local dir: buf.Buf
@@ -1296,7 +1356,7 @@ export function sync_parent(path: *const u8): bool
 	local fd = host.fs_open_ro(dir.ptr)
 	if fd < 0 then return false end
 	defer do local _close = host.fs_close(fd) end
-	return fsync_retry(fd)
+	return fsync_measured(s, fd)
 end
 
 // Recover the head from committed records: the most recent record wins
@@ -1325,6 +1385,7 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 	local expected_id: u32 = 1
 	local last_ts: u64 = 0
 	local hdr_ok = session_header_checksum_valid(&s.hdr)
+	local paired = false
 	while off < fsz do
 		if fsz - off < (ABRA_REC_HDR_SZ as u64) then
 			out_valid_off[0] = valid_off
@@ -1387,6 +1448,12 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		end
 		local node_raw_len = rec.raw_len
 		local node_flags: u16 = rec.flags
+		if paired and (rec.kind ~= REC_CUSTOM or rec.flags ~= RESPONSE_META or rec.parent_id ~= rec.id - 1) then return -2 end
+		paired = (rec.flags & FLAG_PAIR_START) ~= 0
+		if paired then
+			if rec.kind ~= REC_ASSISTANT then return -2 end
+			node_flags = rec.flags & 32767
+		end
 		local node_is_ref: u32 = 0
 		if (rec.flags & FLAG_DEDUP_REF) ~= 0 then
 			if rec.kind ~= REC_TOOL_RESULT or (rec.flags & FLAG_MESSAGE_JSON) == 0 then
@@ -1422,14 +1489,17 @@ function scan_journal(fd: i64, fsz: u64, s: *Session, out_valid_off: *u64, out_l
 		nodes[idx].is_ref = node_is_ref
 		nodes[idx].file_off = off
 		nodes[idx].ts_ms = rec.ts_ms
-		s.node_count = expected_id
 		expected_id = expected_id + 1
 		off = rec_end
+		// A torn pair has no committed prefix, even if record one passed CRC.
+		if paired then continue end
+		s.node_count = rec.id
 		valid_off = off
 		last_ts = rec.ts_ms
 	end
 	out_valid_off[0] = valid_off
 	out_last_ts[0] = last_ts
+	if paired then return 0 end
 	return 1
 end
 
@@ -1534,7 +1604,7 @@ export function open_locked(s: *Session, fd: i64, readonly: bool): bool
 			end
 		end
 		if tail or need_hdr then
-			if not fsync_retry(fd) then
+			if not fsync_measured(s, fd) then
 				session_free_buffers(s)
 				local _ = host.fs_close(fd)
 				return false
@@ -1567,7 +1637,7 @@ export function session_sync(s: *Session): bool
 	if (s as u64) == 0 or s.fd < 0 or s.readonly ~= 0 or s.failed ~= 0 then
 		return false
 	end
-	if not fsync_retry(s.fd) then
+	if not fsync_measured(s, s.fd) then
 		session_poison(s)
 		return false
 	end
@@ -1594,15 +1664,21 @@ end
 // Attempt a durable rollback to the prior committed boundary, then poison the
 // session so no further operations can use the uncertain file description.
 function rollback_commit(s: *Session, rec_off: u64)
+	// A staged first record has an index entry but no published header.
+	if s.node_count > s.hdr.entry_count then
+		s.node_count = s.hdr.entry_count
+		rec_off = s.nodes[s.node_count as usize].file_off
+		s.write_off = rec_off
+	end
 	local _t = host.fs_ftruncate(s.fd, rec_off)
 	local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
-	local _fs = fsync_retry(s.fd)
+	local _fs = fsync_measured(s, s.fd)
 	session_poison(s)
 end
 
 // Shared record+header commit for normal appends and durable head markers.
 // head_mode 0: leaf becomes the new record id; head_mode 1: leaf = explicit_leaf.
-function commit_op(s: *Session, op: *const AppendOp): u32
+function commit_op(s: *Session, op: *const AppendOp, stage: bool): u32
 	local kind = op.kind as u8
 	local flags = op.flags as u16
 	local parent_id = op.parent_id
@@ -1699,6 +1775,7 @@ function commit_op(s: *Session, op: *const AppendOp): u32
 	rec.kind = kind
 	rec.codec = codec
 	rec.flags = disk_flags
+	if stage then rec.flags = rec.flags | FLAG_PAIR_START end
 	rec.id = new_id
 	rec.parent_id = parent_id
 	rec.ts_ms = ts
@@ -1734,11 +1811,7 @@ function commit_op(s: *Session, op: *const AppendOp): u32
 	end
 	new_hdr.updated_ms = ts
 	session_header_seal(&new_hdr)
-	if not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) then
-		rollback_commit(s, rec_off)
-		return 0
-	end
-	if not fsync_retry(s.fd) then
+	if not stage and (not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) or not fsync_measured(s, s.fd)) then
 		rollback_commit(s, rec_off)
 		return 0
 	end
@@ -1761,7 +1834,7 @@ function commit_op(s: *Session, op: *const AppendOp): u32
 
 	s.node_count = new_id
 	s.write_off = rec_off + (ABRA_REC_HDR_SZ as u64) + (disk_len as u64)
-	host.mem_copy(&s.hdr as *u8, &new_hdr as *const u8, ABRA_HDR_SZ)
+	if not stage then host.mem_copy(&s.hdr as *u8, &new_hdr as *const u8, ABRA_HDR_SZ) end
 
 	if span_found and index_ready and not use_diff then
 		local _added = dedup_add(s, new_id, span_off as u32, span_len as u32, &span_hash[0])
@@ -1773,7 +1846,7 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	if s.fd < 0 or s.readonly ~= 0 or s.failed ~= 0 then
 		return 0
 	end
-	if (flags & FLAG_DEDUP_REF) ~= 0 or parent_id > s.node_count or len > (4294967295 as usize) or s.node_count == 4294967295 then
+	if (flags & (FLAG_DEDUP_REF | FLAG_PAIR_START)) ~= 0 or parent_id > s.node_count or len > (4294967295 as usize) or s.node_count == 4294967295 then
 		session_poison(s)
 		return 0
 	end
@@ -1786,7 +1859,24 @@ export function session_append(s: *Session, kind: u8, flags: u16, parent_id: u32
 	op._pad = 0
 	op.len = len
 	op.payload = payload
-	return commit_op(s, &op)
+	return commit_op(s, &op, false)
+end
+
+// Only presentation metadata may share the assistant record's barrier.
+// Return the new leaf; the first record is its immediate parent.
+export function session_append_pair(s: *Session, op: *const PairAppendOp): u32
+	if s.fd < 0 or s.readonly ~= 0 or s.failed ~= 0 or s.node_count > 4294967293 or
+		op.k1 ~= REC_ASSISTANT or op.f1 > FLAG_MESSAGE_JSON or op.k2 ~= REC_CUSTOM or op.f2 ~= RESPONSE_META or
+		op.l1 > 4294967295 or op.l2 > 4294967295 then return 0 end
+	local count = s.node_count
+	if not session_ensure_node_cap(s, count + 2) then return 0 end
+	local first: AppendOp
+	host.mem_zero(&first as *u8, sizeof(AppendOp))
+	first.kind = op.k1 as u32; first.flags = op.f1 as u32; first.parent_id = s.hdr.leaf_id
+	first.payload = op.p1; first.len = op.l1
+	local id = commit_op(s, &first, true)
+	if id == 0 then return 0 end
+	return session_append(s, op.k2, op.f2, id, op.p2, op.l2)
 end
 
 function read_content_ref_payload(s: *const Session, node_id: u32, node: *const EntryNode, out: *buf.Buf): bool
@@ -2031,7 +2121,7 @@ export function session_set_leaf(s: *Session, node_id: u32): bool
 		op._pad = 0
 		op.len = 0
 		op.payload = 0 as *const u8
-		return commit_op(s, &op) ~= 0
+		return commit_op(s, &op, false) ~= 0
 	end
 	local new_hdr: AbraHdr
 	host.mem_copy(&new_hdr as *u8, &s.hdr as *const u8, ABRA_HDR_SZ)
@@ -2040,13 +2130,13 @@ export function session_set_leaf(s: *Session, node_id: u32): bool
 	session_header_seal(&new_hdr)
 	if not pwrite_exact(s.fd, &new_hdr as *const u8, ABRA_HDR_SZ, 0) then
 		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
-		local _fs = fsync_retry(s.fd)
+		local _fs = fsync_measured(s, s.fd)
 		session_poison(s)
 		return false
 	end
-	if not fsync_retry(s.fd) then
+	if not fsync_measured(s, s.fd) then
 		local _w = pwrite_exact(s.fd, &s.hdr as *const u8, ABRA_HDR_SZ, 0)
-		local _fs = fsync_retry(s.fd)
+		local _fs = fsync_measured(s, s.fd)
 		session_poison(s)
 		return false
 	end
