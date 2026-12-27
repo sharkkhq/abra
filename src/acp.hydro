@@ -2060,6 +2060,7 @@ end
 const CANCEL_NS: u64 = 2000000000
 
 function _send_cancel(c: *AcpClient): bool
+	progress.request_cancel(c.progress)
 	local b: buf.Buf
 	if not buf.buf_init(&b, c.session_id.len + 96) then
 		return false
@@ -2235,9 +2236,11 @@ function _activity_drain(c: *AcpClient)
 			if buf.buf_push_bytes(&c.activity_rx, &chunk[start], i - start) and json.json_parse(&doc, c.activity_rx.ptr, c.activity_rx.len) then
 				c.activity_ready = true
 				if _get(&doc, 0, "activity") >= 0 then
+					progress.mark_progress(c.progress)
 					progress.activity(c.progress, 0, progress.RELAY, c.activity_rx.ptr, c.activity_rx.len)
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
 					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then
+						progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
 						local _seen = _mirror(c, &doc, 0, true)
 						_observe_tool(c, true)
 					end
@@ -2303,6 +2306,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			_read_usage(req, &doc, _get(&doc, result, "usage"))
 			local stop = _get(&doc, result, "stopReason" as *const u8)
 			if _str_eq_tok(&doc, stop, "cancelled" as *const u8, 9) then
+				progress.ack_cancel(c.progress)
 				if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
 				if (c.progress as u64) ~= 0 and c.progress.steered then return 1 end
 				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
@@ -2327,6 +2331,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		// For peers without message IDs, use new reasoning or tool requests,
 		// never asynchronous completions, to separate successive replies.
 		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
+			progress.set_phase(c.progress, progress.PHASE_STREAMING)
 			stream.between = true
 			if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
@@ -2341,6 +2346,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			local base, _level = effort_parts(c.copilot, c.current_model.ptr, c.current_model.len)
 			if base > 0 and not model_matches(&doc, update, c.current_model.ptr, base) then buf.buf_clear(&c.current_model) end
 		elseif _str_eq_tok(&doc, kind, "tool_call", 9) or _str_eq_tok(&doc, kind, "tool_call_update", 16) then
+			progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
 			// Count inputs at start and one output at completion. Progress
 			// snapshots and duplicate representations of a result don't add up.
 			if _str_eq_tok(&doc, kind, "tool_call", 9) then
@@ -2384,6 +2390,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if not buf.buf_push_bytes(&stream.id, id, size) then _set_error_cstr(c, "out of memory"); return -1 end
 	end
 	if (c.timing as u64) ~= 0 and c.timing.first_text == 0 then c.timing.first_text = host.time_mono_ns() end
+	progress.set_phase(c.progress, progress.PHASE_STREAMING)
 	// Separate distinct messages with a boundary for interactive streaming/replay,
 	// while keeping a blank line between them in out_text for print mode.
 	local out = req.out_text
@@ -2472,6 +2479,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len) and buf.buf_push_byte(&request, 125)
 	ok = ok and buf.buf_push_bytes(&request, req.files.ptr, req.files.len) and buf.buf_push_cstr(&request, "]}}")
 	local deadline = host.time_mono_ns() + 300000000000
+	progress.set_phase(c.progress, progress.PHASE_WAITING_PROVIDER)
 	if not ok or not _send_deadline(c, request.ptr as *const u8, request.len, deadline) then
 		_set_error_cstr(c, "ACP prompt write failed" as *const u8)
 		_terminate_child(c)
@@ -2512,6 +2520,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 				if acp_client_cancel(c) and (c.progress as u64) ~= 0 and c.progress.steered then cancel_until = until_ns end
 			end
 			if host.time_mono_ns() >= cancel_until then
+				progress.ack_cancel(c.progress)
 				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
 				_terminate_child(c)
 				return false

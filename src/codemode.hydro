@@ -815,7 +815,10 @@ function _cm_host_dispatch(vm: *u8, native_id: u64, args: *const u64, argc: u64)
 		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "missing CodeModeCtx" as *const u8)
 	end
 	local ctx = ctx_u as *CodeModeCtx
-	if progress.tick(ctx.progress) then return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "aborted") end
+	if progress.tick(ctx.progress) then
+		progress.ack_cancel(ctx.progress)
+		return _raise_cstr(vm, cb.CHAI_EXC_RUNTIME, "aborted")
+	end
 	if native_id == (NAT_READ as u64) then
 		return _nat_read(vm, ctx, args, argc)
 	elseif native_id == (NAT_WRITE as u64) then
@@ -900,6 +903,7 @@ end
 export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usize, fuel: u64, max_mem: u64, out: *tools.ToolOut): bool
 	ctx.progress = out.progress
 	defer do ctx.progress = 0 as *progress.Progress end
+	progress.set_phase(ctx.progress, progress.PHASE_WAITING_TOOL)
 	local start_ns = host.time_mono_ns()
 	buf.buf_clear(&out.text)
 	buf.buf_clear(&out.spill_path)
@@ -974,6 +978,7 @@ export function codemode_eval(ctx: *CodeModeCtx, code: *const u8, code_len: usiz
 			// Reset fuel so prelude does not consume user script budget.
 			cb.cb_set_fuel(vm, eff_fuel)
 			local _val, st = cb.cb_eval(vm, code, code_len as u64)
+			if (ctx.progress as u64) ~= 0 and ctx.progress.cancelled then progress.ack_cancel(ctx.progress) end
 			if st == cb.CHAI_STATUS_OK then
 				_append_trunc_32k(&out.text, ctx.stdout_buf.ptr as *const u8, ctx.stdout_buf.len, out)
 				if ctx.stderr_buf.len > 0 then

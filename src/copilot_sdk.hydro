@@ -8,6 +8,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "json.hydro" as json
+import "progress.hydro" as progress
 import "std/net/mcp.hydro" as mcp
 
 export const TRANSPORT_FDS:   u32 = 0
@@ -41,6 +42,7 @@ export struct CopilotClient
 	wr_fd:         i64
 	child_pid:     i64
 	next_id:       i64
+	progress:      *progress.Progress
 	rx:            buf.Buf
 	tx:            buf.Buf
 	last_err:      buf.Buf
@@ -78,11 +80,31 @@ function send_framed(c: *CopilotClient, json_ptr: *const u8, json_len: usize): b
 end
 
 function read_more(c: *CopilotClient, timeout_ms: i64): i32
-	local fds: [1]i64
-	local ready: [1]u32
-	fds[0] = c.rd_fd
-	ready[0] = 0
-	if timeout_ms >= 0 then
+	if (c.progress as u64) ~= 0 then
+		local deadline: u64 = 0
+		if timeout_ms >= 0 then deadline = host.time_mono_ns() + (timeout_ms as u64) * 1000000 end
+		local paused = false
+		while true do
+			if progress.tick(c.progress) then
+				progress.ack_cancel(c.progress)
+				return -1
+			end
+			local pr = progress.poll_fd(c.progress, c.rd_fd, deadline, &paused)
+			if pr > 0 then break end
+			if pr < 0 then
+				if c.progress.cancelled then
+					progress.ack_cancel(c.progress)
+					return -1
+				end
+				if deadline ~= 0 and host.time_mono_ns() >= deadline then return 0 end
+				return -1
+			end
+		end
+	elseif timeout_ms >= 0 then
+		local fds: [1]i64
+		local ready: [1]u32
+		fds[0] = c.rd_fd
+		ready[0] = 0
 		local pr = host.poll_fds(&fds[0] as *const i64, 1, timeout_ms, &ready[0])
 		if pr < 0 then
 			return -1
@@ -545,6 +567,7 @@ export function copilot_session_send_and_wait(
 		return -1
 	end
 
+	progress.set_phase(c.progress, progress.PHASE_WAITING_PROVIDER)
 	if copilot_call_raw(c, "session.send", 12, params.ptr as *const u8, params.len, &res) ~= 0 then
 		return -1
 	end
@@ -598,6 +621,7 @@ export function copilot_session_send_and_wait(
 								data_idx = ev_idx
 							end
 							if json_str_field(&pdoc, data_idx, "deltaContent", 12, &chunk) or json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
+								progress.set_phase(c.progress, progress.PHASE_STREAMING)
 								local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
 								got_deltas = true
 							end
@@ -607,6 +631,7 @@ export function copilot_session_send_and_wait(
 								data_idx = ev_idx
 							end
 							if json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
+								progress.set_phase(c.progress, progress.PHASE_STREAMING)
 								local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
 							end
 						elseif buf.bytes_eq(et_p, et_l, "session.idle", 12) then

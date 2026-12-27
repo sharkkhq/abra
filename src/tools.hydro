@@ -1549,6 +1549,7 @@ function timeout_process(pid: i64, fd: i64, out: *ToolOut)
 end
 
 function _abort_process(pid: i64, fd: i64, cap: *buf.Buf, out: *ToolOut, start_ns: u64, envp: *const u64): bool
+	progress.ack_cancel(out.progress)
 	out.failure = CANCELLED
 	local _group = host.proc_kill(0 - pid, 9)
 	local _child = host.proc_kill(pid, 9)
@@ -1744,6 +1745,7 @@ export function tool_bash_expected(cmd_ptr: *const u8, cmd_len: usize, cwd_cstr:
 	local _d58 = buf.buf_init(&cap, 0)
 	local live: Preview
 	live.sent = 0; live.next_ns = 0
+	progress.set_phase(out.progress, progress.PHASE_WAITING_TOOL)
 	progress.activity(out.progress, pid, progress.SHELL, cmd_ptr, cmd_len)
 	defer progress.finished(out.progress, pid, out.is_error ~= 0)
 	local pfds: [1]i64
@@ -2082,8 +2084,10 @@ export function tool_bash_batch(envp: *const u64, tasks: *const BashTask, count:
 	local pready: [16]u32
 	local pslot: [16]usize
 
+	progress.set_phase(outs[0].progress, progress.PHASE_WAITING_TOOL)
 	while true do
 		if progress.tick(outs[0].progress) then
+			progress.ack_cancel(outs[0].progress)
 			local j: usize = 0
 			while j < count do
 				if slots[j].done == 0 or slots[j].rfd >= 0 then
@@ -2540,6 +2544,7 @@ function _grep_with_rg(rg_path: *const u8, req: *const GrepReq, start_ns: u64, o
 	local mem_err = false
 	local io_err = false
 
+	progress.set_phase(out.progress, progress.PHASE_WAITING_TOOL)
 	while true do
 		if progress.tick(out.progress) then return _abort_process(pid, out_r, &cap, out, start_ns, req.envp) end
 		local now = host.time_mono_ns()
@@ -2954,6 +2959,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	buf.buf_free(&root_buf)
 
 	local dbuf: [8192]u8
+	progress.set_phase(out.progress, progress.PHASE_WAITING_TOOL)
 	while offs_buf.len >= 8 do
 		if progress.tick(out.progress) then break end
 		local top_off = offs_buf.len - 8
@@ -3050,6 +3056,7 @@ function _grep_native(req: *const GrepReq, start_ns: u64, out: *ToolOut): bool
 	buf.buf_free(&fb)
 
 	if (out.progress as u64) ~= 0 and out.progress.cancelled then
+		progress.ack_cancel(out.progress)
 		buf.buf_free(&cap)
 		out.is_error = 1
 		out.exit_code = 130
@@ -4397,6 +4404,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		end
 
 		local wave_start_ns = host.time_mono_ns()
+		progress.set_phase(out.progress, progress.PHASE_WAITING_TOOL)
 		local spawn_j: usize = 0
 		while spawn_j < wave_sz do
 			local gidx_s = wave_start + spawn_j
@@ -4451,6 +4459,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 				wave_elapsed = now_ns - wave_start_ns
 			end
 			local cancelled = progress.tick(out.progress)
+			if cancelled then progress.ack_cancel(out.progress) end
 			if cancelled or (timeout_ns > 0 and wave_elapsed >= timeout_ns) then
 				local kill_j: usize = 0
 				while kill_j < wave_sz do
@@ -4635,6 +4644,7 @@ export function tool_subagent_batch(cfg: *const SubagentCfg, tasks: *const Subag
 		end
 		buf.buf_free(&slots_buf)
 		if (out.progress as u64) ~= 0 and out.progress.cancelled then
+			progress.ack_cancel(out.progress)
 			buf.buf_free(&env_buf)
 			out.is_error = 1
 			out.exit_code = 130

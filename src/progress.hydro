@@ -6,11 +6,15 @@ import "asm/host.asm" as host
 export struct Progress
 	on_tick: function(u64): bool
 	on_activity: function(u64, i64, u32, *const u8, usize)
+	on_phase: function(u64, u8, u8)
 	ctx: u64
 	next_ns: u64
+	last_progress_ns: u64
 	cancelled: bool
 	steered: bool
 	has_input_fd: bool
+	phase: u8
+	cancel_state: u8
 	cancel_fd: i32
 	input_fd: i32
 end
@@ -38,7 +42,90 @@ export const DONE: u32 = 4
 export const FAILED: u32 = 5
 export const RELAY: u32 = 6
 
+export const PHASE_IDLE: u8 = 0
+export const PHASE_ACCEPTED: u8 = 1
+export const PHASE_PREPARING: u8 = 2
+export const PHASE_WAITING_PROVIDER: u8 = 3
+export const PHASE_STREAMING: u8 = 4
+export const PHASE_EXECUTING_TOOLS: u8 = 5
+export const PHASE_WAITING_TOOL: u8 = 6
+export const PHASE_COMMITTING: u8 = 7
+export const PHASE_COMPLETED: u8 = 8
+export const PHASE_CANCELLED: u8 = 9
+export const PHASE_FAILED: u8 = 10
+export const PHASE_INTERRUPTED: u8 = 11
+export const PHASE_UNCERTAIN: u8 = 12
+
+export const CANCEL_NONE: u8 = 0
+export const CANCEL_REQUESTED: u8 = 1
+export const CANCEL_ACKNOWLEDGED: u8 = 2
+export const CANCEL_SETTLED: u8 = 3
+export const CANCEL_UNCONFIRMED: u8 = 4
+
 region text
+
+export function set_phase(p: *Progress, phase: u8)
+	if (p as u64) == 0 then return end
+	p.last_progress_ns = host.time_mono_ns()
+	if p.phase ~= phase then
+		p.phase = phase
+		if p.on_phase ~= nil then p.on_phase(p.ctx, phase, p.cancel_state) end
+	end
+end
+
+export function mark_progress(p: *Progress)
+	if (p as u64) == 0 then return end
+	p.last_progress_ns = host.time_mono_ns()
+end
+
+export function request_cancel(p: *Progress)
+	if (p as u64) == 0 then return end
+	p.cancelled = true
+	if p.cancel_state == CANCEL_NONE then
+		p.cancel_state = CANCEL_REQUESTED
+		if p.on_phase ~= nil then p.on_phase(p.ctx, p.phase, p.cancel_state) end
+	end
+end
+
+export function ack_cancel(p: *Progress)
+	if (p as u64) == 0 then return end
+	p.cancelled = true
+	if p.cancel_state < CANCEL_ACKNOWLEDGED then
+		p.cancel_state = CANCEL_ACKNOWLEDGED
+		if p.on_phase ~= nil then p.on_phase(p.ctx, p.phase, p.cancel_state) end
+	end
+end
+
+export function settle_cancel(p: *Progress, confirmed: bool)
+	if (p as u64) == 0 then return end
+	if confirmed then p.cancel_state = CANCEL_SETTLED
+	else p.cancel_state = CANCEL_UNCONFIRMED end
+	if p.on_phase ~= nil then p.on_phase(p.ctx, p.phase, p.cancel_state) end
+end
+
+export function phase_cstr(phase: u8): *const u8
+	if phase == PHASE_IDLE then return "idle" end
+	if phase == PHASE_ACCEPTED then return "accepted" end
+	if phase == PHASE_PREPARING then return "preparing" end
+	if phase == PHASE_WAITING_PROVIDER then return "waiting_for_provider" end
+	if phase == PHASE_STREAMING then return "streaming" end
+	if phase == PHASE_EXECUTING_TOOLS then return "executing_tools" end
+	if phase == PHASE_WAITING_TOOL then return "waiting_for_tool" end
+	if phase == PHASE_COMMITTING then return "committing" end
+	if phase == PHASE_COMPLETED then return "completed" end
+	if phase == PHASE_CANCELLED then return "cancelled" end
+	if phase == PHASE_FAILED then return "failed" end
+	if phase == PHASE_INTERRUPTED then return "interrupted" end
+	return "uncertain"
+end
+
+export function cancel_cstr(st: u8): *const u8
+	if st == CANCEL_NONE then return "none" end
+	if st == CANCEL_REQUESTED then return "requested" end
+	if st == CANCEL_ACKNOWLEDGED then return "acknowledged" end
+	if st == CANCEL_SETTLED then return "settled" end
+	return "unconfirmed"
+end
 
 export function watching(p: *Progress): bool
 	return (p as u64) ~= 0 and p.on_activity ~= nil
@@ -61,7 +148,9 @@ export function tick(p: *Progress): bool
 	local now = host.time_mono_ns()
 	if now >= p.next_ns then
 		p.next_ns = now + 16000000
-		p.cancelled = p.on_tick(p.ctx)
+		if p.on_tick ~= nil and p.on_tick(p.ctx) then
+			request_cancel(p)
+		end
 	end
 	return p.cancelled
 end
@@ -127,7 +216,7 @@ export function poll_fd(p: *Progress, fd: i64, deadline_ns: u64, paused: *bool):
 	end
 	if rc < 0 then return -1 end
 	if cancel_idx >= 0 and events[cancel_idx as usize] ~= 0 then
-		p.cancelled = true
+		request_cancel(p)
 		return -1
 	end
 	if input_idx >= 0 and events[input_idx as usize] ~= 0 then
@@ -180,7 +269,7 @@ export function delay(p: *Progress, ns: u64): bool
 				paused = false
 			elseif rc > 0 then
 				if cancel_idx >= 0 and events[cancel_idx as usize] ~= 0 then
-					p.cancelled = true
+					request_cancel(p)
 					return true
 				end
 				if input_idx >= 0 and events[input_idx as usize] ~= 0 then
