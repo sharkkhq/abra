@@ -810,6 +810,97 @@ def shared_clients(cmd, root, provider):
         manage('stop')
 
 
+def multi_client_swarm(cmd, root, provider):
+    def manage(action):
+        return subprocess.run([*cmd, 'server', action], cwd=root, capture_output=True, text=True,
+                              env=dict(PATH=os.environ['PATH'], HOME=str(root)))
+
+    args = [*cmd, '--no-plugins', '--provider', 'openai', '--base-url',
+            f'http://127.0.0.1:{provider.server_port}/v1', '--api-key', 'fake-local-only']
+    c1 = Terminal(args, root)
+    peers = []
+    try:
+        c1.expect(b'What would you like')
+        c1.send(b'seed\r')
+        c1.expect(b'reply seed')
+        c1.expect(b'Follow up')
+        info = json.loads((root / '.abra/server.json').read_text())
+        url = f'http://127.0.0.1:{info["port"]}'
+
+        def request(path, body=None, **kwargs):
+            return api(url, info['token'], path, body, **kwargs)
+
+        sess, = [s for s in request('sessions') if s['cwd'] == str(root)]
+        path = 'sessions/' + sess['id']
+
+        # 1. Local `abra --continue` attaches to an already-busy turn and follows live.
+        provider.started.clear()
+        provider.release.clear()
+        c1.send(b'hold\r')
+        assert provider.started.wait(5)
+        assert request(path)['streaming']
+
+        c2 = Terminal([*args, '--continue'], root)
+        peers.append(c2)
+        c2.expect(b'Queue a message', timeout=8)
+        assert b'Remote prompt failed' not in c2.screen
+
+        # 2. Fan out to 3 more TUI clients (5 total) + 20 HTTP /events watchers simultaneously.
+        for _ in range(3):
+            p = Terminal([*args, '--continue'], root)
+            peers.append(p)
+            p.expect(b'Queue a message', timeout=8)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            watchers = [pool.submit(request, path + '/events', stream=True, timeout=15) for _ in range(20)]
+            # Wait briefly so watchers subscribe before releasing the turn.
+            time.sleep(0.15)
+            # Queue concurrent follow-ups from two different following clients while busy!
+            peers[0].send(b'from-c2\r')
+            peers[0].expect(b'queued', timeout=5)
+            peers[1].send(b'from-c3\r')
+            peers[1].expect(b'queued', timeout=5)
+
+            provider.release.set()
+            for w in watchers:
+                ev = w.result()
+                assert 'reply hold' in ev and 'event: done' in ev
+
+        # Both queued prompts must complete (409 busy race recovers cleanly) and fan out to all 5 clients.
+        all_ttys = [c1, *peers]
+        for tty in all_ttys:
+            tty.expect(b'reply hold', timeout=10)
+            tty.expect(b'reply from-c2', timeout=10)
+            tty.expect(b'reply from-c3', timeout=10)
+            assert b'Remote prompt failed' not in tty.screen
+
+        # 3. Detached-while-busy session: owner exits while turn is running, new `--continue` attaches cleanly.
+        for tty in peers:
+            tty.close()
+        peers.clear()
+        provider.started.clear()
+        provider.release.clear()
+        c1.send(b'hold\r')
+        assert provider.started.wait(5)
+        c1.send(b'/exit\r')
+        c1.expect(b'\x1b[?1049l', timeout=8)
+        assert c1.proc.wait(timeout=5) == 0
+        assert request(path)['busy'] and not request(path)['attached']
+
+        reattach = Terminal([*args, '--continue'], root)
+        peers.append(reattach)
+        reattach.expect(b'Queue a message', timeout=8)
+        provider.release.set()
+        reattach.expect(b'reply hold', timeout=10)
+        assert b'Remote prompt failed' not in reattach.screen
+    finally:
+        provider.release.set()
+        c1.close()
+        for tty in peers:
+            tty.close()
+        manage('stop')
+
+
 def managed_server(cmd, root):
     env = dict(PATH=os.environ['PATH'], HOME=str(root))
     def manage(action):
@@ -1499,6 +1590,8 @@ if __name__ == '__main__':
             with tempfile.TemporaryDirectory() as p2tmp:
                 p2_storage_isolation(cmd, Path(p2tmp), server)
             shared_clients(cmd, Path(tmp), server)
+            with tempfile.TemporaryDirectory() as mctmp:
+                multi_client_swarm(cmd, Path(mctmp), server)
             with tempfile.TemporaryDirectory() as remote:
                 reconnect_remote(cmd, Path(remote), server)
         finally:
