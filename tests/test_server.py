@@ -31,16 +31,32 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if text in ('hold', 'heartbeat'):
             self.server.started.set()
             self.server.release.wait(timeout=25 if text == 'heartbeat' else 10)
-        elif text == 'flood':
+        elif text in ('flood', 'replay-many', 'replay-single', 'replay-live'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
-            piece = 'x' * 32768
-            for i in range(100):
-                delta = piece if i < 99 else 'END_FLOOD'
+            def emit(delta):
                 chunk = dict(choices=[dict(delta=dict(content=delta), finish_reason=None)])
                 self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
                 self.wfile.flush()
+            if text == 'flood':
+                for i in range(100):
+                    emit('x' * 32768 if i < 99 else 'END_FLOOD')
+            elif text == 'replay-many':
+                for i in range(32):
+                    emit(f'{i:02}:' + 'm' * 49152)
+                    time.sleep(.025)
+            elif text == 'replay-single':
+                emit('SINGLE:' + 's' * (1024 * 1024 + 123))
+            else:
+                for i in range(24):
+                    emit(f'{i:02}:' + 'l' * 65536)
+                    time.sleep(.025)
+                self.server.replay_ready.set()
+                self.server.replay_release.wait(15)
+                emit('LIVE_ONE')
+                time.sleep(.05)
+                emit('LIVE_TWO')
             done_chunk = dict(choices=[dict(delta=dict(), finish_reason='stop')],
                               usage=dict(prompt_tokens=11, completion_tokens=100))
             self.wfile.write(('data: ' + json.dumps(done_chunk) + '\n\ndata: [DONE]\n\n').encode())
@@ -132,6 +148,26 @@ class RoadProxy(socketserver.StreamRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     # /exit detaches the client before the server finishes streaming.
                     return
+
+
+def sse_frames(data):
+    frames = []
+    for frame in data.split(b'\n\n'):
+        if not frame or frame.startswith(b':'):
+            continue
+        fields = dict(line.split(b': ', 1) for line in frame.splitlines() if b': ' in line)
+        frames.append((fields[b'event'].decode(), json.loads(fields[b'data']),
+                       int(fields[b'id']) if b'id' in fields else None, frame))
+    return frames
+
+
+def open_events(url, path, token, cursor=None, catchup=False):
+    headers = {'Authorization': 'Bearer ' + token}
+    if catchup:
+        headers['Abra-Catchup'] = '1'
+    if cursor is not None:
+        headers['Last-Event-ID'] = str(cursor)
+    return urllib.request.urlopen(urllib.request.Request(url + '/v1/' + path + '/events', headers=headers), timeout=12)
 
 
 def wait_road(url, timeout):
@@ -1219,6 +1255,96 @@ def exercise(cmd, root, provider):
             with urllib.request.urlopen(recover_req, timeout=5) as recovered:
                 recovered_body = recovered.read().decode()
             assert 'END_FLOOD' in recovered_body and 'event: done' in recovered_body
+            replay_frames = sse_frames(recovered_body.encode())
+            assert len(recovered_body.encode()) > 1024 * 1024
+            replay_ids = [frame[2] for frame in replay_frames if frame[2] is not None]
+            assert replay_ids == list(range(replay_ids[0], replay_ids[-1] + 1))
+            assert replay_ids[0] == int(slow_cursor) + 1
+            assert ''.join(frame[1]['text'] for frame in replay_frames if frame[0] == 'delta') == 'x' * (32768 * 99) + 'END_FLOOD'
+
+            # Multiple retained frames and a single frame both exceed the listener backlog.
+            many = 'sessions/' + request('sessions', {}, status=201)['id']
+            live_many = sse_frames(request(many + '/prompt', {'message': 'replay-many'}, stream=True, timeout=15).encode())
+            first_many = live_many[0][2]
+            recovered = sse_frames(request(many + '/events?after=' + str(first_many), stream=True, timeout=15).encode())
+            assert recovered == live_many[1:]
+            assert sum(len(frame[3]) + 2 for frame in recovered) > 1024 * 1024
+            assert len([frame for frame in recovered if frame[0] == 'delta']) == 32
+            assert ''.join(frame[1]['text'] for frame in recovered if frame[0] == 'delta') == ''.join(
+                f'{i:02}:' + 'm' * 49152 for i in range(32))
+            assert [frame[2] for frame in recovered if frame[2] is not None] == list(range(first_many + 1, recovered[-1][2] + 1))
+
+            single = 'sessions/' + request('sessions', {}, status=201)['id']
+            live_single = sse_frames(request(single + '/prompt', {'message': 'replay-single'}, stream=True, timeout=15).encode())
+            first_single = live_single[0][2]
+            oversized = [frame for frame in live_single if frame[0] == 'delta']
+            assert len(oversized) == 1 and len(oversized[0][3]) > 1024 * 1024, [(frame[0], len(frame[3])) for frame in live_single]
+            assert oversized[0][1]['text'] == 'SINGLE:' + 's' * (1024 * 1024 + 123)
+            assert sse_frames(request(single + '/events?after=' + str(first_single), stream=True, timeout=15).encode()) == live_single[1:]
+
+            # Pause the provider after >1 MiB. A fast replay reader must cross the
+            # catchup boundary while a slow reader is still in the retained prefix.
+            live = 'sessions/' + request('sessions', {}, status=201)['id']
+            provider.replay_ready.clear()
+            provider.replay_release.clear()
+            request(live + '/prompt', {'message': 'replay-live', 'async': True}, status=202)
+            assert provider.replay_ready.wait(12)
+            with open_events(url, live, 'test-only') as opening:
+                assert opening.readline() == b'event: prompt\n'
+                assert json.loads(opening.readline().removeprefix(b'data: '))['message'] == 'replay-live'
+                cursor = int(opening.readline().removeprefix(b'id: '))
+            with socket.socket() as slow, open_events(url, live, 'test-only', cursor, True) as fast:
+                slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                slow.settimeout(12)
+                slow.connect(('127.0.0.1', actual))
+                slow.sendall((f'GET /v1/{live}/events?after={cursor} HTTP/1.1\r\nHost: localhost\r\n'
+                              'Authorization: Bearer test-only\r\nAbra-Catchup: 1\r\nConnection: close\r\n\r\n').encode())
+                raw = b''
+                while b'\r\n\r\n' not in raw:
+                    chunk = slow.recv(1024)
+                    assert chunk
+                    raw += chunk
+                assert raw.startswith(b'HTTP/1.1 200 OK\r\n')
+                _, raw = raw.split(b'\r\n\r\n', 1)
+                assert fast.readline() == b'event: catchup\n'
+                assert json.loads(fast.readline().removeprefix(b'data: ')) == {'catchup': True}
+                assert fast.readline() == b'\n'
+                prefix = []
+                while True:
+                    line = fast.readline()
+                    assert line
+                    if line == b'event: catchup\n':
+                        assert json.loads(fast.readline().removeprefix(b'data: ')) == {'catchup': False}
+                        assert fast.readline() == b'\n'
+                        break
+                    frame = line + fast.readline() + fast.readline() + fast.readline()
+                    prefix.append(sse_frames(frame)[0])
+                assert len(prefix) == 24 and all(frame[0] == 'delta' for frame in prefix)
+                assert ''.join(frame[1]['text'] for frame in prefix) == ''.join(
+                    f'{i:02}:' + 'l' * 65536 for i in range(24))
+                assert request(live)['busy']
+                provider.replay_release.set()
+                tail = fast.read()
+                slow.settimeout(12)
+                while True:
+                    chunk = slow.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+                slow_frames = sse_frames(raw)
+                fast_frames = prefix + sse_frames(tail)
+                assert slow_frames[0][0:3] == ('catchup', {'catchup': True}, None)
+                assert slow_frames[25][0:3] == ('catchup', {'catchup': False}, None)
+                assert slow_frames[1:25] + slow_frames[26:] == fast_frames
+                assert [frame[1]['text'] for frame in slow_frames if frame[0] == 'delta'][-2:] == ['LIVE_ONE', 'LIVE_TWO']
+                assert slow_frames[-1][0] == 'done'
+                ids = [frame[2] for frame in slow_frames if frame[2] is not None]
+                assert ids == list(range(cursor + 1, ids[-1] + 1))
+            assert request(live + '/events?after=' + str(cursor), stream=True) == request(live + '/events', stream=True, cursor=str(cursor))
+            request(live + '/prompt', {'message': 'after-expiry'})
+            assert request(live + '/events?after=' + str(cursor), status=409) == {'error': 'event expired; refresh session'}
+            assert request(live + '/events', cursor=str(cursor), status=409) == {'error': 'event expired; refresh session'}
+            assert request(live + '/events?after=bad', status=409) == {'error': 'event expired; refresh session'}
             text = 'quoted "line"\nnext \\ line'
             stream = request(b + '/prompt', {'message': text, 'includeMessages': True}, stream=True)
             assert json.loads(stream.splitlines()[1][6:])['message'] == text
@@ -1246,6 +1372,7 @@ def exercise(cmd, root, provider):
             request(b, status=404)
         finally:
             provider.release.set()
+            provider.replay_release.set()
             proc.terminate()
             proc.wait(timeout=5)
 
@@ -1265,6 +1392,8 @@ if __name__ == '__main__':
         server.release = threading.Event()
         server.cancelling = threading.Event()
         server.cancelled = threading.Event()
+        server.replay_ready = threading.Event()
+        server.replay_release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             if road_only:
