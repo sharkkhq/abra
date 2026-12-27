@@ -20,108 +20,350 @@ export const PERM_APPROVE: u32 = 1
 
 export const MIN_PROTO_VER: u32 = 2
 
+export const STATUS_OK:        i32 = 0
+export const STATUS_ERR:       i32 = -1
+export const STATUS_CANCELLED: i32 = -2
+export const STATUS_TIMEOUT:   i32 = -3
+
+export const TOOL_EVENT_START:    u32 = 1
+export const TOOL_EVENT_COMPLETE: u32 = 2
+export const TOOL_EVENT_PROGRESS: u32 = 3
+
+export const SYSMSG_APPEND:   u32 = 0
+export const SYSMSG_REPLACE:  u32 = 1
+export const SYSMSG_RAW_JSON: u32 = 2
+
+export const DEFAULT_IDLE_TIMEOUT_MS: i64 = 120000
+const STDERR_TAIL_CAP: usize = 4096
+const ABORT_GRACE_NS: u64 = 500000000
+const ABORT_WRITE_TIMEOUT_MS: i64 = 200
+
 export struct CopilotOpts
-	transport:     u32
-	perm_policy:   u32        // 0 = fail-closed deny (default), 1 = approve_all
-	port:          u16
-	_pad0:         u16
-	_pad1:         u32
-	host_or_path:  *const u8  // TCP host cstr (TRANSPORT_TCP) or CLI exe cstr (TRANSPORT_STDIO)
-	cwd_cstr:      *const u8  // optional cwd for STDIO child
-	envp:          *const u64 // host envp for STDIO child
-	rd_fd:         i64        // caller read fd (TRANSPORT_FDS)
-	wr_fd:         i64        // caller write fd (TRANSPORT_FDS)
+	transport:       u32
+	perm_policy:     u32        // 0 = fail-closed deny (default), 1 = approve_all
+	port:            u16
+	_pad0:           u16
+	_pad1:           u32
+	host_or_path:    *const u8  // TCP host cstr (TRANSPORT_TCP) or CLI exe cstr (TRANSPORT_STDIO)
+	cwd_cstr:        *const u8  // optional cwd for STDIO child
+	envp:            *const u64 // host envp for STDIO child
+	rd_fd:           i64        // caller read fd (TRANSPORT_FDS)
+	wr_fd:           i64        // caller write fd (TRANSPORT_FDS)
+	idle_timeout_ms: i64        // 0 = default (120s), <0 = unbounded, >0 = custom ms
+end
+
+export struct CopilotUsage
+	input_tokens:       u64
+	output_tokens:      u64
+	cached_tokens:      u64
+	cache_write_tokens: u64
+	total_tokens:       u64
+	reasoning_tokens:   u64
+	has_usage:          bool
+end
+
+export struct CopilotStreamCallbacks
+	ctx:            u64
+	on_delta:       function(u64, *const u8, usize)
+	on_thought:     function(u64, *const u8, usize)
+	on_tool:        function(u64, u32, *const u8, usize, *const u8, usize)
+	on_message_end: function(u64, *const u8, usize)
+	on_tool_call:   function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool
+end
+
+export struct CopilotSendOpts
+	callbacks:       CopilotStreamCallbacks
+	prog:            *progress.Progress
+	usage:           *CopilotUsage
+	idle_timeout_ms: i64
+end
+
+export struct CopilotSessionOpts
+	model_ptr:            *const u8
+	model_len:            usize
+	system_msg_ptr:       *const u8
+	system_msg_len:       usize
+	system_msg_mode:      u32        // SYSMSG_APPEND (0), SYSMSG_REPLACE (1), SYSMSG_RAW_JSON (2)
+	_pad0:                u32
+	reasoning_effort_ptr: *const u8
+	reasoning_effort_len: usize
+	mcp_servers_json:     *const u8  // optional raw JSON object for mcpServers
+	mcp_servers_json_len: usize
+	tools_json:           *const u8  // optional raw JSON array for custom tools
+	tools_json_len:       usize
+	on_tool_call:         function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool
+	tool_call_ctx:        u64
 end
 
 export struct CopilotClient
-	transport:     u32
-	perm_policy:   u32
-	proto_ver:     u32
-	connected:     u32
-	rd_fd:         i64
-	wr_fd:         i64
-	child_pid:     i64
-	next_id:       i64
-	progress:      *progress.Progress
-	rx:            buf.Buf
-	tx:            buf.Buf
-	last_err:      buf.Buf
+	transport:       u32
+	perm_policy:     u32
+	proto_ver:       u32
+	connected:       u32
+	rd_fd:           i64
+	wr_fd:           i64
+	stderr_fd:       i64
+	child_pid:       i64
+	next_id:         i64
+	idle_timeout_ms: i64
+	progress:        *progress.Progress
+	on_tool_call:    function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool
+	tool_call_ctx:   u64
+	rx:              buf.Buf
+	tx:              buf.Buf
+	last_err:        buf.Buf
+	stderr_tail:     buf.Buf
 end
 
 region text
 
-function write_all_fd(fd: i64, ptr: *const u8, len: usize): bool
+function effective_prog(c: *CopilotClient, opt_prog: *progress.Progress): *progress.Progress
+	if (opt_prog as u64) ~= 0 then
+		return opt_prog
+	end
+	return c.progress
+end
+
+function check_cancelled(p: *progress.Progress): bool
+	if (p as u64) == 0 then
+		return false
+	end
+	if p.cancelled then
+		return true
+	end
+	if p.cancel_fd > 0 then
+		local cfd: i64 = p.cancel_fd as i64
+		local ready: u32 = 0
+		if host.poll_fds(&cfd as *const i64, 1, 0, &ready) > 0 and ready ~= 0 then
+			progress.request_cancel(p)
+			return true
+		end
+	end
+	return progress.tick(p)
+end
+
+function append_stderr_tail(c: *CopilotClient, src: *const u8, len: usize)
+	if len == 0 then
+		return
+	end
+	if len >= STDERR_TAIL_CAP then
+		buf.buf_clear(&c.stderr_tail)
+		local off = len - STDERR_TAIL_CAP
+		local _ = buf.buf_push_bytes(&c.stderr_tail, ((src as u64) + (off as u64)) as *const u8, STDERR_TAIL_CAP)
+		return
+	end
+	if c.stderr_tail.len + len > STDERR_TAIL_CAP then
+		local drop = (c.stderr_tail.len + len) - STDERR_TAIL_CAP
+		if drop >= c.stderr_tail.len then
+			c.stderr_tail.len = 0
+		else
+			local rem = c.stderr_tail.len - drop
+			host.mem_copy(c.stderr_tail.ptr, ((c.stderr_tail.ptr as u64) + (drop as u64)) as *const u8, rem)
+			c.stderr_tail.len = rem
+		end
+	end
+	local _ = buf.buf_push_bytes(&c.stderr_tail, src, len)
+end
+
+function drain_stderr(c: *CopilotClient)
+	if c.stderr_fd < 0 then
+		return
+	end
+	local tmp: [1024]u8
+	while c.stderr_fd >= 0 do
+		local n = host.fd_read(c.stderr_fd, &tmp[0], 1024)
+		if n > 0 then
+			append_stderr_tail(c, &tmp[0] as *const u8, n as usize)
+			continue
+		end
+		if n == -4 then
+			continue // EINTR
+		end
+		if n == -11 then
+			break // EAGAIN / EWOULDBLOCK
+		end
+		// EOF (0) or fatal read error
+		local _cl = host.fs_close(c.stderr_fd)
+		c.stderr_fd = -1
+		break
+	end
+end
+
+function record_err_with_stderr(c: *CopilotClient, fallback: *const u8)
+	drain_stderr(c)
+	if c.last_err.len == 0 then
+		if c.stderr_tail.len > 0 then
+			local _ = buf.buf_push_bytes(&c.last_err, c.stderr_tail.ptr as *const u8, c.stderr_tail.len)
+		elseif (fallback as u64) ~= 0 then
+			local _ = buf.buf_push_cstr(&c.last_err, fallback)
+		end
+	elseif c.stderr_tail.len > 0 then
+		local _s1 = buf.buf_push_cstr(&c.last_err, "\nstderr: ")
+		local _s2 = buf.buf_push_bytes(&c.last_err, c.stderr_tail.ptr as *const u8, c.stderr_tail.len)
+	end
+end
+
+export function copilot_client_drain_stderr(c: *CopilotClient)
+	drain_stderr(c)
+end
+
+export function copilot_client_stderr(c: *const CopilotClient): (*const u8, usize)
+	return c.stderr_tail.ptr as *const u8, c.stderr_tail.len
+end
+
+function write_all_fd(c: *CopilotClient, fd: i64, ptr: *const u8, len: usize, prog: *progress.Progress, timeout_ms: i64): i32
 	local off: usize = 0
+	local deadline: u64 = 0
+	if timeout_ms > 0 then
+		deadline = host.time_mono_ns() + (timeout_ms as u64) * 1000000
+	end
 	while off < len do
+		if check_cancelled(prog) then
+			return STATUS_CANCELLED
+		end
 		local n = host.fd_write(fd, ((ptr as u64) + (off as u64)) as *const u8, len - off)
+		if n > 0 then
+			off = off + (n as usize)
+			progress.mark_progress(prog)
+			continue
+		end
 		if n == -4 then
 			continue // retry -EINTR
 		end
-		if n <= 0 then
-			return false
+		if n == -11 then
+			// Non-blocking EAGAIN: drain stderr to avoid pipe deadlock and poll POLLOUT.
+			drain_stderr(c)
+			if check_cancelled(prog) then
+				return STATUS_CANCELLED
+			end
+			local wait_ms: i64 = progress.WAIT_MS as i64
+			if deadline ~= 0 then
+				local now = host.time_mono_ns()
+				if now >= deadline then
+					return STATUS_TIMEOUT
+				end
+				local rem = ((deadline - now + 999999) / 1000000) as i64
+				if rem < 1 then rem = 1 end
+				if rem < wait_ms then wait_ms = rem end
+			end
+			if (prog as u64) ~= 0 then
+				local pw = progress.wait_ms(prog as *const progress.Progress, deadline)
+				if pw < 0 then
+					return STATUS_TIMEOUT
+				end
+				if pw < wait_ms then wait_ms = pw end
+			end
+			local pr = host.poll_fd_write(fd, wait_ms)
+			if pr < 0 and pr ~= -4 then
+				return STATUS_ERR
+			end
+			continue
 		end
-		off = off + (n as usize)
+		return STATUS_ERR
 	end
-	return true
+	return STATUS_OK
 end
 
-function send_framed(c: *CopilotClient, json_ptr: *const u8, json_len: usize): bool
+function send_framed_ex(c: *CopilotClient, json_ptr: *const u8, json_len: usize, prog: *progress.Progress, timeout_ms: i64): i32
 	buf.buf_clear(&c.tx)
 	local cap_need = json_len + 64
 	if not buf.buf_reserve(&c.tx, cap_need) then
-		return false
+		return STATUS_ERR
 	end
 	local enc_len = mcp.frame_lsp_encode(json_ptr, json_len as u64, c.tx.ptr, c.tx.cap as u64)
 	if enc_len <= 0 then
-		return false
+		return STATUS_ERR
 	end
 	c.tx.len = enc_len as usize
-	return write_all_fd(c.wr_fd, c.tx.ptr as *const u8, c.tx.len)
+	return write_all_fd(c, c.wr_fd, c.tx.ptr as *const u8, c.tx.len, prog, timeout_ms)
 end
 
-function read_more(c: *CopilotClient, timeout_ms: i64): i32
-	if (c.progress as u64) ~= 0 then
-		local deadline: u64 = 0
-		if timeout_ms >= 0 then deadline = host.time_mono_ns() + (timeout_ms as u64) * 1000000 end
-		local paused = false
-		while true do
-			if progress.tick(c.progress) then
-				progress.ack_cancel(c.progress)
-				return -1
-			end
-			local pr = progress.poll_fd(c.progress, c.rd_fd, deadline, &paused)
-			if pr > 0 then break end
-			if pr < 0 then
-				if c.progress.cancelled then
-					progress.ack_cancel(c.progress)
-					return -1
-				end
-				if deadline ~= 0 and host.time_mono_ns() >= deadline then return 0 end
-				return -1
-			end
-		end
-	elseif timeout_ms >= 0 then
-		local fds: [1]i64
-		local ready: [1]u32
-		fds[0] = c.rd_fd
-		ready[0] = 0
-		local pr = host.poll_fds(&fds[0] as *const i64, 1, timeout_ms, &ready[0])
-		if pr < 0 then
-			return -1
-		end
-		if pr == 0 then
-			return 0 // timeout
-		end
+function send_framed(c: *CopilotClient, json_ptr: *const u8, json_len: usize): bool
+	return send_framed_ex(c, json_ptr, json_len, c.progress, 30000) == STATUS_OK
+end
+
+// Read more bytes from c.rd_fd into c.rx.
+// Returns: 1 = read bytes, 0 = timeout, -1 = EOF/error, -2 = cancelled
+function read_more(c: *CopilotClient, timeout_ms: i64, prog: *progress.Progress): i32
+	local deadline: u64 = 0
+	if timeout_ms >= 0 then
+		deadline = host.time_mono_ns() + (timeout_ms as u64) * 1000000
 	end
+	local paused = false
 	local tmp: [8192]u8
-	local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
-	if n <= 0 then
-		return -1 // EOF or error
+	while true do
+		drain_stderr(c)
+		if check_cancelled(prog) then
+			return STATUS_CANCELLED
+		end
+		if (prog as u64) ~= 0 then
+			local pr = progress.poll_fd(prog, c.rd_fd, deadline, &paused)
+			if pr == 0 then
+				continue
+			end
+			if pr < 0 then
+				if prog.cancelled then
+					return STATUS_CANCELLED
+				end
+				if deadline ~= 0 and host.time_mono_ns() >= deadline then
+					return 0
+				end
+				drain_stderr(c)
+				return STATUS_ERR
+			end
+		else
+			local rem_ms: i64 = -1
+			if deadline ~= 0 then
+				local now = host.time_mono_ns()
+				if now >= deadline then
+					return 0
+				end
+				rem_ms = ((deadline - now + 999999) / 1000000) as i64
+				if rem_ms < 1 then rem_ms = 1 end
+			end
+			local fds: [2]i64
+			local ready: [2]u32
+			fds[0] = c.rd_fd
+			ready[0] = 0
+			ready[1] = 0
+			local count: u64 = 1
+			if c.stderr_fd >= 0 then
+				fds[1] = c.stderr_fd
+				count = 2
+			end
+			local pr = host.poll_fds(&fds[0] as *const i64, count, rem_ms, &ready[0])
+			if pr == -4 then
+				continue
+			end
+			if pr < 0 then
+				drain_stderr(c)
+				return STATUS_ERR
+			end
+			if pr == 0 then
+				drain_stderr(c)
+				return 0
+			end
+			if count == 2 and ready[1] ~= 0 then
+				drain_stderr(c)
+			end
+			if ready[0] == 0 then
+				continue
+			end
+		end
+		local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
+		if n > 0 then
+			if not buf.buf_push_bytes(&c.rx, &tmp[0] as *const u8, n as usize) then
+				return STATUS_ERR
+			end
+			return 1
+		end
+		if n == -4 or n == -11 then
+			continue
+		end
+		drain_stderr(c)
+		return STATUS_ERR // EOF or error
 	end
-	if not buf.buf_push_bytes(&c.rx, &tmp[0] as *const u8, n as usize) then
-		return -1
-	end
-	return 1
+	return STATUS_ERR
 end
 
 function consume_rx(c: *CopilotClient, n: usize)
@@ -136,10 +378,14 @@ function consume_rx(c: *CopilotClient, n: usize)
 end
 
 // Pop next complete Content-Length JSON frame into `out_body`.
-// Returns: 1 = got frame, 0 = timeout, -1 = error/EOF
-function recv_frame(c: *CopilotClient, timeout_ms: i64, out_body: *buf.Buf): i32
+// Returns: 1 = got frame, 0 = timeout, -1 = error/EOF, -2 = cancelled
+function recv_frame(c: *CopilotClient, timeout_ms: i64, out_body: *buf.Buf, prog: *progress.Progress): i32
 	buf.buf_clear(out_body)
 	local fv: mcp.FrameView
+	local deadline: u64 = 0
+	if timeout_ms >= 0 then
+		deadline = host.time_mono_ns() + (timeout_ms as u64) * 1000000
+	end
 	while true do
 		if c.rx.len > 0 then
 			local st = mcp.frame_lsp_decode(c.rx.ptr as *const u8, c.rx.len as u64, &fv)
@@ -148,38 +394,209 @@ function recv_frame(c: *CopilotClient, timeout_ms: i64, out_body: *buf.Buf): i32
 				local ok = buf.buf_push_bytes(out_body, body_ptr, fv.body_len as usize)
 				consume_rx(c, fv.consumed as usize)
 				if not ok then
-					return -1
+					return STATUS_ERR
 				end
 				return 1
 			elseif st ~= mcp.ERR_INCOMPLETE then
-				return -1
+				return STATUS_ERR
 			end
 		end
-		local r = read_more(c, timeout_ms)
+		local rem_ms: i64 = timeout_ms
+		if deadline ~= 0 then
+			local now = host.time_mono_ns()
+			if now >= deadline then
+				return 0
+			end
+			rem_ms = ((deadline - now + 999999) / 1000000) as i64
+			if rem_ms < 1 then rem_ms = 1 end
+		end
+		local r = read_more(c, rem_ms, prog)
 		if r <= 0 then
 			return r
 		end
 	end
-	return -1
+	return STATUS_ERR
 end
 
-function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, raw: *const u8): bool
+// Structural JSON string field extraction (RFC 8259 via json.hydro — immune to substring injection).
+function json_str_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local idx = json.json_obj_get(doc, obj_idx, key, key_len)
+	if idx < 0 then
+		return false
+	end
+	return json.json_unescape(doc, idx, out)
+end
+
+function json_u64_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize): (u64, bool)
+	local idx = json.json_obj_get(doc, obj_idx, key, key_len)
+	if idx < 0 then
+		return 0, false
+	end
+	local v, ok = json.json_as_i64_loose(doc, idx)
+	if not ok or v < 0 then
+		return 0, false
+	end
+	return v as u64, true
+end
+
+function extract_usage_fields(doc: *const json.JsonDoc, obj_idx: i32, out: *CopilotUsage, accumulate: bool)
+	if (out as u64) == 0 or obj_idx < 0 then
+		return
+	end
+
+	local in_v, in_ok = json_u64_field(doc, obj_idx, "inputTokens", 11)
+	if not in_ok then local a, b = json_u64_field(doc, obj_idx, "input_tokens", 12); in_v = a; in_ok = b end
+	if not in_ok then local a, b = json_u64_field(doc, obj_idx, "promptTokens", 12); in_v = a; in_ok = b end
+	if not in_ok then local a, b = json_u64_field(doc, obj_idx, "prompt_tokens", 13); in_v = a; in_ok = b end
+	if in_ok then
+		out.has_usage = true
+		if accumulate then out.input_tokens = out.input_tokens + in_v
+		elseif out.input_tokens == 0 then out.input_tokens = in_v end
+	end
+
+	local out_v, out_ok = json_u64_field(doc, obj_idx, "outputTokens", 12)
+	if not out_ok then local a, b = json_u64_field(doc, obj_idx, "output_tokens", 13); out_v = a; out_ok = b end
+	if not out_ok then local a, b = json_u64_field(doc, obj_idx, "completionTokens", 16); out_v = a; out_ok = b end
+	if not out_ok then local a, b = json_u64_field(doc, obj_idx, "completion_tokens", 17); out_v = a; out_ok = b end
+	if out_ok then
+		out.has_usage = true
+		if accumulate then out.output_tokens = out.output_tokens + out_v
+		elseif out.output_tokens == 0 then out.output_tokens = out_v end
+	end
+
+	local cr_v, cr_ok = json_u64_field(doc, obj_idx, "cacheReadTokens", 15)
+	if not cr_ok then local a, b = json_u64_field(doc, obj_idx, "cache_read_tokens", 17); cr_v = a; cr_ok = b end
+	if not cr_ok then local a, b = json_u64_field(doc, obj_idx, "cachedTokens", 12); cr_v = a; cr_ok = b end
+	if not cr_ok then local a, b = json_u64_field(doc, obj_idx, "cached_tokens", 13); cr_v = a; cr_ok = b end
+	if not cr_ok then local a, b = json_u64_field(doc, obj_idx, "cacheReadInputTokens", 20); cr_v = a; cr_ok = b end
+	if not cr_ok then local a, b = json_u64_field(doc, obj_idx, "cache_read_input_tokens", 23); cr_v = a; cr_ok = b end
+	if cr_ok then
+		out.has_usage = true
+		if accumulate then out.cached_tokens = out.cached_tokens + cr_v
+		elseif out.cached_tokens == 0 then out.cached_tokens = cr_v end
+	end
+
+	local cw_v, cw_ok = json_u64_field(doc, obj_idx, "cacheWriteTokens", 16)
+	if not cw_ok then local a, b = json_u64_field(doc, obj_idx, "cache_write_tokens", 18); cw_v = a; cw_ok = b end
+	if not cw_ok then local a, b = json_u64_field(doc, obj_idx, "cacheCreationInputTokens", 24); cw_v = a; cw_ok = b end
+	if not cw_ok then local a, b = json_u64_field(doc, obj_idx, "cache_creation_input_tokens", 27); cw_v = a; cw_ok = b end
+	if cw_ok then
+		out.has_usage = true
+		if accumulate then out.cache_write_tokens = out.cache_write_tokens + cw_v
+		elseif out.cache_write_tokens == 0 then out.cache_write_tokens = cw_v end
+	end
+
+	local rs_v, rs_ok = json_u64_field(doc, obj_idx, "reasoningTokens", 15)
+	if not rs_ok then local a, b = json_u64_field(doc, obj_idx, "reasoning_tokens", 16); rs_v = a; rs_ok = b end
+	if rs_ok then
+		out.has_usage = true
+		if accumulate then out.reasoning_tokens = out.reasoning_tokens + rs_v
+		elseif out.reasoning_tokens == 0 then out.reasoning_tokens = rs_v end
+	end
+
+	local tot_v, tot_ok = json_u64_field(doc, obj_idx, "totalTokens", 11)
+	if not tot_ok then local a, b = json_u64_field(doc, obj_idx, "total_tokens", 12); tot_v = a; tot_ok = b end
+	if not tot_ok then local a, b = json_u64_field(doc, obj_idx, "currentTokens", 13); tot_v = a; tot_ok = b end
+	if not tot_ok then local a, b = json_u64_field(doc, obj_idx, "current_tokens", 14); tot_v = a; tot_ok = b end
+	if tot_ok then
+		out.has_usage = true
+		if accumulate then out.total_tokens = out.total_tokens + tot_v
+		elseif out.total_tokens == 0 then out.total_tokens = tot_v end
+	end
+
+	// Check nested "usage" object if present
+	local nested = json.json_obj_get(doc, obj_idx, "usage", 5)
+	if nested >= 0 then
+		extract_usage_fields(doc, nested, out, accumulate)
+	end
+end
+
+function handle_reverse_request(
+	c: *CopilotClient,
+	msg: *const mcp.RpcMessage,
+	raw: *const u8,
+	turn_cb: *const CopilotStreamCallbacks,
+	prog: *progress.Progress
+): bool
 	local mptr = ((raw as u64) + msg.method.off) as *const u8
 	local mlen = msg.method.len as usize
 	local res_json: *const u8 = 0 as *const u8
+	local res_len: usize = 0
+	local dyn_res: buf.Buf
+	local has_dyn = false
 	if buf.bytes_eq(mptr, mlen, "permission.request", 18) then
 		if c.perm_policy == PERM_APPROVE then
 			res_json = "{\"result\":{\"kind\":\"approved\"}}"
 		else
 			res_json = "{\"result\":{\"kind\":\"denied-no-approval-rule-and-could-not-request-from-user\"}}"
 		end
+		res_len = buf.cstr_len(res_json)
 	elseif buf.bytes_eq(mptr, mlen, "hooks.invoke", 12) then
 		res_json = "{\"output\":{}}"
+		res_len = buf.cstr_len(res_json)
 	elseif buf.bytes_eq(mptr, mlen, "tool.call", 9) then
-		res_json = "{\"textResultForLLM\":\"tool handler not registered\",\"resultType\":\"failure\"}"
+		local tc_fn: function(u64, *const u8, usize, *const u8, usize, *buf.Buf): bool = nil
+		local tc_ctx: u64 = 0
+		if (turn_cb as u64) ~= 0 and turn_cb.on_tool_call ~= nil then
+			tc_fn = turn_cb.on_tool_call
+			tc_ctx = turn_cb.ctx
+		elseif c.on_tool_call ~= nil then
+			tc_fn = c.on_tool_call
+			tc_ctx = c.tool_call_ctx
+		end
+		if tc_fn ~= nil then
+			local p_ptr = ((raw as u64) + msg.params.off) as *const u8
+			local p_len = msg.params.len as usize
+			local pdoc: json.JsonDoc
+			json.json_doc_init(&pdoc)
+			local tname: buf.Buf
+			local tout: buf.Buf
+			if buf.buf_init(&tname, 64) and buf.buf_init(&tout, 512) and buf.buf_init(&dyn_res, 512) then
+				has_dyn = true
+				local args_ptr: *const u8 = "{}"
+				local args_len: usize = 2
+				if json.json_parse(&pdoc, p_ptr, p_len) and pdoc.count > 0 then
+					if not json_str_field(&pdoc, 0, "toolName", 8, &tname) then
+						local _n = json_str_field(&pdoc, 0, "name", 4, &tname)
+					end
+					local aidx = json.json_obj_get(&pdoc, 0, "arguments", 9)
+					if aidx >= 0 then
+						local ap, al = json.json_raw_slice(&pdoc, aidx)
+						args_ptr = ap
+						args_len = al
+					end
+				end
+				progress.set_phase(prog, progress.PHASE_EXECUTING_TOOLS)
+				local ok_call = tc_fn(tc_ctx, tname.ptr as *const u8, tname.len, args_ptr, args_len, &tout)
+				progress.set_phase(prog, progress.PHASE_WAITING_PROVIDER)
+				local _j1 = buf.buf_push_cstr(&dyn_res, "{\"textResultForLLM\":")
+				local _j2 = buf.buf_push_json_str(&dyn_res, tout.ptr as *const u8, tout.len)
+				if ok_call then
+					local _j3 = buf.buf_push_cstr(&dyn_res, ",\"resultType\":\"success\"}")
+				else
+					local _j4 = buf.buf_push_cstr(&dyn_res, ",\"resultType\":\"failure\"}")
+				end
+				res_json = dyn_res.ptr as *const u8
+				res_len = dyn_res.len
+				buf.buf_free(&tname)
+				buf.buf_free(&tout)
+			else
+				buf.buf_free(&tname)
+				buf.buf_free(&tout)
+				res_json = "{\"textResultForLLM\":\"tool handler OOM\",\"resultType\":\"failure\"}"
+				res_len = buf.cstr_len(res_json)
+			end
+			json.json_doc_free(&pdoc)
+		else
+			res_json = "{\"textResultForLLM\":\"tool handler not registered\",\"resultType\":\"failure\"}"
+			res_len = buf.cstr_len(res_json)
+		end
 	end
 	local rbuf: buf.Buf
-	if not buf.buf_init(&rbuf, (msg.id_str.len as usize) + 512) then
+	local need_cap = (msg.id_str.len as usize) + res_len + 512
+	if not buf.buf_init(&rbuf, need_cap) then
+		if has_dyn then buf.buf_free(&dyn_res) end
 		return false
 	end
 	defer buf.buf_free(&rbuf)
@@ -195,10 +612,11 @@ function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, r
 		edesc.msg = "method not found"
 		edesc.msg_len = 16
 		local en = mcp.encode_error(&edesc, rbuf.ptr, rbuf.cap as u64)
+		if has_dyn then buf.buf_free(&dyn_res) end
 		if en <= 0 then
 			return false
 		end
-		return send_framed(c, rbuf.ptr as *const u8, en as usize)
+		return send_framed_ex(c, rbuf.ptr as *const u8, en as usize, prog, 30000) == STATUS_OK
 	end
 	local desc: mcp.ResultDesc
 	desc.id_kind = msg.id_kind
@@ -207,25 +625,23 @@ function handle_reverse_request(c: *CopilotClient, msg: *const mcp.RpcMessage, r
 	desc.id_str = ((raw as u64) + msg.id_str.off) as *const u8
 	desc.id_str_len = msg.id_str.len
 	desc.result_json = res_json
-	desc.result_len = buf.cstr_len(res_json) as u64
+	desc.result_len = res_len as u64
 	local n = mcp.encode_result(&desc, rbuf.ptr, rbuf.cap as u64)
+	if has_dyn then buf.buf_free(&dyn_res) end
 	if n <= 0 then
 		return false
 	end
-	return send_framed(c, rbuf.ptr as *const u8, n as usize)
+	return send_framed_ex(c, rbuf.ptr as *const u8, n as usize, prog, 30000) == STATUS_OK
 end
 
-// Structural JSON string field extraction (RFC 8259 via json.hydro — immune to substring injection).
-function json_str_field(doc: *const json.JsonDoc, obj_idx: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
-	buf.buf_clear(out)
-	local idx = json.json_obj_get(doc, obj_idx, key, key_len)
-	if idx < 0 then
-		return false
-	end
-	return json.json_unescape(doc, idx, out)
-end
-
-function handle_v3_permission_doc(c: *CopilotClient, doc: *const json.JsonDoc, ev_idx: i32, sess_ptr: *const u8, sess_len: usize): bool
+function handle_v3_permission_doc(
+	c: *CopilotClient,
+	doc: *const json.JsonDoc,
+	ev_idx: i32,
+	sess_ptr: *const u8,
+	sess_len: usize,
+	prog: *progress.Progress
+): bool
 	local req_id: buf.Buf
 	local rpc_params: buf.Buf
 	if not buf.buf_init(&req_id, 64) then
@@ -286,7 +702,109 @@ function handle_v3_permission_doc(c: *CopilotClient, doc: *const json.JsonDoc, e
 	if n <= 0 then
 		return false
 	end
-	return send_framed(c, out_req.ptr as *const u8, n as usize)
+	return send_framed_ex(c, out_req.ptr as *const u8, n as usize, prog, 30000) == STATUS_OK
+end
+
+function abort_session(c: *CopilotClient, session_id: *const u8, session_id_len: usize, prog: *progress.Progress)
+	progress.ack_cancel(prog)
+	local params: buf.Buf
+	if not buf.buf_init(&params, session_id_len + 32) then
+		progress.settle_cancel(prog, false)
+		return
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) or not buf.buf_push_byte(&params, 125) then
+		progress.settle_cancel(prog, false)
+		return
+	end
+
+	c.next_id = c.next_id + 1
+	local abort_id = c.next_id
+	local req: mcp.RequestDesc
+	req.id_kind = mcp.ID_INT
+	req._pad = 0
+	req.id_int = abort_id
+	req.id_str = 0 as *const u8
+	req.id_str_len = 0
+	req.method = "session.abort"
+	req.method_len = 13
+	req.params_json = params.ptr as *const u8
+	req.params_len = params.len as u64
+
+	local enc_buf: buf.Buf
+	if not buf.buf_init(&enc_buf, params.len + 128) then
+		progress.settle_cancel(prog, false)
+		return
+	end
+	defer buf.buf_free(&enc_buf)
+	local enc_n = mcp.encode_request(&req, enc_buf.ptr, enc_buf.cap as u64)
+	if enc_n <= 0 then
+		progress.settle_cancel(prog, false)
+		return
+	end
+	// Send with prog=nil and bounded write timeout so cancellation flag doesn't block abort transmission.
+	if send_framed_ex(c, enc_buf.ptr as *const u8, enc_n as usize, 0 as *progress.Progress, ABORT_WRITE_TIMEOUT_MS) ~= STATUS_OK then
+		progress.settle_cancel(prog, false)
+		return
+	end
+
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 2048) then
+		progress.settle_cancel(prog, false)
+		return
+	end
+	defer buf.buf_free(&frame)
+
+	local grace_deadline = host.time_mono_ns() + ABORT_GRACE_NS
+	local abort_acked = false
+	local turn_settled = false
+	local msg: mcp.RpcMessage
+	while true do
+		local now = host.time_mono_ns()
+		if now >= grace_deadline then
+			break
+		end
+		local rem_ms = ((grace_deadline - now + 999999) / 1000000) as i64
+		if abort_acked and rem_ms > 50 then
+			rem_ms = 50
+		end
+		local r = recv_frame(c, rem_ms, &frame, 0 as *progress.Progress)
+		if r <= 0 then
+			break
+		end
+		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
+			continue
+		end
+		if (msg.kind == mcp.RESULT or msg.kind == mcp.ERROR) and msg.id_kind == mcp.ID_INT and msg.id_int == abort_id then
+			abort_acked = true
+		elseif msg.kind == mcp.REQUEST then
+			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8, 0 as *const CopilotStreamCallbacks, 0 as *progress.Progress)
+		elseif msg.kind == mcp.NOTIFICATION then
+			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
+			local p_len = msg.params.len as usize
+			local pdoc: json.JsonDoc
+			json.json_doc_init(&pdoc)
+			if json.json_parse(&pdoc, p_ptr, p_len) and pdoc.count > 0 then
+				local ev_idx = json.json_obj_get(&pdoc, 0, "event", 5)
+				if ev_idx < 0 then ev_idx = 0 end
+				local etype: buf.Buf
+				if buf.buf_init(&etype, 64) then
+					if json_str_field(&pdoc, ev_idx, "type", 4, &etype) then
+						if buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.idle", 12) or buf.bytes_eq(etype.ptr as *const u8, etype.len, "session.error", 13) then
+							turn_settled = true
+						end
+					end
+					buf.buf_free(&etype)
+				end
+			end
+			json.json_doc_free(&pdoc)
+			if turn_settled then
+				break
+			end
+		end
+	end
+	drain_stderr(c)
+	progress.settle_cancel(prog, abort_acked or turn_settled)
 end
 
 // ============================================================================
@@ -299,8 +817,10 @@ export function copilot_client_init(c: *CopilotClient, opts: *const CopilotOpts)
 	c.perm_policy = opts.perm_policy
 	c.rd_fd = -1
 	c.wr_fd = -1
+	c.stderr_fd = -1
 	c.child_pid = -1
 	c.next_id = 0
+	c.idle_timeout_ms = opts.idle_timeout_ms
 	if not buf.buf_init(&c.rx, 16384) then
 		return false
 	end
@@ -313,9 +833,28 @@ export function copilot_client_init(c: *CopilotClient, opts: *const CopilotOpts)
 		buf.buf_free(&c.tx)
 		return false
 	end
+	if not buf.buf_init(&c.stderr_tail, 1024) then
+		buf.buf_free(&c.rx)
+		buf.buf_free(&c.tx)
+		buf.buf_free(&c.last_err)
+		return false
+	end
 	if opts.transport == TRANSPORT_FDS then
 		c.rd_fd = opts.rd_fd
 		c.wr_fd = opts.wr_fd
+	end
+	return true
+end
+
+function configure_fd_nb_cloexec(fd: i64): bool
+	if fd < 0 then
+		return false
+	end
+	if host.proc_fcntl(fd as i32, 2, 1) < 0 then
+		return false
+	end
+	if host.net_set_nonblock(fd, 1) < 0 then
+		return false
 	end
 	return true
 end
@@ -328,6 +867,10 @@ export function copilot_client_start(c: *CopilotClient, opts: *const CopilotOpts
 		end
 		local fd = host.net_tcp_connect(ip as u32, opts.port)
 		if fd < 0 then
+			return false
+		end
+		if not configure_fd_nb_cloexec(fd) then
+			local _cl = host.fs_close(fd)
 			return false
 		end
 		c.rd_fd = fd
@@ -348,15 +891,25 @@ export function copilot_client_start(c: *CopilotClient, opts: *const CopilotOpts
 		spawn_args[1] = (&argv[0]) as u64
 		spawn_args[2] = 0
 		spawn_args[3] = opts.cwd_cstr as u64
-		spawn_args[4] = 1 | 2 | 128 // stdin pipe, stdout pipe, setsid
+		spawn_args[4] = 1 | 2 | 4 | 128 // stdin pipe, stdout pipe, stderr pipe, setsid
 		spawn_args[5] = (&fds[0]) as u64
 		local pid = host.proc_spawn_pg(&spawn_args[0] as *const u64, opts.envp)
 		if pid < 0 then
 			return false
 		end
+		if not configure_fd_nb_cloexec(fds[0]) or not configure_fd_nb_cloexec(fds[1]) or not configure_fd_nb_cloexec(fds[2]) then
+			if fds[0] >= 0 then local _c0 = host.fs_close(fds[0]) end
+			if fds[1] >= 0 then local _c1 = host.fs_close(fds[1]) end
+			if fds[2] >= 0 then local _c2 = host.fs_close(fds[2]) end
+			local _k1 = host.proc_kill(0 - pid, 9)
+			local _k2 = host.proc_kill(pid, 9)
+			local _w = host.proc_wait(pid, 0)
+			return false
+		end
 		c.child_pid = pid
 		c.wr_fd = fds[0]
 		c.rd_fd = fds[1]
+		c.stderr_fd = fds[2]
 	end
 	c.connected = 1
 	return true
@@ -364,12 +917,16 @@ end
 
 export function copilot_client_stop(c: *CopilotClient)
 	if c.connected ~= 0 then
+		drain_stderr(c)
 		if c.transport ~= TRANSPORT_FDS then
 			if c.wr_fd >= 0 and c.wr_fd ~= c.rd_fd then
 				local _c1 = host.fs_close(c.wr_fd)
 			end
 			if c.rd_fd >= 0 then
 				local _c2 = host.fs_close(c.rd_fd)
+			end
+			if c.stderr_fd >= 0 then
+				local _c3 = host.fs_close(c.stderr_fd)
 			end
 		end
 		if c.child_pid > 0 then
@@ -386,25 +943,26 @@ export function copilot_client_stop(c: *CopilotClient)
 		c.connected = 0
 		c.rd_fd = -1
 		c.wr_fd = -1
+		c.stderr_fd = -1
 		c.child_pid = -1
 	end
 	buf.buf_free(&c.rx)
 	buf.buf_free(&c.tx)
 	buf.buf_free(&c.last_err)
+	buf.buf_free(&c.stderr_tail)
 end
 
-// Send a JSON-RPC request and pump until matching response arrives.
-// Returns 0 on success (result JSON appended to `out_result`), -1 on RPC/transport error.
-export function copilot_call_raw(
+function call_raw_prog(
 	c: *CopilotClient,
 	method: *const u8,
 	method_len: usize,
 	params_json: *const u8,
 	params_len: usize,
-	out_result: *buf.Buf
+	out_result: *buf.Buf,
+	prog: *progress.Progress
 ): i32
 	if c.connected == 0 then
-		return -1
+		return STATUS_ERR
 	end
 	c.next_id = c.next_id + 1
 	local req_id = c.next_id
@@ -422,28 +980,38 @@ export function copilot_call_raw(
 
 	local enc_buf: buf.Buf
 	if not buf.buf_init(&enc_buf, params_len + method_len + 128) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&enc_buf)
 	local enc_n = mcp.encode_request(&req, enc_buf.ptr, enc_buf.cap as u64)
 	if enc_n <= 0 then
-		return -1
+		return STATUS_ERR
 	end
-	if not send_framed(c, enc_buf.ptr as *const u8, enc_n as usize) then
-		return -1
+	local wr_st = send_framed_ex(c, enc_buf.ptr as *const u8, enc_n as usize, prog, 30000)
+	if wr_st ~= STATUS_OK then
+		record_err_with_stderr(c, "copilot write failed")
+		return wr_st
 	end
 
 	local frame: buf.Buf
 	if not buf.buf_init(&frame, 4096) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&frame)
 
 	local msg: mcp.RpcMessage
 	while true do
-		local r = recv_frame(c, 30000, &frame)
-		if r <= 0 then
-			return -1
+		local r = recv_frame(c, 30000, &frame, prog)
+		if r == STATUS_CANCELLED then
+			return STATUS_CANCELLED
+		end
+		if r == 0 then
+			record_err_with_stderr(c, "copilot rpc timeout")
+			return STATUS_TIMEOUT
+		end
+		if r < 0 then
+			record_err_with_stderr(c, "copilot rpc read failed")
+			return STATUS_ERR
 		end
 		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
 			continue
@@ -451,16 +1019,17 @@ export function copilot_call_raw(
 		if msg.kind == mcp.RESULT and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
 			local rptr = ((frame.ptr as u64) + msg.result.off) as *const u8
 			if not buf.buf_push_bytes(out_result, rptr, msg.result.len as usize) then
-				return -1
+				return STATUS_ERR
 			end
-			return 0
+			return STATUS_OK
 		elseif msg.kind == mcp.ERROR and msg.id_kind == mcp.ID_INT and msg.id_int == req_id then
 			buf.buf_clear(&c.last_err)
 			local eptr = ((frame.ptr as u64) + msg.error_msg.off) as *const u8
 			local _ = buf.buf_push_bytes(&c.last_err, eptr, msg.error_msg.len as usize)
-			return -1
+			record_err_with_stderr(c, 0 as *const u8)
+			return STATUS_ERR
 		elseif msg.kind == mcp.REQUEST then
-			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8)
+			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8, 0 as *const CopilotStreamCallbacks, prog)
 		elseif msg.kind == mcp.NOTIFICATION then
 			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
 			local p_len = msg.params.len as usize
@@ -476,7 +1045,7 @@ export function copilot_call_raw(
 				if buf.buf_init(&etype, 64) and buf.buf_init(&sid_b, 64) then
 					if json_str_field(&pdoc, ev_idx, "type", 4, &etype) and buf.bytes_eq(etype.ptr as *const u8, etype.len, "permission.requested", 20) then
 						local _s = json_str_field(&pdoc, 0, "sessionId", 9, &sid_b)
-						local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, sid_b.ptr as *const u8, sid_b.len)
+						local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, sid_b.ptr as *const u8, sid_b.len, prog)
 					end
 					buf.buf_free(&etype)
 					buf.buf_free(&sid_b)
@@ -485,7 +1054,20 @@ export function copilot_call_raw(
 			json.json_doc_free(&pdoc)
 		end
 	end
-	return -1
+	return STATUS_ERR
+end
+
+// Send a JSON-RPC request and pump until matching response arrives.
+// Returns 0 on success (result JSON appended to `out_result`), negative on RPC/transport/cancel error.
+export function copilot_call_raw(
+	c: *CopilotClient,
+	method: *const u8,
+	method_len: usize,
+	params_json: *const u8,
+	params_len: usize,
+	out_result: *buf.Buf
+): i32
+	return call_raw_prog(c, method, method_len, params_json, params_len, out_result, c.progress)
 end
 
 export function copilot_ping(c: *CopilotClient, out_res: *buf.Buf): i32
@@ -496,105 +1078,227 @@ export function copilot_list_models(c: *CopilotClient, out_res: *buf.Buf): i32
 	return copilot_call_raw(c, "models.list", 11, "{}", 2, out_res)
 end
 
+export function copilot_session_create_ex(
+	c: *CopilotClient,
+	opts: *const CopilotSessionOpts,
+	out_session_id: *buf.Buf
+): i32
+	local params: buf.Buf
+	local res: buf.Buf
+	if not buf.buf_init(&params, 512) then
+		return STATUS_ERR
+	end
+	defer buf.buf_free(&params)
+	if not buf.buf_init(&res, 512) then
+		return STATUS_ERR
+	end
+	defer buf.buf_free(&res)
+
+	if not buf.buf_push_cstr(&params, "{\"requestPermission\":true,\"streaming\":true") then
+		return STATUS_ERR
+	end
+	if (opts as u64) ~= 0 then
+		if opts.model_len > 0 and (opts.model_ptr as u64) ~= 0 then
+			if not buf.buf_push_cstr(&params, ",\"model\":") or not buf.buf_push_json_str(&params, opts.model_ptr, opts.model_len) then
+				return STATUS_ERR
+			end
+		end
+		if opts.system_msg_len > 0 and (opts.system_msg_ptr as u64) ~= 0 then
+			if opts.system_msg_mode == SYSMSG_RAW_JSON then
+				if not buf.buf_push_cstr(&params, ",\"systemMessage\":") or not buf.buf_push_bytes(&params, opts.system_msg_ptr, opts.system_msg_len) then
+					return STATUS_ERR
+				end
+			else
+				if opts.system_msg_mode == SYSMSG_REPLACE then
+					if not buf.buf_push_cstr(&params, ",\"systemMessage\":{\"mode\":\"replace\",\"content\":") then
+						return STATUS_ERR
+					end
+				else
+					if not buf.buf_push_cstr(&params, ",\"systemMessage\":{\"mode\":\"append\",\"content\":") then
+						return STATUS_ERR
+					end
+				end
+				if not buf.buf_push_json_str(&params, opts.system_msg_ptr, opts.system_msg_len) or not buf.buf_push_byte(&params, 125) then
+					return STATUS_ERR
+				end
+			end
+		end
+		if opts.reasoning_effort_len > 0 and (opts.reasoning_effort_ptr as u64) ~= 0 then
+			if not buf.buf_push_cstr(&params, ",\"reasoningEffort\":") or not buf.buf_push_json_str(&params, opts.reasoning_effort_ptr, opts.reasoning_effort_len) then
+				return STATUS_ERR
+			end
+		end
+		if opts.mcp_servers_json_len > 0 and (opts.mcp_servers_json as u64) ~= 0 then
+			if not buf.buf_push_cstr(&params, ",\"mcpServers\":") or not buf.buf_push_bytes(&params, opts.mcp_servers_json, opts.mcp_servers_json_len) then
+				return STATUS_ERR
+			end
+		end
+		if opts.tools_json_len > 0 and (opts.tools_json as u64) ~= 0 then
+			if not buf.buf_push_cstr(&params, ",\"tools\":") or not buf.buf_push_bytes(&params, opts.tools_json, opts.tools_json_len) then
+				return STATUS_ERR
+			end
+		end
+		if opts.on_tool_call ~= nil then
+			c.on_tool_call = opts.on_tool_call
+			c.tool_call_ctx = opts.tool_call_ctx
+		end
+	end
+	if not buf.buf_push_byte(&params, 125) then
+		return STATUS_ERR
+	end
+
+	local rc = copilot_call_raw(c, "session.create", 14, params.ptr as *const u8, params.len, &res)
+	if rc ~= STATUS_OK then
+		return rc
+	end
+	local rdoc: json.JsonDoc
+	json.json_doc_init(&rdoc)
+	defer json.json_doc_free(&rdoc)
+	if not json.json_parse(&rdoc, res.ptr as *const u8, res.len) or rdoc.count == 0 then
+		return STATUS_ERR
+	end
+	if not json_str_field(&rdoc, 0, "sessionId", 9, out_session_id) then
+		return STATUS_ERR
+	end
+	return STATUS_OK
+end
+
 export function copilot_session_create(
 	c: *CopilotClient,
 	model_ptr: *const u8,
 	model_len: usize,
 	out_session_id: *buf.Buf
 ): i32
-	local params: buf.Buf
-	local res: buf.Buf
-	if not buf.buf_init(&params, 256) then
-		return -1
-	end
-	defer buf.buf_free(&params)
-	if not buf.buf_init(&res, 512) then
-		return -1
-	end
-	defer buf.buf_free(&res)
-
-	if not buf.buf_push_cstr(&params, "{\"requestPermission\":true,\"streaming\":true") then
-		return -1
-	end
-	if model_len > 0 and (model_ptr as u64) ~= 0 then
-		if not buf.buf_push_cstr(&params, ",\"model\":") or not buf.buf_push_json_str(&params, model_ptr, model_len) then
-			return -1
-		end
-	end
-	if not buf.buf_push_byte(&params, 125) then
-		return -1
-	end
-
-	if copilot_call_raw(c, "session.create", 14, params.ptr as *const u8, params.len, &res) ~= 0 then
-		return -1
-	end
-	local rdoc: json.JsonDoc
-	json.json_doc_init(&rdoc)
-	defer json.json_doc_free(&rdoc)
-	if not json.json_parse(&rdoc, res.ptr as *const u8, res.len) or rdoc.count == 0 then
-		return -1
-	end
-	if not json_str_field(&rdoc, 0, "sessionId", 9, out_session_id) then
-		return -1
-	end
-	return 0
+	local sopts: CopilotSessionOpts
+	host.mem_zero(&sopts as *u8, sizeof(CopilotSessionOpts))
+	sopts.model_ptr = model_ptr
+	sopts.model_len = model_len
+	return copilot_session_create_ex(c, &sopts, out_session_id)
 end
 
-// Send prompt and wait until `session.idle` or `session.error`, capturing assistant text into `out_text`.
-export function copilot_session_send_and_wait(
+// Send prompt with streaming callbacks, usage extraction, progress/cancel, and progress-aware idle timeout.
+// Returns STATUS_OK (0), STATUS_ERR (-1), STATUS_CANCELLED (-2), or STATUS_TIMEOUT (-3).
+export function copilot_session_send(
 	c: *CopilotClient,
 	session_id: *const u8,
 	session_id_len: usize,
 	prompt: *const u8,
 	prompt_len: usize,
+	opts: *const CopilotSendOpts,
 	out_text: *buf.Buf
 ): i32
+	local opt_prog: *progress.Progress = 0 as *progress.Progress
+	local usage: *CopilotUsage = 0 as *CopilotUsage
+	local cb_ptr: *const CopilotStreamCallbacks = 0 as *const CopilotStreamCallbacks
+	local idle_ms: i64 = c.idle_timeout_ms
+	if (opts as u64) ~= 0 then
+		opt_prog = opts.prog
+		usage = opts.usage
+		cb_ptr = &opts.callbacks
+		if opts.idle_timeout_ms ~= 0 then
+			idle_ms = opts.idle_timeout_ms
+		end
+	end
+	if idle_ms == 0 then
+		idle_ms = DEFAULT_IDLE_TIMEOUT_MS
+	end
+	if (usage as u64) ~= 0 then
+		host.mem_zero(usage as *u8, sizeof(CopilotUsage))
+	end
+	local prog = effective_prog(c, opt_prog)
+
+	if check_cancelled(prog) then
+		progress.ack_cancel(prog)
+		progress.settle_cancel(prog, true)
+		return STATUS_CANCELLED
+	end
+
 	local params: buf.Buf
 	local res: buf.Buf
 	if not buf.buf_init(&params, prompt_len + session_id_len + 128) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&params)
 	if not buf.buf_init(&res, 256) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&res)
 
 	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) then
-		return -1
+		return STATUS_ERR
 	end
 	if not buf.buf_push_cstr(&params, ",\"prompt\":") or not buf.buf_push_json_str(&params, prompt, prompt_len) or not buf.buf_push_byte(&params, 125) then
-		return -1
+		return STATUS_ERR
 	end
 
-	progress.set_phase(c.progress, progress.PHASE_WAITING_PROVIDER)
-	if copilot_call_raw(c, "session.send", 12, params.ptr as *const u8, params.len, &res) ~= 0 then
-		return -1
+	progress.set_phase(prog, progress.PHASE_WAITING_PROVIDER)
+	local send_rc = call_raw_prog(c, "session.send", 12, params.ptr as *const u8, params.len, &res, prog)
+	if send_rc == STATUS_CANCELLED then
+		abort_session(c, session_id, session_id_len, prog)
+		return STATUS_CANCELLED
+	end
+	if send_rc ~= STATUS_OK then
+		return send_rc
 	end
 
 	local frame: buf.Buf
 	local chunk: buf.Buf
+	local detail: buf.Buf
 	if not buf.buf_init(&frame, 4096) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&frame)
 	if not buf.buf_init(&chunk, 1024) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&chunk)
+	if not buf.buf_init(&detail, 256) then
+		return STATUS_ERR
+	end
+	defer buf.buf_free(&detail)
 
 	local msg: mcp.RpcMessage
 	local got_deltas = false
+	local last_activity_ns = host.time_mono_ns()
 	while true do
-		local r = recv_frame(c, 60000, &frame)
-		if r <= 0 then
-			return -1
+		local wait_ms: i64 = -1
+		if idle_ms > 0 then
+			local now = host.time_mono_ns()
+			local idle_ns = (idle_ms as u64) * 1000000
+			if now >= last_activity_ns + idle_ns then
+				buf.buf_clear(&c.last_err)
+				record_err_with_stderr(c, "copilot idle timeout")
+				return STATUS_TIMEOUT
+			end
+			local rem_ns = (last_activity_ns + idle_ns) - now
+			wait_ms = ((rem_ns + 999999) / 1000000) as i64
+			if wait_ms < 1 then wait_ms = 1 end
+		end
+
+		local r = recv_frame(c, wait_ms, &frame, prog)
+		if r == STATUS_CANCELLED then
+			abort_session(c, session_id, session_id_len, prog)
+			return STATUS_CANCELLED
+		end
+		if r == 0 then
+			if idle_ms > 0 and host.time_mono_ns() >= last_activity_ns + (idle_ms as u64) * 1000000 then
+				buf.buf_clear(&c.last_err)
+				record_err_with_stderr(c, "copilot idle timeout")
+				return STATUS_TIMEOUT
+			end
+			continue
+		end
+		if r < 0 then
+			record_err_with_stderr(c, "copilot stream read failed")
+			return STATUS_ERR
 		end
 		if mcp.decode_message(frame.ptr as *const u8, frame.len as u64, &msg) ~= mcp.OK then
 			continue
 		end
 		if msg.kind == mcp.REQUEST then
-			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8)
+			last_activity_ns = host.time_mono_ns()
+			progress.mark_progress(prog)
+			local _ = handle_reverse_request(c, &msg, frame.ptr as *const u8, cb_ptr, prog)
 		elseif msg.kind == mcp.NOTIFICATION then
 			local p_ptr = ((frame.ptr as u64) + msg.params.off) as *const u8
 			local p_len = msg.params.len as usize
@@ -613,37 +1317,109 @@ export function copilot_session_send_and_wait(
 					if match_sid and json_str_field(&pdoc, ev_idx, "type", 4, &etype) then
 						local et_p = etype.ptr as *const u8
 						local et_l = etype.len
+						local data_idx = json.json_obj_get(&pdoc, ev_idx, "data", 4)
+						if data_idx < 0 then
+							data_idx = ev_idx
+						end
+						// Any session event resets the idle timer and marks progress.
+						last_activity_ns = host.time_mono_ns()
+						progress.mark_progress(prog)
+
 						if buf.bytes_eq(et_p, et_l, "permission.requested", 20) then
-							local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, session_id, session_id_len)
+							local _pb = handle_v3_permission_doc(c, &pdoc, ev_idx, session_id, session_id_len, prog)
 						elseif buf.bytes_eq(et_p, et_l, "assistant.message_delta", 23) then
-							local data_idx = json.json_obj_get(&pdoc, ev_idx, "data", 4)
-							if data_idx < 0 then
-								data_idx = ev_idx
-							end
 							if json_str_field(&pdoc, data_idx, "deltaContent", 12, &chunk) or json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
-								progress.set_phase(c.progress, progress.PHASE_STREAMING)
-								local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+								progress.set_phase(prog, progress.PHASE_STREAMING)
+								if (out_text as u64) ~= 0 then
+									local _dp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+								end
+								if (cb_ptr as u64) ~= 0 and cb_ptr.on_delta ~= nil then
+									cb_ptr.on_delta(cb_ptr.ctx, chunk.ptr as *const u8, chunk.len)
+								end
 								got_deltas = true
 							end
-						elseif buf.bytes_eq(et_p, et_l, "assistant.message", 17) and not got_deltas then
-							local data_idx = json.json_obj_get(&pdoc, ev_idx, "data", 4)
-							if data_idx < 0 then
-								data_idx = ev_idx
+						elseif buf.bytes_eq(et_p, et_l, "assistant.reasoning_delta", 25) or buf.bytes_eq(et_p, et_l, "assistant.thought_delta", 23) or buf.bytes_eq(et_p, et_l, "assistant.reasoning", 19) then
+							if json_str_field(&pdoc, data_idx, "deltaContent", 12, &chunk) or json_str_field(&pdoc, data_idx, "content", 7, &chunk) or json_str_field(&pdoc, data_idx, "reasoningText", 13, &chunk) then
+								progress.set_phase(prog, progress.PHASE_STREAMING)
+								if (cb_ptr as u64) ~= 0 and cb_ptr.on_thought ~= nil then
+									cb_ptr.on_thought(cb_ptr.ctx, chunk.ptr as *const u8, chunk.len)
+								end
 							end
-							if json_str_field(&pdoc, data_idx, "content", 7, &chunk) then
-								progress.set_phase(c.progress, progress.PHASE_STREAMING)
-								local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+						elseif buf.bytes_eq(et_p, et_l, "tool.execution_start", 20) then
+							progress.set_phase(prog, progress.PHASE_EXECUTING_TOOLS)
+							if not json_str_field(&pdoc, data_idx, "toolName", 8, &chunk) then
+								local _tn = json_str_field(&pdoc, data_idx, "name", 4, &chunk)
 							end
+							if not json_str_field(&pdoc, data_idx, "toolCallId", 10, &detail) then
+								buf.buf_clear(&detail)
+							end
+							if (cb_ptr as u64) ~= 0 and cb_ptr.on_tool ~= nil then
+								cb_ptr.on_tool(cb_ptr.ctx, TOOL_EVENT_START, chunk.ptr as *const u8, chunk.len, detail.ptr as *const u8, detail.len)
+							end
+						elseif buf.bytes_eq(et_p, et_l, "tool.execution_complete", 23) then
+							progress.set_phase(prog, progress.PHASE_WAITING_PROVIDER)
+							if not json_str_field(&pdoc, data_idx, "toolName", 8, &chunk) then
+								local _tn = json_str_field(&pdoc, data_idx, "name", 4, &chunk)
+							end
+							if not json_str_field(&pdoc, data_idx, "toolCallId", 10, &detail) then
+								buf.buf_clear(&detail)
+							end
+							if (cb_ptr as u64) ~= 0 and cb_ptr.on_tool ~= nil then
+								cb_ptr.on_tool(cb_ptr.ctx, TOOL_EVENT_COMPLETE, chunk.ptr as *const u8, chunk.len, detail.ptr as *const u8, detail.len)
+							end
+						elseif buf.bytes_eq(et_p, et_l, "tool.execution_progress", 23) or buf.bytes_eq(et_p, et_l, "tool.execution_partial_result", 29) then
+							if not json_str_field(&pdoc, data_idx, "toolName", 8, &chunk) then
+								local _tn = json_str_field(&pdoc, data_idx, "name", 4, &chunk)
+							end
+							if not json_str_field(&pdoc, data_idx, "progressMessage", 15, &detail) then
+								if not json_str_field(&pdoc, data_idx, "partialOutput", 13, &detail) then
+									if not json_str_field(&pdoc, data_idx, "message", 7, &detail) then
+										buf.buf_clear(&detail)
+									end
+								end
+							end
+							if (cb_ptr as u64) ~= 0 and cb_ptr.on_tool ~= nil then
+								cb_ptr.on_tool(cb_ptr.ctx, TOOL_EVENT_PROGRESS, chunk.ptr as *const u8, chunk.len, detail.ptr as *const u8, detail.len)
+							end
+						elseif buf.bytes_eq(et_p, et_l, "assistant.usage", 15) then
+							extract_usage_fields(&pdoc, data_idx, usage, true)
+						elseif buf.bytes_eq(et_p, et_l, "session.usage_info", 18) then
+							extract_usage_fields(&pdoc, data_idx, usage, false)
+						elseif buf.bytes_eq(et_p, et_l, "assistant.message", 17) then
+							buf.buf_clear(&chunk)
+							local has_content = json_str_field(&pdoc, data_idx, "content", 7, &chunk)
+							if has_content and not got_deltas then
+								progress.set_phase(prog, progress.PHASE_STREAMING)
+								if (out_text as u64) ~= 0 then
+									local _mp = buf.buf_push_bytes(out_text, chunk.ptr as *const u8, chunk.len)
+								end
+								if (cb_ptr as u64) ~= 0 and cb_ptr.on_delta ~= nil then
+									cb_ptr.on_delta(cb_ptr.ctx, chunk.ptr as *const u8, chunk.len)
+								end
+							end
+							extract_usage_fields(&pdoc, data_idx, usage, false)
+							if (cb_ptr as u64) ~= 0 and cb_ptr.on_message_end ~= nil then
+								cb_ptr.on_message_end(cb_ptr.ctx, chunk.ptr as *const u8, chunk.len)
+							end
+							got_deltas = false
 						elseif buf.bytes_eq(et_p, et_l, "session.idle", 12) then
+							extract_usage_fields(&pdoc, data_idx, usage, false)
+							if (usage as u64) ~= 0 and usage.total_tokens == 0 and (usage.input_tokens > 0 or usage.output_tokens > 0) then
+								usage.total_tokens = usage.input_tokens + usage.output_tokens
+							end
 							buf.buf_free(&etype)
 							buf.buf_free(&sid_b)
 							json.json_doc_free(&pdoc)
-							return 0
+							drain_stderr(c)
+							return STATUS_OK
 						elseif buf.bytes_eq(et_p, et_l, "session.error", 13) then
+							buf.buf_clear(&c.last_err)
+							local _em = json_str_field(&pdoc, data_idx, "message", 7, &c.last_err)
+							record_err_with_stderr(c, "copilot session error")
 							buf.buf_free(&etype)
 							buf.buf_free(&sid_b)
 							json.json_doc_free(&pdoc)
-							return -1
+							return STATUS_ERR
 						end
 					end
 					buf.buf_free(&etype)
@@ -653,22 +1429,34 @@ export function copilot_session_send_and_wait(
 			json.json_doc_free(&pdoc)
 		end
 	end
-	return -1
+	return STATUS_ERR
+end
+
+// Send prompt and wait until `session.idle` or `session.error`, capturing assistant text into `out_text`.
+export function copilot_session_send_and_wait(
+	c: *CopilotClient,
+	session_id: *const u8,
+	session_id_len: usize,
+	prompt: *const u8,
+	prompt_len: usize,
+	out_text: *buf.Buf
+): i32
+	return copilot_session_send(c, session_id, session_id_len, prompt, prompt_len, 0 as *const CopilotSendOpts, out_text)
 end
 
 export function copilot_session_destroy(c: *CopilotClient, session_id: *const u8, session_id_len: usize): i32
 	local params: buf.Buf
 	local res: buf.Buf
 	if not buf.buf_init(&params, session_id_len + 32) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&params)
 	if not buf.buf_init(&res, 128) then
-		return -1
+		return STATUS_ERR
 	end
 	defer buf.buf_free(&res)
 	if not buf.buf_push_cstr(&params, "{\"sessionId\":") or not buf.buf_push_json_str(&params, session_id, session_id_len) or not buf.buf_push_byte(&params, 125) then
-		return -1
+		return STATUS_ERR
 	end
 	return copilot_call_raw(c, "session.destroy", 15, params.ptr as *const u8, params.len, &res)
 end

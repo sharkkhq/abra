@@ -27,6 +27,20 @@ import "abra/acp.asm" as acp
 import "abra/identity.asm" as identity
 import "abra/road.asm" as road
 import "abra/pairing.asm" as pairing
+import "abra/progress.asm" as progress
+
+struct CopilotTestCtx
+	deltas:        buf.Buf
+	thoughts:      buf.Buf
+	msg_end:       buf.Buf
+	delta_calls:   u32
+	tool_starts:   u32
+	tool_ends:     u32
+	msg_end_calls: u32
+	tool_calls:    u32
+	tool_name_ok:  bool
+	cancel_at_ns:  u64
+end
 
 region text
 
@@ -1878,6 +1892,54 @@ end
 // Test 7: copilot_sdk (mock JSON-RPC 2.0 Content-Length server over TRANSPORT_STDIO)
 // ============================================================================
 
+function test_copilot_on_delta(ctx_u: u64, ptr: *const u8, len: usize)
+	local ctx = ctx_u as *CopilotTestCtx
+	ctx.delta_calls = ctx.delta_calls + 1
+	local _ = buf.buf_push_bytes(&ctx.deltas, ptr, len)
+end
+
+function test_copilot_on_thought(ctx_u: u64, ptr: *const u8, len: usize)
+	local ctx = ctx_u as *CopilotTestCtx
+	local _ = buf.buf_push_bytes(&ctx.thoughts, ptr, len)
+end
+
+function test_copilot_on_tool(ctx_u: u64, kind: u32, name_ptr: *const u8, name_len: usize, _detail_ptr: *const u8, _detail_len: usize)
+	local ctx = ctx_u as *CopilotTestCtx
+	if buf.bytes_eq(name_ptr, name_len, "ping_tool", 9) then
+		ctx.tool_name_ok = true
+	end
+	if kind == copilot.TOOL_EVENT_START then
+		ctx.tool_starts = ctx.tool_starts + 1
+	elseif kind == copilot.TOOL_EVENT_COMPLETE then
+		ctx.tool_ends = ctx.tool_ends + 1
+	end
+end
+
+function test_copilot_on_msg_end(ctx_u: u64, ptr: *const u8, len: usize)
+	local ctx = ctx_u as *CopilotTestCtx
+	ctx.msg_end_calls = ctx.msg_end_calls + 1
+	buf.buf_clear(&ctx.msg_end)
+	local _ = buf.buf_push_bytes(&ctx.msg_end, ptr, len)
+end
+
+function test_copilot_on_tool_call(ctx_u: u64, name_ptr: *const u8, name_len: usize, _args_ptr: *const u8, _args_len: usize, out_res: *buf.Buf): bool
+	local ctx = ctx_u as *CopilotTestCtx
+	ctx.tool_calls = ctx.tool_calls + 1
+	if buf.bytes_eq(name_ptr, name_len, "ping_tool", 9) then
+		local _ = buf.buf_push_cstr(out_res, "pong-from-tool")
+		return true
+	end
+	return false
+end
+
+function test_copilot_cancel_tick(ctx_u: u64): bool
+	local ctx = ctx_u as *CopilotTestCtx
+	if ctx.cancel_at_ns ~= 0 and host.time_mono_ns() >= ctx.cancel_at_ns then
+		return true
+	end
+	return false
+end
+
 function test_copilot_sdk(test_dir: *const u8, test_dir_len: usize, envp: *const u64): i64
 	local name = "copilot_sdk"
 
@@ -1890,7 +1952,7 @@ function test_copilot_sdk(test_dir: *const u8, test_dir_len: usize, envp: *const
 		return fail(name, "join p_srv failed")
 	end
 
-	local script = "#!/usr/bin/python3\nimport sys, json\ndef send(obj):\n    b = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n    sys.stdout.buffer.flush()\ndef recv():\n    clen = 0\n    while True:\n        line = sys.stdin.buffer.readline()\n        if not line:\n            return None\n        if line in (b'\\r\\n', b'\\n'):\n            break\n        low = line.decode('ascii', 'replace').lower()\n        if low.startswith('content-length:'):\n            clen = int(low.split(':', 1)[1].strip())\n    if clen <= 0:\n        return None\n    body = sys.stdin.buffer.read(clen)\n    return json.loads(body.decode('utf-8'))\nwhile True:\n    msg = recv()\n    if msg is None:\n        break\n    m = msg.get('method')\n    mid = msg.get('id')\n    if m == 'ping':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'message': 'pong', 'protocolVersion': 4}})\n    elif m == 'models.list':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'models': [{'id': 'mock-model-1'}]}})\n    elif m == 'session.create':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'sess-mock-123'}})\n    elif m == 'session.send':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'messageId': 'msg-1'}})\n        send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'permission.requested', 'data': {'requestId': 'perm-req-1', 'kind': 'shell'}}}})\n    elif m == 'session.permissions.handlePendingPermissionRequest':\n        p = msg.get('params', {})\n        ok_perm = p.get('requestId') == 'perm-req-1' and p.get('result', {}).get('kind') == 'approved'\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': ok_perm}})\n        if ok_perm:\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Hello '}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Copilot!'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'session.idle', 'data': {}}}})\n        else:\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'session.error', 'data': {'message': 'bad perm'}}}})\n    elif m == 'session.destroy':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': True}})\n"
+	local script = "#!/usr/bin/python3\nimport sys, json, time\ndef send(obj):\n    b = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n    sys.stdout.buffer.flush()\ndef recv():\n    clen = 0\n    while True:\n        line = sys.stdin.buffer.readline()\n        if not line:\n            return None\n        if line in (b'\\r\\n', b'\\n'):\n            break\n        low = line.decode('ascii', 'replace').lower()\n        if low.startswith('content-length:'):\n            clen = int(low.split(':', 1)[1].strip())\n    if clen <= 0:\n        return None\n    body = sys.stdin.buffer.read(clen)\n    return json.loads(body.decode('utf-8'))\nwhile True:\n    msg = recv()\n    if msg is None:\n        break\n    m = msg.get('method')\n    mid = msg.get('id')\n    if m == 'ping':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'message': 'pong', 'protocolVersion': 4}})\n    elif m == 'models.list':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'models': [{'id': 'mock-model-1'}]}})\n    elif m == 'session.create':\n        p = msg.get('params', {})\n        if p.get('model') == 'mock-model-ex':\n            ok = (p.get('systemMessage') == {'mode': 'append', 'content': 'Be concise.'} and p.get('reasoningEffort') == 'high' and p.get('mcpServers') == {'fs': {'command': 'echo'}} and p.get('tools') == [{'name': 'ping_tool'}])\n            if ok:\n                sys.stderr.write('mock-stderr-banner\\n')\n                sys.stderr.flush()\n                send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'sess-ex-456'}})\n            else:\n                send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32602, 'message': 'bad create_ex params'}})\n        else:\n            send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'sess-mock-123'}})\n    elif m == 'session.send':\n        p = msg.get('params', {})\n        sid = p.get('sessionId', 'sess-mock-123')\n        pr = p.get('prompt', '')\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'messageId': 'msg-1'}})\n        if pr == 'stream':\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.reasoning_delta', 'data': {'deltaContent': 'thinking...'}}}})\n            send({'jsonrpc': '2.0', 'id': 9001, 'method': 'tool.call', 'params': {'sessionId': sid, 'toolCallId': 'tc-1', 'toolName': 'ping_tool', 'arguments': {'x': 1}}})\n            tr = recv()\n            tok = tr is not None and tr.get('id') == 9001 and tr.get('result', {}).get('resultType') == 'success' and tr.get('result', {}).get('textResultForLLM') == 'pong-from-tool'\n            if not tok:\n                send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'session.error', 'data': {'message': 'bad tool.call result'}}}})\n                continue\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'tool.execution_start', 'data': {'toolName': 'ping_tool', 'toolCallId': 'tc-1'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'tool.execution_complete', 'data': {'toolName': 'ping_tool', 'toolCallId': 'tc-1'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Part1 '}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Part2'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.message', 'data': {'content': 'Part1 Part2'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.usage', 'data': {'inputTokens': 120, 'outputTokens': 45, 'cacheReadTokens': 30, 'reasoningTokens': 10}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'session.idle', 'data': {}}}})\n        elif pr == 'slow_progress':\n            for ch in ['a', 'b', 'c', 'd']:\n                time.sleep(0.10)\n                send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': ch}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'session.idle', 'data': {}}}})\n        elif pr == 'hang_for_cancel':\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'partial'}}}})\n        else:\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'permission.requested', 'data': {'requestId': 'perm-req-1', 'kind': 'shell'}}}})\n    elif m == 'session.abort':\n        p = msg.get('params', {})\n        sid = p.get('sessionId', '')\n        sys.stderr.write('abort-received\\n')\n        sys.stderr.flush()\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': True}})\n        send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': sid, 'event': {'type': 'session.idle', 'data': {}}}})\n    elif m == 'session.permissions.handlePendingPermissionRequest':\n        p = msg.get('params', {})\n        ok_perm = p.get('requestId') == 'perm-req-1' and p.get('result', {}).get('kind') == 'approved'\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': ok_perm}})\n        if ok_perm:\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Hello '}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Copilot!'}}}})\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'session.idle', 'data': {}}}})\n        else:\n            send({'jsonrpc': '2.0', 'method': 'session.event', 'params': {'sessionId': 'sess-mock-123', 'event': {'type': 'session.error', 'data': {'message': 'bad perm'}}}})\n    elif m == 'session.destroy':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': True}})\n"
 	if host.fs_write_all(p_srv.ptr as *const u8, script, buf.cstr_len(script)) < 0 then
 		return fail(name, "failed writing mock_copilot.py")
 	end
@@ -1986,6 +2048,138 @@ function test_copilot_sdk(test_dir: *const u8, test_dir_len: usize, envp: *const
 	if copilot.copilot_session_destroy(&client, sid.ptr as *const u8, sid.len) ~= 0 then
 		copilot.copilot_client_stop(&client)
 		return fail(name, "copilot_session_destroy failed")
+	end
+
+	// 7f. copilot_session_create_ex (systemMessage, reasoningEffort, mcpServers, tools, on_tool_call)
+	local tctx: CopilotTestCtx
+	host.mem_zero(&tctx as *u8, sizeof(CopilotTestCtx))
+	if not buf.buf_init(&tctx.deltas, 128) or not buf.buf_init(&tctx.thoughts, 128) or not buf.buf_init(&tctx.msg_end, 128) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "tctx buf init failed")
+	end
+	defer buf.buf_free(&tctx.deltas)
+	defer buf.buf_free(&tctx.thoughts)
+	defer buf.buf_free(&tctx.msg_end)
+
+	local ex_opts: copilot.CopilotSessionOpts
+	host.mem_zero(&ex_opts as *u8, sizeof(copilot.CopilotSessionOpts))
+	ex_opts.model_ptr = "mock-model-ex"
+	ex_opts.model_len = 13
+	ex_opts.system_msg_ptr = "Be concise."
+	ex_opts.system_msg_len = 11
+	ex_opts.system_msg_mode = copilot.SYSMSG_APPEND
+	ex_opts.reasoning_effort_ptr = "high"
+	ex_opts.reasoning_effort_len = 4
+	ex_opts.mcp_servers_json = "{\"fs\":{\"command\":\"echo\"}}"
+	ex_opts.mcp_servers_json_len = 25
+	ex_opts.tools_json = "[{\"name\":\"ping_tool\"}]"
+	ex_opts.tools_json_len = 22
+	ex_opts.on_tool_call = test_copilot_on_tool_call
+	ex_opts.tool_call_ctx = (&tctx) as u64
+
+	buf.buf_clear(&sid)
+	if copilot.copilot_session_create_ex(&client, &ex_opts, &sid) ~= 0 then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "copilot_session_create_ex failed")
+	end
+	if not buf.bytes_eq(sid.ptr as *const u8, sid.len, "sess-ex-456", 11) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "session_create_ex sessionId mismatch")
+	end
+
+	// 7g. copilot_session_send streaming callbacks + on_tool_call + CopilotUsage
+	local send_opts: copilot.CopilotSendOpts
+	host.mem_zero(&send_opts as *u8, sizeof(copilot.CopilotSendOpts))
+	send_opts.callbacks.ctx = (&tctx) as u64
+	send_opts.callbacks.on_delta = test_copilot_on_delta
+	send_opts.callbacks.on_thought = test_copilot_on_thought
+	send_opts.callbacks.on_tool = test_copilot_on_tool
+	send_opts.callbacks.on_message_end = test_copilot_on_msg_end
+	local usage: copilot.CopilotUsage
+	send_opts.usage = &usage
+
+	buf.buf_clear(&reply)
+	if copilot.copilot_session_send(&client, sid.ptr as *const u8, sid.len, "stream", 6, &send_opts, &reply) ~= copilot.STATUS_OK then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "copilot_session_send streaming failed")
+	end
+	if not buf.bytes_eq(reply.ptr as *const u8, reply.len, "Part1 Part2", 11) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "streaming reply text mismatch")
+	end
+	if tctx.delta_calls ~= 2 or not buf.bytes_eq(tctx.deltas.ptr as *const u8, tctx.deltas.len, "Part1 Part2", 11) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "on_delta callback mismatch")
+	end
+	if not buf.bytes_eq(tctx.thoughts.ptr as *const u8, tctx.thoughts.len, "thinking...", 11) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "on_thought callback mismatch")
+	end
+	if tctx.tool_starts ~= 1 or tctx.tool_ends ~= 1 or not tctx.tool_name_ok or tctx.tool_calls ~= 1 then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "on_tool / on_tool_call callback mismatch")
+	end
+	if tctx.msg_end_calls ~= 1 or not buf.bytes_eq(tctx.msg_end.ptr as *const u8, tctx.msg_end.len, "Part1 Part2", 11) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "on_message_end callback mismatch")
+	end
+	if not usage.has_usage or usage.input_tokens ~= 120 or usage.output_tokens ~= 45 or usage.cached_tokens ~= 30 or usage.reasoning_tokens ~= 10 or usage.total_tokens ~= 165 then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "CopilotUsage extraction mismatch")
+	end
+
+	// 7h. Progress-resetting idle timeout (4 chunks * 100ms = 400ms > 250ms idle timeout)
+	local slow_opts: copilot.CopilotSendOpts
+	host.mem_zero(&slow_opts as *u8, sizeof(copilot.CopilotSendOpts))
+	slow_opts.idle_timeout_ms = 250
+	buf.buf_clear(&reply)
+	if copilot.copilot_session_send(&client, sid.ptr as *const u8, sid.len, "slow_progress", 13, &slow_opts, &reply) ~= copilot.STATUS_OK then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "progress-resetting idle timeout failed")
+	end
+	if not buf.bytes_eq(reply.ptr as *const u8, reply.len, "abcd", 4) then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "slow_progress reply mismatch")
+	end
+
+	// 7i. Cancellation sends session.abort and settles cleanly without wedging client
+	local prog: progress.Progress
+	host.mem_zero(&prog as *u8, sizeof(progress.Progress))
+	tctx.cancel_at_ns = host.time_mono_ns() + 120000000
+	prog.on_tick = test_copilot_cancel_tick
+	prog.ctx = (&tctx) as u64
+	local cancel_opts: copilot.CopilotSendOpts
+	host.mem_zero(&cancel_opts as *u8, sizeof(copilot.CopilotSendOpts))
+	cancel_opts.prog = &prog
+	buf.buf_clear(&reply)
+	local cancel_rc = copilot.copilot_session_send(&client, sid.ptr as *const u8, sid.len, "hang_for_cancel", 15, &cancel_opts, &reply)
+	if cancel_rc ~= copilot.STATUS_CANCELLED then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "expected STATUS_CANCELLED on cancel")
+	end
+	if prog.cancel_state ~= progress.CANCEL_SETTLED then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "expected CANCEL_SETTLED after session.abort")
+	end
+	// Verify client is still healthy after abort
+	buf.buf_clear(&res)
+	if copilot.copilot_ping(&client, &res) ~= 0 or not has_sub(&res, "pong") then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "client wedged after cancel/abort")
+	end
+
+	// 7j. Stderr tail capture
+	copilot.copilot_client_drain_stderr(&client)
+	local sptr, slen = copilot.copilot_client_stderr(&client)
+	if slen == 0 or not has_sub(&client.stderr_tail, "mock-stderr-banner") or not has_sub(&client.stderr_tail, "abort-received") then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "stderr tail capture mismatch")
+	end
+	local _unused_sptr = sptr
+
+	if copilot.copilot_session_destroy(&client, sid.ptr as *const u8, sid.len) ~= 0 then
+		copilot.copilot_client_stop(&client)
+		return fail(name, "copilot_session_destroy (ex) failed")
 	end
 
 	copilot.copilot_client_stop(&client)
