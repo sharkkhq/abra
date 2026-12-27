@@ -47,12 +47,12 @@ def copy_response(tty, answer, width, prefix=''):
     rows = tty.redraw(width)
     body = next(i for i, row in enumerate(rows) if answer in row)
     footer = next(i for i in range(body + 1, len(rows)) if rows[i].strip())
-    assert re.search(r'⧉  example · \d+(?:\.\d+)?(?:ms|s)', rows[footer]), rows
-    col = rows[footer].index('⧉') + 1
+    assert re.search(r'^     copy · example · \d+(?:\.\d+)?(?:ms|s)', rows[footer]), rows
+    col = rows[footer].index('copy') + 1
     tty.send(f'\x1b[<35;{col};{footer + 1}M'.encode())
-    tty.expect('\x1b[0;7m ⧉ '.encode())
+    tty.expect(b'\x1b[0;7mcopy')
     tty.send(b'\x1b[<35;1;2M')
-    tty.expect('\x1b[22;92m ⧉ '.encode())
+    tty.expect(b'\x1b[22;92mcopy')
     click = f'\x1b[<0;{col};{footer + 1}'.encode()
     tty.send(click + b'M' + click + b'm')
     tty.expect(b'\x1b]52;c;')
@@ -337,7 +337,7 @@ def exercise(cmd, work, srv):
         preface_row = next(i for i, r in enumerate(rows) if 'PREFACE' in r)
         tools_row = next(i for i, r in enumerate(rows) if '+ 1 read' in r)
         answer_row = next(i for i, r in enumerate(rows) if preface_answer in r)
-        footers = [i for i, r in enumerate(rows) if '⧉' in r]
+        footers = [i for i, r in enumerate(rows) if 'copy · ' in r]
         assert len(footers) == 2 and preface_row < footers[0] < tools_row < answer_row < footers[1], rows
         copy_response(tty, 'PREFACE', 108)
         copy_response(tty, preface_answer, 108)
@@ -351,7 +351,7 @@ def exercise(cmd, work, srv):
         preface_row = next(i for i, r in enumerate(rows) if 'PREFACE' in r)
         tools_row = next(i for i, r in enumerate(rows) if '+ 1 read' in r)
         answer_row = next(i for i, r in enumerate(rows) if preface_answer in r)
-        footers = [i for i, r in enumerate(rows) if '⧉' in r]
+        footers = [i for i, r in enumerate(rows) if 'copy · ' in r]
         assert len(footers) == 2 and preface_row < footers[0] < tools_row < answer_row < footers[1], rows
         copy_response(tty, 'PREFACE', 108)
         copy_response(tty, preface_answer, 108)

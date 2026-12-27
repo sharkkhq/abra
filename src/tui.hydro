@@ -4142,7 +4142,7 @@ function message_start(t: *const TuiState, line: *buf.Buf, width: u32, color: u3
 	buf.buf_clear(line)
 	shade.paint(&t.palette, line, color)
 	local _edge = buf.buf_push_cstr(line, "│")
-	shade.paint(&t.palette, line, shade.SURFACE)
+	local _reset = push_esc(line, "[0m")
 	push_spaces(line, 1)
 	return 2
 end
@@ -5301,7 +5301,7 @@ function render_tools(t: *TuiState, first: u32, width: u32, vis: *FrameLines): u
 end
 
 function over_copy(g: *const ToolGroup, row: u32, col: u32): bool
-	return g.visible and g.row == row and g.copy_col > 0 and col >= g.copy_col and col < g.copy_col + 3
+	return g.visible and g.row == row and g.copy_col > 0 and col >= g.copy_col and col < g.copy_col + 4
 end
 
 function update_hover(t: *TuiState, ev: *const KeyEvent, tab: u32): bool
@@ -5583,16 +5583,21 @@ function render_tx_item(t: *TuiState, li: u32, limit: u32, width: u32, margin: u
 		buf.buf_clear(line)
 		local hit: ToolGroup
 		hit.index = li; hit.row = vis.count; hit.last = vis.count; hit.detail = true; hit.visible = false
-		if width > 6 then vis.indent += 2; width -= 2 end
+		local pad: u32 = 0
+		if width > 6 then
+			pad = 2
+			if margin > 0 then pad = 3 end
+			vis.indent += pad; width -= pad
+		end
 		hit.copy_col = vis.indent + 1
 		if t.copy_hover == li + 1 then shade.paint(&t.palette, line, shade.HOVER)
 		else shade.paint(&t.palette, line, shade.ACCENT) end
-		local _copy = buf.buf_push_cstr(line, " ⧉ ") and push_esc(line, "[0m")
+		local _copy = buf.buf_push_cstr(line, "copy") and push_esc(line, "[0m")
 		shade.paint(&t.palette, line, shade.SECONDARY)
 		local stop, found = buf.bytes_find(lp, ll, "\n", 1, 1)
-		if found and stop > 1 and width > 4 then
-			push_spaces(line, 1)
-			local _label = push_tail_str(line, &lp[1], stop - 1, width - 4)
+		if found and stop > 1 and width > 7 then
+			local _sep = buf.buf_push_cstr(line, " · ")
+			local _label = push_tail_str(line, &lp[1], stop - 1, width - 7)
 		end
 		local _end = push_esc(line, "[0m")
 		frame_push_line(vis, line.ptr, line.len)

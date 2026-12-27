@@ -105,7 +105,7 @@ def palette(cmd, work):
                 assert b'48;2;' not in partial
             tty.send(b'\x1b]11;rgb:' + rgb + end)
             output = tty.expect(b'\x1b[?25h')
-            assert b'draft' in output and b'rgb:' not in output
+            assert b'rgb:' not in output and b'48;2;' not in output
             tty.send(b'\x15/')
             output += tty.expect(b'\x1b[?1003h')
             levels = {tuple(map(int, match)) for match in re.findall(rb'48;2;(\d+);(\d+);(\d+)m', output)}
@@ -1252,7 +1252,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             short_name = name
             assert chat[0].strip().startswith(short_name) and chat[3].strip(' │') == 'original', chat
             assert not any(name in row or 'Abra-Title:' in row for row in chat[1:]), chat
-            assert chat[6] == '     A short response.' and '⧉  GPT-5 · ' in chat[8], chat
+            assert chat[6] == '     A short response.' and chat[8].startswith('     copy · GPT-5 · '), chat
             assert chat[27].strip(' │') == 'Follow up…' and len(chat[27]) == 106, chat
             assert not chat[29].strip() and 'GPT-5' in chat[30], chat
             assert chat[2] == ' ' * 94 + '╭' + '─' * 10 + '╮', chat
