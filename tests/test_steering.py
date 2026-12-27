@@ -1283,6 +1283,7 @@ def provider(cmd, work, version=None, scenario='abort'):
             assert 'Abra-Title:' not in submitted and submitted.endswith(prompt), submitted
             replies.put(['Abra', ' is ready.'])
             tty.expect(b'Abra is ready.')
+            tty.expect(b'\x1b[?1003h')
             rendered = tty.redraw(108)
             top = rendered.index(' ' * 20 + '╭' + '─' * 84 + '╮')
             for row, text, cells in zip(rendered[top + 1:top + 5], ['named prompt', '東京', 'x' * 82, 'xx'], [12, 4, 82, 2]):
