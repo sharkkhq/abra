@@ -4,6 +4,7 @@
 import http.server
 import json
 import os
+import select
 import socket
 import socketserver
 import subprocess
@@ -128,6 +129,8 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                     time.sleep(0.5)
                             elif line.startswith(b'POST /v1/sessions/') and b'/prompt ' in line:
                                 if self.server.drop_prompt_immediately.is_set():
+                                    with self.server.lock:
+                                        self.server.dropped_prompts = getattr(self.server, 'dropped_prompts', 0) + 1
                                     stop.set()
                                     return
                                 state['is_prompt'] = True
@@ -147,8 +150,12 @@ class InspectProxy(socketserver.StreamRequestHandler):
                             if hold:
                                 self.connection.sendall(hold)
                                 hold = b''
+                            if state['is_prompt'] and getattr(self.server, 'delay_eof_after_done', None) and self.server.delay_eof_after_done.is_set():
+                                time.sleep(1.0)
                             stop.set()
                             break
+                        if state['is_link'] and getattr(self.server, 'delay_link_data', None) and self.server.delay_link_data.is_set():
+                            time.sleep(0.8)
                         if state['is_prompt'] and self.server.drop_prompt_at_done.is_set():
                             data = hold + chunk
                             positions = [
@@ -166,6 +173,37 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                 stop.set()
                                 break
                             if len(data) > 16:
+                                self.connection.sendall(data[:-16])
+                                hold = data[-16:]
+                            else:
+                                hold = data
+                        elif state['is_prompt'] and getattr(self.server, 'truncate_done', None) and self.server.truncate_done.is_set():
+                            data = hold + chunk
+                            pos = data.find(b'event: done')
+                            if pos != -1:
+                                cut = pos + len(b'event: done\ndata: {"ok":')
+                                if len(data) >= cut:
+                                    self.connection.sendall(data[:cut])
+                                    stop.set()
+                                    break
+                                hold = data
+                            elif len(data) > 16:
+                                self.connection.sendall(data[:-16])
+                                hold = data[-16:]
+                            else:
+                                hold = data
+                        elif state['is_prompt'] and getattr(self.server, 'split_done', None) and self.server.split_done.is_set():
+                            data = hold + chunk
+                            pos = data.find(b'event: done')
+                            if pos != -1 and len(data) > pos + 20:
+                                mid = pos + 18
+                                self.connection.sendall(data[:mid])
+                                time.sleep(0.05)
+                                self.connection.sendall(data[mid:])
+                                hold = b''
+                            elif pos != -1:
+                                hold = data
+                            elif len(data) > 16:
                                 self.connection.sendall(data[:-16])
                                 hold = data[-16:]
                             else:
@@ -709,23 +747,43 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     mark = len(tty.screen)
 
                     # 1. Active-tab SSE disconnect right at event: done (with /events resume also dropped):
-                    #    client verifies turn completion via refresh_transcript -> zero Stream interrupted / reconnect.
+                    #    without durable request identity, client MUST NOT infer success from history length.
+                    tty.screen = b''
+                    with proxy.lock:
+                        links_before = proxy.link_count
                     proxy.drop_prompt_at_done.set()
                     proxy.drop_events.set()
                     tty.send(b'drop-at-done\r')
-                    tty.expect(b'echo:drop-at-done', timeout=10)
-                    tty.expect(b'Follow up', timeout=8)
+                    tty.expect(b'Stream interrupted', timeout=10)
                     proxy.drop_prompt_at_done.clear()
                     proxy.drop_events.clear()
-                    assert b'Stream interrupted' not in tty.screen[mark:], 'false Stream interrupted on drop at event: done'
-                    assert b'Reconnected to Road session.' not in tty.screen[mark:], 'false reconnect notice on drop at event: done'
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        with proxy.lock:
+                            if proxy.link_count > links_before:
+                                break
+                        time.sleep(0.05)
+                    with proxy.lock:
+                        assert proxy.link_count > links_before, 'drop at done did not trigger reconnect_road'
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+                    tty.screen = b''
 
                     # 1b. Dropped prompt that never reached server MUST NOT falsely succeed.
                     with proxy.lock:
                         links_before = proxy.link_count
+                        drops_before = getattr(proxy, 'dropped_prompts', 0)
                     proxy.drop_prompt_immediately.set()
                     proxy.drop_events.set()
                     tty.send(b'never-reached-server\r')
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        with proxy.lock:
+                            if getattr(proxy, 'dropped_prompts', 0) > drops_before:
+                                break
+                        time.sleep(0.02)
+                    with proxy.lock:
+                        assert getattr(proxy, 'dropped_prompts', 0) > drops_before, '1b prompt did not reach proxy'
                     tty.expect(b'Stream interrupted', timeout=10)
                     proxy.drop_prompt_immediately.clear()
                     proxy.drop_events.clear()
@@ -738,6 +796,8 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     with proxy.lock:
                         assert proxy.link_count > links_before, '1b did not trigger reconnect_road'
                     tty.expect(b'Reconnected to Road session.', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+                    tty.screen = b''
 
                     # 1c. Failed prompt (server marks interrupted=true) dropped at done MUST NOT falsely succeed.
                     with proxy.lock:
@@ -747,10 +807,14 @@ def test_post_turn_drop_and_link_resilience(cmd):
                     tty.send(b'fail:boom\r')
                     deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
+                        if select.select([tty.fd], [], [], 0.05)[0]:
+                            try:
+                                tty.screen += os.read(tty.fd, 65536)
+                            except OSError:
+                                pass
                         with proxy.lock:
                             if proxy.link_count > links_before:
                                 break
-                        time.sleep(0.05)
                     proxy.drop_prompt_at_done.clear()
                     proxy.drop_events.clear()
                     with proxy.lock:
@@ -828,6 +892,194 @@ def test_post_turn_drop_and_link_resilience(cmd):
     print('PASS active-tab drop at done + LINK : ping ignored + silent LINK EOF re-link')
 
 
+def test_p01_terminal_frame_and_no_inferred_success(cmd):
+    """P0.1: delayed EOF after done, split done, truncated done, error+done, delayed LINK A + dropped B."""
+    token = 'p01-road-secret-token-0123456789abcdef0123'
+    with MockProvider() as provider, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        host_home = Path(tmp) / 'host'
+        client_home = Path(tmp) / 'client'
+        tools = Path(tmp) / 'bin'
+        host_home.mkdir()
+        client_home.mkdir()
+        tools.mkdir()
+
+        host_cfg = host_home / '.abra/road.json'
+        host_cfg.parent.mkdir()
+        host_cfg.write_text(json.dumps({'interface': 'lo', 'listen': {'address': '10.42.1.5', 'token': token}}))
+        host_cfg.chmod(0o600)
+
+        owner = Terminal([
+            *cmd, '--no-plugins', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_address[1]}/v1',
+            '--api-key', 'fake-key'
+        ], host_home, os.environ['PATH'])
+        try:
+            owner.expect(b'What would you like', timeout=8)
+            info = json.loads((host_home / '.abra/server.json').read_text())
+            url = f'http://127.0.0.1:{info["port"]}'
+            sess = api(url, info['token'], 'sessions')[0]
+            owner.send(b'seed-p01\r')
+            owner.expect(b'echo:seed-p01', timeout=10)
+            owner.expect(b'Follow up', timeout=8)
+
+            class P01ProxyServer(socketserver.ThreadingTCPServer):
+                allow_reuse_address = True
+                daemon_threads = True
+
+            with P01ProxyServer(('10.42.1.5', 0), InspectProxy) as proxy:
+                proxy.target = ('10.42.1.5', 7742)
+                proxy.blocked = threading.Event()
+                proxy.drop_prompt_at_done = threading.Event()
+                proxy.drop_prompt_immediately = threading.Event()
+                proxy.drop_events = threading.Event()
+                proxy.delay_health = threading.Event()
+                proxy.delay_eof_after_done = threading.Event()
+                proxy.split_done = threading.Event()
+                proxy.truncate_done = threading.Event()
+                proxy.delay_link_data = threading.Event()
+                proxy.lock = threading.Lock()
+                proxy.link_count = 0
+                proxy.transcript_gets = 0
+                proxy.link_conns = []
+                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+                sr = tools / 'silphroad'
+                sr.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":6}]}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                    f'  echo \'{{"available":true,"services":[{{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":{proxy.server_address[1]}}}]}}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'echo "Address: 10.42.1.1"\n'
+                )
+                sr.chmod(0o700)
+                c_path = f"{tools}:{os.environ['PATH']}"
+                c_cfg = client_home / '.abra/road.json'
+                c_cfg.parent.mkdir()
+                c_cfg.write_text(json.dumps({
+                    'interface': 'lo',
+                    'peers': {'10.42.1.5': {'token': token, 'port': proxy.server_address[1]}}
+                }))
+                c_cfg.chmod(0o600)
+
+                tty = Terminal([*cmd, 'road', 'workstation'], client_home, c_path)
+                try:
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess['id'].encode() + b'\r')
+                    tty.expect(b'echo:seed-p01', timeout=8)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # 1. Complete event: done with TCP EOF delayed by 1.0s -> ready in <450ms.
+                    tty.screen = b''
+                    proxy.delay_eof_after_done.set()
+                    t0 = time.monotonic()
+                    tty.send(b'delayed-eof\r')
+                    tty.expect(b'echo:delayed-eof', timeout=5)
+                    tty.send(b'quick-check')
+                    tty.expect(b'quick-check', timeout=2)
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    proxy.delay_eof_after_done.clear()
+                    assert elapsed_ms < 500.0, f'turn waited for delayed TCP EOF ({elapsed_ms:.1f} ms)'
+                    tty.send(b'\x15')
+                    time.sleep(0.05)
+
+                    # 2. Split event: done across chunks -> succeeds cleanly.
+                    tty.screen = b''
+                    proxy.split_done.set()
+                    tty.send(b'split-done\r')
+                    tty.expect(b'echo:split-done', timeout=8)
+                    proxy.split_done.clear()
+                    assert b'Stream interrupted' not in tty.screen, 'split done caused interruption'
+
+                    # 3. Truncated event: done at EOF -> must NOT succeed.
+                    tty.screen = b''
+                    proxy.truncate_done.set()
+                    proxy.drop_events.set()
+                    tty.send(b'trunc-done\r')
+                    tty.expect(b'Stream interrupted', timeout=10)
+                    proxy.truncate_done.clear()
+                    proxy.drop_events.clear()
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+
+                    # 4. Error followed by done (with delayed EOF) -> reports error and releases composer quickly.
+                    tty.screen = b''
+                    proxy.delay_eof_after_done.set()
+                    t0 = time.monotonic()
+                    tty.send(b'fail:p01err\r')
+                    tty.expect(b'prompt failed', timeout=5)
+                    tty.send(b'after-err')
+                    tty.expect(b'after-err', timeout=2)
+                    err_ms = (time.monotonic() - t0) * 1000.0
+                    proxy.delay_eof_after_done.clear()
+                    assert err_ms < 500.0, f'error+done waited for delayed TCP EOF ({err_ms:.1f} ms)'
+                    tty.send(b'\x15')
+                    time.sleep(0.05)
+
+                    # 5. Delayed LINK for turn A + dropped prompt B -> B must NOT inherit A's success.
+                    tty.screen = b''
+                    proxy.delay_link_data.set()
+                    tty.send(b'turn-A\r')
+                    tty.expect(b'echo:turn-A', timeout=8)
+                    prompts_before_b = len(provider.prompts)
+                    with proxy.lock:
+                        links_before_b = proxy.link_count
+                        drops_before_b = getattr(proxy, 'dropped_prompts', 0)
+                    proxy.drop_prompt_immediately.set()
+                    proxy.drop_events.set()
+                    tty.send(b'dropped-turn-B\r')
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if select.select([tty.fd], [], [], 0.02)[0]:
+                            try:
+                                tty.screen += os.read(tty.fd, 65536)
+                            except OSError:
+                                pass
+                        with proxy.lock:
+                            if getattr(proxy, 'dropped_prompts', 0) > drops_before_b:
+                                break
+                    with proxy.lock:
+                        assert getattr(proxy, 'dropped_prompts', 0) > drops_before_b, 'dropped-turn-B did not reach proxy'
+                    tty.expect(b'Stream interrupted', timeout=10)
+                    proxy.drop_prompt_immediately.clear()
+                    proxy.drop_events.clear()
+                    proxy.delay_link_data.clear()
+                    assert len(provider.prompts) == prompts_before_b, 'dropped prompt B unexpectedly reached provider'
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if select.select([tty.fd], [], [], 0.05)[0]:
+                            try:
+                                tty.screen += os.read(tty.fd, 65536)
+                            except OSError:
+                                pass
+                        with proxy.lock:
+                            if proxy.link_count > links_before_b:
+                                break
+                    with proxy.lock:
+                        assert proxy.link_count > links_before_b, 'dropped-turn-B did not trigger reconnect'
+                    tty.expect(b'Reconnected to Road session.', timeout=10)
+                    time.sleep(0.1)
+
+                    tty.send(b'\x15/exit\r')
+                    tty.expect(b'\x1b[?1049l', timeout=5)
+                    assert tty.proc.wait(timeout=5) == 0
+                finally:
+                    tty.close()
+
+                proxy.shutdown()
+        finally:
+            owner.close()
+            subprocess.run([*cmd, 'server', 'stop'],
+                           env=dict(HOME=str(host_home), PATH=os.environ['PATH']),
+                           timeout=10, check=False)
+            provider.shutdown()
+    print('PASS P0.1: delayed EOF after done, split/truncated done, error+done, delayed LINK A + dropped B')
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     if args and args[0] == '--in-netns':
@@ -836,6 +1088,7 @@ if __name__ == '__main__':
         test_shortcuts_and_draft_reconnect(cmd)
         test_multi_tab_reconnect_and_pre_stream_switch(cmd)
         test_post_turn_drop_and_link_resilience(cmd)
+        test_p01_terminal_frame_and_no_inferred_success(cmd)
     else:
         cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
         subprocess.run([

@@ -704,8 +704,7 @@ def bench_warm_remote_and_reconnect(
                     timeout=10,
                     check=True,
                 )
-                tty.expect(b"Reconnected to Road session.", timeout=15.0)
-                owner_reconnected.wait(timeout=10.0)
+                assert owner_reconnected.wait(timeout=15.0), "Road client did not reconnect after server restart"
 
                 tty.send(b"after-restart\r")
                 tty.expect(b"echo:draft-before-after-restart", timeout=10.0)

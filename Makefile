@@ -303,6 +303,10 @@ test-server: cli
 	python3 tests/test_server.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_server.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
 
+test-road: cli
+	python3 tests/test_road.py $(abspath $(BUILD_DIR)/abra_x64)
+	python3 tests/test_road.py $(QEMU_A64) $(abspath $(BUILD_DIR)/abra_a64)
+
 test-activity: cli
 	python3 tests/test_activity.py ./$(BUILD_DIR)/abra_x64
 	python3 tests/test_activity.py $(QEMU_A64) ./$(BUILD_DIR)/abra_a64
