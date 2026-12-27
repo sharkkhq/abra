@@ -114,6 +114,8 @@ class InspectProxy(socketserver.StreamRequestHandler):
                             if line.startswith(b'GET /v1/sessions/'):
                                 if b'/link ' in line:
                                     state['is_link'] = True
+                                    if getattr(self.server, 'delay_link_headers', None) and self.server.delay_link_headers.is_set():
+                                        time.sleep(0.5)
                                     with self.server.lock:
                                         self.server.link_count += 1
                                         self.server.link_conns.append((self.connection, stop))
@@ -122,6 +124,8 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                         stop.set()
                                         return
                                 else:
+                                    if getattr(self.server, 'delay_transcript', None) and self.server.delay_transcript.is_set():
+                                        time.sleep(0.5)
                                     with self.server.lock:
                                         self.server.transcript_gets += 1
                             elif line.startswith(b'GET /v1/health '):
@@ -1080,6 +1084,217 @@ def test_p01_terminal_frame_and_no_inferred_success(cmd):
     print('PASS P0.1: delayed EOF after done, split/truncated done, error+done, delayed LINK A + dropped B')
 
 
+def test_p02_async_attachment(cmd):
+    """P0.2: delay health, LINK headers, and transcript by 500ms; type, switch, and close tabs mid-flight."""
+    token = 'p02-road-secret-token-0123456789abcdef0123'
+    with MockProvider() as provider, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        host_home = Path(tmp) / 'host'
+        client_home = Path(tmp) / 'client'
+        tools = Path(tmp) / 'bin'
+        host_home.mkdir()
+        client_home.mkdir()
+        tools.mkdir()
+
+        host_cfg = host_home / '.abra/road.json'
+        host_cfg.parent.mkdir()
+        host_cfg.write_text(json.dumps({'interface': 'lo', 'listen': {'address': '10.42.1.5', 'token': token}}))
+        host_cfg.chmod(0o600)
+
+        owner = Terminal([
+            *cmd, '--no-plugins', '--provider', 'openai',
+            '--base-url', f'http://127.0.0.1:{provider.server_address[1]}/v1',
+            '--api-key', 'fake-key'
+        ], host_home, os.environ['PATH'])
+        try:
+            owner.expect(b'What would you like', timeout=8)
+            info = json.loads((host_home / '.abra/server.json').read_text())
+            url = f'http://127.0.0.1:{info["port"]}'
+            sess = api(url, info['token'], 'sessions')[0]
+            owner.send(b'seed-p02\r')
+            owner.expect(b'echo:seed-p02', timeout=10)
+            owner.expect(b'Follow up', timeout=8)
+            owner.send(b'/new Second P02\r')
+            owner.expect(b'What would you like', timeout=8)
+            owner.send(b'tab2-seed\r')
+            owner.expect(b'echo:tab2-seed', timeout=10)
+            owner.expect(b'Follow up', timeout=8)
+            sessions_now = api(url, info['token'], 'sessions')
+            sess2 = [s for s in sessions_now if s['id'] != sess['id']][0]
+
+            class P02ProxyServer(socketserver.ThreadingTCPServer):
+                allow_reuse_address = True
+                daemon_threads = True
+
+            with P02ProxyServer(('10.42.1.5', 0), InspectProxy) as proxy:
+                proxy.target = ('10.42.1.5', 7742)
+                proxy.blocked = threading.Event()
+                proxy.drop_prompt_at_done = threading.Event()
+                proxy.drop_prompt_immediately = threading.Event()
+                proxy.drop_events = threading.Event()
+                proxy.delay_health = threading.Event()
+                proxy.delay_link_headers = threading.Event()
+                proxy.delay_transcript = threading.Event()
+                proxy.lock = threading.Lock()
+                proxy.link_count = 0
+                proxy.transcript_gets = 0
+                proxy.link_conns = []
+                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+                sr = tools / 'silphroad'
+                sr.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+                    '  echo \'{"software_version":"0.9.0","protocol":2,"hub_connected":true,"presence_fresh":true,"peers":[{"slot":4,"address":"10.42.1.5","name":"workstation","path":"direct","rtt_ms":6}]}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "services" ] && [ "$2" = "--json" ]; then\n'
+                    f'  echo \'{{"available":true,"services":[{{"slot":4,"address":"10.42.1.5","name":"abra","protocol":"tcp","port":{proxy.server_address[1]}}}]}}\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'echo "Address: 10.42.1.1"\n'
+                )
+                sr.chmod(0o700)
+                c_path = f"{tools}:{os.environ['PATH']}"
+                c_cfg = client_home / '.abra/road.json'
+                c_cfg.parent.mkdir()
+                c_cfg.write_text(json.dumps({
+                    'interface': 'lo',
+                    'peers': {'10.42.1.5': {'token': token, 'port': proxy.server_address[1]}}
+                }))
+                c_cfg.chmod(0o600)
+
+                tty = Terminal([*cmd, 'road', 'workstation'], client_home, c_path)
+                try:
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess['id'].encode() + b'\r')
+                    tty.expect(b'echo:seed-p02', timeout=8)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # 1. Delay health (500ms) + LINK headers (500ms) + transcript (500ms) during silent re-link.
+                    #    Typing must stay responsive (<200ms) across ALL THREE delays!
+                    with proxy.lock:
+                        links_before = proxy.link_count
+                        link_conn, link_stop = proxy.link_conns[-1]
+                    proxy.delay_health.set()
+                    proxy.delay_link_headers.set()
+                    proxy.delay_transcript.set()
+                    link_stop.set()
+                    try:
+                        link_conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    time.sleep(0.1)
+                    # Type during health delay
+                    t0 = time.monotonic()
+                    tty.send(b'p02-alpha-')
+                    tty.expect(b'p02-alpha-', timeout=1.0)
+                    ms1 = (time.monotonic() - t0) * 1000.0
+                    assert ms1 < 200.0, f'UI blocked during health delay ({ms1:.1f} ms)'
+
+                    # Wait until health finishes and LINK header delay is in flight (~550ms)
+                    time.sleep(0.55)
+                    t1 = time.monotonic()
+                    tty.send(b'beta-')
+                    tty.expect(b'beta-', timeout=1.0)
+                    ms2 = (time.monotonic() - t1) * 1000.0
+                    assert ms2 < 200.0, f'UI blocked during LINK header delay ({ms2:.1f} ms)'
+
+                    # Wait until LINK finishes and transcript delay is in flight (~550ms)
+                    time.sleep(0.55)
+                    t2 = time.monotonic()
+                    tty.send(b'gamma')
+                    tty.expect(b'gamma', timeout=1.0)
+                    ms3 = (time.monotonic() - t2) * 1000.0
+                    assert ms3 < 200.0, f'UI blocked during transcript delay ({ms3:.1f} ms)'
+
+                    proxy.delay_health.clear()
+                    proxy.delay_link_headers.clear()
+                    proxy.delay_transcript.clear()
+
+                    # Wait for async attach to complete, then submit preserved draft.
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if select.select([tty.fd], [], [], 0.05)[0]:
+                            try:
+                                tty.screen += os.read(tty.fd, 65536)
+                            except OSError:
+                                pass
+                        with proxy.lock:
+                            if proxy.link_count > links_before:
+                                break
+                    with proxy.lock:
+                        assert proxy.link_count > links_before, 'async attach did not re-link'
+                    time.sleep(0.2)
+                    tty.send(b'\r')
+                    tty.expect(b'echo:p02-alpha-beta-gamma', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+
+                    # 2. Switch tabs mid-flight during delayed attach -> stale attach rejected, new tab draft intact.
+                    tty.send(b'/resume\r')
+                    tty.expect(b'Shared sessions', timeout=8)
+                    tty.send(sess2['id'].encode() + b'\r')
+                    tty.expect(b'echo:tab2-seed', timeout=10)
+                    tty.expect(b'Follow up', timeout=8)
+                    # Trigger delayed attach on tab 2 by closing its LINK, then immediately switch to tab 1!
+                    with proxy.lock:
+                        link_conn2, link_stop2 = proxy.link_conns[-1]
+                    proxy.delay_link_headers.set()
+                    proxy.delay_transcript.set()
+                    link_stop2.set()
+                    try:
+                        link_conn2.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    time.sleep(0.1)
+                    # Alt+1 to switch back to tab 1 mid-flight
+                    tty.send(b'\x1b1')
+                    time.sleep(0.1)
+                    tty.send(b'tab1-safe-draft')
+                    tty.expect(b'tab1-safe-draft', timeout=2.0)
+                    proxy.delay_link_headers.clear()
+                    proxy.delay_transcript.clear()
+                    time.sleep(0.4)
+                    # Submit tab 1 draft — must NOT have been corrupted by tab 2's stale attach!
+                    tty.send(b'\r')
+                    tty.expect(b'echo:tab1-safe-draft', timeout=10)
+
+                    # 3. Switch to tab 2, trigger delayed attach, and close tab 2 mid-flight -> tab 1 stays healthy!
+                    tty.send(b'\x1b2')
+                    time.sleep(0.2)
+                    with proxy.lock:
+                        link_conn3, link_stop3 = proxy.link_conns[-1]
+                    proxy.delay_link_headers.set()
+                    proxy.delay_transcript.set()
+                    link_stop3.set()
+                    try:
+                        link_conn3.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    time.sleep(0.1)
+                    tty.send(b'/close\r')
+                    time.sleep(0.15)
+                    proxy.delay_link_headers.clear()
+                    proxy.delay_transcript.clear()
+                    tty.send(b'after-close-ok\r')
+                    tty.expect(b'echo:after-close-ok', timeout=10)
+
+                    tty.send(b'\x15/exit\r')
+                    tty.expect(b'\x1b[?1049l', timeout=5)
+                    assert tty.proc.wait(timeout=5) == 0
+                finally:
+                    tty.close()
+
+                proxy.shutdown()
+        finally:
+            owner.close()
+            subprocess.run([*cmd, 'server', 'stop'],
+                           env=dict(HOME=str(host_home), PATH=os.environ['PATH']),
+                           timeout=10, check=False)
+            provider.shutdown()
+    print('PASS P0.2: async attachment under 500ms health/LINK/transcript delays + mid-flight tab switch')
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     if args and args[0] == '--in-netns':
@@ -1089,6 +1304,7 @@ if __name__ == '__main__':
         test_multi_tab_reconnect_and_pre_stream_switch(cmd)
         test_post_turn_drop_and_link_resilience(cmd)
         test_p01_terminal_frame_and_no_inferred_success(cmd)
+        test_p02_async_attachment(cmd)
     else:
         cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
         subprocess.run([

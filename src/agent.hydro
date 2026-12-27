@@ -230,6 +230,8 @@ export struct AgentState
 	child_streamed:    bool
 	remote_cli:        client.RemoteClient
 	page_read:         client.PageRead
+	attach_job:        client.AttachJob
+	attach_gen:        u64
 	ctrl_job:          client.ControlJob
 	prefetch_sessions: client.PrefetchJob
 	prefetch_models:   client.PrefetchJob
@@ -459,6 +461,7 @@ function agent_free(a: *AgentState)
 		local _rc = host.fs_close(a.road_reconnect_fd)
 		a.road_reconnect_fd = 0
 	end
+	client.cancel_attach(&a.attach_job)
 	if a.road_peer[0] ~= 0 then close_lease(&a.remote_cli) end
 	client.prefetch_cancel(&a.prefetch_sessions)
 	client.prefetch_cancel(&a.prefetch_models)
@@ -7947,6 +7950,7 @@ function tab_switch(a: *AgentState, target_idx: usize, draft: *buf.Buf)
 		return
 	end
 	stop_page(a)
+	stop_road_attach(a)
 	tab_save_active(a, draft as *const buf.Buf)
 	swap_tab_view(a, tab_at(a, a.active_tab))
 	if a.shared then swap_tab_history(a, tab_at(a, a.active_tab)) end
@@ -7959,6 +7963,7 @@ end
 
 function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usize, draft: *buf.Buf, seed: *buf.Buf): bool
 	stop_page(a)
+	stop_road_attach(a)
 	if a.tab_count > 0 then
 		tab_save_active(a, draft as *const buf.Buf)
 	end
@@ -8041,6 +8046,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	end
 	// Create the replacement first so a failed remote create leaves the old tab intact.
 	stop_page(a)
+	stop_road_attach(a)
 	if a.tab_count == 1 and not tab_create(a, "", 0, draft) then return false end
 	if idx == a.active_tab then
 		if remember then tab_save_active(a, draft) end
@@ -10215,13 +10221,27 @@ struct RoadReconnectResult
 	ok: u8
 	_pad: u8
 	port: u16
+	token_len: u16
+	_pad2: u16
 	peer: [16]u8
 	key: [64]u8
-	token: [32]u8
+	token: [128]u8
 	device: [16]u8
 end
 
+function stop_road_attach(a: *AgentState)
+	a.attach_gen += 1
+	if a.attach_job.stack.base ~= 0 then
+		if a.tui_st.update_fd == a.attach_job.done then
+			a.tui_st.update_fd = 0
+			a.tui_st.on_update = on_session_update
+		end
+		client.cancel_attach(&a.attach_job)
+	end
+end
+
 function stop_road_reconnect(a: *AgentState)
+	stop_road_attach(a)
 	if a.road_reconnect_pid > 0 then
 		local _k = host.proc_kill(a.road_reconnect_pid, 9)
 		local _w = host.proc_wait(a.road_reconnect_pid, 0)
@@ -10233,6 +10253,99 @@ function stop_road_reconnect(a: *AgentState)
 	end
 	a.road_silent_relink = false
 	a.tui_st.on_cancel_reconnect = nil
+end
+
+function build_refresh_query(a: *AgentState, t: *SessionTab, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local recent = not t.history_loaded
+	local incremental = not recent and t.history_epoch ~= 0
+	if recent and not buf.buf_push_cstr(out, "?recentMs=1800000") then return false end
+	if incremental then
+		if not buf.buf_push_cstr(out, "?since=") or not buf.buf_push_u64(out, t.history_epoch) or
+			not buf.buf_push_byte(out, 58) or not buf.buf_push_u64(out, t.history_offset + a.msg_count) then return false end
+	elseif t.history_offset > 0 then
+		local key: *const u8 = "?from="
+		if recent then key = "&before=" end
+		if not buf.buf_push_cstr(out, key) or not buf.buf_push_u64(out, t.history_offset) then return false end
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+function on_road_attach(ctx: u64): bool
+	local a = ctx as *AgentState
+	local fd: i64 = -1
+	local page: buf.Buf
+	local sess_id: buf.Buf
+	local _pi = buf.buf_init(&page, 0)
+	local _si = buf.buf_init(&sess_id, 0)
+	defer buf.buf_free(&page)
+	defer buf.buf_free(&sess_id)
+	local status_code: i32 = 0
+	local gen: u64 = 0
+	local was_silent = false
+	local res_ok: u8 = 0
+	local ok = client.finish_attach(&a.attach_job, &fd, &page, &status_code, &gen, &sess_id, &was_silent, &res_ok)
+	a.tui_st.update_fd = 0
+	a.tui_st.on_update = on_session_update
+	a.tui_st.on_cancel_reconnect = nil
+	local t = tab_at(a, a.active_tab)
+	// Reject stale completions (e.g. tab switched or closed while attach was in flight).
+	if gen ~= a.attach_gen or (t as u64) == 0 or not buf.bytes_eq(t.remote_id.ptr, t.remote_id.len, sess_id.ptr, sess_id.len) then
+		if fd > 0 then local _cl = host.net_close(fd as i32) end
+		if (t as u64) ~= 0 and t.link_fd > 0 then
+			a.tui_st.update_fd = t.link_fd
+			a.tui_st.on_update = on_session_update
+		end
+		return true
+	end
+	if ok and fd > 0 then
+		if t.link_fd > 0 then local _cl = host.net_close(t.link_fd as i32) end
+		t.link_fd = fd
+		t.link_line_state = 0
+		buf.buf_free(&t.initial_page)
+		t.initial_page = page
+		host.mem_zero(&page as *u8, sizeof(buf.Buf))
+		if refresh_transcript(a, t) then
+			a.tui_st.update_fd = t.link_fd
+			a.tui_st.on_update = on_session_update
+			a.tui_st.remote_status = tui.REMOTE_ONLINE
+			a.tui_st.follow_ready = (t.flags & 1) ~= 0
+			tabs_sync_tui(a)
+			if not (was_silent and res_ok == 2) then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
+			end
+			return true
+		end
+		if t.link_fd > 0 then local _cl2 = host.net_close(t.link_fd as i32) end
+		t.link_fd = -1
+	elseif fd > 0 then
+		local _cl3 = host.net_close(fd as i32)
+	end
+	if status_code == 404 or status_code == 410 then
+		a.tui_st.remote_status = tui.REMOTE_OFFLINE
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Remote session is no longer available.")
+		return true
+	end
+	start_road_reconnect(a, t, false)
+	return true
+end
+
+function start_road_attach(a: *AgentState, t: *SessionTab, silent: bool, res_ok: u8): bool
+	stop_road_attach(a)
+	local query: buf.Buf
+	if not buf.buf_init(&query, 64) then return false end
+	defer buf.buf_free(&query)
+	if not build_refresh_query(a, t, &query) then return false end
+	a.attach_gen += 1
+	local qptr: *const u8 = ""
+	if query.len > 0 then qptr = query.ptr as *const u8 end
+	if not client.start_attach(&a.attach_job, &a.remote_cli, a.shared_port, &t.remote_id, qptr, true, a.attach_gen, silent, res_ok) then
+		return false
+	end
+	a.tui_st.update_fd = a.attach_job.done
+	a.tui_st.on_update = on_road_attach
+	a.tui_st.on_cancel_reconnect = cancel_road_reconnect
+	return true
 end
 
 function cancel_road_reconnect(ctx: u64): bool
@@ -10268,9 +10381,11 @@ function on_road_reconnect(ctx: u64): bool
 				defer buf.buf_free(&url)
 				local port = res.port
 				if port == 0 then port = road.ROAD_PORT end
+				local tlen = res.token_len as usize
+				if tlen > 128 then tlen = 128 end
 				if buf.buf_push_cstr(&url, "http://") and buf.buf_push_cstr(&url, &res.peer[0]) and buf.buf_push_byte(&url, 58) and buf.buf_push_u64(&url, port as u64) then
 					local c: client.RemoteClient
-					if client.client_init(&c, url.ptr, url.len, &res.token[0], 32, 0) then
+					if client.client_init(&c, url.ptr, url.len, &res.token[0], tlen, 0) then
 						c.road = true
 						host.mem_copy(&c.device[0], &res.device[0], 16)
 						c.progress = a.remote_cli.progress
@@ -10287,31 +10402,23 @@ function on_road_reconnect(ctx: u64): bool
 			end
 		end
 		if t.link_fd > 0 then local _cl = host.net_close(t.link_fd as i32) end
-		// Reset inactive tabs' stale link sockets so switching tabs after a Road
-		// reconnect cleanly re-links on the active lease instead of hitting EOF
-		// and triggering a ping-pong reconnect loop.
-		local ti: usize = 0
-		while ti < a.tab_count do
-			if ti ~= a.active_tab then
-				local other = tab_at(a, ti)
-				if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
-				other.link_fd = 0
-				other.link_line_state = 0
-				if other.history_loaded then other.refresh_needed = true end
-			end
-			ti += 1
-		end
+		t.link_fd = -1
 		t.link_line_state = 0
-		t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id)
-		if t.link_fd > 0 and refresh_transcript(a, t) then
-			a.tui_st.update_fd = t.link_fd
-			a.tui_st.on_update = on_session_update
-			a.tui_st.remote_status = tui.REMOTE_ONLINE
-			a.tui_st.follow_ready = (t.flags & 1) ~= 0
-			tabs_sync_tui(a)
-			if not (was_silent and res.ok == 2) then
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
+		if not (was_silent and res.ok == 2) then
+			// Reset inactive tabs' stale link sockets only on full reconnect (lease/endpoint change).
+			local ti: usize = 0
+			while ti < a.tab_count do
+				if ti ~= a.active_tab then
+					local other = tab_at(a, ti)
+					if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
+					other.link_fd = 0
+					other.link_line_state = 0
+					if other.history_loaded then other.refresh_needed = true end
+				end
+				ti += 1
 			end
+		end
+		if start_road_attach(a, t, was_silent, res.ok) then
 			return true
 		end
 	end
@@ -10379,7 +10486,10 @@ function start_road_reconnect(a: *AgentState, t: *SessionTab, silent: bool)
 					res.port = a.shared_port
 					host.mem_copy(&res.peer[0], &a.road_peer[0], 16)
 					host.mem_copy(&res.key[0], &a.road_key[0], 64)
-					if a.remote_cli.token.len >= 32 then host.mem_copy(&res.token[0], a.remote_cli.token.ptr, 32) end
+					local tlen = a.remote_cli.token.len
+					if tlen > 128 then tlen = 128 end
+					res.token_len = tlen as u16
+					if tlen > 0 then host.mem_copy(&res.token[0], a.remote_cli.token.ptr, tlen) end
 					host.mem_copy(&res.device[0], &a.remote_cli.device[0], 16)
 					local _w = host.fd_write_all(1, &res as *const u8, sizeof(RoadReconnectResult))
 					host.proc_exit(0)
@@ -11834,17 +11944,26 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 				a.tui_st.update_fd = a.road_reconnect_fd
 				a.tui_st.on_update = on_road_reconnect
 				a.tui_st.on_cancel_reconnect = cancel_road_reconnect
+			elseif a.attach_job.stack.base ~= 0 then
+				a.tui_st.update_fd = a.attach_job.done
+				a.tui_st.on_update = on_road_attach
+				a.tui_st.on_cancel_reconnect = cancel_road_reconnect
 			else
 				if a.shared then local _sync = shared_session(a, active)
 				elseif active.link_fd <= 0 and active.remote_id.len > 0 then
-					active.link_line_state = 0
-					active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
-					if active.link_fd < 0 or not refresh_transcript(a, active) then
-						if a.remote_cli.road then reconnect_road(a, active)
-						else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.") end
+					if a.remote_cli.road then
+						if not start_road_attach(a, active, true, 2) then
+							reconnect_road(a, active)
+						end
+					else
+						active.link_line_state = 0
+						active.link_fd = client.link_session(&a.remote_cli, a.shared_port, &active.remote_id)
+						if active.link_fd < 0 or not refresh_transcript(a, active) then
+							tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot subscribe to session updates.")
+						end
 					end
 				end
-				if a.road_reconnect_pid == 0 then
+				if a.road_reconnect_pid == 0 and a.attach_job.stack.base == 0 then
 					if a.remote_cli.road then
 						a.tui_st.remote_status = tui.REMOTE_OFFLINE
 						if active.link_fd > 0 then a.tui_st.remote_status = tui.REMOTE_ONLINE end
