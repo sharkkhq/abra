@@ -33,6 +33,11 @@ function zero_state(st: *context.State)
 	host.mem_zero(st as *u8, sizeof(context.State))
 end
 
+function context_test_role(doc: *const json.JsonDoc, obj: i32, name: *const u8): bool
+	local p, n = json.json_raw_slice(doc, json.json_obj_get(doc, obj, "role", 4))
+	return buf.bytes_eq(p, n, name, buf.cstr_len(name))
+end
+
 export function main(): i64
 	local st: context.State
 	zero_state(&st)
@@ -146,8 +151,10 @@ export function main(): i64
 	zero_state(&st)
 	check(context.render(&st, &msgs, 80, 100000, false, &out), "handoff small render")
 	local recall_end: usize = 999
-	check(context.render_acp_handoff(&st, &msgs, 4096, &out, &recall_end), "handoff small call")
-	check(recall_end == 0 and has(&out, "next step") and has(&out, "hello"), "handoff small untouched")
+	local omitted: u64 = 999
+	local fitting = out.len
+	check(context.render_acp_handoff(&st, &msgs, 4096, &out, &recall_end, &omitted), "handoff small call")
+	check(recall_end == 0 and omitted == 0 and out.len == fitting and has(&out, "next step") and has(&out, "hello"), "handoff small untouched")
 
 	// ACP cold handoff Stage 1/2: long bulky assistant replies fold while keeping recent turn & current request intact
 	buf.buf_clear(&msgs)
@@ -172,10 +179,10 @@ export function main(): i64
 	zero_state(&st)
 	check(context.render(&st, &msgs, 80, 1000000, false, &out), "handoff bulky render")
 	check(out.len > 2048, "handoff bulky exceeds budget")
-	check(context.render_acp_handoff(&st, &msgs, 2048, &out, &recall_end), "handoff bulky compact")
+	check(context.render_acp_handoff(&st, &msgs, 2048, &out, &recall_end, &omitted), "handoff bulky compact")
 	check(valid_array(&out), "handoff bulky valid json")
 	check(out.len + 128 <= 2048, "handoff bulky within budget")
-	check(recall_end > 0 and recall_end < msgs.len, "handoff bulky sets recall boundary")
+	check(recall_end > 0 and recall_end < msgs.len and omitted < 12 and has(&out, "reply 5 "), "handoff bulky keeps newest answer and sets recall boundary")
 	check(has(&out, "CURRENT_ACP_REQUEST_MUST_SURVIVE"), "handoff bulky preserves current request")
 	check(has(&out, "session:"), "handoff bulky includes session recall refs")
 	check(st.boundary == 0 and st.consumed == 0, "handoff does not mutate view state")
@@ -194,14 +201,140 @@ export function main(): i64
 	context.free(&st)
 	zero_state(&st)
 	check(context.render(&st, &msgs, 80, 1000000, false, &out), "handoff3 render")
-	check(context.render_acp_handoff(&st, &msgs, 1024, &out, &recall_end), "handoff3 compact")
+	check(context.render_acp_handoff(&st, &msgs, 1024, &out, &recall_end, &omitted), "handoff3 compact")
 	check(valid_array(&out), "handoff3 valid json")
 	check(out.len + 128 <= 1024, "handoff3 within budget")
-	check(recall_end > 0, "handoff3 sets recall")
+	check(recall_end > 0 and omitted > 0 and omitted < 24, "handoff3 sets recall and canonical omission")
 	check(has(&out, "FINAL_STAGE3_PROMPT"), "handoff3 preserves current request")
-	check(has(&out, "session:1-24"), "handoff3 emits recall range")
+	check(has(&out, "session:1-24") and has(&out, "read(path=") and has(&out, "grep(path="), "handoff3 emits recall range and tools")
 	check(has(&out, "long_user_prompt_number_23"), "handoff3 keeps newest prior turn")
 	check(not has(&out, "long_user_prompt_number_0_"), "handoff3 omits oldest turn")
+
+	// Hundreds of canonical messages: a suffix must start at an exchange, never
+	// at a tool result; a folded read/grep exchange still counts canonically.
+	buf.buf_clear(&msgs)
+	hi = 0
+	while hi < 100 do
+		if hi > 0 then check(buf.buf_push_byte(&msgs, 44), "hundreds comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"exchange_"), "hundreds user")
+		check(buf.buf_push_u64(&msgs, hi as u64), "hundreds user ord")
+		check(buf.buf_push_cstr(&msgs, "_abcdefghijklmnopqrstuvwxyz0123456789\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_"), "hundreds assistant")
+		check(buf.buf_push_u64(&msgs, hi as u64), "hundreds call ord")
+		check(buf.buf_push_cstr(&msgs, "\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_"), "hundreds tool")
+		check(buf.buf_push_u64(&msgs, hi as u64), "hundreds tool ord")
+		check(buf.buf_push_cstr(&msgs, "\",\"content\":\"a short observation\"}"), "hundreds observation")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"CURRENT_HUNDREDS_REQUEST\"}"), "hundreds current")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "hundreds rendered")
+	local input_len = msgs.len
+	local input_ptr = msgs.ptr
+	check(context.render_acp_handoff(&st, &msgs, 1024, &out, &recall_end, &omitted), "hundreds handoff")
+	check(valid_array(&out) and out.len + 128 <= 1024, "hundreds valid and bounded")
+	check(msgs.len == input_len and msgs.ptr == input_ptr and st.boundary == 0 and st.consumed == 0, "hundreds immutable")
+	check(omitted > 0 and omitted % 3 == 0 and omitted < 300, "hundreds omission at exchange boundary")
+	check(recall_end > 0 and recall_end < msgs.len, "hundreds recall")
+	check(has(&out, "CURRENT_HUNDREDS_REQUEST") and has(&out, "exchange_99_") and not has(&out, "exchange_0_"), "hundreds newest and oldest")
+	check(has(&out, "session:1-300") and has(&out, "read(path=") and has(&out, "grep(path="), "hundreds marker instructions")
+	local marker_range: buf.Buf
+	check(buf.buf_init(&marker_range, 0) and buf.buf_push_cstr(&marker_range, "read(path=\\\"session:1-") and buf.buf_push_u64(&marker_range, omitted) and buf.buf_push_cstr(&marker_range, "\\\")"), "hundreds marker range build")
+	local range_ptr = marker_range.ptr as *const u8
+	local _, found_range = buf.bytes_find(out.ptr, out.len, range_ptr, marker_range.len, 0)
+	check(found_range, "hundreds marker range is exact omission")
+	buf.buf_free(&marker_range)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	check(json.json_parse(&doc, out.ptr, out.len), "hundreds output parse")
+	local obj = json.json_arr_get(&doc, 0, 1)
+	check(obj >= 0 and context_test_role(&doc, obj, "user"), "hundreds suffix starts with user")
+	local seen_tool = false
+	local prev_assistant = false
+	local current_seen = false
+	while obj >= 0 do
+		if context_test_role(&doc, obj, "tool") then
+			check(prev_assistant, "hundreds no orphan tool")
+			seen_tool = true
+		end
+		prev_assistant = context_test_role(&doc, obj, "assistant")
+		if context_test_role(&doc, obj, "user") then
+			local content = json.json_obj_get(&doc, obj, "content", 7)
+			local rp, rn = json.json_raw_slice(&doc, content)
+			if buf.bytes_eq(rp, rn, "CURRENT_HUNDREDS_REQUEST", 24) then current_seen = true end
+		end
+		obj = doc.toks[obj as usize].next_sib
+	end
+	check(current_seen and seen_tool, "hundreds current and paired tools")
+	json.json_doc_free(&doc)
+
+	// Long output makes the folded read/grep observation stand in for three
+	// canonical messages. The omitted count must not use projected ordinals.
+	buf.buf_clear(&msgs)
+	hi = 0
+	while hi < 110 do
+		if hi > 0 then check(buf.buf_push_byte(&msgs, 44), "folded hundreds comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"folded_"), "folded hundreds user")
+		check(buf.buf_push_u64(&msgs, hi as u64), "folded hundreds user ord")
+		check(buf.buf_push_cstr(&msgs, "_abcdefghijklmnopqrstuvwxyz\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"f_"), "folded hundreds assistant")
+		check(buf.buf_push_u64(&msgs, hi as u64), "folded hundreds call ord")
+		check(buf.buf_push_cstr(&msgs, "\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"f_"), "folded hundreds tool")
+		check(buf.buf_push_u64(&msgs, hi as u64), "folded hundreds tool ord")
+		check(buf.buf_push_cstr(&msgs, "\",\"content\":\""), "folded hundreds content")
+		local pad: usize = 0
+		while pad < 8 do
+			check(buf.buf_push_cstr(&msgs, "long_observation_padding_0123456789abcdef_"), "folded hundreds padding")
+			pad += 1
+		end
+		check(buf.buf_push_cstr(&msgs, "\"}"), "folded hundreds end")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"CURRENT_FOLDED_REQUEST\"}"), "folded hundreds current")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "folded hundreds render")
+	check(context.render_acp_handoff(&st, &msgs, 1536, &out, &recall_end, &omitted), "folded hundreds handoff")
+	check(valid_array(&out) and out.len + 128 <= 1536 and omitted > 0 and omitted % 3 == 0, "folded hundreds canonical omission")
+	check(has(&out, "CURRENT_FOLDED_REQUEST") and has(&out, "folded_109_") and has(&out, "long_observation_padding") and not has(&out, "folded_0_"), "folded hundreds retains recent raw exchange")
+	check(has(&out, "session:1-330") and has(&out, "read(path=") and has(&out, "grep(path="), "folded hundreds recall")
+	check(context.render_acp_handoff(&st, &msgs, 768, &out, &recall_end, &omitted), "folded hundreds coarse fallback")
+	check(valid_array(&out) and out.len + 128 <= 768 and omitted > 0 and omitted % 3 == 0, "folded hundreds coarse canonical omission")
+	check(has(&out, "CURRENT_FOLDED_REQUEST") and has(&out, "folded_109_") and has(&out, "session:329-330") and not has(&out, "long_observation_padding"), "folded hundreds coarse suffix and collapsed refs")
+
+	// A long latest proposal beats older short prompts, even when coarse history fits.
+	buf.buf_clear(&msgs)
+	hi = 0
+	while hi < 100 do
+		if hi > 0 then check(buf.buf_push_byte(&msgs, 44), "proposal comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"old\"}"), "proposal older")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"draft migration\"},{\"role\":\"assistant\",\"content\":\"PROPOSAL_BEGIN "), "proposal latest user")
+	hi = 0
+	while hi < 45 do
+		check(buf.buf_push_cstr(&msgs, "migration_detail_0123456789abcdef_"), "proposal detail")
+		hi += 1
+	end
+	check(buf.buf_push_cstr(&msgs, " PROPOSAL_END\"},{\"role\":\"user\",\"content\":\"CURRENT_PROPOSAL_REQUEST\"}"), "proposal current")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "proposal render")
+	check(context.render_acp_handoff(&st, &msgs, 4096, &out, &recall_end, &omitted), "proposal handoff")
+	check(valid_array(&out) and out.len + 128 <= 4096 and omitted > 0 and omitted < 100, "proposal omission")
+	check(has(&out, "draft migration") and has(&out, "PROPOSAL_BEGIN") and has(&out, "PROPOSAL_END") and has(&out, "CURRENT_PROPOSAL_REQUEST"), "proposal latest raw exchange")
+
+	// A transformed current input is preserved when the slow path is used.
+	buf.buf_clear(&msgs)
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"older prompt\"},{\"role\":\"assistant\",\"content\":\"older answer\"},{\"role\":\"user\",\"content\":\"CURRENT_CANONICAL\"}"), "overlay handoff input")
+	context.free(&st)
+	zero_state(&st)
+	local wire: buf.Buf
+	check(buf.buf_init(&wire, 0) and buf.buf_push_cstr(&wire, "{\"role\":\"user\",\"content\":\"CURRENT_TRANSFORMED\"}"), "overlay handoff wire")
+	local current_start = msgs.len - 45
+	check(context.overlay(&st, current_start, msgs.len, &wire), "overlay handoff set")
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "overlay handoff render")
+	check(context.render_acp_handoff(&st, &msgs, 128, &out, &recall_end, &omitted), "overlay handoff call")
+	check(has(&out, "CURRENT_TRANSFORMED") and not has(&out, "CURRENT_CANONICAL") and omitted == 2, "overlay handoff current exact")
 
 	context.free(&st)
 	buf.buf_free(&msgs)

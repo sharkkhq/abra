@@ -13,6 +13,9 @@ from test_steering import Terminal
 from test_server import api
 
 
+PROPOSAL = 'Proposed migration:\n' + 'Keep the existing API compatible.\n' * 1100 + 'Finally remove the legacy adapter.'
+
+
 def copilot():
     home = Path.home()
     assert not any(name in os.environ for name in ('COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'))
@@ -87,7 +90,12 @@ def copilot():
                 notify('config_option_update', configOptions=[dict(id='model', currentValue='auto'), context])
         elif method == 'session/prompt':
             prompt = next(p['text'] for p in reversed(params['prompt']) if p['type'] == 'text')
-            if prompt.endswith('inspect image'):
+            answer = 'OK'
+            if prompt.endswith('draft migration'):
+                answer = PROPOSAL
+            elif prompt.endswith('implement that migration'):
+                (home / 'cold-prompt').write_text(prompt)
+            elif prompt.endswith('inspect image'):
                 assert 'Abra-Title:' in prompt
                 assert params['prompt'][-1] == dict(type='image', mimeType='image/png', data='iVBORw0KGgo=')
                 notify('session_info_update', title='Screenshot layout')
@@ -158,7 +166,7 @@ def copilot():
                     notify('tool_call_update', toolCallId='a', status='in_progress', rawOutput=text)
                     notify('tool_call_update', toolCallId='a', status='completed', rawOutput=text,
                            content=[dict(content=dict(type='text', text=text))])
-            notify('agent_message_chunk', content=dict(type='text', text='OK'))
+            notify('agent_message_chunk', content=dict(type='text', text=answer))
             result = dict(stopReason='end_turn', usage=dict(inputTokens=2499207, outputTokens=19823, cacheReadTokens=2370503))
         else:
             raise AssertionError(method)
@@ -336,6 +344,19 @@ def test(cmd, work):
         assert 'live-preview' not in str(saved['messages'])
         mcp_config.unlink()
 
+        # Copilot can replay a proposal larger than the generic ACP 32 KiB cap.
+        session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
+        reply = request(session + '/prompt', {'message': 'draft migration'})
+        assert reply['text'] == PROPOSAL
+        request(session, {'reload': True}, method='PATCH')
+        followup = 'implement that migration'
+        assert request(session + '/prompt', {'message': followup})['text'] == 'OK'
+        cold = (work / 'cold-prompt').read_text()
+        context, current = cold.split('\nCurrent request:\n')
+        assert current == followup and len(cold.encode()) > 32768
+        prior = json.loads(context.split('\n', 1)[1])
+        assert prior[-1]['role'] == 'assistant' and prior[-1]['content'] == PROPOSAL
+
         for override in (0, 200000):
             opts = dict(model='github-copilot/auto', readOnly=bool(override))
             if override:
@@ -361,7 +382,9 @@ def test(cmd, work):
         tty = Terminal([*cmd, '--no-plugins', '--connect', url, '--token', 'local'], work, path=path)
         try:
             tty.expect(b'\x1b[?25h')
-            tty.send(b'/model\rgithub-copilot/mai-code-2\r')
+            tty.send(b'/model\r')
+            tty.expect(b'Select Model')
+            tty.send(b'github-copilot/mai-code-2\r')
             tty.expect('Select effort · MAI Code 2'.encode())
             tty.send(b'low\r')
             tty.expect('Switched model -> GitHub Copilot/MAI Code 2 · low'.encode())

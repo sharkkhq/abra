@@ -14,6 +14,9 @@ import time
 import urllib.request
 
 
+HANDOFF_PROPOSAL = 'Migration plan:\n' + 'Keep API compatibility.\n' * 500 + 'Remove the old adapter last.'
+
+
 def send(**fields):
     print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
 
@@ -76,7 +79,11 @@ def mcp_replies(stdout, calls):
 
 
 def recall_mcp(server, text):
-    refs = sorted({int(x) for x in re.findall(r'\[read session:(\d+)\]', text)})
+    if text.endswith(('implement that migration', 'warm-after-handoff')):
+        # Probe the omitted first message even when the marker uses a range.
+        refs = [1]
+    else:
+        refs = sorted({int(x) for x in re.findall(r'\[read session:(\d+)\]', text)})
     if not refs:
         return
     runner = json.loads(os.environ.get('ABRA_TEST_MCP_RUNNER', '[]'))
@@ -153,6 +160,8 @@ def peer():
             assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
             guidance = params['_meta']['antigravity']['systemPrompt']['append']
+            if '--recall' in server['args']:
+                assert "read(path='session:N')" in guidance and "grep(path='session:'" in guidance
             native_guidance = 'invoke_subagent' in guidance
             if guidance.startswith('You are Abra,') and 'one tool call per response' not in guidance:
                 assert ('MCP runs read, grep, fetch, search, bash and enabled subagents concurrently' in guidance) != readonly
@@ -313,6 +322,8 @@ def peer():
             stop = 'end_turn'
             if text in ('max_tokens', 'refusal', 'max_turn_requests'):
                 answer, stop = 'partial ' + text, text
+            elif text.endswith('draft migration'):
+                answer = HANDOFF_PROPOSAL
             elif recall_turn:
                 tag, num = recall_turn.group(1), int(recall_turn.group(2))
                 answer = (f'summary {tag} {num}\nFOLDED_SOURCE_{tag}_{num}\n' + ('detail line\n' * 180))
@@ -386,8 +397,8 @@ def resume_acp(cmd, work, env):
     source = work / 'resume.hydro'
     source.write_text('''module_version 1, 0, 0
 import "asm/host.asm" as host
-import "abra/acp.asm" as acp
-import "abra/buf.asm" as buf
+import "src/acp.hydro" as acp
+import "src/buf.hydro" as buf
 region text
 export function abra_main(argc: u64, argv: **const u8, envp: **const u8): i64
     local c: acp.AcpClient
@@ -406,17 +417,13 @@ export function abra_main(argc: u64, argv: **const u8, envp: **const u8): i64
     host.mem_zero(&req as *u8, sizeof(acp.AcpPromptReq))
     local files: buf.Buf
     local answer: buf.Buf
-    local expected: buf.Buf
-    if not buf.buf_init(&files, 0) or not buf.buf_init(&answer, 0) or not buf.buf_init(&expected, 0) then return 6 end
+    if not buf.buf_init(&files, 0) or not buf.buf_init(&answer, 0) then return 6 end
     defer buf.buf_free(&answer)
-    defer buf.buf_free(&expected)
     req.files = &files
     req.out_text = &answer
     req.user_ptr = "hello"
     req.user_len = 5
-    if not buf.buf_push_u64(&expected, acp.acp_client_first_prompt_overhead(&c) as u64) then return 7 end
-    if not acp.acp_client_prompt(&c, &req) or acp.acp_client_first_prompt_overhead(&c) ~= 0 then return 8 end
-    if not buf.bytes_eq(answer.ptr, answer.len, expected.ptr, expected.len) then return 9 end
+    if not acp.acp_client_prompt(&c, &req) or c.first_prompt or answer.len == 0 then return 8 end
     if not buf.bytes_eq(c.last_stop_reason.ptr, c.last_stop_reason.len, "max_tokens", 10) then return 10 end
     return 0
 end
@@ -424,13 +431,9 @@ end
 ''')
     driver = work / 'resume'
     target = 'aapcs64' if len(cmd) > 1 else 'sysv_x64'
-    module = work / 'resume.asm'
-    subprocess.run([os.environ.get('HYDRO', sapphire / 'hydro'), 'compile', source, '-t', 'portable',
-                    '-I', '.', '-I', 'abra', '-S', os.environ.get('SAPPHIRE_STD', sapphire / 'std'),
-                    '-o', module], cwd=root, check=True)
     entry = work / 'driver.asm'
     cli = (root / 'cli/abra.asm').read_text()
-    entry.write_text(cli.replace('"abra/agent.asm"', f'"{module}"'))
+    entry.write_text(cli.replace('"src/agent.hydro"', f'"{source}"'))
     subprocess.run([os.environ.get('SAPPHIRE', sapphire / 'sapphire'), 'build', entry,
                     '-t', target, '-o', driver], cwd=root, check=True)
     driver.chmod(0o700)
@@ -748,9 +751,11 @@ def handoff_acp(cmd, work, env):
         for i in range(12):
             reply = call(f'/{sid}/prompt', message=f'handoff-turn-{i} {big}')
             assert reply['text'] == 'ack', reply
+        reply = call(f'/{sid}/prompt', message='draft migration')
+        assert reply['text'] == HANDOFF_PROPOSAL
         # Force a cold ACP handoff by switching model (retires warm worker).
         call(f'/{sid}', method='PATCH', model='acp/gemini-4-hydrogen-high')
-        final_msg = 'LATEST_USER_REQUEST_MUST_NOT_BE_TRUNCATED'
+        final_msg = 'implement that migration'
         reply = call(f'/{sid}/prompt', message=final_msg)
         assert reply['text'] == 'ack', reply
 
@@ -760,14 +765,29 @@ def handoff_acp(cmd, work, env):
         ctx, cur = handoff_text.split('\nCurrent request:\n')
         assert cur == final_msg, cur
         prior = json.loads(ctx.split('\n', 1)[1])
+        assert prior[-1]['role'] == 'assistant' and prior[-1]['content'] == HANDOFF_PROPOSAL
         assert any('session:' in m.get('content', '') for m in prior), prior
 
+        report = call(f'/{sid}/context', method='GET')
+        event = report['lastHandoff']
+        assert event['beforeBytes'] > 32768 >= event['afterBytes']
+        assert event['omitted'] == 26 - (len(prior) - 1) and report['folded'] == 0
         # Verify --recall was attached to the cold-handoff ACP session and stays readable.
         configs = [json.loads(s) for s in (root / 'mcp_configs').read_text().splitlines()]
         assert '--recall' in configs[-1]['args'], configs[-1]
         # Next warm turn must keep the recall fd alive (sync_acp_client must not clear it).
         reply2 = call(f'/{sid}/prompt', message='warm-after-handoff')
         assert reply2['text'] == 'ack', reply2
+        reads = [json.loads(s) for s in (root / 'mcp_results').read_text().splitlines()]
+        assert len(reads) == 2
+        for row in reads:
+            result = row['results']['1']
+            assert not result['isError'] and 'handoff-turn-0' in result['content'][0]['text'], result
+        call(f'/{sid}', method='PATCH', reload=True)
+        assert call(f'/{sid}/context', method='GET')['lastHandoff'] == event
+        tight = 'x' * 32700
+        assert call(f'/{sid}/prompt', message=tight)['text'] == 'ack'
+        assert json.loads((root / 'requests').read_text().splitlines()[-1])[1] == tight
     finally:
         proc.terminate()
         proc.wait(timeout=5)

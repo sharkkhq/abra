@@ -1247,6 +1247,10 @@ end
 // original records via a sealed memfd; no prompt bytes enter argv or disk.
 export function acp_client_set_recall(c: *AcpClient, messages: *const buf.Buf, boundary: usize): bool
 	if (c as u64) == 0 then return false end
+	// A live peer's MCP args name this fd and servers may start or restart lazily.
+	// Replacing it could let an unrelated descriptor reuse that path; warm turns
+	// already carry everything after the original boundary.
+	if c.session_active ~= 0 and c.recall_fd >= 0 then return true end
 	if boundary == 0 then
 		acp_client_clear_recall(c)
 		return true
@@ -1927,6 +1931,7 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 		local built = buf.buf_init(&instructions, 0)
 		defer buf.buf_free(&instructions)
 		ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
+		if c.recall_boundary > 0 then ok = ok and buf.buf_push_cstr(&instructions, _recall_guidance()) end
 		if _native_delegation_allowed(c) then
 			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
 		else
@@ -2587,10 +2592,8 @@ function _copilot_delegation(c: *const AcpClient): (*const u8, *const u8)
 	return native, jobs
 end
 
-export function acp_client_first_prompt_overhead(c: *const AcpClient): usize
-	if not c.copilot or not c.first_prompt or c.sys_prompt.len == 0 then return 0 end
-	local native, jobs = _copilot_delegation(c)
-	return c.sys_prompt.len + buf.cstr_len(_copilot_tools()) + buf.cstr_len(native) + buf.cstr_len(jobs)
+function _recall_guidance(): *const u8
+	return " Earlier history may be omitted. For missing details or [read session:N], use Abra MCP read(path='session:N') or grep(path='session:', pattern='...') before answering. N is the original message number."
 end
 
 export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
@@ -2634,6 +2637,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		local native, jobs = _copilot_delegation(c)
 		ok = ok and buf.buf_push_cstr(&request, "},{\"type\":\"text\",\"text\":\"")
 		ok = ok and buf.buf_push_cstr(&request, _copilot_tools()) and buf.buf_push_cstr(&request, native) and buf.buf_push_cstr(&request, jobs)
+		if c.recall_boundary > 0 then ok = ok and buf.buf_push_cstr(&request, _recall_guidance()) end
 		ok = ok and buf.buf_push_cstr(&request, "\"},{\"type\":\"text\",\"text\":")
 	end
 	ok = ok and buf.buf_push_json_str(&request, req.user_ptr, req.user_len) and buf.buf_push_byte(&request, 125)

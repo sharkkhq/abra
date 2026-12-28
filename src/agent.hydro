@@ -655,11 +655,7 @@ function sync_acp_client(a: *AgentState): bool
 			end
 		end
 		if not resume_set then local _rc = acp.acp_client_set_resume_id(&a.acp_cli, 0 as *const u8, 0) end
-		local recall_end = a.view.consumed
-		if a.acp_cli.session_active ~= 0 and a.acp_cli.recall_boundary > recall_end then
-			recall_end = a.acp_cli.recall_boundary
-		end
-		return acp.acp_client_set_recall(&a.acp_cli, &a.messages, recall_end)
+		return acp.acp_client_set_recall(&a.acp_cli, &a.messages, a.view.consumed)
 	end
 	a.p_cfg.acp_cli = 0 as *u8
 	agent_reset_acp_session(a)
@@ -988,7 +984,22 @@ function format_compaction_notice(out: *buf.Buf, folds: u64, saved: u64, boundar
 	return ok and buf.buf_push_cstr(out, ". Use /context folds to inspect.")
 end
 
+function handoff_notice(t: *tui.TuiState, omitted: u64, before: u64, after: u64)
+	local text: buf.Buf
+	if not buf.buf_init(&text, 128) then return end
+	defer buf.buf_free(&text)
+	if buf.buf_push_cstr(&text, "ACP handoff: ") and buf.buf_push_u64(&text, before) and buf.buf_push_cstr(&text, " to ") and
+		buf.buf_push_u64(&text, after) and buf.buf_push_cstr(&text, " bytes; ") and buf.buf_push_u64(&text, omitted) and
+		buf.buf_push_cstr(&text, " earlier messages omitted. Originals available via session recall.") then
+		tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, text.ptr, text.len)
+	end
+end
+
 function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, obj: i32)
+	if json.json_obj_get(doc, obj, "handoff", 7) >= 0 then
+		handoff_notice(t, positive_field(doc, obj, "omitted", 0), positive_field(doc, obj, "beforeBytes", 0), positive_field(doc, obj, "afterBytes", 0))
+		return
+	end
 	local notice: buf.Buf
 	local mode: buf.Buf
 	if not buf.buf_init(&notice, 128) or not buf.buf_init(&mode, 16) then
@@ -1049,7 +1060,7 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 				saved = doc.toks[saved as usize].next_sib
 				continue
 			end
-			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 then
+			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 or json.json_obj_get(doc, saved, "handoff", 7) >= 0 then
 				replay_compaction_notice(t, doc, saved)
 				saved = doc.toks[saved as usize].next_sib
 				continue
@@ -3789,6 +3800,47 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 	return true
 end
 
+function record_handoff(a: *AgentState, position: u64, omitted: u64, before: usize, after: usize): bool
+	local event: buf.Buf
+	if not buf.buf_init(&event, 128) then return false end
+	defer buf.buf_free(&event)
+	if not buf.buf_push_cstr(&event, "{\"type\":\"handoff\",\"handoff\":true,\"message\":") or not buf.buf_push_u64(&event, position) or
+		not buf.buf_push_cstr(&event, ",\"omitted\":") or not buf.buf_push_u64(&event, omitted) or
+		not buf.buf_push_cstr(&event, ",\"beforeBytes\":") or not buf.buf_push_u64(&event, before as u64) or
+		not buf.buf_push_cstr(&event, ",\"afterBytes\":") or not buf.buf_push_u64(&event, after as u64) or not buf.buf_push_byte(&event, 125) or
+		not save_record(a, sess.REC_CUSTOM, journal.TOOL_CARD, event.ptr, event.len) or not journal.append(&a.cards, event.ptr, event.len) then return false end
+	if a.sse_out_fd >= 0 then
+		local _sent = server.server_sse_send(a.sse_out_fd, "handoff", event.ptr, event.len)
+	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+		local _sent = rpc.rpc_emit_line(event.ptr, event.len)
+	elseif a.tui_st.raw_active ~= 0 then
+		handoff_notice(&a.tui_st, omitted, before as u64, after as u64)
+	end
+	return true
+end
+
+function append_last_handoff(cards: *const buf.Buf, report: *buf.Buf): bool
+	local _, found = buf.bytes_find(cards.ptr, cards.len, "\"handoff\":true", 14, 0)
+	if not found then return true end
+	local data: buf.Buf
+	if not buf.buf_init(&data, cards.len + 2) then return false end
+	defer buf.buf_free(&data)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not buf.buf_push_byte(&data, 91) or not buf.buf_push_bytes(&data, cards.ptr, cards.len) or not buf.buf_push_byte(&data, 93) or
+		not json.json_parse(&doc, data.ptr, data.len) then return false end
+	local card = json.json_arr_get(&doc, 0, 0)
+	local last: i32 = -1
+	while card >= 0 do
+		if json.json_obj_get(&doc, card, "handoff", 7) >= 0 then last = card end
+		card = doc.toks[card as usize].next_sib
+	end
+	if last < 0 then return true end
+	local p, n = json.json_raw_slice(&doc, last)
+	return buf.buf_push_cstr(report, ",\"lastHandoff\":") and buf.buf_push_bytes(report, p, n)
+end
+
 function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 	if not prepare_model(a) then return false end
 	local projected: buf.Buf
@@ -3831,6 +3883,7 @@ function context_report(a: *AgentState, force: bool, report: *buf.Buf): bool
 		buf.buf_push_cstr(report, ",\"pricing\":") and buf.buf_push_json_str(report, a.p_cfg.pricing.ptr, a.p_cfg.pricing.len) and
 		buf.buf_push_cstr(report, ",\"parallelToolCalls\":") and buf.buf_push_cstr(report, parallel) and
 		buf.buf_push_cstr(report, ",\"contextWindow\":") and buf.buf_push_u64(report, a.view.window) and
+		append_last_handoff(&a.cards, report) and
 		buf.buf_push_cstr(report, ",\"original\":") and buf.buf_push_u64(report, a.view.original) and
 		buf.buf_push_cstr(report, ",\"folded\":") and buf.buf_push_u64(report, a.view.folded) and
 		buf.buf_push_cstr(report, ",\"cacheRead\":") and buf.buf_push_u64(report, a.view.cached) and
@@ -3981,6 +4034,12 @@ function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *cons
 		buf.buf_push_u64(&text, a.view.window) and buf.buf_push_cstr(&text, " tokens (") and buf.buf_push_u64(&text, pct) and
 		buf.buf_push_cstr(&text, "%) · ") and buf.buf_push_u64(&text, a.view.folded) and
 		buf.buf_push_cstr(&text, " folded · ") and buf.buf_push_u64(&text, session_counter(&doc, "journalBytes")) and buf.buf_push_cstr(&text, " journal bytes")
+	local handoff = json.json_obj_get(&doc, 0, "lastHandoff", 11)
+	if ok and handoff >= 0 then
+		ok = buf.buf_push_cstr(&text, "\nLast reduced ACP handoff: ") and buf.buf_push_u64(&text, positive_field(&doc, handoff, "beforeBytes", 0)) and
+			buf.buf_push_cstr(&text, " to ") and buf.buf_push_u64(&text, positive_field(&doc, handoff, "afterBytes", 0)) and
+			buf.buf_push_cstr(&text, " bytes; omitted messages: ") and buf.buf_push_u64(&text, positive_field(&doc, handoff, "omitted", 0))
+	end
 	local sys_b = session_counter(&doc, "systemBytes")
 	local sch_b = session_counter(&doc, "schemaBytes")
 	local msg_b = session_counter(&doc, "messagesBytes")
@@ -4195,6 +4254,9 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if not render_context(a, false, &msg_arr) then return -1 end
 			warm = a.acp_cli.session_active ~= 0 and previous_len > 0
 		end
+		local handoff_before = msg_arr.len
+		local omitted: u64 = 0
+		local handoff_pos = a.msg_count
 		if warm then
 			local start = previous_len + 1
 			buf.buf_clear(&msg_arr)
@@ -4205,16 +4267,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				if size > 0 then ptr = wire; len = size end
 			end
 			if not buf.buf_push_byte(&msg_arr, 91) or not buf.buf_push_bytes(&msg_arr, ptr, len) or not buf.buf_push_byte(&msg_arr, 93) then return -1 end
-		elseif peer and previous_len > 0 then
+		elseif a.p_cfg.kind == prov.PROV_ACP and previous_len > 0 then
+			// Copilot uses the model-window projection above, not Antigravity's per-message cap.
 			local recall_end: usize = 0
-			local max_handoff = context.ACP_HANDOFF_MAX_BYTES
-			local overhead = acp.acp_client_first_prompt_overhead(&a.acp_cli)
-			if overhead == 0 and a.acp_cli.copilot and a.acp_cli.session_active == 0 and a.sys_prompt.len > 0 then
-				overhead = a.sys_prompt.len + 512
-			end
-			if overhead + 4096 < max_handoff then max_handoff = max_handoff - overhead
-			elseif overhead > 0 and max_handoff > 4096 then max_handoff = 4096 end
-			if not context.render_acp_handoff(&a.view, &a.messages, max_handoff, &msg_arr, &recall_end) then return -1 end
+			if not context.render_acp_handoff(&a.view, &a.messages, context.ACP_HANDOFF_MAX_BYTES, &msg_arr, &recall_end, &omitted) then return -1 end
 			if recall_end > a.view.consumed and not acp.acp_client_set_recall(&a.acp_cli, &a.messages, recall_end) then return -1 end
 		end
 		local t0 = host.time_mono_ns()
@@ -4329,6 +4385,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			return -1
 		end
 
+		if not warm and a.p_cfg.kind == prov.PROV_ACP and handoff_before > msg_arr.len and not a.acp_cli.session_loaded and
+			not record_handoff(a, handoff_pos, omitted, handoff_before, msg_arr.len) then
+			print_stderr("abra: could not record ACP handoff notice.\n")
+		end
 		a.total_in_tok = a.total_in_tok + reply.prompt_tokens
 		a.view.window = window_size(a)
 		// ACP usage sums every model request inside the peer's tool loop.
@@ -9799,7 +9859,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if not mirror_turn(ctx.a, doc, json.json_arr_get(doc, appended, 0)) or not mirror_cards(ctx.a, doc) then ctx.saw_error = 1 end
 		return 0
 	end
-	if json.json_obj_get(doc, 0, "compaction", 10) >= 0 then
+	if json.json_obj_get(doc, 0, "compaction", 10) >= 0 or json.json_obj_get(doc, 0, "handoff", 7) >= 0 then
 		if ctx.to_tui ~= 0 then
 			replay_compaction_notice(&ctx.a.tui_st, doc, 0)
 		end
