@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,7 @@ def copilot():
     assert available == allowed and available in ('abra', 'abra,task'), sys.argv
     native_task = available == 'abra,task'
 
+    coordinator = None
     for line in sys.stdin:
         req = json.loads(line)
         method, params = req['method'], req['params']
@@ -66,7 +68,22 @@ def copilot():
                     print(json.dumps(dict(bridge=event, generation=gen, pid=pid)), file=activity)
 
                 print('{}', file=activity)
-                if fault == 'policy':
+                if fault == 'live':
+                    activity.close()
+                    runner = json.loads(os.environ['ABRA_TEST_RUNNER'])
+                    env = dict(os.environ, **{item['name']: item['value'] for item in server['env']})
+                    coordinator = subprocess.Popen([*runner, *server['args']], env=env, stdin=subprocess.PIPE,
+                                                   stdout=subprocess.PIPE, text=True)
+
+                    def call(method, **params):
+                        msg = dict(jsonrpc='2.0', id=1, method=method, params=params)
+                        print(json.dumps(msg), file=coordinator.stdin, flush=True)
+                        return json.loads(coordinator.stdout.readline())['result']
+
+                    call('initialize')
+                    catalog = {item['name'] for item in call('tools/list')['tools']}
+                    assert 'mcp' in catalog and not {'mcp_status', 'mcp_reconnect'} & catalog
+                elif fault == 'policy':
                     print('MCP blocked by organization policy: sensitive-detail', file=sys.stderr, flush=True)
                 elif fault != 'lazy':
                     for step in ('started', 'initialized', 'catalog'):
@@ -115,7 +132,10 @@ def copilot():
         elif method == 'session/prompt':
             prompt = next(p['text'] for p in reversed(params['prompt']) if p['type'] == 'text')
             answer = 'OK'
-            if prompt.endswith('blocked bridge'):
+            if prompt.endswith('live coordinator'):
+                assert not call('tools/call', name='mcp', arguments={'server': 'fixture', 'tool': 'echo'})['isError']
+                answer = str(coordinator.pid)
+            elif prompt.endswith('blocked bridge'):
                 answer = 'No tools available'
             elif prompt.endswith('probe bridge'):
                 answer = str(os.getpid())
@@ -228,6 +248,9 @@ def copilot():
             time.sleep(.05)
             for event in ('started', 'initialized', 'catalog'):
                 emit(event)
+    if coordinator:
+        coordinator.stdin.close()
+        coordinator.wait(timeout=5)
     return 0
 
 
@@ -406,6 +429,29 @@ def test(cmd, work):
         assert saved['toolCards'][4]['negative'] and not saved['toolCards'][4]['failed']
         assert [m['role'] for m in saved['messages']] == ['user', 'assistant']
         assert 'live-preview' not in str(saved['messages'])
+        # A live coordinator owns a different registry from the HTTP worker.
+        # Both inspection and reset must affect the one making the tool calls.
+        (work / 'blocked').write_text('live')
+        live = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
+        pid = request(live + '/prompt', {'message': 'live coordinator'})['text']
+        report = request(live + '/mcp')['text']
+        assert 'fixture: connected' in report and 'starts 1, reconnects 0' in report, report
+        assert 'completed 1' in report and 'catalog size 0' not in report, report
+        assert 'Unknown MCP server' in request(live + '/mcp/reconnect', {'server': 'absent'}, status=400)['error']
+        # Expired requests cannot reset a busy coordinator after it resumes.
+        os.kill(int(pid), signal.SIGSTOP)
+        try:
+            error = request(live + '/mcp/reconnect', {'server': 'fixture'}, status=400)['error']
+            assert 'not retried' in error, error
+        finally:
+            os.kill(int(pid), signal.SIGCONT)
+        report = request(live + '/mcp')['text']
+        assert 'fixture: connected' in report and 'starts 1, reconnects 0' in report, report
+        assert 'fixture reset' in request(live + '/mcp/reconnect', {'server': 'fixture'})['text']
+        assert request(live + '/prompt', {'message': 'live coordinator'})['text'] == pid
+        report = request(live + '/mcp')['text']
+        assert 'starts 2, reconnects 1' in report and 'completed 2' in report, report
+        (work / 'blocked').unlink()
         mcp_config.unlink()
 
         (work / 'blocked').touch()

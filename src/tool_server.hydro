@@ -10,6 +10,7 @@ module_version 1, 0, 0
 import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "bridge.hydro" as bridge
+import "mcp.hydro" as mcp
 import "abra/version.hydro" as appver
 import "json.hydro" as json
 import "rpc.hydro" as rpc
@@ -63,6 +64,9 @@ struct Server
 	resp: buf.Buf
 	initialized: bool
 	generation: u64
+	registry: *mcp.Registry
+	control: [2]i32
+	last_control: u64
 	activity: *Output
 	loop: poll.Poller
 	jobs: *Job
@@ -310,13 +314,69 @@ export function send(o: *Output, p: *const u8, n: usize): bool
 	return buf.buf_push_bytes(&o.queued, &p[wrote as usize], n - (wrote as usize)) and poll.modify(o.loop, o.fd, 2, o as u64) == 0
 end
 
+// Only the coordinator reads this anonymous pipe. Keep a writer so a missing
+// client cannot cause a permanent EPOLLHUP on an otherwise healthy server.
+function open_control(s: *Server)
+	if host.pipe_create(&s.control[0]) < 0 then return end
+	if host.proc_fcntl(s.control[0], 2, 1) < 0 or host.proc_fcntl(s.control[1], 2, 1) < 0 or
+		host.net_set_nonblock(s.control[0] as i64, 1) < 0 or poll.add(&s.loop, s.control[0] as i64, 1, 1) < 0 then
+		close_control(s)
+	end
+end
+
+function close_control(s: *Server)
+	if s.control[0] < 0 then return end
+	local _reader = host.fs_close(s.control[0] as i64)
+	local _writer = host.fs_close(s.control[1] as i64)
+	s.control[0] = -1
+end
+
+function serve_control(s: *Server)
+	local req: bridge.Request
+	if host.fd_read(s.control[0] as i64, &req as *u8, sizeof(bridge.Request)) ~= sizeof(bridge.Request) as isize then return end
+	local now = host.time_mono_ns()
+	if s.activity.fd < 0 or req.generation ~= s.generation or req.pid ~= s.owner as u64 or req.length > 4064 or
+		req.id <= s.last_control or req.id > now or now - req.id >= bridge.WAIT_NS then return end
+	s.last_control = req.id
+	local report: buf.Buf
+	if not buf.buf_init(&report, 0) then return end
+	defer buf.buf_free(&report)
+	local ok = false
+	if req.length == 0 then ok = mcp.status(s.registry, &report, true)
+	else
+		local name: buf.Buf
+		name.ptr = &req.name[0]
+		name.len = req.length
+		name.cap = req.length
+		ok = mcp.reconnect(s.registry, &name, &report)
+		if ok then
+			local started = mcp.prewarm(s.registry, &name)
+			ok = started == 0 or (buf.buf_push_cstr(&report, "\nStarting stdio connections: ") and buf.buf_push_u64(&report, started as u64))
+		end
+	end
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 128) then return end
+	defer buf.buf_free(&frame)
+	local result: u64 = 0
+	if ok then result = 1 end
+	local _sent = buf.buf_push_cstr(&frame, "{\"bridge\":\"reply\",\"generation\":") and buf.buf_push_u64(&frame, s.generation) and
+		buf.buf_push_cstr(&frame, ",\"pid\":") and buf.buf_push_i64(&frame, s.owner as i64) and
+		buf.buf_push_cstr(&frame, ",\"request\":") and buf.buf_push_u64(&frame, req.id) and
+		buf.buf_push_cstr(&frame, ",\"ok\":") and buf.buf_push_u64(&frame, result) and
+		buf.buf_push_cstr(&frame, ",\"text\":") and buf.buf_push_json_str(&frame, report.ptr, report.len) and
+		buf.buf_push_cstr(&frame, "}\n") and send(s.activity, frame.ptr, frame.len)
+end
+
 function lifecycle(s: *Server, event: *const u8)
 	if s.generation == 0 or s.worker or s.activity.fd < 0 then return end
 	local frame: buf.Buf
 	if not buf.buf_init(&frame, 128) then return end
 	defer buf.buf_free(&frame)
+	local root = json.json_tok_get(&s.schema, 0)
 	local _sent = buf.buf_push_cstr(&frame, "{\"bridge\":\"") and buf.buf_push_cstr(&frame, event) and
-		buf.buf_push_cstr(&frame, "\",\"generation\":") and buf.buf_push_u64(&frame, s.generation) and
+		buf.buf_push_cstr(&frame, "\",\"control\":") and buf.buf_push_i64(&frame, s.control[0] as i64) and
+		buf.buf_push_cstr(&frame, ",\"count\":") and buf.buf_push_u64(&frame, root.size as u64) and
+		buf.buf_push_cstr(&frame, ",\"generation\":") and buf.buf_push_u64(&frame, s.generation) and
 		buf.buf_push_cstr(&frame, ",\"pid\":") and buf.buf_push_i64(&frame, s.owner as i64) and
 		buf.buf_push_cstr(&frame, "}\n") and send(s.activity, frame.ptr, frame.len)
 end
@@ -403,6 +463,7 @@ function reap(s: *Server, j: *Job)
 	local _remove = poll.remove(&s.loop, j.fd)
 	local _close = host.fs_close(j.fd)
 	local _wait = host.proc_wait(j.pid, 0)
+	lifecycle(s, "completed")
 	s.reserved -= j.reserved
 	j.fd = -1
 	j.updated = host.time_mono_ns()
@@ -450,6 +511,7 @@ function shutdown(s: *Server)
 	while (s.jobs as u64) ~= 0 do release(s, s.jobs) end
 	while s.pending.len > 0 do consume(s) end
 	buf.buf_free(&s.pending)
+	close_control(s)
 	unwatch(&s.output)
 	unwatch(s.activity)
 	local _poll = poll.close(&s.loop)
@@ -482,6 +544,7 @@ function launch(s: *Server, doc: *const json.JsonDoc, id: i32, token: i32, readi
 			if host.worker_isolate(owner) < 0 then
 				// Older kernels lack close_range. Release both the sibling
 				// channels and all external writers before invoking the tool.
+				close_control(s)
 				local _poll = poll.close(&s.loop)
 				local sibling = s.jobs
 				while (sibling as u64) ~= 0 do
@@ -712,6 +775,7 @@ function pump(s: *Server, timeout: i32): i32
 	if n == -4 or n == 0 then return 0 end
 	if n < 0 then return -1 end
 	if ev.user_data == 0 then return 1 end
+	if ev.user_data == 1 then serve_control(s); return 0 end
 	if ev.user_data == (&s.output as u64) or ev.user_data == (s.activity as u64) then
 		local o = ev.user_data as *Output
 		if (ev.events & (poll.POLL_ERR | poll.POLL_HUP)) ~= 0 or not flush(o) then
@@ -1060,6 +1124,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if background then tout.on_child = child_result end
 		lifecycle(s, "tool")
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
+		lifecycle(s, "completed")
 		s.timed_out = tout.timed_out
 		if background then
 			if not ok then return false end
@@ -1115,7 +1180,8 @@ export function tool_server_run(
 	schema_len: usize,
 	activity: *Output,
 	max_parallel: u32,
-	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool
+	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool,
+	registry: *mcp.Registry
 ): bool
 	if cb == nil or (activity as u64) == 0 then
 		return false
@@ -1124,6 +1190,8 @@ export function tool_server_run(
 	local s: Server
 	host.mem_zero(&s as *u8, sizeof(Server))
 	s.activity = activity
+	s.registry = registry
+	s.control[0] = -1
 	s.ctx = ctx
 	s.owner = host.proc_getpid() as i32
 	s.sequence = host.time_mono_ns() / 1000
@@ -1148,6 +1216,7 @@ export function tool_server_run(
 	s.output.fd = 1
 	if not watch(&s.output, &s.loop) or (activity.fd >= 0 and not watch(activity, &s.loop)) then return false end
 	if activity.fd >= 0 then s.generation = bridge.generation() end
+	if s.generation ~= 0 then open_control(&s) end
 	lifecycle(&s, "started")
 	local rx: rpc.LineReader
 	host.mem_zero(&rx as *u8, sizeof(rpc.LineReader))

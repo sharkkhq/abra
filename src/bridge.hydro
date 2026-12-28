@@ -6,6 +6,18 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "metrics.hydro" as metrics
 
+// Local, fixed-size requests fit in one atomic Linux PIPE_BUF write. A zero
+// length selects status; reconnect always requires an explicit server name.
+export struct Request
+	generation: u64
+	pid: u64
+	id: u64
+	length: usize
+	name: [4064]u8
+end
+const assert(sizeof(Request) == 4096)
+export const WAIT_NS: u64 = 1000000000
+
 export struct State
 	generation: u64
 	pid: u64
@@ -13,6 +25,8 @@ export struct State
 	initialized: u64
 	catalog: u64
 	tools: u64
+	completed: u64
+	catalog_size: u64
 	closed: bool
 	denied: bool
 	expired: bool
@@ -39,7 +53,7 @@ export function generation(): u64
 	return 0
 end
 
-export function observe(s: *State, gen: u64, pid: u64, event: *const u8, n: usize)
+export function observe(s: *State, gen: u64, pid: u64, event: *const u8, n: usize, count: u64)
 	if gen == 0 or gen ~= s.generation or pid == 0 or pid > 4194304 or s.closed then return end
 	if s.pid == 0 then
 		if not buf.bytes_eq(event, n, "started", 7) then return end
@@ -51,8 +65,10 @@ export function observe(s: *State, gen: u64, pid: u64, event: *const u8, n: usiz
 		if s.initialized == 0 then s.initialized = host.time_mono_ns() end
 	elseif s.initialized ~= 0 then
 		if buf.bytes_eq(event, n, "catalog", 7) then
+			s.catalog_size = count
 			if s.catalog == 0 then s.catalog = host.time_mono_ns() end
-		elseif buf.bytes_eq(event, n, "tool", 4) then s.tools += 1 end
+		elseif buf.bytes_eq(event, n, "tool", 4) then s.tools += 1
+		elseif buf.bytes_eq(event, n, "completed", 9) then s.completed += 1 end
 	end
 end
 
@@ -121,7 +137,9 @@ export function status(s: *const State, out: *buf.Buf): bool
 		buf.buf_push_cstr(out, " · started/initialized/catalog (µs) ") and buf.buf_push_u64(out, elapsed(s, s.started)) and
 		buf.buf_push_byte(out, 47) and buf.buf_push_u64(out, elapsed(s, s.initialized)) and
 		buf.buf_push_byte(out, 47) and buf.buf_push_u64(out, elapsed(s, s.catalog)) and
-		buf.buf_push_cstr(out, " · tool calls ") and buf.buf_push_u64(out, s.tools)
+		buf.buf_push_cstr(out, " · tool calls ") and buf.buf_push_u64(out, s.tools) and
+		buf.buf_push_cstr(out, " · completed ") and buf.buf_push_u64(out, s.completed) and
+		buf.buf_push_cstr(out, " · catalog size ") and buf.buf_push_u64(out, s.catalog_size)
 end
 
 export function record(s: *const State, envp: *const u64)
@@ -136,6 +154,8 @@ export function record(s: *const State, envp: *const u64)
 		buf.buf_push_cstr(&b, ",\"initialized_us\":") and buf.buf_push_u64(&b, elapsed(s, s.initialized)) and
 		buf.buf_push_cstr(&b, ",\"catalog_us\":") and buf.buf_push_u64(&b, elapsed(s, s.catalog)) and
 		buf.buf_push_cstr(&b, ",\"tool_calls\":") and buf.buf_push_u64(&b, s.tools) and
+		buf.buf_push_cstr(&b, ",\"tool_completed\":") and buf.buf_push_u64(&b, s.completed) and
+		buf.buf_push_cstr(&b, ",\"catalog_size\":") and buf.buf_push_u64(&b, s.catalog_size) and
 		buf.buf_push_byte(&b, 125) and metrics.emit_jsonl(path, b.ptr, b.len)
 end
 
