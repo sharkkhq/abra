@@ -2254,7 +2254,13 @@ function _clear_mirrors(c: *AcpClient)
 	buf.buf_free(&c.mirrors)
 end
 
-function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool): bool
+function _tool_boundary(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
+	if (stream as u64) == 0 then return end
+	stream.between = true
+	if stream.id.len == 0 then _emit_message_end(c, req, stream) end
+end
+
+function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool, req: *AcpPromptReq, stream: *MessageStream): bool
 	local id, n = json.json_raw_slice(doc, _get(doc, idx, "toolCallId"))
 	local name, len = json.json_raw_slice(doc, _get(doc, idx, "name"))
 	local entries = c.mirrors.ptr as *Mirror
@@ -2273,7 +2279,10 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 				json.json_doc_init(&saved)
 				defer json.json_doc_free(&saved)
 				_observe_tool(c, false)
-				if c.on_update ~= nil and json.json_parse(&saved, m.start.ptr, m.start.len) then c.on_update(c.update_ctx, &saved, 0) end
+				if c.on_update ~= nil and json.json_parse(&saved, m.start.ptr, m.start.len) then
+					if not _str_eq_tok(doc, status, "cancelled", 9) then _tool_boundary(c, req, stream) end
+					c.on_update(c.update_ctx, &saved, 0)
+				end
 				m.executed = true
 				return false
 			end
@@ -2365,11 +2374,8 @@ function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStre
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
 					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then
 						progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
-						if (stream as u64) ~= 0 then
-							stream.between = true
-							if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
-						end
-						local _seen = _mirror(c, &doc, 0, true)
+						_tool_boundary(c, req, stream)
+						local _seen = _mirror(c, &doc, 0, true, req, stream)
 						_observe_tool(c, true)
 					end
 					c.on_update(c.update_ctx, &doc, 0)
@@ -2462,8 +2468,11 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		// never asynchronous completions, to separate successive replies.
 		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
 			progress.set_phase(c.progress, progress.PHASE_STREAMING)
-			stream.between = true
-			if stream.has_text then _emit_message_end(c, req, stream) end
+			// Copilot can interleave reasoning and usage snapshots with text deltas.
+			if not c.copilot then
+				stream.between = true
+				_emit_message_end(c, req, stream)
+			end
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
 			if used > 0 then c.context_used = used end
@@ -2472,7 +2481,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
 			_read_usage(req, &doc, turn_usage)
-			if stream.has_text and (turn_usage >= 0 or stream.id.len == 0) then
+			if stream.has_text and (turn_usage >= 0 or (not c.copilot and stream.id.len == 0)) then
 				stream.between = true
 				_emit_message_end(c, req, stream)
 			end
@@ -2496,12 +2505,10 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				local _output, n = json.json_raw_slice(&doc, output)
 				c.tool_bytes += n
 			end
-			if is_call and not _str_eq_tok(&doc, status, "cancelled", 9) then
-				stream.between = true
-				if stream.id.len == 0 and stream.has_text then _emit_message_end(c, req, stream) end
-			end
+			// A delayed ACP echo of a direct tool must not split the current reply.
 			_activity_drain(c, req, stream)
-			if _mirror(c, &doc, update, false) then return 0 end
+			if _mirror(c, &doc, update, false, req, stream) then return 0 end
+			if is_call and not _str_eq_tok(&doc, status, "cancelled", 9) then _tool_boundary(c, req, stream) end
 			if is_call then _observe_tool(c, false) end
 		end
 		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end

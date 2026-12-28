@@ -128,7 +128,7 @@ def copilot():
                         assert not rpc('tools/call', name='read', arguments={'path': 'large'})['isError']
                     assert not rpc('tools/call', name='bash', arguments={'command': 'test -f absent'})['isError']
                     child.stdin.close()
-                for id_, name in [('m', 'mcp'), ('b', 'bash'), ('r0', 'read'), ('r1', 'read'), ('probe', 'bash')]:
+                for id_, name in [('m', 'mcp'), ('b', 'bash'), ('r0', 'read'), ('r1', 'read')]:
                     if id_ != 'r1':
                         notify('tool_call', title='abra-' + name, toolCallId=id_, status='in_progress')
                     notify('tool_call_update', toolCallId=id_, status='completed', rawOutput='stale')
@@ -136,6 +136,10 @@ def copilot():
                 notify('tool_call_update', toolCallId='other', status='completed', rawOutput='other')
                 notify('tool_call', title='abra-write', toolCallId='denied', status='pending')
                 notify('tool_call_update', toolCallId='denied', status='failed', rawOutput='denied')
+                notify('agent_message_chunk', content=dict(type='text', text='O'))
+                notify('tool_call', title='abra-bash', toolCallId='probe', status='in_progress')
+                notify('tool_call_update', toolCallId='probe', status='completed', rawOutput='stale')
+                answer = 'K'
             elif prompt.endswith('fix stale tabs'):
                 notify('session_info_update', title='Initial placeholder')
                 for part in ('Abra-Ti', 'tle: Refresh stale tabs\n'):
@@ -156,6 +160,10 @@ def copilot():
                 notify('tool_call', toolCallId='a', title='abra-bash', rawInput={'command': 'printf hello'}, status='in_progress')
                 notify('tool_call_update', toolCallId='a', status='completed', rawOutput='hello')
                 notify('tool_call', toolCallId='b', title='abra-read', rawInput={'path': 'unknown'}, status='failed')
+                notify('agent_message_chunk', content=dict(type='text', text='O'))
+                notify('usage_update', used=130543)
+                notify('agent_thought_chunk', content=dict(type='text', text='private'))
+                answer = 'K'
             else:
                 assert prompt.endswith('follow up'), prompt[-50:]
                 if prompt == 'follow up':
@@ -272,6 +280,7 @@ def test(cmd, work):
         assert '\x1b[0m\x1b[22;2m130.5k/262.1k tokens · 95% cached' in tty.redraw(112, raw=True)[30]
         assert any('+ 1 bash · 1 read · 1 failed' in row and 'unknown' not in row for row in rows), rows
         assert 'abra-' not in ''.join(rows)
+        assert sum('copy · ' in row for row in rows) == 1, rows
         assert (work / 'picked').read_text() == 'mai-code-2' and (work / 'effort').read_text() == 'max'
         tty.send(b'/quit\r')
         assert tty.proc.wait(timeout=5) == 0
@@ -281,6 +290,7 @@ def test(cmd, work):
         replay = '\n'.join(tty.redraw(112))
         summary = '+ 1 bash · 1 read · 1 failed'
         assert replay.count(summary) == 1 and replay.index(summary) < replay.index('OK'), replay
+        assert replay.count('copy · ') == 1, replay
         tty.send(b'\x0f')
         tty.expect(b'printf hello')
         tty.expect(b'unknown')
