@@ -630,6 +630,7 @@ function sync_acp_client(a: *AgentState): bool
 		a.acp_cli.reverse_tools = a.acp_reverse
 		if copilot then a.acp_cli.reverse_tools = 0 end
 		a.acp_cli.on_update = acp_update
+		a.acp_cli.on_bridge_warning = acp_bridge_warning
 		a.acp_cli.tool_target = extract_tool_target
 		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
@@ -3290,6 +3291,21 @@ function append_card_outcome(a: *AgentState, card: *buf.Buf, out: *const tools.T
 end
 
 // ACP tool updates describe work already in progress. Never dispatch them a second time.
+function acp_bridge_warning(ctx: u64, warning: *const u8)
+	local a = ctx as *AgentState
+	if a.sse_out_fd >= 0 then
+		local event: buf.Buf
+		local _warn = buf.buf_init(&event, 128) and buf.buf_push_cstr(&event, "{\"copilotBridgeMissing\":true,\"bridgeWarning\":") and
+			buf.buf_push_json_str(&event, warning, buf.cstr_len(warning)) and buf.buf_push_byte(&event, 125) and
+			server.server_sse_send(a.sse_out_fd, "warning", event.ptr, event.len)
+		buf.buf_free(&event)
+	elseif a.mode == MODE_TUI then
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, warning)
+	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+		local _warn = rpc.rpc_emit_event_text("warning", warning, buf.cstr_len(warning))
+	else print_stderr(warning); print_stderr("\n") end
+end
+
 function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local a = ctx as *AgentState
 	local kind: buf.Buf
@@ -4422,20 +4438,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				return -1
 			end
 		end
-		if peer and a.acp_cli.bridge_missing then
-			local warning = acp.bridge_warning(&a.acp_cli)
-			if a.sse_out_fd >= 0 then
-				local event: buf.Buf
-				local _warn = buf.buf_init(&event, 128) and buf.buf_push_cstr(&event, "{\"copilotBridgeMissing\":true,\"bridgeWarning\":") and
-					buf.buf_push_json_str(&event, warning, buf.cstr_len(warning)) and buf.buf_push_byte(&event, 125) and
-					server.server_sse_send(a.sse_out_fd, "warning", event.ptr, event.len)
-				buf.buf_free(&event)
-			elseif a.mode == MODE_TUI then
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, warning)
-			elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
-				local _warn = rpc.rpc_emit_event_text("warning", warning, buf.cstr_len(warning))
-			else print_stderr(warning); print_stderr("\n") end
-		elseif peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
+		if peer and not a.acp_cli.bridge_missing and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
 			local rec: buf.Buf
 			if buf.buf_init(&rec, a.acp_cli.session_id.len + 32) then
 				local pfx: *const u8 = "agy\t"
@@ -9923,7 +9926,11 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if not extract_str_arg(doc, 0, "bridgeWarning", 13, &ctx.bridge_notice) then
 			local _fallback = buf.buf_push_cstr(&ctx.bridge_notice, "Abra MCP unavailable. Check /mcp diagnostics.")
 		end
-		if ctx.to_tui == 0 then local _warn = host.fd_write_all(2, ctx.bridge_notice.ptr, ctx.bridge_notice.len); print_stderr("\n") end
+		if ctx.to_tui == 0 then local _warn = host.fd_write_all(2, ctx.bridge_notice.ptr, ctx.bridge_notice.len); print_stderr("\n")
+		elseif ctx.saw_msg_delta == 0 then
+			tui.tui_append_notice(&ctx.a.tui_st, tui.TUI_NOTIFY_WARN, ctx.bridge_notice.ptr, ctx.bridge_notice.len)
+			buf.buf_clear(&ctx.bridge_notice)
+		end
 		return 0
 	end
 	if receive_activity(ctx.a, doc, tmp) then return 0 end

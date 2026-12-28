@@ -110,7 +110,7 @@ Adjacent text deltas can share a frame. Replay cursors are assigned after batchi
 | `title` | `{chatTitle}` when the model supplies a session name. |
 | `delta` | `{text}` to append. |
 | `phase` | Execution lifecycle transition: `{type:"phase", phase, cancelState}` (`preparing`, `waiting_for_provider`, `streaming`, `executing_tools`, `waiting_for_tool`, `committing`, `completed`, `cancelled`, `failed`, `interrupted`, `uncertain`; `cancelState` is `none`, `requested`, `acknowledged`, `settled`, `unconfirmed`). |
-| `warning` | `{copilotBridgeMissing:true}` when Copilot finishes without starting Abra MCP. The reply is retained; the next prompt opens a fresh peer. |
+| `warning` | `{copilotBridgeMissing:true,bridgeWarning:"…"}` on ACP bridge disconnect, explicit policy denial or unconfirmed readiness. The legacy flag is retained for compatibility. A transient failure reconnects on the next turn, never by resending the current prompt. Policy denial requires manual recovery. |
 | `compaction` | Context compaction event: `{type:"compaction", compaction:true, message, boundary, folds, savedTokens, usedTokens, windowTokens, mode, forced}`. Persisted into session history for replay. |
 | `request_metrics` | Timing, outcome and token counts for one native generation or ACP prompt. |
 | `tool_call`, `tool_call_update` | Activity, target, status and results. A probe miss is `completed` with `negative:true`. ACP may emit additional session updates. |

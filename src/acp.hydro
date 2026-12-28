@@ -56,6 +56,7 @@ export struct AcpClient
 	rd_fd:           i64
 	stderr_fd:       i64
 	stderr_tail:     buf.Buf
+	stderr_changed:  bool
 	next_id:         u64
 	connected:       u32
 	session_active:  u32
@@ -69,6 +70,7 @@ export struct AcpClient
 	trust_project:   u32
 	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
+	on_bridge_warning: function(u64, *const u8)
 	tool_target:     function(*const u8, usize, *const u8, usize, *buf.Buf)
 	update_ctx:      u64
 	timing:          *progress.RequestTiming // borrowed only during session/prompt
@@ -170,7 +172,7 @@ function _drain_stderr(c: *AcpClient)
 			host.mem_copy(tail.ptr, &tail.ptr[tail.len - keep], keep)
 			tail.len = keep
 		end
-		local _saved = buf.buf_push_bytes(tail, &chunk[0], n as usize)
+		c.stderr_changed = buf.buf_push_bytes(tail, &chunk[0], n as usize)
 		rounds += 1
 	end
 end
@@ -2491,10 +2493,6 @@ export function bridge_control(c: *AcpClient, reconnect: bool, name: *const buf.
 	return false
 end
 
-export function bridge_warning(c: *AcpClient): *const u8
-	return bridge.warning(&c.bridge_state)
-end
-
 export function bridge_status(c: *AcpClient, out: *buf.Buf): bool
 	_activity_drain(c, 0 as *AcpPromptReq, 0 as *MessageStream)
 	return bridge.status(&c.bridge_state, out)
@@ -2515,7 +2513,7 @@ export function bridge_retry(c: *AcpClient): bool
 	return not c.bridge_state.denied and (c.bridge_missing or c.bridge_state.closed)
 end
 
-function _bridge_finish(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
+function _bridge_finish(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream, deadline: u64)
 	local state = &c.bridge_state
 	if state.generation == 0 then return end
 	_activity_drain(c, req, stream)
@@ -2526,7 +2524,6 @@ function _bridge_finish(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStrea
 		if bridge.policy(&c.stderr_tail) then state.denied = true end
 	end
 	if not c.copilot and state.pid == 0 and not state.denied then return end
-	local deadline = host.time_mono_ns() + 300000000
 	while not bridge.ready(state) and not state.closed and not state.expired and not state.denied do
 		if progress.tick(c.progress) then return end
 		if host.time_mono_ns() >= deadline then break end
@@ -2851,7 +2848,9 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		return false
 	end
 	c.first_prompt = false
-	if (c.timing as u64) ~= 0 then c.timing.sent = host.time_mono_ns() end
+	local sent = host.time_mono_ns()
+	local warned = false
+	if (c.timing as u64) ~= 0 then c.timing.sent = sent end
 	local event: poll.PollEvent
 	local chunk: [8192]u8
 	local line: buf.Buf
@@ -2874,6 +2873,17 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	while true do
 		_drain_stderr(c)
 		_activity_drain(c, req, &stream)
+		local state = &c.bridge_state
+		if not warned and state.generation ~= 0 and not bridge.ready(state) and c.on_bridge_warning ~= nil then
+			if not state.denied and c.stderr_changed then
+				state.denied = bridge.policy(&c.stderr_tail)
+				c.stderr_changed = false
+			end
+			if state.closed or state.denied then
+				c.on_bridge_warning(c.update_ctx, bridge.warning(state))
+				warned = true
+			end
+		end
 		if not _terminals_pump(c) then
 			_terminate_child(c)
 			return false
@@ -2899,7 +2909,10 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		while ls > 0 do
 			local ps = _process_prompt_line(c, req, &line, pid_req, &stream)
 			if ps > 0 then
-				if cancel_until == 0 then _bridge_finish(c, req, &stream) end
+				if cancel_until == 0 then
+					_bridge_finish(c, req, &stream, sent + 300000000)
+					if c.bridge_missing and not warned and c.on_bridge_warning ~= nil then c.on_bridge_warning(c.update_ctx, bridge.warning(state)) end
+				end
 				return true
 			elseif ps < 0 then
 				if cancel_until == 0 then local _pc = _send_cancel(c) end

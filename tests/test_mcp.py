@@ -499,7 +499,7 @@ enabled = false
     assert [r['result']['isError'] for r in replies] == [True, True, True, True, False, False], replies
     text = [r['result']['content'][0]['text'] for r in replies]
     assert 'bad input' in text[1] and 'timed out' in text[2], text
-    assert 'runtime diagnostic' in text[3], text
+    assert 'runtime diagnostic' in text[3] and 'Outcome unknown' in text[3], text
     assert 'inputSchema' in text[-1] and 'reply\n{"x": 42}' in text[-1], text
     assert len(starts.read_text().splitlines()) == 4
     assert [tool['name'] for tool in json.loads(run('mcp', 'tools', 'fixture'))['tools']] == ['echo', 'second']

@@ -471,7 +471,18 @@ def test(cmd, work):
                                     ('policy', 'policy_denied', False)]:
             (work / 'blocked').write_text(fault)
             session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
-            first = request(session + '/prompt', {'message': 'probe bridge'})['text']
+            if fault == 'policy':
+                req = urllib.request.Request(url + '/v1/' + session + '/prompt', b'{"message":"probe bridge"}',
+                                             headers={'Authorization': 'Bearer local', 'Accept': 'text/event-stream', 'Content-Type': 'application/json'})
+                with urllib.request.urlopen(req, timeout=8) as res:
+                    wire = res.read()
+                    frames = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b'data:')]
+                warning, = [frame for frame in frames if frame.get('copilotBridgeMissing')]
+                assert 'blocked by policy' in warning['bridgeWarning'] and 'sensitive-detail' not in str(frames)
+                assert wire.index(b'event: warning') < wire.index(b'event: delta'), frames
+                first = frames[-1]['text']
+            else:
+                first = request(session + '/prompt', {'message': 'probe bridge'})['text']
             (work / 'blocked').unlink()
             samples = [e for e in map(json.loads, log.read_text().splitlines()) if e.get('type') == 'acp_bridge']
             assert samples[-1]['state'] == state, (fault, samples[-1])
