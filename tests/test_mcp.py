@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 
 PING_ID = 'ping"\\\nend'
@@ -59,9 +61,17 @@ def serve():
                 Path('grace').unlink()
             continue
         if method == 'initialize':
+            if '--discover' in sys.argv:
+                emit(req, error=dict(code=-32601, message='use discover'))
+                Path('init-error').touch()
+                continue
             tools = dict(listChanged=True) if '--cache' in sys.argv else {}
             result = dict(protocolVersion='2025-11-25', capabilities=dict(tools=tools),
                           serverInfo=dict(name='fixture', version='1'))
+        elif method == 'server/discover':
+            time.sleep(2)
+            ready = True
+            result = dict(supportedVersions=['2026-07-28'], capabilities=dict(tools={}))
         elif method == 'resources/list':
             page = int(req['params'].get('cursor', '0'))
             result = dict(resources=[dict(uri=str(page))])
@@ -141,6 +151,12 @@ def serve():
                 continue
             if name == 'rpc-error':
                 print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='bad input'))), flush=True)
+                continue
+            if name == 'detach':
+                # Stdout ends while the process keeps serving stdin.
+                emit(req, result=dict(content=[dict(type='text', text='detached')]))
+                os.close(1)
+                Path('detached').touch()
                 continue
             assert name in ('echo', 'fail', 'second', 'env')
             if name == 'env':
@@ -249,6 +265,13 @@ class Faulty(http.server.BaseHTTPRequestHandler):
         if self.path == '/auth':
             return self.reply(401, b'invalid bearer token secret-token-xyz')
         method = req.get('method')
+        if self.path == '/nosession':
+            # Error replies must neither set a session nor count as its expiry.
+            if method == 'initialize':
+                return self.reply(200, dict(jsonrpc='2.0', id=req['id'], result=dict(protocolVersion='2025-06-18', capabilities={})))
+            if method == 'notifications/initialized':
+                return self.reply(202)
+            return self.reply(404, b'no such route /nosession', 'bogus')
         if method == 'initialize':
             assert sid is None
             Faulty.sessions += 1
@@ -298,6 +321,110 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def server_routes(cmd, work, env, config, base, port):
+    """Drive /mcp/reconnect and /mcp through a shared server session."""
+    cwd = work / 'server dir'
+    starts = cwd / 'starts'
+
+    def manage(action):
+        return subprocess.run([*cmd, 'server', action], cwd=work, env=env, timeout=10,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def flagged(*flags):
+        extra = ''.join(f'    "{flag}",\n' for flag in flags)
+        return base.replace(']\ncwd', extra + ']\ncwd')
+
+    def wait(check, limit=5):
+        deadline = time.monotonic() + limit
+        while not check():
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+
+    def count():
+        return len(starts.read_text().splitlines())
+
+    url = manage('start')
+    token = json.loads((work / '.abra/server.json').read_text())['token']
+
+    def request(path, body=None, method=None, status=200):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(f'{url}/v1/{path}', data, {'Content-Type': 'application/json',
+                                     'Authorization': 'Bearer ' + token}, method=method)
+        try:
+            res = urllib.request.urlopen(req, timeout=10)
+        except urllib.error.HTTPError as error:
+            res = error
+        with res:
+            payload = res.read()
+            assert res.status == status, (path, res.status, payload[:300])
+            return json.loads(payload)
+
+    def session():
+        return 'sessions/' + request('sessions', {'cwd': str(work)}, status=201)['id']
+
+    def tool(path, **args):
+        return request(path + '/tool', {'name': 'mcp', 'arguments': dict(server='fixture', **args)})
+
+    try:
+        config.write_text(flagged('--cache') + f'''[servers.locked]
+url = "http://127.0.0.1:{port}/auth"
+auth = "secret-token-xyz"
+''')
+        path = session()
+        # Reconnect prewarms; first use long after the initialize deadline still
+        # completes the handshake that finished meanwhile.
+        before = count()
+        text = request(path + '/mcp/reconnect', {'server': 'fixture'})['text']
+        assert 'reset' in text and 'Starting stdio connections: 1' in text, text
+        wait(lambda: count() == before + 1)
+        time.sleep(.8)
+        reply = tool(path, tool='echo')
+        assert not reply['isError'] and reply['text'] == 'reply\n{}', reply
+        assert count() == before + 1
+        # Cached discovery ends with stdout even though the process lives on.
+        lists = len((cwd / 'lists').read_text().splitlines())
+        assert 'echo' in tool(path)['text']
+        assert 'echo' in tool(path)['text']
+        assert len((cwd / 'lists').read_text().splitlines()) == lists + 1
+        assert tool(path, tool='detach')['text'] == 'detached'
+        wait((cwd / 'detached').exists)
+        reply = tool(path)
+        assert not reply['isError'] and 'echo' in reply['text'], reply
+        assert len((cwd / 'lists').read_text().splitlines()) == lists + 2
+        assert count() == before + 2
+        # Rejected credentials hold until a manual reconnect.
+        auth = lambda: len([m for p, m, _ in Faulty.requests if p == '/auth'])
+        seen = auth()
+        locked = lambda: request(path + '/tool', {'name': 'mcp', 'arguments': dict(server='locked', tool='x')})
+        assert 'authentication rejected' in locked()['text']
+        time.sleep(.8)
+        reply = locked()
+        assert 'until MCP servers are reconnected' in reply['text'], reply
+        assert 'held after authentication failure' in request(path + '/mcp')['text']
+        assert auth() == seen + 1
+        request(path + '/mcp/reconnect', {'server': 'locked'})
+        assert 'authentication rejected' in locked()['text']
+        assert auth() == seen + 2
+        # A status poll sends the discover fallback but never waits for it.
+        config.write_text(flagged('--discover').replace('timeout_ms = 500', 'timeout_ms = 4000'))
+        (cwd / 'init-error').unlink(missing_ok=True)
+        path = session()
+        before = count()
+        assert 'Starting stdio connections: 1' in request(path + '/mcp/reconnect', {'server': 'fixture'})['text']
+        wait((cwd / 'init-error').exists)
+        time.sleep(.1)
+        began = time.monotonic()
+        status = request(path + '/mcp')['text']
+        assert time.monotonic() - began < 1.0, status
+        assert 'fixture: starting' in status, status
+        reply = tool(path, tool='echo')
+        assert not reply['isError'] and reply['text'] == 'reply\n{}', reply
+        assert count() == before + 1
+        assert 'stateless' in request(path + '/mcp')['text']
+    finally:
+        manage('stop')
 
 
 def test(cmd, work):
@@ -473,10 +600,13 @@ url = "http://127.0.0.1:{web.server_port}/expire"
 [servers.locked]
 url = "http://127.0.0.1:{web.server_port}/auth"
 auth = "secret-token-xyz"
+[servers.stray]
+url = "http://127.0.0.1:{web.server_port}/nosession"
 ''')
             call = ('mcp', dict(server='expire', tool='x'))
             locked = ('mcp', dict(server='locked', tool='x'))
-            _, replies = bridge([], call, call, locked, locked)
+            stray = ('mcp', dict(server='stray', tool='x'))
+            _, replies = bridge([], call, call, locked, locked, stray)
             text = texts(replies)
             # An expired session was never processed: re-initialize and replay once.
             assert text[0] == 'ok via gen-2' and text[1] == 'ok via gen-2', text
@@ -484,8 +614,14 @@ auth = "secret-token-xyz"
             assert calls == [('initialize', None), ('tools/call', 'gen-1'), ('initialize', None), ('tools/call', 'gen-2'), ('tools/call', 'gen-2')], calls
             assert replies[2]['result']['isError'] and 'authentication rejected' in text[2], text
             assert 'secret-token-xyz' not in text[2] + text[3] and '[redacted]' in text[2], text
-            assert 'before reconnecting after authentication failure' in text[3], text
+            assert 'not reconnecting after authentication failure until MCP servers are reconnected' in text[3], text
             assert [m for p, m, _ in Faulty.requests if p == '/auth'] == ['initialize']
+            # A 404 to a request without a session id is not an expiry, and its
+            # Mcp-Session-Id header is ignored: no replay.
+            assert replies[4]['result']['isError'] and 'HTTP status 404' in text[4], text
+            assert [(m, s) for p, m, s in Faulty.requests if p == '/nosession' and m != 'notifications/initialized'] == [('initialize', None), ('tools/call', None)]
+            assert '/nosession' not in text[4] and '[redacted]' in text[4], text
+            server_routes(cmd, work, env, config, env_config, web.server_port)
         finally:
             web.shutdown()
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Streamable) as web:

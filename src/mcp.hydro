@@ -45,6 +45,7 @@ export struct McpClient
 	last_err:   buf.Buf
 	sent:       usize     // request bytes written; 0 means the server never saw the request
 	http_status: u32      // status of the last HTTP exchange, 0 when none arrived
+	had_session: bool     // the last HTTP request carried Mcp-Session-Id
 	tools_gen:  u64       // bumped by notifications/tools/list_changed
 	changes:    u64       // list_changed notifications of any kind
 end
@@ -91,7 +92,8 @@ struct Server
 	err_class: u32
 	retry_at: u64        // monotonic ns before which no restart is attempted
 	since: u64           // monotonic ns of the last successful start
-	init_id: i64         // background initialize request still in flight
+	init_id: i64         // background initialize (or discover) request still in flight
+	discovering: bool    // init_id is a server/discover fallback
 	cache_gen: u64
 	cache_at: u64
 	cache: buf.Buf       // tools/list result, scoped to the current connection
@@ -120,6 +122,8 @@ const BACKOFF_BASE_MS: u64 = 500
 const BACKOFF_MAX_MS: u64 = 30000
 const CACHE_TTL_NS: u64 = 30000000000
 const RC_BACKOFF: i32 = -3
+// retry_at value for failures that only a manual reconnect clears.
+const HOLD: u64 = 0xFFFFFFFFFFFFFFFF
 
 region text
 
@@ -371,6 +375,39 @@ function stdio_pump(c: *McpClient, keep: bool): bool
 		end
 	end
 	return eof
+end
+
+// Collect the reply to `id` from already-buffered stdout without blocking.
+// Returns 1 when it has not arrived yet; other replies are dropped.
+function stdio_take(c: *McpClient, id: i64, out: *buf.Buf): i32
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 0) then return -1 end
+	defer buf.buf_free(&frame)
+	while c.rx.len > 0 do
+		local fv: mcp.FrameView
+		local st = mcp.frame_ndjson_decode(c.rx.ptr, c.rx.len as u64, &fv)
+		if st == mcp.ERR_INCOMPLETE then break end
+		if st ~= mcp.OK then
+			buf.buf_clear(&c.last_err)
+			local _err = buf.buf_push_cstr(&c.last_err, "invalid frame from server")
+			return -1
+		end
+		buf.buf_clear(&frame)
+		if not buf.buf_push_bytes(&frame, &c.rx.ptr[fv.body_off as usize], fv.body_len as usize) then return -1 end
+		consume_rx(c, fv.consumed as usize)
+		local msg: mcp.RpcMessage
+		if mcp.decode_message(frame.ptr, frame.len as u64, &msg) ~= mcp.OK then continue end
+		if msg.id_kind == mcp.ID_INT and msg.id_int == id and msg.kind == mcp.RESULT then
+			if not buf.buf_push_bytes(out, &frame.ptr[msg.result.off as usize], msg.result.len as usize) then return -1 end
+			return 0
+		elseif msg.id_kind == mcp.ID_INT and msg.id_int == id and msg.kind == mcp.ERROR then
+			buf.buf_clear(&c.last_err)
+			local _err = buf.buf_push_bytes(&c.last_err, &frame.ptr[msg.error_msg.off as usize], msg.error_msg.len as usize)
+			return -2
+		end
+		if msg.kind ~= mcp.RESULT and msg.kind ~= mcp.ERROR and not handle_message(c, frame.ptr, frame.len, &msg, host.time_mono_ns() + 200000000) then return -1 end
+	end
+	return 1
 end
 
 function stdio_await(c: *McpClient, req_id: i64, out_result: *buf.Buf): i32
@@ -926,6 +963,7 @@ function http_post(c: *McpClient, body: *const u8, len: usize, resp: *http.HttpR
 	if not buf.buf_push_cstr(&hdrs, "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n") then return false end
 	if c.proto_ver.len > 0 and (not buf.buf_push_cstr(&hdrs, "MCP-Protocol-Version: ") or not buf.buf_push_bytes(&hdrs, c.proto_ver.ptr, c.proto_ver.len) or not buf.buf_push_cstr(&hdrs, "\r\n")) then return false end
 	if c.auth_hdr.len > 0 and not buf.buf_push_bytes(&hdrs, c.auth_hdr.ptr, c.auth_hdr.len) then return false end
+	c.had_session = c.session.len > 0
 	if c.session.len > 0 and (not buf.buf_push_cstr(&hdrs, "Mcp-Session-Id: ") or not buf.buf_push_bytes(&hdrs, c.session.ptr, c.session.len) or not buf.buf_push_cstr(&hdrs, "\r\n")) then return false end
 	local opts: http.HttpReqOpts
 	host.mem_zero(&opts as *u8, sizeof(http.HttpReqOpts))
@@ -951,8 +989,9 @@ function http_post(c: *McpClient, body: *const u8, len: usize, resp: *http.HttpR
 		if c.last_err.len == 0 then local _err = buf.buf_push_cstr(&c.last_err, "HTTP request failed") end
 		return false
 	end
+	// Error responses never establish or replace a session.
 	local sid, slen = http.http_header_get(resp, "Mcp-Session-Id", 14)
-	if slen > 0 then
+	if slen > 0 and resp.status_code >= 200 and resp.status_code < 300 then
 		buf.buf_clear(&c.session)
 		if not buf.buf_push_bytes(&c.session, sid, slen) then return false end
 	end
@@ -1019,7 +1058,9 @@ function init_params(out: *buf.Buf): bool
 		buf.buf_push_json_str(out, ver, buf.cstr_len(ver)) and buf.buf_push_cstr(out, "}}")
 end
 
-function init_done(c: *McpClient, caps: *buf.Buf): i32
+// The initialized write gets its own deadline: a background initialize may be
+// collected long after it was sent, and the request deadline may be unbounded.
+function init_done(c: *McpClient, caps: *buf.Buf, deadline: u64): i32
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -1030,7 +1071,15 @@ function init_done(c: *McpClient, caps: *buf.Buf): i32
 	end
 	local notif: *const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
 	if c.transport == MCP_TRANS_STDIO then
-		if not stdio_send_ndjson(c, notif, buf.cstr_len(notif)) then return -1 end
+		if deadline == 0 then
+			local ms = c.timeout_ms
+			if ms == 0 then ms = 30000 end
+			deadline = host.time_mono_ns() + ms * 1000000
+		end
+		if not stdio_notify(c, notif, buf.cstr_len(notif), deadline) then
+			if c.last_err.len == 0 then local _err = buf.buf_push_cstr(&c.last_err, "could not send initialized notification") end
+			return -1
+		end
 	elseif not http_notify(c, notif, buf.cstr_len(notif)) then return -1 end
 	return 0
 end
@@ -1056,7 +1105,7 @@ export function mcp_initialize(c: *McpClient, out_caps: *buf.Buf): i32
 	defer buf.buf_free(&init_params_buf)
 	if not init_params(&init_params_buf) then return -1 end
 	local rc = mcp_rpc(c, "initialize", 10, init_params_buf.ptr as *const u8, init_params_buf.len, out_caps)
-	if rc == 0 then return init_done(c, out_caps) end
+	if rc == 0 then return init_done(c, out_caps, 0) end
 	return init_fallback(c, rc, out_caps)
 end
 
@@ -1191,6 +1240,7 @@ function drop(s: *Server)
 	s.client.changes = 0
 	s.client.tools_gen = 0
 	s.init_id = 0
+	s.discovering = false
 	s.since = 0
 	s.cache_at = 0
 	buf.buf_clear(&s.cache)
@@ -1582,8 +1632,9 @@ function classify(s: *Server, rc: i32): u32
 	local st = c.http_status
 	if st == 401 then return E_AUTH end
 	if st == 403 then return E_POLICY end
-	// A 404 for a request carrying a session id means the server discarded it unprocessed.
-	if st == 404 and c.session.len > 0 then return E_SESSION end
+	// Only a 404 for a request that carried a session id means the server
+	// discarded that session without processing the request.
+	if st == 404 and c.had_session then return E_SESSION end
 	if st == 429 then return E_RATE end
 	if st >= 500 then return E_TRANSPORT end
 	if st >= 300 then return E_PROTOCOL end
@@ -1616,9 +1667,15 @@ function redact_one(b: *buf.Buf, p: *const u8, n: usize)
 end
 
 // Servers may echo credentials in error bodies or diagnostics; never surface
-// configured tokens, header values or environment values.
+// configured tokens, header or environment values, or URL userinfo, path or query.
 function redact(s: *Server, b: *buf.Buf)
 	redact_one(b, s.auth.ptr, s.auth.len)
+	if s.url.len > 0 then
+		local at, host_end = url_authority(s.url.ptr, s.url.len)
+		redact_one(b, &s.url.ptr[host_end], s.url.len - host_end)
+		local sch, has = buf.bytes_find(s.url.ptr, s.url.len, "://", 3, 0)
+		if has and at > sch + 4 then redact_one(b, &s.url.ptr[sch + 3], at - sch - 4) end
+	end
 	local pos: usize = 0
 	while pos < s.headers.len do
 		local colon, ok = buf.bytes_find(s.headers.ptr, s.headers.len, ": ", 2, pos)
@@ -1654,6 +1711,21 @@ function record(s: *Server, cls: u32)
 	redact(s, &s.last_error)
 end
 
+// Transient failures back off exponentially with equal jitter so servers that
+// failed together do not retry in lockstep.
+function backoff(s: *Server, ms: u64)
+	local r: u64 = 0
+	if host.rand_fill(&r as *u8, 8) ~= 0 then r = host.time_mono_ns() >> 7 end
+	local half = ms / 2
+	s.retry_at = host.time_mono_ns() + (half + r % (ms - half + 1)) * 1000000
+end
+
+// Rejected credentials or policy stay rejected; only a manual reconnect retries.
+function hold_or_backoff(s: *Server, cls: u32, ms: u64)
+	if cls == E_AUTH or cls == E_POLICY then s.retry_at = HOLD
+	elseif ms > 0 then backoff(s, ms) end
+end
+
 function start_failed(s: *Server)
 	local cls = classify(s, -1)
 	if cls == E_TRANSPORT or cls == E_PROTOCOL or cls == E_RPC then cls = E_START end
@@ -1667,7 +1739,8 @@ function start_failed(s: *Server)
 	if shift > 6 then shift = 6 end
 	local delay = BACKOFF_BASE_MS << (shift as u64)
 	if delay > BACKOFF_MAX_MS then delay = BACKOFF_MAX_MS end
-	s.retry_at = host.time_mono_ns() + delay * 1000000
+	if cls == E_RATE and delay < 2000 then delay = 2000 end
+	hold_or_backoff(s, cls, delay)
 end
 
 function started(s: *Server, caps: *const buf.Buf)
@@ -1700,24 +1773,39 @@ function open(r: *Registry, s: *Server, ui: *progress.Progress): bool
 	return false
 end
 
-// Collect a background initialize. Data that already arrived is pulled in first,
-// so a handshake that finished while idle never waits; otherwise only this server
-// is waited on, bounded by the initialize deadline set when it was sent.
-function finish(s: *Server, ui: *progress.Progress): bool
+// Settle a background start from the reply to s.init_id. An initialize error
+// falls back to server/discover; when `poll` is set that request is only sent,
+// never awaited, so status() stays non-blocking. Returns true when the server is
+// connected or still starting.
+function complete(s: *Server, rc: i32, caps: *buf.Buf, poll: bool): bool
 	local c = &s.client
-	local id = s.init_id
+	local discovering = s.discovering
 	s.init_id = 0
-	c.progress = ui
-	local caps: buf.Buf
-	if not buf.buf_init(&caps, 0) then drop(s); return false end
-	defer buf.buf_free(&caps)
-	local _pending = stdio_pump(c, true)
-	local rc = stdio_await(c, id, &caps)
-	if rc == 0 then rc = init_done(c, &caps)
-	else rc = init_fallback(c, rc, &caps) end
+	s.discovering = false
+	if discovering then
+		if rc == 0 then c.stateless = 1 else rc = -1 end
+	elseif rc == 0 then
+		local deadline: u64 = 0
+		if poll then deadline = host.time_mono_ns() + 200000000 end
+		rc = init_done(c, caps, deadline)
+	elseif rc == -2 and poll then
+		local enc: buf.Buf
+		if not buf.buf_init(&enc, 0) then drop(s); return false end
+		defer buf.buf_free(&enc)
+		c.started = host.time_mono_ns()
+		local id = encode_request(c, "server/discover", 15, "{}", 2, &enc)
+		if id > 0 and stdio_notify(c, enc.ptr, enc.len, c.started + 200000000) then
+			s.init_id = id
+			s.discovering = true
+			return true
+		end
+		rc = -1
+	else
+		rc = init_fallback(c, rc, caps)
+	end
 	if rc == 0 then
 		c.timeout_ms = s.timeout
-		started(s, &caps)
+		started(s, caps)
 		return true
 	end
 	error_stderr(c)
@@ -1725,19 +1813,40 @@ function finish(s: *Server, ui: *progress.Progress): bool
 	return false
 end
 
+// Collect a background start. Data that already arrived is pulled in first, so
+// a handshake that finished while idle never waits; otherwise only this server
+// is waited on, bounded by the deadline set when its request was sent.
+function finish(s: *Server, ui: *progress.Progress): bool
+	local c = &s.client
+	c.progress = ui
+	local caps: buf.Buf
+	if not buf.buf_init(&caps, 0) then drop(s); return false end
+	defer buf.buf_free(&caps)
+	local _pending = stdio_pump(c, true)
+	return complete(s, stdio_await(c, s.init_id, &caps), &caps, false)
+end
+
+// Advance a background start using only what stdout already holds.
 function poll_pending(s: *Server)
 	if s.init_id == 0 then return end
 	local c = &s.client
-	if stdio_pump(c, true) or not client_alive(c) then
-		local _done = finish(s, 0 as *progress.Progress)
+	c.progress = 0 as *progress.Progress
+	local eof = stdio_pump(c, true)
+	local caps: buf.Buf
+	if not buf.buf_init(&caps, 0) then return end
+	defer buf.buf_free(&caps)
+	local rc = stdio_take(c, s.init_id, &caps)
+	if rc ~= 1 then
+		local _done = complete(s, rc, &caps, true)
 		return
 	end
-	if c.timeout_ms > 0 and (host.time_mono_ns() - c.started) / 1000000 >= c.timeout_ms then
-		buf.buf_clear(&c.last_err)
-		local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
-		error_stderr(c)
-		start_failed(s)
-	end
+	buf.buf_clear(&c.last_err)
+	if eof then local _err = buf.buf_push_cstr(&c.last_err, "server closed stdout")
+	elseif not client_alive(c) then local _err = buf.buf_push_cstr(&c.last_err, "server exited")
+	elseif c.timeout_ms > 0 and (host.time_mono_ns() - c.started) / 1000000 >= c.timeout_ms then local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
+	else return end
+	error_stderr(c)
+	start_failed(s)
 end
 
 function ensure(r: *Registry, s: *Server, ui: *progress.Progress): i32
@@ -1746,7 +1855,9 @@ function ensure(r: *Registry, s: *Server, ui: *progress.Progress): i32
 		if finish(s, ui) then return 0 end
 		return -1
 	end
-	if c.connected ~= 0 and not client_alive(c) then drop(s) end
+	// Stale replies are discarded; stdout EOF or a corrupt frame means the
+	// session is over even if the process is still running.
+	if c.connected ~= 0 and (not client_alive(c) or stdio_pump(c, false)) then drop(s) end
 	if c.connected ~= 0 then return 0 end
 	if s.retry_at > host.time_mono_ns() then return RC_BACKOFF end
 	if open(r, s, ui) then return 0 end
@@ -1760,7 +1871,15 @@ function cache_fresh(s: *Server): bool
 		drop(s)
 		return false
 	end
-	local _eof = stdio_pump(c, false)
+	// EOF or a corrupt frame ends the session even while the process lives on.
+	if stdio_pump(c, false) then
+		buf.buf_clear(&c.last_err)
+		local _err = buf.buf_push_cstr(&c.last_err, "server closed stdout")
+		error_stderr(c)
+		record(s, E_TRANSPORT)
+		drop(s)
+		return false
+	end
 	if c.tools_gen ~= s.cache_gen then
 		buf.buf_clear(&s.cache)
 		return false
@@ -1814,7 +1933,8 @@ function run(r: *Registry, s: *Server, ui: *progress.Progress, op: u32, method: 
 		if cls == E_SESSION then s.m.session_expiries += 1 end
 		local replay = attempt == 0 and (cls == E_SESSION or (cls == E_TRANSPORT and (c.sent == 0 or op ~= OP_CALL)))
 		drop(s)
-		if cls == E_RATE then s.retry_at = host.time_mono_ns() + 2000000000 end
+		if cls == E_RATE then backoff(s, 2000) end
+		hold_or_backoff(s, cls, 0)
 		if not replay then return rc end
 		s.m.retries += 1
 	end
@@ -1830,7 +1950,10 @@ end
 
 function fail_text(s: *Server, server: *const buf.Buf, rc: i32, out: *buf.Buf)
 	local _label = buf.buf_push_cstr(out, "MCP ") and buf.buf_push_bytes(out, server.ptr, server.len) and buf.buf_push_cstr(out, ": ")
-	if rc == RC_BACKOFF then
+	if rc == RC_BACKOFF and s.retry_at == HOLD then
+		local _h = buf.buf_push_cstr(out, "not reconnecting after ") and buf.buf_push_cstr(out, class_label(s.err_class)) and
+			buf.buf_push_cstr(out, " failure until MCP servers are reconnected: ")
+	elseif rc == RC_BACKOFF then
 		local now = host.time_mono_ns()
 		local wait: u64 = 0
 		if s.retry_at > now then wait = (s.retry_at - now + 999999) / 1000000 end
@@ -1934,6 +2057,19 @@ function push_clean(out: *buf.Buf, p: *const u8, n: usize, limit: usize): bool
 end
 
 // Credentials can hide in URL userinfo, query or fragment; show only the rest.
+// Offsets of the authority in a URL: host start (after any userinfo) and end.
+// Everything else -- userinfo, path, query, fragment -- may carry credentials.
+function url_authority(u: *const u8, n: usize): (usize, usize)
+	local start: usize = 0
+	local sch, has = buf.bytes_find(u, n, "://", 3, 0)
+	if has then start = sch + 3 end
+	local host_end = start
+	while host_end < n and u[host_end] ~= 47 and u[host_end] ~= 63 and u[host_end] ~= 35 do host_end += 1 end
+	local at = start
+	for i in start ..< host_end do if u[i] == 64 then at = i + 1 end end
+	return at, host_end
+end
+
 function push_target(out: *buf.Buf, s: *const Server): bool
 	if s.url.len == 0 then
 		local p = s.command.ptr as *const u8
@@ -1943,19 +2079,11 @@ function push_target(out: *buf.Buf, s: *const Server): bool
 		return buf.buf_push_cstr(out, "stdio ") and push_clean(out, &p[base], n - base, 80)
 	end
 	local u = s.url.ptr as *const u8
-	local n = s.url.len
-	local start: usize = 0
-	local sch, has = buf.bytes_find(u, n, "://", 3, 0)
-	if has then start = sch + 3 end
-	local endp = start
-	while endp < n and u[endp] ~= 63 and u[endp] ~= 35 do endp += 1 end
-	local host_end = start
-	while host_end < endp and u[host_end] ~= 47 do host_end += 1 end
-	local at = start
-	for i in start ..< host_end do if u[i] == 64 then at = i + 1 end end
+	local at, host_end = url_authority(u, s.url.len)
+	local sch, has = buf.bytes_find(u, s.url.len, "://", 3, 0)
 	if not buf.buf_push_cstr(out, "http ") then return false end
-	if has and not push_clean(out, u, start, 16) then return false end
-	return push_clean(out, &u[at], endp - at, 160)
+	if has and not push_clean(out, u, sch + 3, 16) then return false end
+	return push_clean(out, &u[at], host_end - at, 160)
 end
 
 function status_line(s: *Server, out: *buf.Buf, diagnostics: bool): bool
@@ -1970,6 +2098,7 @@ function status_line(s: *Server, out: *buf.Buf, diagnostics: bool): bool
 		healthy = true
 		ok = ok and buf.buf_push_cstr(out, "connected")
 		if s.since > 0 then ok = ok and buf.buf_push_cstr(out, " for ") and push_ms(out, (now - s.since) / 1000000) end
+	elseif s.retry_at == HOLD then ok = ok and buf.buf_push_cstr(out, "held after ") and buf.buf_push_cstr(out, class_label(s.err_class)) and buf.buf_push_cstr(out, " failure until reconnected")
 	elseif s.retry_at > now then ok = ok and buf.buf_push_cstr(out, "backing off, retry in ") and push_ms(out, (s.retry_at - now + 999999) / 1000000)
 	elseif s.failures > 0 then ok = ok and buf.buf_push_cstr(out, "failed")
 	else
@@ -2008,7 +2137,7 @@ function status_line(s: *Server, out: *buf.Buf, diagnostics: bool): bool
 end
 
 // Human-readable state of every server. Never includes credentials, header or
-// environment values, arguments, URL userinfo/query or session ids. Pending
+// environment values, arguments, URL userinfo/path/query or session ids. Pending
 // background starts are advanced without blocking.
 export function status(r: *Registry, out: *buf.Buf, diagnostics: bool): bool
 	if server_count(r) == 0 then return buf.buf_push_cstr(out, "No MCP servers configured in ~/.abra/mcp.toml.") end
