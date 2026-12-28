@@ -407,6 +407,8 @@ def road_browser(cmd, root, provider):
         def request(*args, **kw):
             return api(url, info['token'], *args, **kw)
         path = 'sessions/' + request('sessions')[0]['id']
+        assert isinstance(api(road, token, path + '/mcp')['text'], str)
+        assert isinstance(api(road, token, path + '/mcp/reconnect', {})['text'], str)
         owner.send(b'continued\r')
         owner.expect(b'reply continued')
         owner.expect(b'Follow up')
@@ -656,6 +658,14 @@ def shared_clients(cmd, root, provider):
         assert 'fake-local-only' not in json.dumps(sessions)
         assert '/hello' in request('capabilities')['pluginCommands']
         scratch = 'sessions/' + request('sessions', {}, status=201)['id']
+        mcp = request(scratch + '/mcp')
+        assert isinstance(mcp['text'], str) and 'mcp' in mcp['text'].lower(), mcp
+        request(scratch + '/mcp/reconnect', {'server': 42}, status=400)
+        request(scratch + '/mcp/reconnect', [], status=400)
+        assert isinstance(request(scratch + '/mcp/reconnect', {'server': ''})['text'], str)
+        assert isinstance(request(scratch + '/mcp/reconnect', {})['text'], str)
+        assert isinstance(request(scratch + '/mcp/reconnect', {'server': 'missing'})['text'], str)
+        assert request(scratch + '/mcp') == mcp
         assert request(scratch + '/command', {'line': '/hello ok'})['notices'] == [{'level': 'info', 'message': 'ok'}]
         assert request(scratch + '/tool', {'name': 'write', 'arguments': {'path': 'skill:abra', 'content': 'x'}})['isError']
         assert not (root / 'skill:abra').exists()
@@ -738,6 +748,8 @@ def shared_clients(cmd, root, provider):
             joined = request('sessions', {'local': {'history': first['id']}, 'model': 'other', 'readOnly': False})
             assert joined['id'] == first['id'] and joined['model'] == first['model'] and joined['readOnly']
             request(path + '/prompt', {'message': 'overlap'}, status=409)
+            request(path + '/mcp', status=409)
+            request(path + '/mcp/reconnect', {}, status=409)
             provider.release.set()
             peer.expect(b'reply hold')
             clients[0].expect(b'reply hold')
@@ -1172,6 +1184,13 @@ def exercise(cmd, root, provider):
             paged = 'sessions/' + request('sessions', {'messages': history}, status=201)['id']
             request(paged + '/allonsy', status=403)
             request(paged + '/allonsy', {'previous': '', 'toml': ''}, status=403)
+            mcp = request(paged + '/mcp')
+            assert set(mcp) == {'text'} and isinstance(mcp['text'], str) and 'mcp' in mcp['text'].lower(), mcp
+            request(paged + '/mcp', {}, status=405)
+            request(paged + '/mcp/reconnect', {}, status=403)
+            request(paged + '/mcp/reconnect', method='GET', status=405)
+            request('sessions/missing/mcp', status=404)
+            request('sessions/missing/mcp/reconnect', {}, status=404)
             page = request(paged + '?tail=2')
             assert page['msg_count'] == 3 and page['messageOffset'] == 1 and page['messages'] == history[-2:]
             assert request(paged + '?tail=4')['messages'] == history
