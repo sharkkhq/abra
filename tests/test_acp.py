@@ -176,7 +176,7 @@ def peer():
                     print(server['args'][server['args'].index('--model') + 1], file=f)
             result = {'sessionId': sid}
         elif method == 'session/prompt':
-            text = params['prompt'][-1]['text']
+            text = ''.join(block['text'] for block in params['prompt'] if block['type'] == 'text')
             if text.endswith('first A'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate='usage_update', used=100, size=333333)))
             if os.environ.get('ABRA_TEST_RECALL') and mcp_server is not None:
@@ -785,9 +785,19 @@ def handoff_acp(cmd, work, env):
             assert not result['isError'] and 'handoff-turn-0' in result['content'][0]['text'], result
         call(f'/{sid}', method='PATCH', reload=True)
         assert call(f'/{sid}/context', method='GET')['lastHandoff'] == event
+        # Near-cap requests start cold sessions whose recall guidance is in session/new, not the prompt.
+        sessions = len(configs)
         tight = 'x' * 32700
         assert call(f'/{sid}/prompt', message=tight)['text'] == 'ack'
         assert json.loads((root / 'requests').read_text().splitlines()[-1])[1] == tight
+        call(f'/{sid}', method='PATCH', reload=True)
+        near = 'y' * 32400
+        assert call(f'/{sid}/prompt', message=near)['text'] == 'ack'
+        delivered = json.loads((root / 'requests').read_text().splitlines()[-1])[1]
+        assert "read(path='session:N')" not in delivered
+        assert len(delivered.encode()) <= 32768 and delivered.endswith('\nCurrent request:\n' + near), len(delivered)
+        configs = [json.loads(s) for s in (root / 'mcp_configs').read_text().splitlines()]
+        assert len(configs) == sessions + 2 and all('--recall' in c['args'] for c in configs[-2:]), configs
     finally:
         proc.terminate()
         proc.wait(timeout=5)

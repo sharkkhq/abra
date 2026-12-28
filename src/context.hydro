@@ -21,7 +21,6 @@ const ACP_HANDOFF_OVERHEAD: usize = 128
 struct HandoffSpan
 	start: usize
 	len: usize
-	gap: usize
 	ord: u64
 	group: usize
 	valid: bool
@@ -655,7 +654,7 @@ function handoff_marker(marker: *buf.Buf, omitted: u64, prior: u64): bool
 	return buf.buf_push_cstr(marker, ".]\"}")
 end
 
-function handoff_spans(doc: *const json.JsonDoc, st: *const State, folds: *const buf.Buf, through: u64, spans: *buf.Buf): bool
+function handoff_spans(doc: *const json.JsonDoc, folds: *const buf.Buf, through: u64, spans: *buf.Buf): bool
 	buf.buf_clear(spans)
 	local cobj = json.json_arr_get(doc, 0, 0)
 	local ord: u64 = 1
@@ -663,29 +662,17 @@ function handoff_spans(doc: *const json.JsonDoc, st: *const State, folds: *const
 	local fs = 0 as *const Fold
 	local nf: usize = 0
 	if (folds as u64) ~= 0 then fs = folds.ptr as *const Fold; nf = folds.len / sizeof(Fold) end
-	local edits = st.inputs.ptr as *const Input
-	local edit: usize = 0
 	local group: usize = 0
 	local group_start: usize = 0
 	local has_group = false
 	local tool_orphan = false
 	local pending: u64 = 0
-	local previous_end: usize = 0
-	local has_previous = false
 	while cobj >= 0 and ord <= through do
 		local sp: HandoffSpan
 		sp.start = (doc.toks[cobj as usize].start as usize) - 1
 		sp.len = (doc.toks[cobj as usize].end_off as usize) - (doc.toks[cobj as usize].start as usize)
-		sp.gap = 0
-		if has_previous then sp.gap = sp.start - previous_end end
-		previous_end = (doc.toks[cobj as usize].end_off as usize) - 1
-		has_previous = true
 		sp.ord = ord
 		sp.valid = true
-		if (folds as u64) == 0 then
-			while edit < st.inputs.len / sizeof(Input) and edits[edit].start < sp.start do edit += 1 end
-			if edit < st.inputs.len / sizeof(Input) and edits[edit].start == sp.start then sp.len = edits[edit].wire.len end
-		end
 		local tool = role(doc, cobj, "tool", 4)
 		if role(doc, cobj, "user", 4) then
 			if has_group then group += 1 end
@@ -736,43 +723,28 @@ function handoff_spans(doc: *const json.JsonDoc, st: *const State, folds: *const
 	return true
 end
 
-function handoff_select(spans: *const buf.Buf, history_budget: usize, prior: u64, marker: *buf.Buf, keep: *usize, omitted: *u64): bool
+// Scan whole projected exchanges backwards. A still larger suffix can fit
+// when it includes the first message and no longer needs an omission marker.
+function handoff_select(spans: *const buf.Buf, history_budget: usize, prior: u64, through: u64, marker: *buf.Buf, keep: *usize, omitted: *u64): bool
 	local nc = spans.len / sizeof(HandoffSpan)
-	local sarr = spans.ptr as *const HandoffSpan
-	local keep_start = nc
-	local kept_bytes: usize = 0
+	local arr = spans.ptr as *const HandoffSpan
 	local idx = nc
-	local drop = prior
+	local stop = arr[nc - 1].start + arr[nc - 1].len
+	keep[0] = nc
+	omitted[0] = through
 	while idx > 0 do
 		idx -= 1
-		local g = sarr[idx].group
-		local gs = idx
-		while gs > 0 and sarr[gs - 1].group == g do gs -= 1 end
-		if not sarr[gs].valid then break end
-		local group_bytes: usize = 0
-		local j = gs
-		while j <= idx do
-			if j > gs then group_bytes += sarr[j].gap end
-			group_bytes += sarr[j].len
-			j += 1
+		while idx > 0 and arr[idx - 1].group == arr[idx].group do idx -= 1 end
+		local size = stop - arr[idx].start
+		if not arr[idx].valid or size > history_budget then break end
+		local drop = arr[idx].ord - 1
+		if not handoff_marker(marker, drop, prior) then return false end
+		if drop == 0 or marker.len + 1 <= history_budget - size or (through == prior and keep[0] == nc) then
+			keep[0] = idx
+			omitted[0] = drop
 		end
-		if keep_start < nc then group_bytes += sarr[idx + 1].gap end
-		local next_drop = sarr[gs].ord - 1
-		if not handoff_marker(marker, next_drop, prior) then return false end
-		local room = history_budget
-		if next_drop > 0 then
-			if marker.len + 1 > history_budget then break end
-			room -= marker.len + 1
-		end
-		if kept_bytes > room or group_bytes > room - kept_bytes then break end
-		kept_bytes += group_bytes
-		keep_start = gs
-		drop = next_drop
-		idx = gs
 	end
-	keep[0] = keep_start
-	omitted[0] = drop
-	return handoff_marker(marker, drop, prior)
+	return true
 end
 
 // Bound a cold ACP handoff (`out`) to `max_bytes` so the peer never tail-truncates
@@ -819,7 +791,7 @@ export function render_acp_handoff(st: *const State, messages: *const buf.Buf, m
 		if size > 0 then cur_ptr = wire; cur_len = size end
 	end
 
-	local reserved = ACP_HANDOFF_OVERHEAD + cur_len
+	local reserved = ACP_HANDOFF_OVERHEAD + cur_len + 3 // brackets and comma before current
 	local history_budget: usize = 0
 	if max_bytes > reserved then history_budget = max_bytes - reserved end
 	if (out_recall as u64) ~= 0 then out_recall[0] = prev_end end
@@ -843,37 +815,39 @@ export function render_acp_handoff(st: *const State, messages: *const buf.Buf, m
 	defer buf.buf_free(&prefix)
 	defer buf.buf_free(&tail_buf)
 
-	// Keep complete newest exchanges verbatim, omitting older ones.
-	// Only if the latest exchange cannot fit do we try its coarse projection.
+	// Pin the latest complete exchange before projecting the older prefix.
 	local spans: buf.Buf
 	if not buf.buf_init(&spans, 0) then return false end
 	defer buf.buf_free(&spans)
 	local marker: buf.Buf
 	if not buf.buf_init(&marker, 192) then return false end
 	defer buf.buf_free(&marker)
-	local keep_start: usize = 0
-	local omitted = prev_count
-	if not handoff_spans(&doc, st, 0 as *const buf.Buf, prev_count, &spans) or
-		not handoff_select(&spans, history_budget, prev_count, &marker, &keep_start, &omitted) then return false end
-	local raw = keep_start < spans.len / sizeof(HandoffSpan)
 	defer buf.buf_free(&tmp.folds)
-	if not raw then
-		// Prefer the last answer even when its user input or tool traffic alone exceeds the cap.
-		local arr = spans.ptr as *const HandoffSpan
-		local last = &arr[(prev_count - 1) as usize]
-		if role(&doc, prev_obj, "assistant", 9) and json.json_obj_get(&doc, prev_obj, "tool_calls", 10) < 0 and prev_count > 1 then
-			if not handoff_marker(&marker, prev_count - 1, prev_count) then return false end
-			if marker.len + 1 + last.len <= history_budget then
-				if (out_omitted as u64) ~= 0 then out_omitted[0] = prev_count - 1 end
-				if not slice_with_inputs(st, messages, last.start, prev_end, &tail_buf) then return false end
-				return emit_handoff_array(out, &marker, &tail_buf, cur_ptr, cur_len)
-			end
+	if not handoff_spans(&doc, 0 as *const buf.Buf, prev_count, &spans) then return false end
+	local arr = spans.ptr as *const HandoffSpan
+	local last = (prev_count - 1) as usize
+	local first = last
+	while first > 0 and arr[first - 1].group == arr[last].group do first -= 1 end
+	if arr[first].valid and not slice_with_inputs(st, messages, arr[first].start, prev_end, &tail_buf) then return false end
+	if not arr[first].valid or tail_buf.len > history_budget then
+		buf.buf_clear(&tail_buf)
+		// Keep a standalone final answer even after interrupted tool traffic.
+		if first < last and role(&doc, prev_obj, "assistant", 9) and json.json_obj_get(&doc, prev_obj, "tool_calls", 10) < 0 then
+			first = last
+			if not slice_with_inputs(st, messages, arr[last].start, prev_end, &tail_buf) then return false end
+			if tail_buf.len > history_budget then buf.buf_clear(&tail_buf) end
 		end
+	end
+	local through = prev_count
+	if tail_buf.len > 0 then
+		through = arr[first].ord - 1
+		history_budget -= tail_buf.len
+		if history_budget > 0 then history_budget -= 1 end
+	end
+	local omitted = through
+	if through > 0 and history_budget > 0 then
 		tmp.coarse = true
-		if not project(&doc, prev_count, 0, &prefix, &tmp.folds, &tmp, false) then return false end
-		if prefix.len <= history_budget then
-			return emit_handoff_array(out, &prefix, 0 as *const buf.Buf, cur_ptr, cur_len)
-		end
+		if not project(&doc, through, 0, &prefix, &tmp.folds, &tmp, false) then return false end
 		local cwrap: buf.Buf
 		if not buf.buf_init(&cwrap, prefix.len + 2) then return false end
 		defer buf.buf_free(&cwrap)
@@ -884,27 +858,64 @@ export function render_acp_handoff(st: *const State, messages: *const buf.Buf, m
 		json.json_doc_init(&cdoc)
 		defer json.json_doc_free(&cdoc)
 		if not json.json_parse(&cdoc, cwrap.ptr, cwrap.len) or cdoc.count == 0 or cdoc.toks[0].kind ~= json.JSON_ARR then return false end
-		if not handoff_spans(&cdoc, st, &tmp.folds, prev_count, &spans) or
-			not handoff_select(&spans, history_budget, prev_count, &marker, &keep_start, &omitted) then return false end
-	end
-	if (out_omitted as u64) ~= 0 then out_omitted[0] = omitted end
-	if omitted == 0 then buf.buf_clear(&marker) end
-	if marker.len > history_budget then
-		return emit_handoff_array(out, 0 as *const buf.Buf, 0 as *const buf.Buf, cur_ptr, cur_len)
-	end
-	buf.buf_clear(&tail_buf)
-	local nc = spans.len / sizeof(HandoffSpan)
-	local sarr = spans.ptr as *const HandoffSpan
-	if raw and keep_start < nc then
-		if not slice_with_inputs(st, messages, sarr[keep_start].start, prev_end, &tail_buf) then return false end
-	else
-		local j = keep_start
-		while j < nc do
-			if tail_buf.len > 0 and not buf.buf_push_byte(&tail_buf, 44) then return false end
-			if not buf.buf_push_bytes(&tail_buf, ((prefix.ptr as u64) + (sarr[j].start as u64)) as *const u8, sarr[j].len) then return false end
-			j += 1
+		local keep: usize = 0
+		local folded: buf.Buf
+		if not buf.buf_init(&folded, 0) then return false end
+		defer buf.buf_free(&folded)
+		if not handoff_spans(&cdoc, &tmp.folds, through, &folded) or folded.len == 0 or
+			not handoff_select(&folded, history_budget, prev_count, through, &marker, &keep, &omitted) then return false end
+		buf.buf_clear(&marker)
+		local start = prefix.len
+		local projected = folded.ptr as *const HandoffSpan
+		if keep < folded.len / sizeof(HandoffSpan) then
+			start = projected[keep].start
+		end
+		local size = prefix.len - start
+		if omitted > 0 then
+			if not handoff_marker(&marker, omitted, prev_count) then return false end
+			local needed = marker.len
+			if size > 0 then needed += 1 end
+			if needed > history_budget - size then buf.buf_clear(&marker) end
+		end
+		// Spend slack on a longer verbatim suffix without dropping any retained turns.
+		local room = history_budget - marker.len
+		if marker.len > 0 and size > 0 then room -= 1 end
+		local idx = folded.len / sizeof(HandoffSpan)
+		local edits = st.inputs.ptr as *const Input
+		local edit = st.inputs.len / sizeof(Input)
+		local end_span = &arr[(through - 1) as usize]
+		local raw_stop = end_span.start + end_span.len
+		while edit > 0 and edits[edit - 1].start >= raw_stop do edit -= 1 end
+		local restore = prev_end
+		local raw_size: usize = 0
+		if tail_buf.len > 0 then raw_size = arr[first].start - raw_stop - 1 end
+		while idx > keep do
+			idx -= 1
+			while idx > keep and projected[idx - 1].group == projected[idx].group do idx -= 1 end
+			local original = &arr[(projected[idx].ord - 1) as usize]
+			if not original.valid then break end
+			raw_size += raw_stop - original.start
+			raw_stop = original.start
+			while edit > 0 and edits[edit - 1].start >= raw_stop do
+				edit -= 1
+				local e = &edits[edit]
+				raw_size = raw_size - (e.stop - e.start) + e.wire.len
+			end
+			local projected_size = projected[idx].start - start
+			if raw_size + projected_size > room then break end
+			size = projected_size
+			restore = raw_stop
+		end
+		if restore < prev_end then
+			if size > 0 then size -= 1 end
+			if not slice_with_inputs(st, messages, restore, prev_end, &tail_buf) then return false end
+		end
+		if size > 0 then
+			if marker.len > 0 and not buf.buf_push_byte(&marker, 44) then return false end
+			if not buf.buf_push_bytes(&marker, ((prefix.ptr as u64) + (start as u64)) as *const u8, size) then return false end
 		end
 	end
+	if (out_omitted as u64) ~= 0 then out_omitted[0] = omitted end
 	return emit_handoff_array(out, &marker, &tail_buf, cur_ptr, cur_len)
 end
 

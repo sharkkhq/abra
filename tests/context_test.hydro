@@ -174,6 +174,7 @@ export function main(): i64
 		check(buf.buf_push_cstr(&msgs, "\"}"), "handoff a end")
 		hi += 1
 	end
+	local prior_end = msgs.len
 	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"CURRENT_ACP_REQUEST_MUST_SURVIVE\"}"), "handoff cur")
 	context.free(&st)
 	zero_state(&st)
@@ -182,10 +183,13 @@ export function main(): i64
 	check(context.render_acp_handoff(&st, &msgs, 2048, &out, &recall_end, &omitted), "handoff bulky compact")
 	check(valid_array(&out), "handoff bulky valid json")
 	check(out.len + 128 <= 2048, "handoff bulky within budget")
-	check(recall_end > 0 and recall_end < msgs.len and omitted < 12 and has(&out, "reply 5 "), "handoff bulky keeps newest answer and sets recall boundary")
+	check(recall_end == prior_end and omitted == 0 and has(&out, "reply 5 "), "handoff bulky keeps newest answer and sets recall boundary")
 	check(has(&out, "CURRENT_ACP_REQUEST_MUST_SURVIVE"), "handoff bulky preserves current request")
-	check(has(&out, "session:"), "handoff bulky includes session recall refs")
+	check(has(&out, "turn prompt 0") and has(&out, "session:2]") and has(&out, "session:10]") and not has(&out, "Omitted:"), "handoff folds older replies before omission")
 	check(st.boundary == 0 and st.consumed == 0, "handoff does not mutate view state")
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "handoff slack render")
+	check(context.render_acp_handoff(&st, &msgs, 2600, &out, &recall_end, &omitted), "handoff slack")
+	check(valid_array(&out) and out.len + 128 <= 2600 and omitted == 0 and has(&out, "reply 4 ") and has(&out, "reply 5 ") and has(&out, "session:2]"), "handoff restores recent answers with spare bytes")
 
 	// ACP cold handoff Stage 3: even coarse user-only history exceeding budget drops oldest turns cleanly
 	buf.buf_clear(&msgs)
@@ -296,9 +300,9 @@ export function main(): i64
 	check(context.render_acp_handoff(&st, &msgs, 1536, &out, &recall_end, &omitted), "folded hundreds handoff")
 	check(valid_array(&out) and out.len + 128 <= 1536 and omitted > 0 and omitted % 3 == 0, "folded hundreds canonical omission")
 	check(has(&out, "CURRENT_FOLDED_REQUEST") and has(&out, "folded_109_") and has(&out, "long_observation_padding") and not has(&out, "folded_0_"), "folded hundreds retains recent raw exchange")
-	check(has(&out, "session:1-330") and has(&out, "read(path=") and has(&out, "grep(path="), "folded hundreds recall")
-	check(context.render_acp_handoff(&st, &msgs, 768, &out, &recall_end, &omitted), "folded hundreds coarse fallback")
-	check(valid_array(&out) and out.len + 128 <= 768 and omitted > 0 and omitted % 3 == 0, "folded hundreds coarse canonical omission")
+	check(has(&out, "session:326-327") and has(&out, "session:1-330") and has(&out, "read(path=") and has(&out, "grep(path="), "folded hundreds recall")
+	check(context.render_acp_handoff(&st, &msgs, 640, &out, &recall_end, &omitted), "folded hundreds coarse fallback")
+	check(valid_array(&out) and out.len + 128 <= 640 and omitted > 0 and omitted % 3 == 0, "folded hundreds coarse canonical omission")
 	check(has(&out, "CURRENT_FOLDED_REQUEST") and has(&out, "folded_109_") and has(&out, "session:329-330") and not has(&out, "long_observation_padding"), "folded hundreds coarse suffix and collapsed refs")
 
 	// A long latest proposal beats older short prompts, even when coarse history fits.
@@ -322,6 +326,37 @@ export function main(): i64
 	check(context.render_acp_handoff(&st, &msgs, 4096, &out, &recall_end, &omitted), "proposal handoff")
 	check(valid_array(&out) and out.len + 128 <= 4096 and omitted > 0 and omitted < 100, "proposal omission")
 	check(has(&out, "draft migration") and has(&out, "PROPOSAL_BEGIN") and has(&out, "PROPOSAL_END") and has(&out, "CURRENT_PROPOSAL_REQUEST"), "proposal latest raw exchange")
+
+	// The exchange fits exactly without a marker, including the original spacing.
+	buf.buf_clear(&msgs)
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"older prompt\"},"), "tight older")
+	local latest_start = msgs.len
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"latest\"},  {\"role\":\"assistant\",\"content\":\"exact answer that should not become a recall reference\"}"), "tight latest")
+	prior_end = msgs.len
+	check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"current\"}"), "tight current")
+	context.free(&st)
+	zero_state(&st)
+	local exact = msgs.len - latest_start + 130
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "tight render")
+	check(context.render_acp_handoff(&st, &msgs, exact, &out, &recall_end, &omitted), "tight handoff")
+	check(valid_array(&out) and out.len + 128 == exact and omitted == 1 and recall_end == prior_end, "tight budget and canonical recall")
+	check(has(&out, "latest\"},  {") and has(&out, "exact answer") and has(&out, "current") and not has(&out, "older prompt"), "tight marker yields to complete exchange")
+
+	buf.buf_clear(&msgs)
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"incomplete\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\"},{\"id\":\"b\"}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"partial\"},{\"role\":\"assistant\",\"content\":\"standalone final answer\"},{\"role\":\"user\",\"content\":\"current\"}"), "interrupted history")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "interrupted render")
+	check(context.render_acp_handoff(&st, &msgs, 360, &out, &recall_end, &omitted), "interrupted handoff")
+	check(valid_array(&out) and omitted == 3 and has(&out, "standalone final answer") and not has(&out, "partial"), "interrupted tools do not hide final answer")
+
+	buf.buf_clear(&msgs)
+	check(buf.buf_push_cstr(&msgs, "{\"role\":\"tool\",\"content\":\"orphan result with enough padding to fold into a short reference even though the whole projected prefix fits\"},{\"role\":\"user\",\"content\":\"latest\"},{\"role\":\"assistant\",\"content\":\"recent\"},{\"role\":\"user\",\"content\":\"current\"}"), "orphan history")
+	context.free(&st)
+	zero_state(&st)
+	check(context.render(&st, &msgs, 80, 1000000, false, &out), "orphan render")
+	check(context.render_acp_handoff(&st, &msgs, 320, &out, &recall_end, &omitted), "orphan handoff")
+	check(valid_array(&out) and omitted == 1 and has(&out, "recent") and not has(&out, "\"role\":\"tool\""), "folded orphan excluded")
 
 	// A transformed current input is preserved when the slow path is used.
 	buf.buf_clear(&msgs)
