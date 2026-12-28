@@ -59,7 +59,8 @@ def serve():
                 Path('grace').unlink()
             continue
         if method == 'initialize':
-            result = dict(protocolVersion='2025-11-25', capabilities=dict(tools={}),
+            tools = dict(listChanged=True) if '--cache' in sys.argv else {}
+            result = dict(protocolVersion='2025-11-25', capabilities=dict(tools=tools),
                           serverInfo=dict(name='fixture', version='1'))
         elif method == 'resources/list':
             page = int(req['params'].get('cursor', '0'))
@@ -74,7 +75,15 @@ def serve():
             result = dict(messages=[]) if req['params']['name'] == 'ok' else []
         elif method == 'tools/list':
             assert ready
-            print(json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')), flush=True)
+            if '--list-crash-once' in sys.argv and not Path('list-crashed').exists():
+                Path('list-crashed').touch()
+                return
+            if '--cache' in sys.argv:
+                if not req.get('params', {}).get('cursor'):
+                    with open('lists', 'a') as f:
+                        print('list', file=f)
+            else:
+                print(json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')), flush=True)
             if req.get('params', {}).get('cursor') == 'page-two':
                 result = dict(tools=[dict(name='second', inputSchema={'type': 'object'})])
             elif req.get('params', {}).get('cursor'):
@@ -125,6 +134,11 @@ def serve():
             if name == 'crash':
                 print('runtime diagnostic', file=sys.stderr, flush=True)
                 return
+            if name == 'notify':
+                # One write, so the notification is already buffered once the reply is read.
+                reply = dict(jsonrpc='2.0', id=req['id'], result=dict(content=[dict(type='text', text='notified')]))
+                os.write(1, (json.dumps(reply) + '\n' + json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')) + '\n').encode())
+                continue
             if name == 'rpc-error':
                 print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='bad input'))), flush=True)
                 continue
@@ -208,6 +222,44 @@ class Streamable(http.server.BaseHTTPRequestHandler):
             Streamable.ping_seen.set()
         else:
             raise AssertionError(req)
+
+
+class Faulty(http.server.BaseHTTPRequestHandler):
+    """/expire drops the first session mid-use; /auth rejects and echoes the token."""
+    requests = []
+    sessions = 0
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data=None, session=None):
+        body = json.dumps(data).encode() if isinstance(data, dict) else (data or b'')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        if session:
+            self.send_header('Mcp-Session-Id', session)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        sid = self.headers.get('Mcp-Session-Id')
+        Faulty.requests.append((self.path, req.get('method'), sid))
+        if self.path == '/auth':
+            return self.reply(401, b'invalid bearer token secret-token-xyz')
+        method = req.get('method')
+        if method == 'initialize':
+            assert sid is None
+            Faulty.sessions += 1
+            return self.reply(200, dict(jsonrpc='2.0', id=req['id'], result=dict(protocolVersion='2025-06-18', capabilities={})),
+                              f'gen-{Faulty.sessions}')
+        if method == 'notifications/initialized':
+            return self.reply(202)
+        assert method == 'tools/call', req
+        if sid == 'gen-1':
+            return self.reply(404, b'session expired')
+        self.reply(200, dict(jsonrpc='2.0', id=req['id'], result=dict(content=[dict(type='text', text=f'ok via {sid}')])))
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -384,9 +436,58 @@ enabled = false
     config.write_text(env_config.replace('timeout_ms = 500', 'timeout_ms = 500\nenv = { MCP_TEST = "inline-value", MCP_OVERRIDE = "override" }'))
     _, replies = bridge([], ('mcp', dict(server='fixture', tool='env')))
     assert json.loads(replies[0]['result']['content'][0]['text']) == {'MCP_TEST': 'inline-value', 'MCP_OVERRIDE': 'override', 'PATH': env['PATH'], 'HOME': str(work)}
+    def with_flag(flag):
+        config.write_text(env_config.replace(']\ncwd', f'    "{flag}",\n]\ncwd'))
+
+    def texts(replies):
+        return [r['result']['content'][0]['text'] for r in replies]
+
+    # Discovery is cached per connection until the server announces a change, even
+    # one still buffered behind the reply that preceded it.
+    with_flag('--cache')
+    discover = ('mcp', dict(server='fixture'))
+    _, replies = bridge([], discover, discover, ('mcp', dict(server='fixture', tool='notify')), discover, discover)
+    assert not any(r['result']['isError'] for r in replies), replies
+    text = texts(replies)
+    assert text[0] == text[1] == text[3] == text[4] and 'echo' in text[0] and text[2] == 'notified', text
+    assert len((cwd / 'lists').read_text().splitlines()) == 2
+    # Read-only discovery is replayed once on a fresh process after an in-flight crash.
+    count = len(starts.read_text().splitlines())
+    with_flag('--list-crash-once')
+    _, replies = bridge([], discover)
+    assert not replies[0]['result']['isError'] and 'echo' in texts(replies)[0], replies
+    assert len(starts.read_text().splitlines()) == count + 2
+    # Failed starts back off instead of respawning on every call.
     config.write_text(env_config.replace('"a\\"b",', '"a\\"b", "--startup-crash",'))
-    _, replies = bridge([], ('mcp', dict(server='fixture', tool='echo')))
-    assert 'startup diagnostic' in replies[0]['result']['content'][0]['text'], replies
+    count = len(starts.read_text().splitlines())
+    _, replies = bridge([], ('mcp', dict(server='fixture', tool='echo')), ('mcp', dict(server='fixture', tool='echo')))
+    text = texts(replies)
+    assert all(r['result']['isError'] for r in replies) and 'startup diagnostic' in text[0], text
+    assert 'before reconnecting after start failure: ' in text[1] and 'startup diagnostic' in text[1], text
+    assert len(starts.read_text().splitlines()) == count + 1
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Faulty) as web:
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        try:
+            config.write_text(f'''[servers.expire]
+url = "http://127.0.0.1:{web.server_port}/expire"
+[servers.locked]
+url = "http://127.0.0.1:{web.server_port}/auth"
+auth = "secret-token-xyz"
+''')
+            call = ('mcp', dict(server='expire', tool='x'))
+            locked = ('mcp', dict(server='locked', tool='x'))
+            _, replies = bridge([], call, call, locked, locked)
+            text = texts(replies)
+            # An expired session was never processed: re-initialize and replay once.
+            assert text[0] == 'ok via gen-2' and text[1] == 'ok via gen-2', text
+            calls = [(m, s) for p, m, s in Faulty.requests if p == '/expire' and m != 'notifications/initialized']
+            assert calls == [('initialize', None), ('tools/call', 'gen-1'), ('initialize', None), ('tools/call', 'gen-2'), ('tools/call', 'gen-2')], calls
+            assert replies[2]['result']['isError'] and 'authentication rejected' in text[2], text
+            assert 'secret-token-xyz' not in text[2] + text[3] and '[redacted]' in text[2], text
+            assert 'before reconnecting after authentication failure' in text[3], text
+            assert [m for p, m, _ in Faulty.requests if p == '/auth'] == ['initialize']
+        finally:
+            web.shutdown()
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Streamable) as web:
         threading.Thread(target=web.serve_forever, daemon=True).start()
         try:
