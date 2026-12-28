@@ -115,6 +115,7 @@ struct _RemoteSseCtx
 	saw_done:      u32
 	saw_error:     u32
 	reported:      bool
+	bridge_missing: bool
 	model:         buf.Buf
 	agent:         buf.Buf
 	msg_text:      buf.Buf
@@ -601,7 +602,7 @@ end
 function sync_acp_client(a: *AgentState): bool
 	local copilot = a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
 	if a.p_cfg.kind == prov.PROV_ACP or copilot then
-		if a.acp_cli.copilot ~= copilot then agent_reset_acp_session(a) end
+		if a.acp_cli.copilot ~= copilot or a.acp_cli.bridge_missing then agent_reset_acp_session(a) end
 		local subagents = a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT
 		// Keep warm ACP sessions for an explicit effort change on the same base.
 		// Default/reset and inherited subagent models require a fresh session.
@@ -3800,6 +3801,10 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 	return true
 end
 
+function bridge_warning(): *const u8
+	return "Copilot did not start Abra MCP. Check connectivity and MCP policy. Next turn reconnects."
+end
+
 function record_handoff(a: *AgentState, position: u64, omitted: u64, before: usize, after: usize): bool
 	local event: buf.Buf
 	if not buf.buf_init(&event, 128) then return false end
@@ -4421,7 +4426,17 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				return -1
 			end
 		end
-		if peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
+		if peer and a.acp_cli.bridge_missing then
+			buf.buf_clear(&a.saved_acp_session)
+			if a.sse_out_fd >= 0 then
+				local warning = "{\"copilotBridgeMissing\":true}"
+				local _warn = server.server_sse_send(a.sse_out_fd, "warning", warning, buf.cstr_len(warning))
+			elseif a.mode == MODE_TUI then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, bridge_warning())
+			elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+				local _warn = rpc.rpc_emit_event_text("warning", bridge_warning(), buf.cstr_len(bridge_warning()))
+			else print_stderr(bridge_warning()); print_stderr("\n") end
+		elseif peer and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
 			local rec: buf.Buf
 			if buf.buf_init(&rec, a.acp_cli.session_id.len + 32) then
 				local pfx: *const u8 = "agy\t"
@@ -9849,6 +9864,11 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		end
 		return 0
 	end
+	if json.json_obj_get(doc, 0, "copilotBridgeMissing", 20) >= 0 then
+		ctx.bridge_missing = true
+		if ctx.to_tui == 0 then print_stderr(bridge_warning()); print_stderr("\n") end
+		return 0
+	end
 	if receive_activity(ctx.a, doc, tmp) then return 0 end
 	if ctx.to_tui ~= 0 and extract_str_arg(doc, 0, "chatTitle", 9, tmp) then
 		if not show_chat_title(ctx.a, tmp.ptr, tmp.len) then return 1 end
@@ -11659,6 +11679,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	end
 	emit_turn_metrics_log(a)
 	if a.following and follow_refreshed and ok and rctx.saw_done ~= 0 and not a.ui_progress.cancelled and rctx.saw_error == 0 and (t.flags & 1) == 0 then
+		if rctx.bridge_missing then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, bridge_warning()) end
 		buf.buf_clear(&t.pending_request_id)
 		if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 		return 0
@@ -11729,6 +11750,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	else
 		tui.tui_flush_pending_tools(&a.tui_st)
 	end
+	if rctx.bridge_missing then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, bridge_warning()) end
 	if a.view.folded > prior_folded then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Earlier context folded. Use /context folds to inspect.") end
 	return 0
 end

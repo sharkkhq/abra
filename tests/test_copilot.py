@@ -56,6 +56,10 @@ def copilot():
             if servers:
                 assert len(servers) == 1 and servers[0]['name'] == 'abra'
                 server = servers[0]
+                if not (home / 'blocked').exists():
+                    pipe = server['args'][server['args'].index('--activity-pipe') + 1]
+                    with open(pipe, 'w') as activity:
+                        activity.write('{}\n')
                 if native_task:
                     assert '--subagents' in server['args'] and '--readonly' not in server['args']
             else:
@@ -91,7 +95,11 @@ def copilot():
         elif method == 'session/prompt':
             prompt = next(p['text'] for p in reversed(params['prompt']) if p['type'] == 'text')
             answer = 'OK'
-            if prompt.endswith('draft migration'):
+            if prompt.endswith('blocked bridge'):
+                answer = 'No tools available'
+            elif prompt.endswith('retry bridge'):
+                assert 'No tools available' in prompt and prompt.count('blocked bridge') == 1
+            elif prompt.endswith('draft migration'):
                 answer = PROPOSAL
             elif prompt.endswith('implement that migration'):
                 (home / 'cold-prompt').write_text(prompt)
@@ -370,6 +378,18 @@ def test(cmd, work):
         assert [m['role'] for m in saved['messages']] == ['user', 'assistant']
         assert 'live-preview' not in str(saved['messages'])
         mcp_config.unlink()
+
+        (work / 'blocked').touch()
+        session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
+        req = urllib.request.Request(url + '/v1/' + session + '/prompt', b'{"message":"blocked bridge"}',
+                                     headers={'Authorization': 'Bearer local', 'Accept': 'text/event-stream', 'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=8) as res:
+            events = [json.loads(line[5:]) for line in res if line.startswith(b'data:')]
+        assert sum(bool(e.get('copilotBridgeMissing')) for e in events) == 1, events
+        assert events[-1]['ok'] and events[-1]['text'] == 'No tools available'
+        (work / 'blocked').unlink()
+        assert request(session + '/prompt', {'message': 'retry bridge'})['text'] == 'OK'
+        assert len(request(session)['messages']) == 4
 
         # Copilot can replay a proposal larger than the generic ACP 32 KiB cap.
         session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']

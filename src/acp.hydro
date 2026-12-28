@@ -88,6 +88,7 @@ export struct AcpClient
 	activity_wr:     i64
 	activity_rx:     buf.Buf
 	activity_ready:  bool
+	bridge_missing:  bool
 	mirrors:         buf.Buf
 	rx:              buf.Buf
 	err_msg:         buf.Buf
@@ -2625,7 +2626,7 @@ function _emit_text(c: *AcpClient, req: *AcpPromptReq, ptr: *const u8, len: usiz
 end
 
 function _copilot_tools(): *const u8
-	return "Use Abra MCP tools for workspace actions."
+	return "Use Abra MCP tools for workspace actions. If Abra tools are absent, report that instead of delegating workspace work to task."
 end
 
 function _copilot_delegation(c: *const AcpClient): (*const u8, *const u8)
@@ -2746,6 +2747,11 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		while ls > 0 do
 			local ps = _process_prompt_line(c, req, &line, pid_req, &stream)
 			if ps > 0 then
+				// Copilot can launch MCP lazily, or finish with only task enabled.
+				if c.copilot and c.activity_rd >= 0 and not c.activity_ready then
+					_activity_drain(c, req, &stream)
+					c.bridge_missing = not c.activity_ready and cancel_until == 0
+				end
 				return true
 			elseif ps < 0 then
 				if cancel_until == 0 then local _pc = _send_cancel(c) end

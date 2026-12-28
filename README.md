@@ -260,6 +260,8 @@ The OAuth provider runs `copilot --acp` with Abra's native MCP tools. Abra reque
 
 With subagents enabled in a writable session, Abra offers Copilot's native `task` tool for Copilot delegation. Other providers, Abra agents and read-only assignments use Abra's `subagent` tool. Setting a subagent default model, read-only default, parallelism limit or timeout keeps all delegation on Abra's path so those settings apply. `--no-subagents` disables both. Copilot's account and organization policies still apply.
 
+If Copilot finishes a turn without starting Abra MCP, Abra warns and reconnects on the next prompt using the saved conversation. It does not repeat the previous request. Check network connectivity and Copilot's MCP registry policy if this persists.
+
 To disable Copilot's commit trailers for your account, run `copilot config includeCoAuthoredBy false` before launching a new Copilot session. Repository settings can override this user preference.
 
 Copilot can buffer tool events until its review finishes. On Linux, Abra's MCP process reports execution directly over a private pipe. Tool cards show the measured duration and result, and **Ctrl+G** shows live shell output. Abra matches delayed Copilot events to those executions. If the pipe is unavailable, the UI uses Copilot's events. A quiet turn receiving context updates shows **provider active**.
