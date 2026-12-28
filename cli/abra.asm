@@ -29,6 +29,7 @@ import "src/prompts.hydro" as prompts
 import "abra/bundled.hydro" as bundled
 import "abra/version.hydro" as version
 import "src/mcp.hydro" as mcp
+import "src/bridge.hydro" as bridge
 import "src/acp.hydro" as acp
 import "src/tool_server.hydro" as tool_server
 import "src/copilot_sdk.hydro" as copilot_sdk
@@ -93,6 +94,7 @@ emit_once prompts.text
 emit_once bundled.text
 emit_once version.text
 emit_once mcp.text
+emit_once bridge.text
 emit_once acp.text
 emit_once tool_server.text
 emit_once copilot_sdk.text
@@ -134,6 +136,7 @@ emit_once prompts.rodata
 emit_once bundled.rodata
 emit_once version.rodata
 emit_once mcp.rodata
+emit_once bridge.rodata
 emit_once acp.rodata
 emit_once tool_server.rodata
 emit_once copilot_sdk.rodata

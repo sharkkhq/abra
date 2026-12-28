@@ -37,6 +37,7 @@ import "src/road.hydro" as aroad
 import "src/pairing.hydro" as apairing
 import "src/server.hydro" as aserver
 import "src/client.hydro" as aclient
+import "src/bridge.hydro" as bridge
 import "src/acp.hydro" as aacp
 import "tests/test_suite.hydro" as tsuite
 
@@ -162,6 +163,7 @@ emit_once aroad.text
 emit_once apairing.text
 emit_once aserver.text
 emit_once aclient.text
+emit_once bridge.text
 emit_once aacp.text
 emit_once tsuite.text
 
@@ -198,6 +200,7 @@ emit_once aroad.rodata
 emit_once apairing.rodata
 emit_once aserver.rodata
 emit_once aclient.rodata
+emit_once bridge.rodata
 emit_once aacp.rodata
 emit_once tsuite.rodata
 

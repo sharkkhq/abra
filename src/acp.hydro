@@ -4,6 +4,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "bridge.hydro" as bridge
 import "abra/version.hydro" as version
 import "json.hydro" as json
 import "tools.hydro" as tools
@@ -87,7 +88,7 @@ export struct AcpClient
 	activity_rd:     i64
 	activity_wr:     i64
 	activity_rx:     buf.Buf
-	activity_ready:  bool
+	bridge_state:    bridge.State
 	bridge_missing:  bool
 	mirrors:         buf.Buf
 	rx:              buf.Buf
@@ -1311,11 +1312,11 @@ end
 function _terminate_child(c: *AcpClient)
 	if c.activity_rd >= 0 then
 		local _r = host.fs_close(c.activity_rd)
-		local _w = host.fs_close(c.activity_wr)
+		if c.activity_wr >= 0 then local _w = host.fs_close(c.activity_wr) end
 		c.activity_rd = -1
 		c.activity_wr = -1
 	end
-	c.activity_ready = false
+	if c.bridge_state.pid > 0 then c.bridge_state.closed = true end
 	buf.buf_free(&c.activity_rx)
 	_clear_mirrors(c)
 	local slots = _terminal_slots(c)
@@ -1881,9 +1882,12 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 	ok = ok and buf.buf_push_i64(&params, host.proc_getpid())
 	ok = ok and buf.buf_push_cstr(&params, "/exe\",\"args\":[\"mcp\",\"--cwd\",")
 	ok = ok and buf.buf_push_json_str(&params, c.cwd.ptr, c.cwd.len)
+	host.mem_zero(&c.bridge_state as *u8, sizeof(bridge.State))
+	c.bridge_missing = false
 	if _activity_open(c) then
+		c.bridge_state.generation = host.time_mono_ns()
 		ok = ok and buf.buf_push_cstr(&params, ",\"--activity-pipe\",\"/proc/") and buf.buf_push_i64(&params, host.proc_getpid()) and
-			buf.buf_push_cstr(&params, "/fd/") and buf.buf_push_i64(&params, c.activity_wr) and buf.buf_push_byte(&params, 34)
+			buf.buf_push_cstr(&params, "/fd/") and buf.buf_push_i64(&params, c.activity_rd) and buf.buf_push_byte(&params, 34)
 	end
 	if c.recall_path.len > 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--recall\",")
@@ -1913,7 +1917,12 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 			end
 		end
 	end
-	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[]}]")
+	ok = ok and buf.buf_push_cstr(&params, "],\"env\":[")
+	if c.activity_rd >= 0 then
+		ok = ok and buf.buf_push_cstr(&params, "{\"name\":\"ABRA_BRIDGE_GENERATION\",\"value\":\"") and
+			buf.buf_push_u64(&params, c.bridge_state.generation) and buf.buf_push_cstr(&params, "\"}")
+	end
+	ok = ok and buf.buf_push_cstr(&params, "]}]")
 	local session_req: u64 = 2
 	if c.can_load_session and c.resume_session_id.len > 0 then
 		local common = params.len
@@ -2219,7 +2228,7 @@ function _read_usage(req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
 end
 
 // The provider starts Abra's MCP process and may close all inherited descriptors.
-// Keep a writer until disconnect so a provider can restart the tool process.
+// Keep a bootstrap writer until the coordinator confirms its own writer.
 function _activity_open(c: *AcpClient): bool
 	local fds: [2]i32
 	if host.pipe_create(&fds[0]) < 0 then return false end
@@ -2290,7 +2299,7 @@ function _mirror(c: *AcpClient, doc: *const json.JsonDoc, idx: i32, direct: bool
 		end
 		if not _str_eq_tok(doc, _get(doc, idx, "sessionUpdate"), "tool_call", 9) then return false end
 		// Antigravity can announce a call before starting the MCP process.
-		if not c.activity_ready and not buf.bytes_eq(name, len, "call_mcp_tool", 13) then return false end
+		if not bridge.ready(&c.bridge_state) and not buf.bytes_eq(name, len, "call_mcp_tool", 13) then return false end
 		if _str_eq_tok(doc, _get(doc, input, "ServerName"), "abra", 4) then
 			local tool, size = json.json_raw_slice(doc, _get(doc, input, "ToolName"))
 			if size == 0 then return false end
@@ -2355,11 +2364,22 @@ function _observe_tool(c: *AcpClient, ready: bool)
 end
 
 function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
-	if c.activity_rd < 0 then return end
+	if c.activity_rd < 0 or c.bridge_state.generation == 0 then return end
 	local chunk: [8192]u8
-	while true do
+	// A noisy coordinator must still yield to cancellation and ACP stdout.
+	for round in 0 ..< 64 do
 		local n = host.fd_read(c.activity_rd, &chunk[0], 8192)
 		if n == -4 then continue end
+		if n <= 0 and n ~= -11 and n ~= -35 then
+			c.bridge_state.closed = true
+			if c.activity_wr >= 0 then
+				local _writer = host.fs_close(c.activity_wr)
+				c.activity_wr = -1
+			end
+			local _remove = poll.remove(&c.poller, c.activity_rd)
+			local _closed = host.fs_close(c.activity_rd)
+			c.activity_rd = -1
+		end
 		if n <= 0 then break end
 		local start: usize = 0
 		for i in 0 ..< n as usize do
@@ -2368,8 +2388,17 @@ function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStre
 			json.json_doc_init(&doc)
 			defer json.json_doc_free(&doc)
 			if buf.buf_push_bytes(&c.activity_rx, &chunk[start], i - start) and json.json_parse(&doc, c.activity_rx.ptr, c.activity_rx.len) then
-				c.activity_ready = true
-				if _get(&doc, 0, "activity") >= 0 then
+				local event = _get(&doc, 0, "bridge")
+				if event >= 0 then
+					local p, size = json.json_raw_slice(&doc, event)
+					bridge.observe(&c.bridge_state, _get_num(&doc, 0, "generation"), _get_num(&doc, 0, "pid"), p, size)
+					// After the coordinator opens /proc/.../fd/<reader>, drop our
+					// bootstrap writer so even SIGKILL is observable as EOF.
+					if c.bridge_state.pid > 0 and c.activity_wr >= 0 then
+						local _closed = host.fs_close(c.activity_wr)
+						c.activity_wr = -1
+					end
+				elseif _get(&doc, 0, "activity") >= 0 then
 					progress.mark_progress(c.progress)
 					progress.activity(c.progress, 0, progress.RELAY, c.activity_rx.ptr, c.activity_rx.len)
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
@@ -2387,6 +2416,56 @@ function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStre
 		end
 		if start < n as usize then local _tail = buf.buf_push_bytes(&c.activity_rx, &chunk[start], (n as usize) - start) end
 	end
+end
+
+export function bridge_warning(c: *AcpClient): *const u8
+	return bridge.warning(&c.bridge_state)
+end
+
+export function bridge_status(c: *AcpClient, out: *buf.Buf): bool
+	_activity_drain(c, 0 as *AcpPromptReq, 0 as *MessageStream)
+	return bridge.status(&c.bridge_state, out)
+end
+
+// Only the caller starting a new user turn may replace the session. Never
+// resend a prompt after it may have run tools or generated visible output.
+export function bridge_retry(c: *AcpClient): bool
+	if c.bridge_state.generation == 0 then return false end
+	_activity_drain(c, 0 as *AcpPromptReq, 0 as *MessageStream)
+	if bridge.ready(&c.bridge_state) then
+		c.bridge_missing = false
+		c.bridge_state.denied = false
+	elseif c.bridge_missing or c.bridge_state.closed then
+		_drain_stderr(c)
+		if bridge.policy(&c.stderr_tail) then c.bridge_state.denied = true end
+	end
+	return not c.bridge_state.denied and (c.bridge_missing or c.bridge_state.closed)
+end
+
+function _bridge_finish(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
+	local state = &c.bridge_state
+	if state.generation == 0 then return end
+	_activity_drain(c, req, stream)
+	// Gemini may never launch MCP for a text-only turn. Copilot can
+	// acknowledge the prompt slightly before its lazy MCP launch finishes.
+	if not bridge.ready(state) then
+		_drain_stderr(c)
+		if bridge.policy(&c.stderr_tail) then state.denied = true end
+	end
+	if not c.copilot and state.pid == 0 and not state.denied then return end
+	local deadline = host.time_mono_ns() + 300000000
+	while not bridge.ready(state) and not state.closed and not state.expired and not state.denied do
+		if progress.tick(c.progress) then return end
+		if host.time_mono_ns() >= deadline then break end
+		local mask: u32 = 0
+		local _wait = host.poll_fds(&c.activity_rd, 1, 20, &mask)
+		_activity_drain(c, req, stream)
+		_drain_stderr(c)
+		if not bridge.ready(state) and bridge.policy(&c.stderr_tail) then state.denied = true end
+	end
+	c.bridge_missing = not bridge.ready(state)
+	state.expired = c.bridge_missing
+	bridge.record(state, c.envp)
 end
 
 struct MessageStream
@@ -2747,11 +2826,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		while ls > 0 do
 			local ps = _process_prompt_line(c, req, &line, pid_req, &stream)
 			if ps > 0 then
-				// Copilot can launch MCP lazily, or finish with only task enabled.
-				if c.copilot and c.activity_rd >= 0 and not c.activity_ready then
-					_activity_drain(c, req, &stream)
-					c.bridge_missing = not c.activity_ready and cancel_until == 0
-				end
+				if cancel_until == 0 then _bridge_finish(c, req, &stream) end
 				return true
 			elseif ps < 0 then
 				if cancel_until == 0 then local _pc = _send_cancel(c) end

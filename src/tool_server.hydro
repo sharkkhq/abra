@@ -9,6 +9,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "bridge.hydro" as bridge
 import "abra/version.hydro" as appver
 import "json.hydro" as json
 import "rpc.hydro" as rpc
@@ -61,6 +62,7 @@ struct Server
 	schema: json.JsonDoc
 	resp: buf.Buf
 	initialized: bool
+	generation: u64
 	activity: *Output
 	loop: poll.Poller
 	jobs: *Job
@@ -306,6 +308,17 @@ export function send(o: *Output, p: *const u8, n: usize): bool
 	if wrote == -4 or wrote == -11 then wrote = 0 end
 	if wrote < 0 then return false end
 	return buf.buf_push_bytes(&o.queued, &p[wrote as usize], n - (wrote as usize)) and poll.modify(o.loop, o.fd, 2, o as u64) == 0
+end
+
+function lifecycle(s: *Server, event: *const u8)
+	if s.generation == 0 or s.worker or s.activity.fd < 0 then return end
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 128) then return end
+	defer buf.buf_free(&frame)
+	local _sent = buf.buf_push_cstr(&frame, "{\"bridge\":\"") and buf.buf_push_cstr(&frame, event) and
+		buf.buf_push_cstr(&frame, "\",\"generation\":") and buf.buf_push_u64(&frame, s.generation) and
+		buf.buf_push_cstr(&frame, ",\"pid\":") and buf.buf_push_i64(&frame, s.owner as i64) and
+		buf.buf_push_cstr(&frame, "}\n") and send(s.activity, frame.ptr, frame.len)
 end
 
 function write_resp(s: *Server): bool
@@ -875,7 +888,9 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if not buf.buf_push_cstr(&s.resp, "}}" as *const u8) then
 			return false
 		end
-		return finish_result(s)
+		if not finish_result(s) then return false end
+		lifecycle(s, "initialized")
+		return true
 	end
 
 	if tok_str_eq(&doc, m_i, "ping" as *const u8, 4) then
@@ -914,7 +929,9 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 		if not buf.buf_push_byte(&s.resp, 125) then
 			return false
 		end
-		return finish_result(s)
+		if not finish_result(s) then return false end
+		lifecycle(s, "catalog")
+		return true
 	end
 
 	if tok_str_eq(&doc, m_i, "tools/call" as *const u8, 10) then
@@ -1006,6 +1023,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			buf.bytes_eq(name_buf.ptr, name_buf.len, "search", 6) or buf.bytes_eq(name_buf.ptr, name_buf.len, "grep", 4) or buf.bytes_eq(name_buf.ptr, name_buf.len, "bash", 4)
 		if parallel and launch(s, &doc, id_i, token, reading) then
 			if not s.worker then
+				lifecycle(s, "tool")
 				s.jobs.reserved = slots
 				s.reserved += slots
 				if not background then return true end
@@ -1040,6 +1058,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			tout.worker_owner = s.owner
 		end
 		if background then tout.on_child = child_result end
+		lifecycle(s, "tool")
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
 		s.timed_out = tout.timed_out
 		if background then
@@ -1128,6 +1147,8 @@ export function tool_server_run(
 	s.watch_input = input == 0
 	s.output.fd = 1
 	if not watch(&s.output, &s.loop) or (activity.fd >= 0 and not watch(activity, &s.loop)) then return false end
+	if activity.fd >= 0 then s.generation = bridge.generation() end
+	lifecycle(&s, "started")
 	local rx: rpc.LineReader
 	host.mem_zero(&rx as *u8, sizeof(rpc.LineReader))
 	local line: buf.Buf
@@ -1183,6 +1204,7 @@ export function tool_server_run(
 		end
 		if not ok then return false end
 	end
+	lifecycle(&s, "closed")
 	// The activity reader is optional. Let an active reader catch up, but
 	// don't hold the MCP process open after the client has all its replies.
 	while activity.queued.len > 0 and host.poll_fd_write(activity.fd, progress.WAIT_MS) > 0 do

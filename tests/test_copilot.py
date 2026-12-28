@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 
@@ -56,10 +57,29 @@ def copilot():
             if servers:
                 assert len(servers) == 1 and servers[0]['name'] == 'abra'
                 server = servers[0]
-                if not (home / 'blocked').exists():
-                    pipe = server['args'][server['args'].index('--activity-pipe') + 1]
-                    with open(pipe, 'w') as activity:
-                        activity.write('{}\n')
+                pipe = server['args'][server['args'].index('--activity-pipe') + 1]
+                generation = int(server['env'][0]['value'])
+                fault = (home / 'blocked').read_text() if (home / 'blocked').exists() else 'healthy'
+                activity = open(pipe, 'w', buffering=1)
+
+                def emit(event, gen=generation, pid=os.getpid()):
+                    print(json.dumps(dict(bridge=event, generation=gen, pid=pid)), file=activity)
+
+                print('{}', file=activity)
+                if fault == 'policy':
+                    print('MCP blocked by organization policy: sensitive-detail', file=sys.stderr, flush=True)
+                elif fault != 'lazy':
+                    for step in ('started', 'initialized', 'catalog'):
+                        if fault == '':
+                            emit(step, generation - 1)
+                        elif fault == 'partial' and step == 'catalog':
+                            emit(step, pid=os.getpid() + 1)
+                        else:
+                            emit(step)
+                    if fault == 'eof':
+                        activity.close()
+                    elif fault == 'closed':
+                        emit('closed')
                 if native_task:
                     assert '--subagents' in server['args'] and '--readonly' not in server['args']
             else:
@@ -97,6 +117,8 @@ def copilot():
             answer = 'OK'
             if prompt.endswith('blocked bridge'):
                 answer = 'No tools available'
+            elif prompt.endswith('probe bridge'):
+                answer = str(os.getpid())
             elif prompt.endswith('retry bridge'):
                 assert 'No tools available' in prompt and prompt.count('blocked bridge') == 1
             elif prompt.endswith('draft migration'):
@@ -202,6 +224,10 @@ def copilot():
         else:
             raise AssertionError(method)
         print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
+        if method == 'session/prompt' and fault == 'lazy':
+            time.sleep(.05)
+            for event in ('started', 'initialized', 'catalog'):
+                emit(event)
     return 0
 
 
@@ -336,6 +362,9 @@ def test(cmd, work):
     # An older seat cache has no capacity fields. Learn the live tier from
     # config_option_update, then keep aggregate billing out of replay.
     cache.write_text('\n'.join(['auto\t0', *cached[1:]]) + '\n')
+    log = work / 'metrics.jsonl'
+    log.touch()
+    env['ABRA_METRICS_LOG'] = str(log)
     server = subprocess.Popen([*cmd, 'serve', '--no-plugins', '--port', '0', '--token', 'local'],
                               env=env, cwd=work, stderr=subprocess.PIPE, text=True)
     try:
@@ -390,6 +419,20 @@ def test(cmd, work):
         (work / 'blocked').unlink()
         assert request(session + '/prompt', {'message': 'retry bridge'})['text'] == 'OK'
         assert len(request(session)['messages']) == 4
+
+        for fault, state, retry in [('partial', 'catalog_missing', True), ('eof', 'disconnected', True),
+                                    ('closed', 'disconnected', True), ('lazy', 'ready', False),
+                                    ('policy', 'policy_denied', False)]:
+            (work / 'blocked').write_text(fault)
+            session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']
+            first = request(session + '/prompt', {'message': 'probe bridge'})['text']
+            (work / 'blocked').unlink()
+            samples = [e for e in map(json.loads, log.read_text().splitlines()) if e.get('type') == 'acp_bridge']
+            assert samples[-1]['state'] == state, (fault, samples[-1])
+            assert 'sensitive-detail' not in str(samples)
+            second = request(session + '/prompt', {'message': 'probe bridge'})['text']
+            assert (first != second) == retry, (fault, first, second)
+            assert len(request(session)['messages']) == 4
 
         # Copilot can replay a proposal larger than the generic ACP 32 KiB cap.
         session = 'sessions/' + request('sessions', dict(model='github-copilot/auto'), status=201)['id']

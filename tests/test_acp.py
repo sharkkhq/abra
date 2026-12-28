@@ -157,7 +157,9 @@ def peer():
             mcp_server = server
             assert server['name'] == 'abra' and server['args'][0] == 'mcp'
             assert server['args'][1:3] == ['--cwd', params['cwd']]
-            assert server['env'] == [] and 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
+            generation, = server['env']
+            assert generation['name'] == 'ABRA_BRIDGE_GENERATION' and int(generation['value']) > 0
+            assert 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
             guidance = params['_meta']['antigravity']['systemPrompt']['append']
             if '--recall' in server['args']:
@@ -341,6 +343,27 @@ def peer():
                 with open('efforts', 'a') as f:
                     print(params['value'], file=f)
         send(id=req['id'], result=result)
+
+
+def bridge_lifecycle(cmd, work, env):
+    # Real MCP, including an asynchronous worker. Invalid requests must not
+    # establish readiness; only the coordinator reports admitted tool calls.
+    rd, wr = os.pipe()
+    proc = subprocess.Popen([*cmd, 'mcp', '--activity-pipe', f'/proc/{os.getpid()}/fd/{rd}'],
+                            cwd=work, env=dict(env, ABRA_BRIDGE_GENERATION='1234567'),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    os.close(wr)
+    calls = [('tools/list', {}), ('initialize', {}), ('tools/list', {}),
+             ('tools/call', dict(name='unknown')), ('tools/call', dict(name='read', arguments=dict(path='absent')))]
+    wire = ''.join(json.dumps(dict(jsonrpc='2.0', method=m, id=str(i), params=p)) + '\n'
+                   for i, (m, p) in enumerate(calls))
+    with os.fdopen(rd) as activity:
+        output, _ = proc.communicate(wire, timeout=8)
+        frames = [event for event in map(json.loads, activity) if 'bridge' in event]
+    replies = mcp_replies(output, calls)
+    assert 'error' in replies[0] and 'error' in replies[3]
+    assert [e['bridge'] for e in frames] == ['started', 'initialized', 'catalog', 'tool', 'closed'], frames
+    assert all(e == dict(bridge=e['bridge'], pid=proc.pid, generation=1234567) for e in frames)
 
 
 def native_tools(cmd, work, env):
@@ -808,6 +831,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
+        bridge_lifecycle(cmd, work, env)
         native_tools(cmd, work, env)
         with tempfile.TemporaryDirectory() as driver_dir:
             resume_acp(cmd, Path(driver_dir), env)

@@ -1,0 +1,142 @@
+// One bridge per ACP session. Only the local MCP coordinator emits lifecycle
+// records; neither ACP tool mirrors nor the legacy pipe probe prove readiness.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "metrics.hydro" as metrics
+
+export struct State
+	generation: u64
+	pid: u64
+	started: u64
+	initialized: u64
+	catalog: u64
+	tools: u64
+	closed: bool
+	denied: bool
+	expired: bool
+end
+
+region text
+
+// A standalone activity consumer still gets the original activity protocol.
+export function generation(): u64
+	local env: buf.Buf
+	if not buf.buf_init(&env, 0) then return 0 end
+	defer buf.buf_free(&env)
+	if not buf.read_file_all("/proc/self/environ", &env) then return 0 end
+	local i: usize = 0
+	while i < env.len do
+		local start = i
+		while i < env.len and env.ptr[i] ~= 0 do i += 1 end
+		if buf.bytes_starts_with(&env.ptr[start], i - start, "ABRA_BRIDGE_GENERATION=", 23) then
+			local value, ok = buf.parse_u64(&env.ptr[start + 23], i - start - 23)
+			if ok then return value end
+		end
+		i += 1
+	end
+	return 0
+end
+
+export function observe(s: *State, gen: u64, pid: u64, event: *const u8, n: usize)
+	if gen == 0 or gen ~= s.generation or pid == 0 or pid > 4194304 or s.closed then return end
+	if s.pid == 0 then
+		if not buf.bytes_eq(event, n, "started", 7) then return end
+		s.pid = pid
+		s.started = host.time_mono_ns()
+	elseif s.pid ~= pid then return
+	elseif buf.bytes_eq(event, n, "closed", 6) then s.closed = true
+	elseif buf.bytes_eq(event, n, "initialized", 11) then
+		if s.initialized == 0 then s.initialized = host.time_mono_ns() end
+	elseif s.initialized ~= 0 then
+		if buf.bytes_eq(event, n, "catalog", 7) then
+			if s.catalog == 0 then s.catalog = host.time_mono_ns() end
+		elseif buf.bytes_eq(event, n, "tool", 4) then s.tools += 1 end
+	end
+end
+
+export function ready(s: *const State): bool
+	return not s.closed and (s.catalog ~= 0 or s.tools > 0)
+end
+
+function contains(p: *const u8, n: usize, word: *const u8): bool
+	local _pos, found = buf.bytes_find(p, n, word, buf.cstr_len(word), 0)
+	return found
+end
+
+// Only classify explicit MCP policy diagnostics. Never copy peer text into
+// warnings or metrics, and never infer denial from the assistant's prose.
+export function policy(tail: *const buf.Buf): bool
+	local line: [4096]u8
+	local n: usize = 0
+	for i in 0 ..< tail.len do
+		local ch = tail.ptr[i]
+		if ch >= 65 and ch <= 90 then ch += 32 end
+		if n < 4096 then line[n] = ch; n += 1 end
+		if ch == 10 or i + 1 == tail.len then
+			local p = &line[0]
+			if contains(p, n, "mcp") and (contains(p, n, "policy") or contains(p, n, "organization")) and
+				(contains(p, n, "denied") or contains(p, n, "disabled") or contains(p, n, "blocked") or
+				 contains(p, n, "not allowed") or contains(p, n, "disallowed")) then return true end
+			n = 0
+		end
+	end
+	return false
+end
+
+function phase(s: *const State): *const u8
+	if s.denied then return "policy_denied" end
+	if s.closed then return "disconnected" end
+	if ready(s) then return "ready" end
+	if s.generation == 0 then return "inactive" end
+	if s.initialized ~= 0 then
+		if s.expired then return "catalog_missing" end
+		return "initialized"
+	end
+	if s.started ~= 0 then
+		if s.expired then return "initialize_missing" end
+		return "started"
+	end
+	if s.expired then return "not_started" end
+	return "configured"
+end
+
+export function warning(s: *const State): *const u8
+	if s.denied then return "Abra MCP blocked by policy. Check organization MCP settings before reconnecting." end
+	if s.closed then return "Abra MCP disconnected. Next turn reconnects." end
+	if s.initialized ~= 0 then return "Abra MCP tool catalog not requested. Next turn reconnects." end
+	if s.started ~= 0 then return "Abra MCP did not initialize. Next turn reconnects." end
+	return "Provider did not start Abra MCP. Check connectivity and MCP policy. Next turn reconnects."
+end
+
+function elapsed(s: *const State, when_ns: u64): u64
+	if when_ns < s.generation then return 0 end
+	return (when_ns - s.generation) / 1000
+end
+
+export function status(s: *const State, out: *buf.Buf): bool
+	return buf.buf_push_cstr(out, "Abra MCP bridge: ") and buf.buf_push_cstr(out, phase(s)) and
+		buf.buf_push_cstr(out, " · generation ") and buf.buf_push_u64(out, s.generation) and
+		buf.buf_push_cstr(out, " · started/initialized/catalog (µs) ") and buf.buf_push_u64(out, elapsed(s, s.started)) and
+		buf.buf_push_byte(out, 47) and buf.buf_push_u64(out, elapsed(s, s.initialized)) and
+		buf.buf_push_byte(out, 47) and buf.buf_push_u64(out, elapsed(s, s.catalog)) and
+		buf.buf_push_cstr(out, " · tool calls ") and buf.buf_push_u64(out, s.tools)
+end
+
+export function record(s: *const State, envp: *const u64)
+	local path, size = buf.env_get(envp, "ABRA_METRICS_LOG", 16)
+	if size == 0 then return end
+	local b: buf.Buf
+	if not buf.buf_init(&b, 256) then return end
+	defer buf.buf_free(&b)
+	local _logged = buf.buf_push_cstr(&b, "{\"type\":\"acp_bridge\",\"state\":\"") and buf.buf_push_cstr(&b, phase(s)) and
+		buf.buf_push_cstr(&b, "\",\"generation\":") and buf.buf_push_u64(&b, s.generation) and
+		buf.buf_push_cstr(&b, ",\"started_us\":") and buf.buf_push_u64(&b, elapsed(s, s.started)) and
+		buf.buf_push_cstr(&b, ",\"initialized_us\":") and buf.buf_push_u64(&b, elapsed(s, s.initialized)) and
+		buf.buf_push_cstr(&b, ",\"catalog_us\":") and buf.buf_push_u64(&b, elapsed(s, s.catalog)) and
+		buf.buf_push_cstr(&b, ",\"tool_calls\":") and buf.buf_push_u64(&b, s.tools) and
+		buf.buf_push_byte(&b, 125) and metrics.emit_jsonl(path, b.ptr, b.len)
+end
+
+end
