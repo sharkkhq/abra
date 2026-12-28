@@ -664,7 +664,7 @@ def shared_clients(cmd, root, provider):
         request(scratch + '/mcp/reconnect', [], status=400)
         assert isinstance(request(scratch + '/mcp/reconnect', {'server': ''})['text'], str)
         assert isinstance(request(scratch + '/mcp/reconnect', {})['text'], str)
-        assert isinstance(request(scratch + '/mcp/reconnect', {'server': 'missing'})['text'], str)
+        assert 'MCP server' in request(scratch + '/mcp/reconnect', {'server': 'missing'}, status=400)['error']
         assert request(scratch + '/mcp') == mcp
         assert request(scratch + '/command', {'line': '/hello ok'})['notices'] == [{'level': 'info', 'message': 'ok'}]
         assert request(scratch + '/tool', {'name': 'write', 'arguments': {'path': 'skill:abra', 'content': 'x'}})['isError']

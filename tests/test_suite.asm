@@ -4,6 +4,7 @@
 import "std/host_exe.asm" as exe
 import "std/net/mcp.hydro" as mcp
 import "std/parse/code_scan.hydro" as code_scan
+import "std/scan.hydro" as scan_std
 import "std/toml.hydro" as toml_std
 import "asm/host.asm" as host
 import "asm/chai_bridge.asm" as chai_bridge
@@ -127,6 +128,8 @@ main:
 		ret
 	end
 
+emit_once scan_std.text
+emit_once scan_std.rodata
 emit_once host.text
 emit_once host.rodata
 emit_once chai_bridge.text

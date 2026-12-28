@@ -4159,6 +4159,7 @@ function _finish(srv: *AbraServer, s: *ServerSession, text: *const buf.Buf, ok: 
 				p.state = REPLY
 				if not ok or not buf.buf_push_cstr(&p.output, "event: done\ndata: ") or not buf.buf_push_bytes(&p.output, text.ptr, text.len) or not buf.buf_push_cstr(&p.output, "\n\n") then p.closing = true end
 			elseif ok then local _reply = _send_json_body(p, 200, text)
+			elseif s.operation == MCP_RECONNECT and text.len > 0 then local _rejected = _send_json_body(p, 400, text)
 			else local _err = _send_error(p, 400, "operation failed or unavailable") end
 			_arm(srv, p)
 		end
@@ -4289,7 +4290,7 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 				s.uncertain = c.uncertain ~= 0
 				s.warm_wire = c.warm_wire as u8
 			end
-			if not ok then text.len = 0 end
+			if not ok and not (s.operation == MCP_RECONNECT and c.status == (REJECTED as i64)) then text.len = 0 end
 			if c.status < 0 and s.file.len > 0 then
 				unlock(s)
 				s.cold = true

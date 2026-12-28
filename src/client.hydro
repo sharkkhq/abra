@@ -28,9 +28,8 @@ export struct RemoteClient
 	sessions: buf.Buf
 	capabilities: buf.Buf
 	last_error: buf.Buf
-	session_id: buf.Buf
 end
-const assert(sizeof(RemoteClient) == 392)
+const assert(sizeof(RemoteClient) == 368)
 
 export struct _ReqArgs
 	c:          *const RemoteClient
@@ -211,7 +210,6 @@ export function client_free(c: *RemoteClient)
 	buf.buf_free(&c.sessions)
 	buf.buf_free(&c.capabilities)
 	buf.buf_free(&c.last_error)
-	buf.buf_free(&c.session_id)
 	c.insecure = 0
 	c.include_messages = 0
 	c.road = false
@@ -752,33 +750,24 @@ export function save_allonsy(c: *const RemoteClient, id: *const buf.Buf, previou
 	return _req_exec(&r, &resp) == 0 and _resp_ok(&resp)
 end
 
-export function client_set_session(c: *RemoteClient, id: *const buf.Buf): bool
-	if (c as u64) == 0 or (id as u64) == 0 then return false end
-	buf.buf_clear(&c.session_id)
-	return buf.buf_push_bytes(&c.session_id, id.ptr, id.len)
-end
-
-export function client_mcp(c: *RemoteClient, reconnect: bool, name: *const buf.Buf, out: *buf.Buf): bool
+export function client_mcp(c: *RemoteClient, id: *const buf.Buf, reconnect: bool, name: *const buf.Buf, out: *buf.Buf): bool
 	if (c as u64) == 0 or (out as u64) == 0 then return false end
 	c.last_status = 0
 	buf.buf_clear(&c.last_error)
 	buf.buf_clear(out)
-	if c.session_id.len == 0 then return false end
+	if id.len == 0 then return false end
 	local r: _ReqArgs
 	local method: *const u8 = "GET"
 	local suffix: *const u8 = "/mcp"
 	if reconnect then method = "POST"; suffix = "/mcp/reconnect" end
 	if not _req_init(&r, c, method, buf.cstr_len(method), 0) then return false end
 	defer _req_free(&r)
-	if not _req_url_session(&r, c.session_id.ptr, c.session_id.len, suffix) then return false end
+	if not _req_url_session(&r, id.ptr, id.len, suffix) then return false end
 	local body: buf.Buf
+	if not buf.buf_init(&body, 0) then return false end
+	defer buf.buf_free(&body)
 	if reconnect then
-		if not buf.buf_init(&body, 0) then return false end
-		defer buf.buf_free(&body)
-		local ptr: *const u8 = 0 as *const u8
-		local n: usize = 0
-		if (name as u64) ~= 0 then ptr = name.ptr; n = name.len end
-		if not buf.buf_push_cstr(&body, "{\"server\":") or not buf.buf_push_json_str(&body, ptr, n) or not buf.buf_push_byte(&body, 125) then return false end
+		if not buf.buf_push_cstr(&body, "{\"server\":") or not buf.buf_push_json_str(&body, name.ptr, name.len) or not buf.buf_push_byte(&body, 125) then return false end
 		r.body = body.ptr; r.body_len = body.len
 	end
 	local resp: http.HttpResp

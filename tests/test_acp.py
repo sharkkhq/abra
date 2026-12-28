@@ -362,8 +362,10 @@ def bridge_lifecycle(cmd, work, env):
         frames = [event for event in map(json.loads, activity) if 'bridge' in event]
     replies = mcp_replies(output, calls)
     assert 'error' in replies[0] and 'error' in replies[3]
-    assert [e['bridge'] for e in frames] == ['started', 'initialized', 'catalog', 'tool', 'closed'], frames
-    assert all(e == dict(bridge=e['bridge'], pid=proc.pid, generation=1234567) for e in frames)
+    assert [e['bridge'] for e in frames] == ['started', 'initialized', 'catalog', 'tool', 'completed', 'closed'], frames
+    assert frames[0]['control'] >= 0
+    assert all(e == dict(bridge=e['bridge'], pid=proc.pid, generation=1234567, control=frames[0]['control'],
+                         count=len(replies[2]['result']['tools'])) for e in frames)
 
 
 def native_tools(cmd, work, env):
