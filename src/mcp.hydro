@@ -338,52 +338,88 @@ function stdio_recv_ndjson(c: *McpClient, out_body: *buf.Buf): i32
 	return -1
 end
 
+// Non-blocking pumps handle at most this many frames and leave the rest queued,
+// all within one deadline, so a flood of server requests cannot stall the caller.
+const PUMP_FRAMES: u32 = 256
+const PUMP_NS: u64 = 200000000
+// Stop pulling stdout while this much is already queued; the pipe pushes back.
+const RX_BACKLOG: usize = 1048576
+
+const PUMP_IDLE: i32 = 0
+const PUMP_REPLY: i32 = 1
+const PUMP_END: i32 = -1
+
+function pump_fail(c: *McpClient, msg: *const u8): i32
+	buf.buf_clear(&c.last_err)
+	local _err = buf.buf_push_cstr(&c.last_err, msg)
+	return PUMP_END
+end
+
+// A complete frame is still queued, e.g. after a bounded pump stopped early.
+function rx_ready(c: *McpClient): bool
+	if c.rx.len == 0 then return false end
+	local fv: mcp.FrameView
+	return mcp.frame_ndjson_decode(c.rx.ptr, c.rx.len as u64, &fv) ~= mcp.ERR_INCOMPLETE
+end
+
 // Read whatever stdout already holds without blocking and handle server-initiated
 // messages (pings, list_changed). Stale replies to abandoned requests are dropped
 // unless `keep` is set, in which case processing stops at the first response so a
-// later await can consume it. Returns true when a response or EOF is pending.
-function stdio_pump(c: *McpClient, keep: bool): bool
-	if c.transport ~= MCP_TRANS_STDIO or c.connected == 0 or c.rd_fd < 0 then return false end
+// later await can consume it. Returns PUMP_REPLY when such a response is queued,
+// PUMP_END (with last_err set) on EOF, a corrupt frame or a failed ping reply, and
+// PUMP_IDLE otherwise; frames beyond the work bound or deadline stay queued.
+function stdio_pump(c: *McpClient, keep: bool, deadline: u64): i32
+	if c.transport ~= MCP_TRANS_STDIO or c.connected == 0 or c.rd_fd < 0 then return PUMP_IDLE end
 	stderr_drain(c)
 	local eof = false
 	local tmp: [8192]u8
 	for i in 0 ..< 64 do
+		if c.rx.len >= RX_BACKLOG then break end
 		local n = host.fd_read(c.rd_fd, &tmp[0], 8192)
 		if n == -4 then continue end
 		if n == 0 then eof = true; break end
 		if n < 0 then break end
-		if not buf.buf_push_bytes(&c.rx, &tmp[0], n as usize) then return true end
+		if not buf.buf_push_bytes(&c.rx, &tmp[0], n as usize) then return pump_fail(c, "out of memory reading server output") end
 	end
 	local frame: buf.Buf
-	if not buf.buf_init(&frame, 0) then return true end
+	if not buf.buf_init(&frame, 0) then return pump_fail(c, "out of memory reading server output") end
 	defer buf.buf_free(&frame)
+	local work: u32 = 0
 	while c.rx.len > 0 do
 		local fv: mcp.FrameView
 		local st = mcp.frame_ndjson_decode(c.rx.ptr, c.rx.len as u64, &fv)
 		if st == mcp.ERR_INCOMPLETE then break end
-		if st ~= mcp.OK then return true end
+		if st ~= mcp.OK then return pump_fail(c, "invalid frame from server") end
 		local msg: mcp.RpcMessage
 		local body = &c.rx.ptr[fv.body_off as usize]
 		local decoded = mcp.decode_message(body, fv.body_len, &msg) == mcp.OK
-		if decoded and (msg.kind == mcp.RESULT or msg.kind == mcp.ERROR) and keep then return true end
+		if decoded and (msg.kind == mcp.RESULT or msg.kind == mcp.ERROR) and keep then return PUMP_REPLY end
+		if work >= PUMP_FRAMES or host.time_mono_ns() >= deadline then return PUMP_IDLE end
+		work += 1
 		buf.buf_clear(&frame)
-		if not buf.buf_push_bytes(&frame, body, fv.body_len as usize) then return true end
+		if not buf.buf_push_bytes(&frame, body, fv.body_len as usize) then return pump_fail(c, "out of memory reading server output") end
 		consume_rx(c, fv.consumed as usize)
-		if decoded and msg.kind ~= mcp.RESULT and msg.kind ~= mcp.ERROR then
-			// Offsets in msg are relative to the body, which frame now holds.
-			local _h = handle_message(c, frame.ptr, frame.len, &msg, host.time_mono_ns() + 200000000)
+		// Offsets in msg are relative to the body, which frame now holds. A ping
+		// reply that could not be written whole leaves stdin unusable.
+		if decoded and msg.kind ~= mcp.RESULT and msg.kind ~= mcp.ERROR and not handle_message(c, frame.ptr, frame.len, &msg, deadline) then
+			return pump_fail(c, "could not reply to server ping")
 		end
 	end
-	return eof
+	if eof then return pump_fail(c, "server closed stdout") end
+	return PUMP_IDLE
 end
 
 // Collect the reply to `id` from already-buffered stdout without blocking.
-// Returns 1 when it has not arrived yet; other replies are dropped.
-function stdio_take(c: *McpClient, id: i64, out: *buf.Buf): i32
+// Returns 1 when it has not arrived yet, including when the work bound or
+// deadline left frames queued; other replies are dropped.
+function stdio_take(c: *McpClient, id: i64, out: *buf.Buf, deadline: u64): i32
 	local frame: buf.Buf
 	if not buf.buf_init(&frame, 0) then return -1 end
 	defer buf.buf_free(&frame)
+	local work: u32 = 0
 	while c.rx.len > 0 do
+		if work >= PUMP_FRAMES or host.time_mono_ns() >= deadline then break end
+		work += 1
 		local fv: mcp.FrameView
 		local st = mcp.frame_ndjson_decode(c.rx.ptr, c.rx.len as u64, &fv)
 		if st == mcp.ERR_INCOMPLETE then break end
@@ -405,7 +441,11 @@ function stdio_take(c: *McpClient, id: i64, out: *buf.Buf): i32
 			local _err = buf.buf_push_bytes(&c.last_err, &frame.ptr[msg.error_msg.off as usize], msg.error_msg.len as usize)
 			return -2
 		end
-		if msg.kind ~= mcp.RESULT and msg.kind ~= mcp.ERROR and not handle_message(c, frame.ptr, frame.len, &msg, host.time_mono_ns() + 200000000) then return -1 end
+		if msg.kind ~= mcp.RESULT and msg.kind ~= mcp.ERROR and not handle_message(c, frame.ptr, frame.len, &msg, deadline) then
+			buf.buf_clear(&c.last_err)
+			local _err = buf.buf_push_cstr(&c.last_err, "could not reply to server ping")
+			return -1
+		end
 	end
 	return 1
 end
@@ -1321,6 +1361,13 @@ export function available(r: *Registry, name: *const u8, n: usize): bool
 	return (s as u64) ~= 0 and not s.disabled and not s.hidden
 end
 
+// A configured server that is enabled, whether or not the model can see it.
+export function configured(r: *Registry, name: *const buf.Buf): bool
+	if (r as u64) == 0 or (name as u64) == 0 then return false end
+	local s = lookup(r, name.ptr, name.len)
+	return (s as u64) ~= 0 and not s.disabled
+end
+
 function toml_string(ev: *toml.TomlEvent, dst: *buf.Buf): bool
 	if ev.kind ~= toml.TOML_KV_STR or not buf.buf_reserve(dst, ev.val_len as usize + 1) then return false end
 	local n, ok = toml.unescape(ev.val_ptr as *const u8, ev.val_len as usize, &dst.ptr[dst.len], dst.cap - dst.len)
@@ -1822,7 +1869,7 @@ function finish(s: *Server, ui: *progress.Progress): bool
 	local caps: buf.Buf
 	if not buf.buf_init(&caps, 0) then drop(s); return false end
 	defer buf.buf_free(&caps)
-	local _pending = stdio_pump(c, true)
+	local _pending = stdio_pump(c, true, host.time_mono_ns() + PUMP_NS)
 	return complete(s, stdio_await(c, s.init_id, &caps), &caps, false)
 end
 
@@ -1831,18 +1878,24 @@ function poll_pending(s: *Server)
 	if s.init_id == 0 then return end
 	local c = &s.client
 	c.progress = 0 as *progress.Progress
-	local eof = stdio_pump(c, true)
+	local deadline = host.time_mono_ns() + PUMP_NS
+	// EOF, a corrupt frame or a half-written ping reply ends the session; the
+	// pump has already explained why in last_err.
+	if stdio_pump(c, true, deadline) == PUMP_END then
+		error_stderr(c)
+		start_failed(s)
+		return
+	end
 	local caps: buf.Buf
 	if not buf.buf_init(&caps, 0) then return end
 	defer buf.buf_free(&caps)
-	local rc = stdio_take(c, s.init_id, &caps)
+	local rc = stdio_take(c, s.init_id, &caps, deadline)
 	if rc ~= 1 then
 		local _done = complete(s, rc, &caps, true)
 		return
 	end
 	buf.buf_clear(&c.last_err)
-	if eof then local _err = buf.buf_push_cstr(&c.last_err, "server closed stdout")
-	elseif not client_alive(c) then local _err = buf.buf_push_cstr(&c.last_err, "server exited")
+	if not client_alive(c) then local _err = buf.buf_push_cstr(&c.last_err, "server exited")
 	elseif c.timeout_ms > 0 and (host.time_mono_ns() - c.started) / 1000000 >= c.timeout_ms then local _err = buf.buf_push_cstr(&c.last_err, "request timed out")
 	else return end
 	error_stderr(c)
@@ -1857,7 +1910,7 @@ function ensure(r: *Registry, s: *Server, ui: *progress.Progress): i32
 	end
 	// Stale replies are discarded; stdout EOF or a corrupt frame means the
 	// session is over even if the process is still running.
-	if c.connected ~= 0 and (not client_alive(c) or stdio_pump(c, false)) then drop(s) end
+	if c.connected ~= 0 and (not client_alive(c) or stdio_pump(c, false, host.time_mono_ns() + PUMP_NS) == PUMP_END) then drop(s) end
 	if c.connected ~= 0 then return 0 end
 	if s.retry_at > host.time_mono_ns() then return RC_BACKOFF end
 	if open(r, s, ui) then return 0 end
@@ -1872,9 +1925,7 @@ function cache_fresh(s: *Server): bool
 		return false
 	end
 	// EOF or a corrupt frame ends the session even while the process lives on.
-	if stdio_pump(c, false) then
-		buf.buf_clear(&c.last_err)
-		local _err = buf.buf_push_cstr(&c.last_err, "server closed stdout")
+	if stdio_pump(c, false, host.time_mono_ns() + PUMP_NS) == PUMP_END then
 		error_stderr(c)
 		record(s, E_TRANSPORT)
 		drop(s)
@@ -1884,6 +1935,8 @@ function cache_fresh(s: *Server): bool
 		buf.buf_clear(&s.cache)
 		return false
 	end
+	// A bounded pump may have left a list_changed notification unread.
+	if rx_ready(c) then return false end
 	// Without a push channel, a session cache can only be trusted for a while.
 	if s.list_changed and c.transport == MCP_TRANS_STDIO then return true end
 	return host.time_mono_ns() - s.cache_at < CACHE_TTL_NS

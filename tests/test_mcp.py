@@ -44,7 +44,9 @@ def serve():
 
     ready = False
     while (req := read()) is not None:
-        method = req['method']
+        method = req.get('method')
+        if method is None:
+            continue  # a reply to one of our pings
         if method == 'notifications/initialized':
             ready = True
             if '--chatty' in sys.argv:
@@ -149,6 +151,21 @@ def serve():
                 reply = dict(jsonrpc='2.0', id=req['id'], result=dict(content=[dict(type='text', text='notified')]))
                 os.write(1, (json.dumps(reply) + '\n' + json.dumps(dict(jsonrpc='2.0', method='notifications/tools/list_changed')) + '\n').encode())
                 continue
+            if name in ('flood', 'stall'):
+                # More pings than one bounded pump handles, queued behind the reply
+                # and ahead of a tools change; 'stall' stops reading stdin, so its
+                # large ping replies soon block.
+                reply = dict(jsonrpc='2.0', id=req['id'], result=dict(content=[dict(type='text', text=name)]))
+                pad = 'p' * 4000 if name == 'stall' else ''
+                lines = [reply] + [dict(jsonrpc='2.0', method='ping', id=f'{pad}{i}' if pad else i) for i in range(400 if pad else 1000)]
+                lines.append(dict(jsonrpc='2.0', method='notifications/tools/list_changed'))
+                data = ''.join(json.dumps(line) + '\n' for line in lines).encode()
+                if name == 'flood':
+                    os.write(1, data)
+                    continue
+                threading.Thread(target=lambda: open(1, 'wb', closefd=False).write(data), daemon=True).start()
+                time.sleep(30)
+                return
             if name == 'rpc-error':
                 print(json.dumps(dict(jsonrpc='2.0', id=req['id'], error=dict(code=-32602, message='bad input'))), flush=True)
                 continue
@@ -578,6 +595,23 @@ enabled = false
     text = texts(replies)
     assert text[0] == text[1] == text[3] == text[4] and 'echo' in text[0] and text[2] == 'notified', text
     assert len((cwd / 'lists').read_text().splitlines()) == 2
+    # A ping flood is handled in bounded slices without serving a catalog that a
+    # list_changed queued behind the pings has already replaced.
+    lists = len((cwd / 'lists').read_text().splitlines())
+    _, replies = bridge([], discover, ('mcp', dict(server='fixture', tool='flood')), discover, discover, discover)
+    text = texts(replies)
+    assert not any(r['result']['isError'] for r in replies) and text[1] == 'flood', text
+    assert all('echo' in t for t in text[:1] + text[2:]), text
+    assert len((cwd / 'lists').read_text().splitlines()) >= lists + 2
+    # A server that stops reading stdin mid-flood cannot stall idle pumps: a ping
+    # reply that cannot be written ends the session within one short deadline.
+    began = time.monotonic()
+    _, replies = bridge([], discover, ('mcp', dict(server='fixture', tool='stall')), *[discover] * 6)
+    elapsed = time.monotonic() - began
+    text = texts(replies)
+    assert not any(r['result']['isError'] for r in replies) and text[1] == 'stall', text
+    assert all('echo' in t for t in text[:1] + text[2:]), text
+    assert elapsed < 4, elapsed
     # Read-only discovery is replayed once on a fresh process after an in-flight crash.
     count = len(starts.read_text().splitlines())
     with_flag('--list-crash-once')
