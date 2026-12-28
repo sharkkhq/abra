@@ -146,6 +146,21 @@ def copilot():
                     notify('agent_message_chunk', content=dict(type='text', text=part))
             elif prompt.endswith('repair composer'):
                 notify('session_info_update', title='You are Abra')
+            elif prompt.endswith('parallel workers'):
+                assert native_task
+                for worker in ('left', 'right'):
+                    notify('tool_call', toolCallId=worker, title='Review', status='pending',
+                           rawInput=dict(agent_type='general-purpose', description='Review', prompt='Check'))
+                for worker in ('left', 'right', 'left'):
+                    notify('agent_message_chunk', messageId=worker, content=dict(type='text', text='child ' + worker))
+                notify('tool_call_update', toolCallId='left', status='completed', rawOutput='done')
+                notify('tool_call_update', toolCallId='left', status='completed', rawOutput='done')
+                notify('agent_message_chunk', messageId='right', content=dict(type='text', text='child tail'))
+                notify('tool_call_update', toolCallId='right', status='failed', rawOutput='failed')
+                notify('tool_call', toolCallId='bg', title='Monitor', status='pending',
+                       rawInput=dict(agent_type='general-purpose', mode='background', prompt='Monitor'))
+                notify('agent_message_chunk', messageId='parent', content=dict(type='text', text='Parent '))
+                notify('tool_call_update', toolCallId='bg', status='completed', rawOutput='done')
             elif prompt.endswith('task flags'):
                 assert native_task == (not prompt.endswith('no task flags'))
                 assert ('Prefer native task' in params['prompt'][1]['text']) == native_task
@@ -220,6 +235,8 @@ def test(cmd, work):
     policy.unlink()
     # Copilot's native task tool may accompany abra only in writable subagent sessions.
     model = ['--model', 'github-copilot/auto']
+    reply = run(*model, '--subagents', '-p', 'parallel workers').strip()
+    assert reply == 'Parent OK', reply
     events = run(*model, '--subagents', '--mode', 'json', '-p', 'task flags')
     calls = [e for e in map(json.loads, events.splitlines()) if e.get('type') == 'tool_call']
     assert [(e['tool'], e['output']) for e in calls] == [('task', 'Check code')], calls

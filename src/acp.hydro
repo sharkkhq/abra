@@ -2390,8 +2390,44 @@ end
 
 struct MessageStream
 	id: buf.Buf
+	sync_tasks: buf.Buf
 	between: bool
 	has_text: bool
+end
+
+// Copilot multiplexes native task replies onto the parent's ACP stream. A
+// synchronous task blocks the parent until its matching tool result arrives.
+function _track_sync_task(tasks: *buf.Buf, doc: *const json.JsonDoc, update: i32, status: i32): bool
+	local id, n = json.json_raw_slice(doc, _get(doc, update, "toolCallId"))
+	if n == 0 then return true end
+	local input = _get(doc, update, "rawInput")
+	local background, _known = json.json_as_bool_loose(doc, _get(doc, update, "background"))
+	local done = _str_eq_tok(doc, status, "completed", 9) or _str_eq_tok(doc, status, "failed", 6) or
+		_str_eq_tok(doc, status, "cancelled", 9) or background or _str_eq_tok(doc, _get(doc, input, "mode"), "background", 10)
+	if not done and _get(doc, input, "agent_type") < 0 then return true end
+	local ids = tasks.ptr as *buf.Buf
+	local count = tasks.len / sizeof(buf.Buf)
+	for i in 0 ..< count do
+		if not buf.bytes_eq(ids[i].ptr, ids[i].len, id, n) then continue end
+		if done then
+			buf.buf_free(&ids[i])
+			if i + 1 < count then ids[i] = ids[count - 1] end
+			tasks.len -= sizeof(buf.Buf)
+		end
+		return true
+	end
+	if done then return true end
+	local entry: buf.Buf
+	if not buf.buf_init(&entry, n) then return false end
+	if buf.buf_push_bytes(&entry, id, n) and buf.buf_push_bytes(tasks, &entry as *const u8, sizeof(buf.Buf)) then return true end
+	buf.buf_free(&entry)
+	return false
+end
+
+function _free_sync_tasks(tasks: *buf.Buf)
+	local ids = tasks.ptr as *buf.Buf
+	for i in 0 ..< tasks.len / sizeof(buf.Buf) do buf.buf_free(&ids[i]) end
+	buf.buf_free(tasks)
 end
 
 function _emit_message_end(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
@@ -2499,6 +2535,10 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				c.tool_bytes += n
 			end
 			local status = _get(&doc, update, "status")
+			if c.copilot and not _track_sync_task(&stream.sync_tasks, &doc, update, status) then
+				_set_error_cstr(c, "out of memory tracking Copilot tasks")
+				return -1
+			end
 			if _str_eq_tok(&doc, status, "completed", 9) or _str_eq_tok(&doc, status, "failed", 6) then
 				local output = _get(&doc, update, "rawOutput")
 				if output < 0 then output = _get(&doc, update, "content") end
@@ -2514,6 +2554,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if c.on_update ~= nil and update >= 0 then c.on_update(c.update_ctx, &doc, update) end
 		return 0
 	end
+	if stream.sync_tasks.len > 0 then return 0 end
 	local content = _get(&doc, update, "content" as *const u8)
 	local text = _get(&doc, content, "text" as *const u8)
 	local tok = json.json_tok_get(&doc, text)
@@ -2671,6 +2712,8 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	local stream: MessageStream
 	local _id = buf.buf_init(&stream.id, 0)
 	defer buf.buf_free(&stream.id)
+	local _tasks = buf.buf_init(&stream.sync_tasks, 0)
+	defer _free_sync_tasks(&stream.sync_tasks)
 	stream.between = false
 	stream.has_text = false
 	c.msg_start = 0
