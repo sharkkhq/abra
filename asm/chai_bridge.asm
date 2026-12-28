@@ -7,7 +7,7 @@ module_version 1, 0, 0
 
 import "chai/lib.asm" as chai
 import "asm/host.asm" as host
-import "abra/buf.asm" as abuf
+import "src/buf.hydro" as abuf
 
 if_arch x86
 	bits 64

@@ -6,16 +6,16 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
-import "version.hydro" as version
+import "abra/version.hydro" as version
 import "progress.hydro" as progress
 import "std/os/thread.asm" as thread
 import "std/os/net.asm" as osnet
-import "std/net/tls.asm" as tls
-import "std/net/tls12.asm" as tls12
-import "std/net/tls13.asm" as tls13
-import "std/net/ca_bundle.asm" as ca
-import "std/compress/gzip.asm" as gzip
-import "std/compress/deflate.asm" as deflate
+import "std/net/tls.hydro" as tls
+import "std/net/tls12.hydro" as tls12
+import "std/net/tls13.hydro" as tls13
+import "std/net/ca_bundle.hydro" as ca
+import "std/compress/gzip.hydro" as gzip
+import "std/compress/deflate.hydro" as deflate
 
 const _ERR_ARG: i32 = -1
 const _ERR_DNS: i32 = -2
@@ -47,6 +47,7 @@ const _SAFE_TOTAL_MS: u64 = 10000
 const _SAFE_IDLE_MS: u64 = 4000
 const _SAFE_CONNECT_MS: u64 = 4000
 
+const _TLS_REC_BUF_CAP: usize = 16640
 const _TLS_CONN_ALLOC_SZ: usize = ((sizeof(tls.TlsConn) + 4095) / 4096) * 4096
 const assert(_TLS_CONN_ALLOC_SZ >= sizeof(tls.TlsConn))
 const _CA_INIT_DER_CAP: usize = 524288
@@ -1471,7 +1472,7 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 			got += n as usize
 			if got == 5 then
 				need += ((c.rec_buf[3] as usize) << 8) + (c.rec_buf[4] as usize)
-				if need > tls.REC_BUF_CAP then return -1 end
+				if need > _TLS_REC_BUF_CAP then return -1 end
 			end
 		end
 		local status: i64 = 0
@@ -1480,7 +1481,7 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 		if modern then
 			local io: tls13.Tls13Io
 			io.tx_buf = (&c.tx_buf[0]) as u64
-			io.tx_cap = tls.REC_BUF_CAP
+			io.tx_cap = _TLS_REC_BUF_CAP as u64
 			io.tx_len = 0
 			io.app_buf = dst as u64
 			io.app_cap = cap as u64
@@ -1491,7 +1492,7 @@ function _recv_interactive_tls(c: *tls.TlsConn, dst: *u8, cap: usize, ui: *progr
 		else
 			local io: tls12.Tls12Io
 			io.tx_buf = &c.tx_buf[0]
-			io.tx_cap = tls.REC_BUF_CAP
+			io.tx_cap = _TLS_REC_BUF_CAP
 			io.tx_len = 0
 			status = tls12.feed_record(v12, &c.rec_buf[0], got, &io)
 			tx = io.tx_len

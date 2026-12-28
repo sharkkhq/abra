@@ -7,7 +7,7 @@
 
 module_version 1, 0, 0
 
-import "std/mem.asm" as smem
+import "std/mem.hydro" as smem
 import "std/os/io.asm" as osio
 import "std/os/fs.asm" as osfs
 import "std/os/proc.asm" as osproc
@@ -18,36 +18,36 @@ import "std/os/sync.asm" as ossync
 import "std/os/vm.asm" as osvm
 import "std/os/time.asm" as ostime
 import "std/crypto/random.asm" as osrand
-import "std/crypto/sha256.asm" as sha256
-import "std/crypto/sha512.asm" as sha512
-import "std/crypto/blake3.asm" as blake3
-import "std/hash/crc32c.asm" as crc32c
-import "std/enc/codec.asm" as codec
-import "std/compress/corphish/format.asm" as cfmt
-import "std/compress/corphish/aquajet.asm" as caq
-import "std/net/url.asm" as url
-import "std/net/http_chunked.asm" as hchunk
-import "std/unicode.asm" as unicode
-import "std/parse/asn1.asm" as asn1
-import "std/parse/pem.asm" as pem
-import "std/crypto/fe25519.asm" as fe25519
-import "std/crypto/aes_gcm.asm" as aes_gcm
-import "std/crypto/chacha20_poly1305.asm" as cc_poly
-import "std/crypto/x25519.asm" as x25519
-import "std/crypto/p256.asm" as p256
-import "std/crypto/p384.asm" as p384
-import "std/crypto/ed25519.asm" as ed25519
-import "std/crypto/rsa_verify.asm" as rsa_verify
-import "std/crypto/x509.asm" as x509
-import "std/crypto/csprng.asm" as csprng
-import "std/net/tls13_record.asm" as tls13_rec
-import "std/net/tls13.asm" as tls13
-import "std/net/tls12.asm" as tls12
-import "std/net/ca_bundle.asm" as ca_bundle
-import "std/net/tls.asm" as tls
-import "std/hash/crc32.asm" as crc32
-import "std/compress/deflate.asm" as deflate
-import "std/compress/gzip.asm" as gzip
+import "std/crypto/sha256.hydro" as sha256
+import "std/crypto/sha512.hydro" as sha512
+import "std/crypto/blake3.hydro" as blake3
+import "std/hash/crc32c.hydro" as crc32c
+import "std/enc/codec.hydro" as codec
+import "std/compress/corphish/format.hydro" as cfmt
+import "std/compress/corphish/aquajet.hydro" as caq
+import "std/net/url.hydro" as url
+import "std/net/http_chunked.hydro" as hchunk
+import "std/unicode.hydro" as unicode
+import "std/parse/asn1.hydro" as asn1
+import "std/parse/pem.hydro" as pem
+import "std/crypto/fe25519.hydro" as fe25519
+import "std/crypto/aes_gcm.hydro" as aes_gcm
+import "std/crypto/chacha20_poly1305.hydro" as cc_poly
+import "std/crypto/x25519.hydro" as x25519
+import "std/crypto/p256.hydro" as p256
+import "std/crypto/p384.hydro" as p384
+import "std/crypto/ed25519.hydro" as ed25519
+import "std/crypto/rsa_verify.hydro" as rsa_verify
+import "std/crypto/x509.hydro" as x509
+import "std/crypto/csprng.hydro" as csprng
+import "std/net/tls13_record.hydro" as tls13_rec
+import "std/net/tls13.hydro" as tls13
+import "std/net/tls12.hydro" as tls12
+import "std/net/ca_bundle.hydro" as ca_bundle
+import "std/net/tls.hydro" as tls
+import "std/hash/crc32.hydro" as crc32
+import "std/compress/deflate.hydro" as deflate
+import "std/compress/gzip.hydro" as gzip
 
 if_abi linux
 	import "std/abi/linux.asm" as sys
@@ -577,6 +577,7 @@ region rodata, align=16
 	emit_once sha512.rodata
 	emit_once codec.rodata
 	emit_once crc32c.rodata
+	emit_once hchunk.rodata
 	emit_once unicode.rodata
 	emit_once aes_gcm.rodata
 	emit_once p256.rodata

@@ -3,13 +3,13 @@
 
 import "std/host_exe.asm" as host_exe
 import "asm/host.asm" as host
-import "std/toml.asm" as toml_std
-import "abra/buf.asm" as abuf
-import "abra/json.asm" as ajson
-import "abra/session.asm" as asess
-import "abra/compact.asm" as acompact
-import "abra/journal.asm" as ajournal
-import "abra/context.asm" as acontext
+import "std/toml.hydro" as toml_std
+import "src/buf.hydro" as abuf
+import "src/json.hydro" as ajson
+import "src/session.hydro" as asess
+import "src/compact.hydro" as acompact
+import "src/journal.hydro" as ajournal
+import "src/context.hydro" as acontext
 import "vapor/types.asm" as vt
 import "vapor/dispatch.asm" as vdisp
 import "vapor/net.asm" as vnet
@@ -18,8 +18,8 @@ import "vapor/clock.asm" as vclk
 import "vapor/coverage.asm" as vcov
 import "vapor/engine.asm" as veng
 import "vapor/scenario.asm" as vscn
-import "tests/vapor_cap.asm" as vcap
-import "tests/vapor_harness.asm" as vh
+import "tests/vapor_cap.hydro" as vcap
+import "tests/vapor_harness.hydro" as vh
 
 org host_exe.ORG_BASE
 

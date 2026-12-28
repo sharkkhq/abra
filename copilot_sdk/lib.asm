@@ -4,10 +4,10 @@
 
 module_version 1, 0, 0
 
-import "std/net/mcp.asm" as mcp
-import "abra/buf.asm" as buf
-import "abra/json.asm" as json
-import "abra/copilot_sdk.asm" as impl
+import "std/net/mcp.hydro" as mcp
+import "src/buf.hydro" as buf
+import "src/json.hydro" as json
+import "src/copilot_sdk.hydro" as impl
 
 alias TRANSPORT_FDS                  = impl.TRANSPORT_FDS
 alias TRANSPORT_STDIO                = impl.TRANSPORT_STDIO

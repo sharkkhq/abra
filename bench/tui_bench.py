@@ -16,9 +16,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SAPPHIRE = Path(os.environ.get("SAPPHIRE", Path.home() / "Sharkk/sapphire/sapphire"))
-HYDRO = Path(os.environ.get("HYDRO", Path.home() / "Sharkk/sapphire/hydro"))
-SAPPHIRE_STD = Path(os.environ.get("SAPPHIRE_STD", Path.home() / "Sharkk/sapphire/std"))
-CHAI_DIR = Path(os.environ.get("CHAI_DIR", Path.home() / "Sharkk/chai"))
 QEMU_A64 = os.environ.get("QEMU_A64", "qemu-aarch64")
 BUILD_DIR = ROOT / "build"
 
@@ -29,17 +26,6 @@ def run(cmd: list[str], cwd: Path = ROOT) -> None:
 
 def build_bench(arch: str) -> Path:
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    hydro_flags = [
-        "-t", "portable",
-        "-I", str(ROOT),
-        "-I", str(ROOT / "abra"),
-        "-I", str(ROOT / "src"),
-        "-I", str(CHAI_DIR),
-        "-S", str(SAPPHIRE_STD),
-    ]
-    run(["make", "abra/buf.asm", "abra/progress.asm", "abra/shades.asm", "abra/markdown.asm", "abra/tui.asm"])
-    mod_asm = BUILD_DIR / "tui_bench_mod.asm"
-    run([str(HYDRO), "compile", *hydro_flags, str(ROOT / "bench/tui_bench.hydro"), "-o", str(mod_asm)])
     target = "sysv_x64" if arch == "x64" else "aapcs64"
     out_bin = BUILD_DIR / f"tui_bench_{arch}"
     tmp_bin = BUILD_DIR / f"tui_bench_{arch}.tmp"

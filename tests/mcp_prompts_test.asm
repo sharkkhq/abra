@@ -1,18 +1,18 @@
 // Standalone dual-arch executable harness for MCP resilience & lazy skill cache tests.
 
 import "std/host_exe.asm" as exe
-import "std/net/mcp.asm" as net_mcp
-import "std/toml.asm" as toml_std
+import "std/net/mcp.hydro" as net_mcp
+import "std/toml.hydro" as toml_std
 import "asm/host.asm" as host
-import "abra/buf.asm" as abuf
-import "abra/progress.asm" as progress
-import "abra/json.asm" as ajson
-import "abra/http.asm" as ahttp
-import "abra/version.asm" as version
-import "abra/bundled.asm" as bundled
-import "abra/mcp.asm" as amcp
-import "abra/prompts.asm" as aprompts
-import "abra/mcp_prompts_test.asm" as test
+import "src/buf.hydro" as abuf
+import "src/progress.hydro" as progress
+import "src/json.hydro" as ajson
+import "src/http.hydro" as ahttp
+import "abra/version.hydro" as version
+import "abra/bundled.hydro" as bundled
+import "src/mcp.hydro" as amcp
+import "src/prompts.hydro" as aprompts
+import "tests/mcp_prompts_test.hydro" as test
 
 if_arch x86
 	bits 64

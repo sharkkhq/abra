@@ -51,7 +51,7 @@ GitHub Actions checks the tag against `VERSION`, builds and tests both binaries,
 The build uses Python 3.9+ (standard library) to embed Markdown and Allonsy and extract plugin signatures. The installed binary needs neither a Python installation nor a skills directory.
 
 ```bash
-make all           # hydro compile + dual-arch sapphire check + build x64/a64 + run dual-arch tests
+make all           # embed assets + dual-arch Sapphire check + build x64/a64 + run dual-arch tests
 
 # One-shot print mode (auto-detects DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / COPILOT_GITHUB_TOKEN)
 ./build/abra_x64 -p "inspect this repo and summarize src/"

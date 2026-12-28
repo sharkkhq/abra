@@ -61,7 +61,7 @@ def build():
                 text = text.replace('{{plugin_api}}', plugin_api())
             pages[f'{key}/{ref.stem}'] = text
 
-    yield 'module_version 1, 0, 0\nimport "buf.hydro" as buf\nregion text'
+    yield 'module_version 1, 0, 0\nimport "src/buf.hydro" as buf\nregion text'
     allonsy = Path('src/allonsy.py').read_text(encoding='utf-8')
     yield f'export function allonsy(): *const u8\n\treturn {literal(allonsy)}\nend'
     updater = Path('install.sh').read_text(encoding='utf-8')

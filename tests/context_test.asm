@@ -2,10 +2,10 @@
 
 import "std/host_exe.asm" as exe
 import "asm/host.asm" as host
-import "abra/buf.asm" as buf
-import "abra/json.asm" as json
-import "abra/context.asm" as context
-import "abra/context_test.asm" as test
+import "src/buf.hydro" as buf
+import "src/json.hydro" as json
+import "src/context.hydro" as context
+import "tests/context_test.hydro" as test
 
 if_arch x86
 	bits 64
