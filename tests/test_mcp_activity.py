@@ -253,6 +253,21 @@ def delegation(cmd, work, server):
             assert 'Parser ready.' in until(job, 'completed 1/1')
             assert 'Parser ready.' in content(control(job, 'collect'))
             assert 'error' in control(job, 'collect')
+            # Blocking collect waits for a running background job without polling.
+            server.release.clear()
+            job = start([task])
+            wait_req = rpc('wait-collect', 'subagent', job=job, action='collect')
+            wait_req['params']['_meta'] = dict(progressToken='collect-tok')
+            send(wait_req, rpc('read-during-wait', 'read', path='build.sh'))
+            assert reply()['id'] == 'read-during-wait'
+            assert 'running 0/1' in content(control(job, 'status'))
+            # Cancelling a waiting collect detaches the waiter without killing the job.
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='wait-collect')))
+            send(rpc('wait-collect-2', 'subagent', job=job, action='collect'))
+            server.release.set()
+            collected = reply()
+            assert collected['id'] == 'wait-collect-2' and 'Parser ready.' in content(collected), collected
+            assert 'error' in control(job, 'status')
             send(rpc(4, 'subagent', tasks=[task]))
             assert 'Parser ready.' in content(reply())
             server.release.clear()

@@ -86,6 +86,7 @@ export struct AcpClient
 	current_model:   buf.Buf
 	model_window:    u64
 	context_used:    u64 // live reading or estimate, independent of turn totals
+	last_context_used: u64 // previous usage_update within this warm ACP session
 	tool_bytes:      usize // peer-only observations, never part of Abra's replay budget
 	activity_rd:     i64
 	activity_wr:     i64
@@ -1367,6 +1368,7 @@ function _terminate_child(c: *AcpClient)
 	end
 	c.connected = 0
 	c.session_active = 0
+	c.last_context_used = 0
 	c.session_loaded = false
 	c.can_load_session = false
 	c.transport_dead = 0
@@ -1955,9 +1957,9 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 		ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
 		if c.recall_boundary > 0 then ok = ok and buf.buf_push_cstr(&instructions, _recall_guidance()) end
 		if _native_delegation_allowed(c) then
-			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks; call it synchronously (pass parallel tasks in one call) or use action=collect, which waits until completion. Do not use schedule to poll subagents or emit progress-only updates while waiting. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
 		else
-			ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Call abra MCP subagent synchronously (pass parallel tasks in one call) or use action=collect, which waits until completion. Do not use schedule to poll subagents or emit progress-only updates while waiting. Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
 		end
 		ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
 	end
@@ -2000,6 +2002,7 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 		return false
 	end
 	c.session_active = 1
+	c.last_context_used = 0
 	c.first_prompt = true
 	c.tool_bytes = 0
 	c.next_id = session_req
@@ -2580,6 +2583,25 @@ function _free_sync_tasks(tasks: *buf.Buf)
 	buf.buf_free(tasks)
 end
 
+function _emit_peer_compaction(c: *AcpClient, before: u64, after: u64, saved: u64)
+	if c.on_update == nil then return end
+	local raw: buf.Buf
+	if not buf.buf_init(&raw, 160) then return end
+	defer buf.buf_free(&raw)
+	if not buf.buf_push_cstr(&raw, "{\"sessionUpdate\":\"compaction\",\"peer\":true,\"beforeTokens\":") or
+		not buf.buf_push_u64(&raw, before) or
+		not buf.buf_push_cstr(&raw, ",\"afterTokens\":") or not buf.buf_push_u64(&raw, after) or
+		not buf.buf_push_cstr(&raw, ",\"savedTokens\":") or not buf.buf_push_u64(&raw, saved) or
+		not buf.buf_push_cstr(&raw, ",\"windowTokens\":") or not buf.buf_push_u64(&raw, c.model_window) or
+		not buf.buf_push_byte(&raw, 125) then return end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if json.json_parse(&doc, raw.ptr, raw.len) then
+		c.on_update(c.update_ctx, &doc, 0)
+	end
+end
+
 function _emit_message_end(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStream)
 	if not stream.has_text then return end
 	stream.has_text = false
@@ -2661,9 +2683,18 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			end
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
-			if used > 0 then c.context_used = used end
 			local size = _get_num(&doc, update, "size")
 			if size > 0 then c.model_window = size end
+			if used > 0 then
+				if c.last_context_used > 0 and used < c.last_context_used then
+					local drop = c.last_context_used - used
+					if drop >= 8000 and drop * 4 >= c.last_context_used then
+						_emit_peer_compaction(c, c.last_context_used, used, drop)
+					end
+				end
+				c.context_used = used
+				c.last_context_used = used
+			end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
 			_read_usage(req, &doc, turn_usage)
@@ -2785,7 +2816,7 @@ function _copilot_delegation(c: *const AcpClient): (*const u8, *const u8)
 		native = " Prefer native task for Copilot delegation. Use Abra subagent for other providers, Abra agents or read-only tasks. Never delegate recursively."
 	end
 	if c.subagents ~= 0 and c.readonly_mode == 0 then
-		jobs = " For long or parallel Abra subagent tasks set background=true. Work independently, then use job and action=collect until terminal before finishing. Avoid tight polling."
+		jobs = " Pass parallel Abra subagent tasks in one call. Only set background=true if you have independent work first, then call action=collect (which waits for completion). Do not poll or emit progress-only updates."
 	end
 	return native, jobs
 end

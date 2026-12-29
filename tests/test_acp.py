@@ -275,6 +275,16 @@ def peer():
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
+                if text.endswith('peer-compact-1 events'):
+                    update('usage_update', used=120000, size=1000000)
+                    update('agent_message_chunk', content=dict(type='text', text='before compaction'))
+                    send(id=req['id'], result=dict(stopReason='end_turn'))
+                    continue
+                if text.endswith('peer-compact-2 events'):
+                    update('usage_update', used=35000, size=1000000)
+                    update('agent_message_chunk', content=dict(type='text', text='after compaction'))
+                    send(id=req['id'], result=dict(stopReason='end_turn'))
+                    continue
                 update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
                 update('agent_thought_chunk', content=dict(type='text', text='private'))
                 update('usage_update', used=12, _meta={'antigravity': {'turnUsage': {'inputTokens': 7, 'outputTokens': 5}}})
@@ -828,6 +838,38 @@ def handoff_acp(cmd, work, env):
         proc.wait(timeout=5)
 
 
+def peer_compaction_acp(cmd, work, env):
+    """Warm ACP peer usage_update drops emit live SSE compaction events and persist in toolCards."""
+    root = work / 'peer-compaction'
+    root.mkdir()
+    local_env = dict(env, HOME=str(root))
+    proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'compact-test',
+                             '--provider', 'acp', '--model', 'acp/gemini-4-neon'],
+                            cwd=root, env=local_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        url = proc.stderr.readline().split()[-1]
+        headers = {'Authorization': 'Bearer compact-test', 'Content-Type': 'application/json'}
+        def call(path, method='POST', stream=False, **body):
+            data = None if method == 'GET' else json.dumps(body).encode()
+            req = urllib.request.Request(f'{url}/v1/sessions{path}', data=data, headers=headers, method=method)
+            if stream:
+                req.add_header('Accept', 'text/event-stream')
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read().decode()
+                return raw if stream else json.loads(raw)
+        sid = call('', title='PeerCompact')['id']
+        s1 = call(f'/{sid}/prompt', stream=True, message='peer-compact-1 events')
+        assert 'event: compaction\n' not in s1, s1
+        s2 = call(f'/{sid}/prompt', stream=True, message='peer-compact-2 events')
+        assert 'event: compaction\n' in s2 and '"peer":true' in s2 and '"beforeTokens":120000' in s2 and '"afterTokens":35000' in s2 and '"savedTokens":85000' in s2, s2
+        view = call(f'/{sid}', method='GET')
+        cards = [c for c in view.get('toolCards', []) if c.get('compaction') and c.get('peer')]
+        assert len(cards) == 1 and cards[0]['savedTokens'] == 85000, view.get('toolCards')
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +883,7 @@ def main():
         native_delegation(cmd, work, env)
         recall_acp(cmd, work, env)
         handoff_acp(cmd, work, env)
+        peer_compaction_acp(cmd, work, env)
         interactive(cmd, work, env)
         stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'events'], cwd=work,
                                 env=env, timeout=10, check=True, capture_output=True, text=True)

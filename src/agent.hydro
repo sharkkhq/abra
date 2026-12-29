@@ -997,6 +997,22 @@ function handoff_notice(t: *tui.TuiState, omitted: u64, before: u64, after: u64)
 	end
 end
 
+function format_peer_compaction_notice(out: *buf.Buf, before: u64, after: u64, saved: u64): bool
+	local ok = buf.buf_push_cstr(out, "Compacted context")
+	if before > 0 and after > 0 then
+		ok = ok and buf.buf_push_cstr(out, ": ") and buf.buf_push_u64(out, before) and
+			buf.buf_push_cstr(out, " -> ") and buf.buf_push_u64(out, after) and buf.buf_push_cstr(out, " tokens")
+		if saved > 0 then
+			ok = ok and buf.buf_push_cstr(out, " (~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " saved)")
+		end
+		return ok and buf.buf_push_byte(out, 46)
+	end
+	if saved > 0 then
+		return ok and buf.buf_push_cstr(out, ": ~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " tokens saved.")
+	end
+	return ok and buf.buf_push_cstr(out, " (peer session).")
+end
+
 function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, obj: i32)
 	if json.json_obj_get(doc, obj, "handoff", 7) >= 0 then
 		handoff_notice(t, positive_field(doc, obj, "omitted", 0), positive_field(doc, obj, "beforeBytes", 0), positive_field(doc, obj, "afterBytes", 0))
@@ -1009,6 +1025,15 @@ function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, ob
 	end
 	defer buf.buf_free(&notice)
 	defer buf.buf_free(&mode)
+	if json.json_obj_get(doc, obj, "peer", 4) >= 0 then
+		local before = positive_field(doc, obj, "beforeTokens", 0)
+		local after = positive_field(doc, obj, "afterTokens", 0)
+		local saved = positive_field(doc, obj, "savedTokens", 0)
+		if format_peer_compaction_notice(&notice, before, after, saved) then
+			tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+		end
+		return
+	end
 	local _m = extract_str_arg(doc, obj, "mode", 4, &mode)
 	local folds = positive_field(doc, obj, "folds", 0)
 	local saved = positive_field(doc, obj, "savedTokens", 0)
@@ -3357,6 +3382,46 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 		if a.mode == MODE_TUI then tui.tui_thinking(&a.tui_st) end
 		return
 	end
+	if buf.bytes_eq(kind.ptr, kind.len, "compaction", 10) or
+		buf.bytes_eq(kind.ptr, kind.len, "context_compacted", 17) or
+		buf.bytes_eq(kind.ptr, kind.len, "session_compaction", 18) then
+		local before = positive_field(doc, idx, "beforeTokens", 0)
+		local after = positive_field(doc, idx, "afterTokens", 0)
+		local saved = positive_field(doc, idx, "savedTokens", 0)
+		local win = positive_field(doc, idx, "windowTokens", a.view.window)
+		if saved == 0 and before > after then saved = before - after end
+		local cevt: buf.Buf
+		if buf.buf_init(&cevt, 192) then
+			defer buf.buf_free(&cevt)
+			local cok = buf.buf_push_cstr(&cevt, "{\"type\":\"compaction\",\"compaction\":true,\"peer\":true,\"message\":") and
+				buf.buf_push_u64(&cevt, a.msg_count) and
+				buf.buf_push_cstr(&cevt, ",\"beforeTokens\":") and buf.buf_push_u64(&cevt, before) and
+				buf.buf_push_cstr(&cevt, ",\"afterTokens\":") and buf.buf_push_u64(&cevt, after) and
+				buf.buf_push_cstr(&cevt, ",\"savedTokens\":") and buf.buf_push_u64(&cevt, saved) and
+				buf.buf_push_cstr(&cevt, ",\"windowTokens\":") and buf.buf_push_u64(&cevt, win) and
+				buf.buf_push_byte(&cevt, 125)
+			if cok then
+				if a.has_session ~= 0 then
+					local _sr = save_record(a, sess.REC_CUSTOM, journal.TOOL_CARD, cevt.ptr, cevt.len)
+				end
+				local _ca = journal.append(&a.cards, cevt.ptr, cevt.len)
+				if a.sse_out_fd >= 0 then
+					local _cs = server.server_sse_send(a.sse_out_fd, "compaction", cevt.ptr, cevt.len)
+				elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
+					local _cr = rpc.rpc_emit_line(cevt.ptr, cevt.len)
+				elseif a.mode == MODE_TUI then
+					local notice: buf.Buf
+					if buf.buf_init(&notice, 128) then
+						if format_peer_compaction_notice(&notice, before, after, saved) then
+							tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+						end
+						buf.buf_free(&notice)
+					end
+				end
+			end
+		end
+		return
+	end
 	local usage = buf.bytes_eq(kind.ptr, kind.len, "usage_update", 12)
 	if usage then
 		local size, known = json.json_as_i64_loose(doc, json.json_obj_get(doc, idx, "size", 4))
@@ -3752,6 +3817,8 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 	local revision = a.view.revision
 	local coarse = a.view.coarse
 	local allowance = a.view.allowance
+	local prior_folds = context.fold_count(&a.view) as u64
+	local prior_folded = a.view.folded
 	if not context.render(&a.view, &a.messages, fixed_context(a), window_size(a), force, out) then
 		local msg = "Context cannot fit protected instructions and tool exchanges. Check --context-window or pivot."
 		if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, msg)
@@ -3761,8 +3828,9 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 		else print_stderr(msg); print_stderr("\n") end
 		return false
 	end
-	if a.view.boundary ~= prior or a.view.coarse ~= coarse or a.view.allowance ~= allowance then
-		local fcnt = context.fold_count(&a.view) as u64
+	local fcnt = context.fold_count(&a.view) as u64
+	if a.view.boundary ~= prior or a.view.coarse ~= coarse or a.view.allowance ~= allowance or
+		(fcnt > prior_folds) or (a.view.folded > prior_folded) then
 		if a.has_session ~= 0 then
 			local marker: buf.Buf
 			local _init = buf.buf_init(&marker, 0)
