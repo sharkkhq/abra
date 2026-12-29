@@ -10,6 +10,7 @@ import "session.hydro" as sess
 
 const ESRCH: i64 = -3
 const PID_MAX: u64 = 2147483647 // signed pid_t
+export const DEFAULT_ARTIFACT_RETENTION_SECS: u64 = 86400
 
 region text
 
@@ -197,10 +198,14 @@ function account_artifacts(dir: i32, older_ns: u64, dry: bool, authorized: bool,
 	if host.fs_seek(dir as i64, 0, host.SEEK_SET) < 0 then return false end
 	local block: [8192]u8
 	local now = host.time_real_ns()
+	local mutated = false
 	while true do
 		local nr = host.fs_getdents64(dir, &block[0], 8192)
 		if nr == -4 then continue end
-		if nr <= 0 then return nr == 0 end
+		if nr <= 0 then
+			if nr == 0 and not dry and mutated and host.fs_fsync(dir as i64) ~= 0 then return false end
+			return nr == 0
+		end
 		local pos: usize = 0
 		while pos + 20 <= (nr as usize) do
 			local ent = ((&block[0] as u64) + (pos as u64)) as *const u8
@@ -228,7 +233,10 @@ function account_artifacts(dir: i32, older_ns: u64, dry: bool, authorized: bool,
 			local log = host.fs_open_existing(dir, name, 0)
 			if log < 0 then
 				name[stem_len] = 46
-				if log == -2 and not dry and vals[3] == 0 and not process_alive(name_pid as i64) and host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+				if log == -2 and not dry and vals[3] == 0 and not process_alive(name_pid as i64) then
+					if host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+					mutated = true
+				end
 				continue
 			end
 			local regular = (host.fs_owned_mode(log) & 0xF000) == 0x8000
@@ -241,11 +249,34 @@ function account_artifacts(dir: i32, older_ns: u64, dry: bool, authorized: bool,
 			out_reclaim[0] += vals[2]
 			if dry then continue end
 			if host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
+			mutated = true
 			name[stem_len] = 46
 			if host.fs_unlinkat(dir, name, 0) ~= 0 then return false end
 			out_removed[0] += vals[2]
 		end
 	end
+end
+
+export function gc_artifacts(home: *const buf.Buf, older_secs: u64): bool
+	if (home as u64) == 0 or home.len == 0 or home.ptr[0] ~= 47 or older_secs > 18446744073 then return false end
+	local base: buf.Buf
+	if not buf.buf_init(&base, 0) then return false end
+	defer buf.buf_free(&base)
+	if not push_path(&base, home, "/.abra") or not buf.buf_ensure_nul(&base) then return false end
+	local parent = host.fs_open_existing(-100, base.ptr, 1)
+	if parent == -2 then return true end
+	if parent < 0 then return false end
+	defer do local _p = host.fs_close(parent as i64) end
+	local dir = host.fs_open_existing(parent, "artifacts", 1)
+	if dir == -2 then return true end
+	if dir < 0 then return false end
+	defer do local _d = host.fs_close(dir as i64) end
+	local parent_mode = host.fs_owned_mode(parent)
+	local mode = host.fs_owned_mode(dir)
+	if parent_mode < 0 or (parent_mode & 18) ~= 0 or mode < 0 or (mode & 63) ~= 0 then return false end
+	if host.fs_flock(dir as i64, 6) < 0 then return true end
+	local ac: u64 = 0; local ab: u64 = 0; local ar: u64 = 0; local rm: u64 = 0
+	return account_artifacts(dir, older_secs * 1000000000, false, true, false, 0, &ac, &ab, &ar, &rm)
 end
 
 function parse_bytes_arg(argv: *const u64, argc: i64, i: *i64, out: *u64): bool
@@ -295,7 +326,7 @@ export function run(home: *const buf.Buf, argc: i64, argv: *const u64): i64
 		elseif arg_eq(argv, i, "--older-than") then
 			if age_set or not parse_bytes_arg(argv, argc, &i, &older_ns) then return 64 end
 			age_set = true
-			if older_ns > 18446744073709551 then return 64 end
+			if older_ns > 18446744073 then return 64 end
 			older_ns *= 1000000000
 		elseif arg_eq(argv, i, "--keep-bytes") then
 			if budget_set or not parse_bytes_arg(argv, argc, &i, &keep_bytes) then return 64 end

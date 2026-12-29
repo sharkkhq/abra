@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import struct
 import subprocess
 import sys
@@ -130,11 +131,58 @@ def exercise(command):
         run(command, home, "storage", "gc", "--older-than", "1", "--older-than", "2", ok=64)
 
 
+def exercise_server_gc(command):
+    with tempfile.TemporaryDirectory(prefix="abra-server-storage-test-") as tmp:
+        home = Path(tmp)
+        (home / ".abra").mkdir(mode=0o700)
+        artifacts = home / ".abra" / "artifacts"
+        artifacts.mkdir(mode=0o700)
+        sessions = home / ".abra" / "sessions" / "project1"
+        sessions.mkdir(parents=True)
+        journal = sessions / "first.abra"
+        write_session(journal, [b"keep this journal"])
+        journal_before = journal.read_bytes(), journal.stat().st_mtime_ns
+
+        now = time.time_ns()
+        old = now - 25 * 3600 * 1_000_000_000
+        recent = now - 3600 * 1_000_000_000
+        reap = manifest(artifacts, owned_name(1), b"reap", born_ns=old)
+        keep = manifest(artifacts, owned_name(2), b"recent", born_ns=recent)
+        pinned = manifest(artifacts, owned_name(3), b"pinned", born_ns=old, flags=1)
+        live = manifest(artifacts, owned_name(4, os.getpid()), b"live", pid=os.getpid(), born_ns=old)
+        unowned = artifacts / owned_name(5)
+        unowned.write_bytes(b"unowned")
+        expected = {p.name: p.read_bytes() for p in artifacts.iterdir() if p != reap and p.name != f"{reap.name}.manifest"}
+
+        proc = subprocess.Popen([*command, "serve", "--token", "local", "--port", "0"],
+                               cwd=home, env=dict(os.environ, HOME=str(home)), stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 3
+            assert select.select([proc.stderr], [], [], max(0, deadline - time.monotonic()))[0], "server did not bind"
+            banner = proc.stderr.readline().strip()
+            assert banner.startswith("Abra server listening on http://"), banner
+            while (reap.exists() or Path(f"{reap}.manifest").exists()) and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.returncode
+                time.sleep(0.02)
+            assert proc.poll() is None, proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+            proc.stderr.close()
+
+        assert not reap.exists() and not Path(f"{reap}.manifest").exists()
+        assert all(p.exists() for p in [keep, pinned, live, unowned])
+        assert {p.name: p.read_bytes() for p in artifacts.iterdir()} == expected
+        assert (journal.read_bytes(), journal.stat().st_mtime_ns) == journal_before
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit("usage: test_storage.py <command...> /path/to/binary")
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     exercise(command)
+    exercise_server_gc(command)
     with tempfile.TemporaryDirectory(prefix='abra-real-spill-') as tmp:
         home = Path(tmp)
         wire = json.dumps(dict(jsonrpc='2.0', id=0, method='initialize', params=dict(protocolVersion='2025-06-18'))) + '\n'

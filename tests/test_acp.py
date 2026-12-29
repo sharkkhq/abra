@@ -275,6 +275,12 @@ def peer():
             if text.endswith('events'):
                 def update(kind, session=sid, **data):
                     send(method='session/update', params=dict(sessionId=session, update=dict(sessionUpdate=kind, **data)))
+                if text.endswith('accounting events'):
+                    turn, usage = json.loads(os.environ['ABRA_TEST_USAGE'])
+                    update('usage_update', _meta={'antigravity': {'turnUsage': turn}})
+                    update('agent_message_chunk', content=dict(type='text', text='ack'))
+                    send(id=req['id'], result=dict(stopReason='end_turn', usage=usage))
+                    continue
                 if text.endswith('peer-compact-1 events'):
                     update('usage_update', used=120000, size=1000000)
                     update('agent_message_chunk', content=dict(type='text', text='before compaction'))
@@ -870,11 +876,34 @@ def peer_compaction_acp(cmd, work, env):
         proc.wait(timeout=5)
 
 
+def token_accounting(cmd, env):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        local_env = dict(env, HOME=tmp)
+        for turn, usage, expected, out_tok in [
+            (dict(inputTokens=500, cachedReadTokens=5000, outputTokens=200), {}, (5500, 5000, 500), 200),
+            (dict(inputTokens=500, cachedReadTokens=5000, outputTokens=200), dict(outputTokens=250), (5500, 5000, 500), 250),
+            ({}, dict(inputTokens=5000, cachedReadTokens=1000, outputTokens=200), (6000, 1000, 5000), 200),
+            ({}, dict(inputTokens=5000, cachedReadTokens=4000, outputTokens=200, totalTokens=5200), (5000, 4000, 1000), 200),
+            ({}, dict(inputTokens=5000, cachedReadTokens=1000, outputTokens=200, reasoningTokens=1500, totalTokens=6700),
+             (5000, 1000, 4000), 200),
+            ({}, dict(inputTokens=5000, cacheReadTokens=1000, cacheWriteTokens=50, outputTokens=200, totalTokens=6250),
+             (6050, 1000, 5050), 200),
+        ]:
+            stream = subprocess.run([*cmd, '--mode', 'json', '--provider', 'acp', '-p', 'accounting events'],
+                                    cwd=work, env=dict(local_env, ABRA_TEST_USAGE=json.dumps([turn, usage])),
+                                    timeout=10, check=True, capture_output=True, text=True)
+            metrics, = (e for e in map(json.loads, stream.stdout.splitlines()) if e['type'] == 'request_metrics')
+            assert (metrics['input_tokens'], metrics['cached_tokens'], metrics['uncached_tokens']) == expected, metrics
+            assert metrics['output_tokens'] == out_tok, metrics
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
+        token_accounting(cmd, env)
         bridge_lifecycle(cmd, work, env)
         native_tools(cmd, work, env)
         with tempfile.TemporaryDirectory() as driver_dir:

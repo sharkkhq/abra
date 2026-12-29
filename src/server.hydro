@@ -16,6 +16,7 @@ import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
 import "session.hydro" as session
 import "journal.hydro" as journal
+import "storage.hydro" as storage
 import "tools.hydro" as tools
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
@@ -190,6 +191,7 @@ export struct AbraServer
 	state_path: *const u8
 	cleanup_fn: u64
 	last_sweep: u64
+	last_artifact_gc: u64
 	loop_lag_last_ns: u64
 	loop_lag_max_ns: u64
 	storage_jobs_total: u64
@@ -4567,6 +4569,16 @@ end
 function _maintenance(srv: *AbraServer)
 	local now = host.time_mono_ns()
 	srv.last_sweep = now
+	if srv.home.len > 0 and (srv.last_artifact_gc == 0 or now >= srv.last_artifact_gc + 3600000000000) then
+		local pid = host.proc_fork()
+		if pid == 0 then
+			local _gc = storage.gc_artifacts(&srv.home, storage.DEFAULT_ARTIFACT_RETENTION_SECS)
+			host.proc_exit(0)
+		elseif pid > 0 then
+			srv.last_artifact_gc = now
+			local _add = buf.buf_push_bytes(&srv.children, &pid as *const u8, 8)
+		end
+	end
 	if (srv.road_env as u64) ~= 0 and now >= srv.road_next then local _refresh = refresh_road(srv) end
 	pairing.sweep(&srv.access)
 	local heartbeat = now - srv.last_heartbeat >= 15000000000

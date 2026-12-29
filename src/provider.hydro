@@ -2486,6 +2486,12 @@ function _reasoning_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
 	end
 end
 
+function _set_cached_tokens(out: *LlmReply, cached: u64)
+	// Inclusive providers can send partial usage without a matching prompt count.
+	out.cached_tokens = cached
+	if cached > out.prompt_tokens then out.cached_tokens = out.prompt_tokens end
+end
+
 function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
 	if usage < 0 then
 		return
@@ -2503,7 +2509,7 @@ function _capture_openai_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmRe
 	if cached == 0 then
 		cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
 	end
-	out.cached_tokens = cached
+	_set_cached_tokens(out, cached)
 end
 
 function _parse_openai_chat(doc: *const json.JsonDoc, out: *LlmReply, ollama: bool, streamed: bool): bool
@@ -2598,8 +2604,11 @@ end
 
 function _anthropic_usage(doc: *const json.JsonDoc, usage: i32, out: *LlmReply)
 	if usage < 0 then return end
-	out.cached_tokens = _json_field_u64(doc, usage, "cache_read_input_tokens")
-	out.prompt_tokens = _json_field_u64(doc, usage, "input_tokens") + out.cached_tokens + _json_field_u64(doc, usage, "cache_creation_input_tokens")
+	local cached = _json_field_u64(doc, usage, "cache_read_input_tokens")
+	local fresh = _json_field_u64(doc, usage, "input_tokens") + _json_field_u64(doc, usage, "cache_creation_input_tokens")
+	if cached > (0xFFFFFFFFFFFFFFFF as u64) - fresh then return end
+	out.cached_tokens = cached
+	out.prompt_tokens = fresh + cached
 	out.completion_tokens = _json_field_u64(doc, usage, "output_tokens")
 end
 
@@ -2698,7 +2707,7 @@ function _capture_responses_usage(doc: *const json.JsonDoc, usage: i32, out: *Ll
 	if cached == 0 then
 		cached = _json_field_u64(doc, usage, "cache_read_input_tokens" as *const u8)
 	end
-	out.cached_tokens = cached
+	_set_cached_tokens(out, cached)
 end
 
 function _parse_responses(doc: *const json.JsonDoc, out: *LlmReply): bool
@@ -2930,7 +2939,7 @@ function _parse_gemini(doc: *const json.JsonDoc, out: *LlmReply): bool
 	if um >= 0 then
 		out.prompt_tokens = _json_field_u64(doc, um, "promptTokenCount" as *const u8)
 		out.completion_tokens = _json_field_u64(doc, um, "candidatesTokenCount" as *const u8)
-		out.cached_tokens = _json_field_u64(doc, um, "cachedContentTokenCount" as *const u8)
+		_set_cached_tokens(out, _json_field_u64(doc, um, "cachedContentTokenCount" as *const u8))
 	end
 	return true
 end

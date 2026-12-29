@@ -4145,14 +4145,16 @@ function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *cons
 	if buf.buf_init(&phash, 16) then
 		defer buf.buf_free(&phash)
 		local _ph = extract_str_arg(&doc, 0, "promptHash", 10, &phash)
+		local denom = a.total_in_tok
+		if a.total_cached_tok > denom then denom = a.total_in_tok + a.total_cached_tok end
 		local hit_pct: u64 = 0
-		if a.total_in_tok > 0 then hit_pct = (a.total_cached_tok * 100) / a.total_in_tok end
+		if denom > 0 then hit_pct = (a.total_cached_tok * 100) / denom end
 		ok = ok and buf.buf_push_cstr(&text, "\nPrompt cache: prefix ") and
 			(phash.len > 0 and buf.buf_push_bytes(&text, phash.ptr as *const u8, phash.len) or buf.buf_push_cstr(&text, "none")) and
 			buf.buf_push_cstr(&text, " (") and buf.buf_push_u64(&text, session_counter(&doc, "staticPrefixBytes")) and
 			buf.buf_push_cstr(&text, "B static, ") and buf.buf_push_u64(&text, session_counter(&doc, "promptPrefixChanges")) and
 			buf.buf_push_cstr(&text, " changes) · cached ") and buf.buf_push_u64(&text, a.total_cached_tok) and
-			buf.buf_push_byte(&text, 47) and buf.buf_push_u64(&text, a.total_in_tok) and
+			buf.buf_push_byte(&text, 47) and buf.buf_push_u64(&text, denom) and
 			buf.buf_push_cstr(&text, " tok (") and buf.buf_push_u64(&text, hit_pct) and buf.buf_push_cstr(&text, "%)")
 	end
 	if ok and session_counter(&doc, "foldCount") > 0 then
@@ -4246,6 +4248,55 @@ function request_metrics(a: *AgentState, r: *const prov.LlmReply, started: u64, 
 	elseif a.mode == MODE_PRINT then
 		if buf.buf_push_byte(&b, 10) then local _v = host.fd_write_all(2, b.ptr, b.len) end
 	else local _emit = rpc.rpc_emit_line(b.ptr, b.len) end
+end
+
+function append_usage(a: *AgentState, r: *const prov.LlmReply, elapsed_ms: u64, ok: bool)
+	local b: buf.Buf
+	if not buf.buf_init(&b, 256) then return end
+	defer buf.buf_free(&b)
+	if a.home.len == 0 or a.home.ptr[0] ~= 47 or not buf.buf_push_bytes(&b, a.home.ptr, a.home.len) or
+		not buf.buf_push_cstr(&b, "/.abra") or not buf.buf_ensure_nul(&b) then return end
+	local rc = host.fs_mkdir(b.ptr, 448)
+	if rc ~= 0 and rc ~= -17 then return end
+	local dir = host.fs_open_existing(-100, b.ptr, 1)
+	if dir < 0 then return end
+	defer do local _dir = host.fs_close(dir as i64) end
+	if (host.fs_owned_mode(dir) & 18) ~= 0 then return end
+	local fd = host.fs_open_existing(dir, "usage.jsonl", 4)
+	if fd < 0 then return end
+	defer do local _fd = host.fs_close(fd as i64) end
+	if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 then return end
+	buf.buf_clear(&b)
+	local state: *const u8 = "completed"
+	if a.p_cfg.aborted ~= 0 then state = "cancelled"
+	elseif not ok or r.is_error ~= 0 then state = "failed" end
+	local fresh: u64 = 0
+	if r.prompt_tokens >= r.cached_tokens then fresh = r.prompt_tokens - r.cached_tokens end
+	local valid = buf.buf_push_cstr(&b, "{\"unix_ms\":") and buf.buf_push_u64(&b, host.time_real_ns() / 1000000) and
+		buf.buf_push_cstr(&b, ",\"provider\":")
+	if a.p_cfg.provider_name.len > 0 then
+		valid = valid and buf.buf_push_json_str(&b, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len)
+	else
+		local wire = pstore.wire_kind_to_cstr(a.p_cfg.kind)
+		valid = valid and buf.buf_push_json_str(&b, wire, buf.cstr_len(wire))
+	end
+	valid = valid and buf.buf_push_cstr(&b, ",\"model\":") and buf.buf_push_json_str(&b, a.p_cfg.model.ptr, a.p_cfg.model.len) and
+		buf.buf_push_cstr(&b, ",\"reported_model\":")
+	if r.reported_model.len > 0 then
+		valid = valid and buf.buf_push_json_str(&b, r.reported_model.ptr, r.reported_model.len)
+	else
+		valid = valid and buf.buf_push_cstr(&b, "null")
+	end
+	valid = valid and buf.buf_push_cstr(&b, ",\"status\":") and buf.buf_push_json_str(&b, state, buf.cstr_len(state)) and
+		buf.buf_push_cstr(&b, ",\"input_tokens\":") and buf.buf_push_u64(&b, r.prompt_tokens) and
+		buf.buf_push_cstr(&b, ",\"fresh_tokens\":") and buf.buf_push_u64(&b, fresh) and
+		buf.buf_push_cstr(&b, ",\"cached_tokens\":") and buf.buf_push_u64(&b, r.cached_tokens) and
+		buf.buf_push_cstr(&b, ",\"output_tokens\":") and buf.buf_push_u64(&b, r.completion_tokens) and
+		buf.buf_push_cstr(&b, ",\"tool_calls\":") and buf.buf_push_u64(&b, r.timing.tools) and
+		buf.buf_push_cstr(&b, ",\"duration_ms\":") and buf.buf_push_u64(&b, elapsed_ms) and
+		buf.buf_push_cstr(&b, "}\n")
+	// One O_APPEND write keeps simultaneous workers' records separate.
+	if valid then local _w = host.fd_write(fd as i64, b.ptr, b.len) end
 end
 
 function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
@@ -4422,6 +4473,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		local wall_ms = (host.time_mono_ns() - t0) / 1000000
 		request_metrics(a, &reply, t0, wall_ms, ok, warm)
+		append_usage(a, &reply, wall_ms, ok)
 		if a.mode == MODE_TUI then
 			tui.tui_set_progress(&a.tui_st, false)
 			tui.tui_spinner_clear(&a.tui_st)
@@ -12633,6 +12685,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 			end
 			return 0
 		end
+		local _gc = storage.gc_artifacts(&a.home, storage.DEFAULT_ARTIFACT_RETENTION_SECS)
 		local rc = agent_run_prompt(&a, prompt_arg.ptr as *const u8, prompt_arg.len, &final)
 		if rc ~= 0 then
 			return 1

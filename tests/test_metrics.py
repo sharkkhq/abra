@@ -106,6 +106,31 @@ def test(cmd, root, mock):
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+    usage_path = root / '.abra' / 'usage.jsonl'
+    assert usage_path.exists()
+    assert (usage_path.stat().st_mode & 0o777) == 0o600
+    raw_usage = usage_path.read_text()
+    assert 'private source' not in raw_usage and 'secret-prompt-body' not in raw_usage and 'fixture-key' not in raw_usage
+    usage = [json.loads(line) for line in raw_usage.splitlines() if line.strip()]
+    assert len(usage) == 9, usage
+    expected_keys = {
+        'unix_ms', 'provider', 'model', 'reported_model', 'status',
+        'input_tokens', 'fresh_tokens', 'cached_tokens', 'output_tokens',
+        'tool_calls', 'duration_ms',
+    }
+    for rec in usage:
+        assert set(rec.keys()) == expected_keys, rec
+        assert isinstance(rec['unix_ms'], int) and rec['unix_ms'] > 0, rec
+        assert rec['provider'] == first['provider'], rec
+        assert isinstance(rec['model'], str) and len(rec['model']) > 0, rec
+        assert rec['reported_model'] is None or isinstance(rec['reported_model'], str), rec
+        assert rec['status'] == 'completed', rec
+        assert isinstance(rec['duration_ms'], int) and rec['duration_ms'] >= 0, rec
+    first_usage, second_usage = usage[0], usage[1]
+    assert first_usage['input_tokens'] == 100 and first_usage['fresh_tokens'] == 35 and first_usage['cached_tokens'] == 65, first_usage
+    assert first_usage['output_tokens'] == 20 and first_usage['tool_calls'] == 1, first_usage
+    assert second_usage['input_tokens'] == 140 and second_usage['fresh_tokens'] == 140 and second_usage['cached_tokens'] == 0, second_usage
+    assert second_usage['output_tokens'] == 1 and second_usage['tool_calls'] == 0, second_usage
 
 
 if __name__ == '__main__':

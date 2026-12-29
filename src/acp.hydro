@@ -2232,14 +2232,43 @@ export function acp_client_cancel(c: *AcpClient): bool
 	return ok
 end
 
-function _read_usage(req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
-	if usage >= 0 then
-		req.prompt_tokens = _get_num(doc, usage, "inputTokens")
-		req.completion_tokens = _get_num(doc, usage, "outputTokens")
-		req.cached_tokens = _get_num(doc, usage, "cachedReadTokens")
-		if req.cached_tokens == 0 then req.cached_tokens = _get_num(doc, usage, "cacheReadTokens") end
-		if req.cached_tokens == 0 then req.cached_tokens = _get_num(doc, usage, "cachedInputTokens") end
+function _read_usage(c: *const AcpClient, req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
+	if usage < 0 then return end
+	local obj = json.json_tok_get(doc, usage)
+	if obj.kind ~= json.JSON_OBJ or obj.size == 0 then return end
+	local has_in = _get(doc, usage, "inputTokens") >= 0
+	local has_out = _get(doc, usage, "outputTokens") >= 0
+	local raw_in = _get_num(doc, usage, "inputTokens")
+	local raw_out = _get_num(doc, usage, "outputTokens")
+	local cached = _get_num(doc, usage, "cachedReadTokens")
+	if cached == 0 then cached = _get_num(doc, usage, "cacheReadTokens") end
+	if cached == 0 then cached = _get_num(doc, usage, "cachedInputTokens") end
+	local cache_write = _get_num(doc, usage, "cachedWriteTokens")
+	if cache_write == 0 then cache_write = _get_num(doc, usage, "cacheWriteTokens") end
+	if cache_write == 0 then cache_write = _get_num(doc, usage, "cacheCreationInputTokens") end
+	local reasoning = _get_num(doc, usage, "reasoningTokens")
+	if reasoning == 0 then reasoning = _get_num(doc, usage, "thoughtTokens") end
+	local total = _get_num(doc, usage, "totalTokens")
+
+	// Antigravity reports fresh input; Copilot includes cache hits. Prefer wire evidence.
+	if has_in or cached > 0 or cache_write > 0 then
+		local total_in = raw_in
+		local cache = cached + cache_write // Each counter fits in a nonnegative i64.
+		if cache > 0 then
+			local exclusive = not c.copilot
+			if total > 0 then
+				local base = raw_in + raw_out + reasoning
+				exclusive = total >= base and total - base == cache
+			end
+			if cached > raw_in or exclusive then
+				if cache > (0xFFFFFFFFFFFFFFFF as u64) - raw_in then return end
+				total_in = raw_in + cache
+			end
+		end
+		req.prompt_tokens = total_in
+		req.cached_tokens = cached
 	end
+	if has_out then req.completion_tokens = raw_out end
 end
 
 // The provider starts Abra's MCP process and may close all inherited descriptors.
@@ -2645,7 +2674,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				_set_error_cstr(c, "malformed ACP response" as *const u8)
 				return -1
 			end
-			_read_usage(req, &doc, _get(&doc, result, "usage"))
+			_read_usage(c, req, &doc, _get(&doc, result, "usage"))
 			local stop = _get(&doc, result, "stopReason" as *const u8)
 			if not json.json_unescape(&doc, stop, &c.last_stop_reason) then
 				_set_error_cstr(c, "ACP prompt missing stopReason")
@@ -2697,7 +2726,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
-			_read_usage(req, &doc, turn_usage)
+			_read_usage(c, req, &doc, turn_usage)
 			if stream.has_text and (turn_usage >= 0 or (not c.copilot and stream.id.len == 0)) then
 				stream.between = true
 				_emit_message_end(c, req, stream)
