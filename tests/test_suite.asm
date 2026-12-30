@@ -16,6 +16,7 @@ import "src/attachments.hydro" as attachments
 import "src/tools.hydro" as atools
 import "src/session.hydro" as asess
 import "src/journal.hydro" as journal
+import "src/storage.hydro" as astorage
 import "src/identity.hydro" as aidentity
 import "src/compact.hydro" as acompact
 import "src/prompts.hydro" as aprompts
@@ -144,6 +145,7 @@ emit_once attachments.text
 emit_once atools.text
 emit_once asess.text
 emit_once journal.text
+emit_once astorage.text
 emit_once aidentity.text
 emit_once acompact.text
 emit_once aprompts.text
@@ -181,6 +183,7 @@ emit_once mcp.rodata
 emit_once atools.rodata
 emit_once asess.rodata
 emit_once journal.rodata
+emit_once astorage.rodata
 emit_once aidentity.rodata
 emit_once acompact.rodata
 emit_once aprompts.rodata

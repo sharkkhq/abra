@@ -2,7 +2,7 @@
 # Built on Sapphire + Hydro + Embedded Chai (Python 3.12)
 
 SAPPHIRE     ?= $(HOME)/Sharkk/sapphire/sapphire
-SAPPHIRE_OPT ?= max
+SAPPHIRE_OPT ?= safe
 BUILD_DIR    ?= build
 QEMU_A64     ?= qemu-aarch64
 
