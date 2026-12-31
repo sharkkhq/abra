@@ -146,6 +146,8 @@ test-road: cli
 	python3 tests/test_milestone_p0.py $(QEMU_A64) $(abspath $(BUILD_DIR)/abra_a64)
 	python3 tests/test_milestone_p1.py $(abspath $(BUILD_DIR)/abra_x64)
 	python3 tests/test_milestone_p1.py $(QEMU_A64) $(abspath $(BUILD_DIR)/abra_a64)
+	python3 tests/test_milestone_p2.py $(abspath $(BUILD_DIR)/abra_x64)
+	python3 tests/test_milestone_p2.py $(QEMU_A64) $(abspath $(BUILD_DIR)/abra_a64)
 	python3 tests/test_metrics.py $(abspath $(BUILD_DIR)/abra_x64)
 	python3 tests/test_metrics.py $(QEMU_A64) $(abspath $(BUILD_DIR)/abra_a64)
 

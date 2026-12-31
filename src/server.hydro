@@ -167,6 +167,7 @@ export struct AbraServer
 	port:         u16
 	require_auth: u16
 	stop_flag:    u32
+	max_replay_bytes: usize
 	token:        buf.Buf
 	road_token:   buf.Buf // Road credentials only; never authorizes the local listener
 	sessions:     buf.Buf
@@ -408,6 +409,7 @@ function _status_reason(code: u32): *const u8
 	elseif code == 202 then return "Accepted"
 	elseif code == 304 then return "Not Modified"
 	elseif code == 409 then return "Conflict"
+	elseif code == 410 then return "Gone"
 	elseif code == 403 then return "Forbidden"
 	elseif code == 503 then return "Service Unavailable"
 	elseif code == 400 then
@@ -951,6 +953,29 @@ export function server_init(srv: *AbraServer, prov_store: *pstore.ProviderStore,
 	srv.port = 0 as u16
 	srv.require_auth = 0 as u16
 	srv.stop_flag = 0
+	srv.max_replay_bytes = MAX_REPLAY_BYTES
+	local envb: buf.Buf
+	if buf.buf_init(&envb, 0) then
+		if buf.read_file_all("/proc/self/environ", &envb) then
+			local ei: usize = 0
+			while ei < envb.len do
+				local es = ei
+				while ei < envb.len and envb.ptr[ei] ~= 0 do ei += 1 end
+				local ep = &envb.ptr[es]
+				local en = ei - es
+				ei += 1
+				if buf.bytes_starts_with(ep, en, "ABRA_MAX_REPLAY_BYTES=", 22) then
+					local lim, lok = buf.parse_u64(&ep[22], en - 22)
+					if lok then
+						if lim < 4096 then lim = 4096 end
+						if lim > MAX_REPLAY_BYTES as u64 then lim = MAX_REPLAY_BYTES as u64 end
+						srv.max_replay_bytes = lim as usize
+					end
+				end
+			end
+		end
+		buf.buf_free(&envb)
+	end
 	srv.prov_store = prov_store
 	srv.prompt_cb_fn = prompt_cb_fn
 	srv.host_ctx = host_ctx
@@ -3626,8 +3651,23 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 				fd.replay_next = s.replay_first
 				if cur_len > 0 then
 					local id, valid = buf.parse_u64(cur_ptr, cur_len)
-					if not valid or id < s.replay_first or id - s.replay_first >= (s.event_ends.len / sizeof(usize)) as u64 then
-						local _gone = _send_error(fd, 409, "event expired; refresh session"); return
+					if not valid then
+						local _bad = _send_error(fd, 400, "invalid event cursor"); return
+					end
+					if id < s.replay_first or id - s.replay_first >= (s.event_ends.len / sizeof(usize)) as u64 then
+						local eb: buf.Buf
+						if buf.buf_init(&eb, 128) then
+							local _eok = buf.buf_push_cstr(&eb, "{\"error\":\"event_expired\",\"resync\":true,\"firstEvent\":") and
+								buf.buf_push_u64(&eb, s.replay_first) and
+								buf.buf_push_cstr(&eb, ",\"lastEvent\":") and
+								buf.buf_push_u64(&eb, s.event_serial) and
+								buf.buf_push_byte(&eb, 125)
+							local _gone = _send_json_body(fd, 410, &eb)
+							buf.buf_free(&eb)
+						else
+							local _gone = _send_error(fd, 410, "event_expired")
+						end
+						return
 					end
 					fd.replay_next = id + 1
 				end
@@ -3931,8 +3971,23 @@ end
 function _refill(srv: *AbraServer, s: *ServerSession, p: *Peer)
 	if p.tool or (p.state ~= STREAM and p.state ~= WATCH) then return end
 	if p.replay_next < s.replay_first then
-		// A new turn or reset evicted an unread frame. Close after queued bytes,
-		// rather than skipping to a newer event and pretending it is contiguous.
+		// A new turn, reset, or retention eviction overtook an unread frame.
+		// Emit an explicit resync frame only on a clean SSE frame boundary so we
+		// never corrupt an in-flight frame; otherwise close cleanly for 410 resync.
+		if p.frame_offset == 0 and p.private_offset == 0 then
+			local rb: buf.Buf
+			if buf.buf_init(&rb, 128) then
+				if buf.buf_push_cstr(&rb, "event: resync\ndata: {\"reason\":\"event_expired\",\"firstEvent\":") and
+					buf.buf_push_u64(&rb, s.replay_first) and
+					buf.buf_push_cstr(&rb, ",\"lastEvent\":") and
+					buf.buf_push_u64(&rb, s.event_serial) and
+					buf.buf_push_cstr(&rb, "}\n\n") then
+					local _rp = _sse_push(p, rb.ptr, rb.len)
+					_sse_end(p)
+				end
+				buf.buf_free(&rb)
+			end
+		end
 		_unsubscribe(s, p)
 		p.owner = false; p.persistent = false; p.state = REPLY
 		_arm(srv, p)
@@ -4288,15 +4343,18 @@ function _broadcast(srv: *AbraServer, s: *ServerSession, ptr: *const u8, len: us
 		buf.buf_clear(&s.events)
 		buf.buf_clear(&s.event_ends)
 		s.replay_first = s.event_serial + 1
-	elseif s.events.len > MAX_REPLAY_BYTES then
+	elseif s.events.len > srv.max_replay_bytes then
+		local max_replay = srv.max_replay_bytes
+		if max_replay < 4096 then max_replay = MAX_REPLAY_BYTES end
 		local nframes = s.event_ends.len / sizeof(usize)
 		if nframes > 1 then
 			local ends = s.event_ends.ptr as *usize
-			local target = s.events.len - (MAX_REPLAY_BYTES / 2)
+			local target = s.events.len - (max_replay / 2)
 			local drop_cnt: usize = 0
 			while drop_cnt + 1 < nframes and ends[drop_cnt] < target do drop_cnt += 1 end
 			drop_cnt += 1
-			if drop_cnt < nframes then
+			if drop_cnt >= nframes then drop_cnt = nframes - 1 end
+			if drop_cnt > 0 and drop_cnt < nframes then
 				local cut = ends[drop_cnt - 1]
 				local rem_bytes = s.events.len - cut
 				if rem_bytes > 0 then host.mem_copy(s.events.ptr, ((s.events.ptr as u64) + (cut as u64)) as *const u8, rem_bytes) end

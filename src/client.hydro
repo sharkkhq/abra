@@ -113,6 +113,8 @@ struct _SseState
 	aborted:       u32
 	frame_is_done: bool
 	saw_done:      bool
+	frame_is_resync: bool
+	saw_resync:    bool
 end
 
 region text
@@ -1412,6 +1414,8 @@ function _sse_state_init(st: *_SseState, cb_fn: u64, cb_ctx: u64, cursor: *u64):
 	st.aborted = 0
 	st.frame_is_done = false
 	st.saw_done = false
+	st.frame_is_resync = false
+	st.saw_resync = false
 	if not buf.buf_init(&st.rx, 4096) then
 		return false
 	end
@@ -1454,8 +1458,16 @@ end
 function _sse_dispatch(st: *_SseState): i32
 	local id = st.frame_id
 	local done = st.frame_is_done
+	local resync = st.frame_is_resync
 	st.frame_id = 0
 	st.frame_is_done = false
+	st.frame_is_resync = false
+	if resync then
+		buf.buf_clear(&st.data)
+		st.seen_data = 0
+		st.saw_resync = true
+		return http.HTTP_CB_FINISH
+	end
 	if st.seen_data == 0 then return 0 end
 	local tracked = (st.cursor as u64) ~= 0
 	local dup = tracked and id ~= 0 and id <= st.cursor[0]
@@ -1553,6 +1565,8 @@ function _sse_process(st: *_SseState): i32
 				if valid then st.frame_id = id end
 			elseif buf.bytes_eq(&st.rx.ptr[p], llen, "event: done", 11) or buf.bytes_eq(&st.rx.ptr[p], llen, "event:done", 10) then
 				st.frame_is_done = true
+			elseif buf.bytes_eq(&st.rx.ptr[p], llen, "event: resync", 13) or buf.bytes_eq(&st.rx.ptr[p], llen, "event:resync", 12) then
+				st.frame_is_resync = true
 			end
 			p = nl + 1
 		end
@@ -1639,7 +1653,9 @@ export function client_send_prompt_sse_req(c: *const RemoteClient, id_ptr: *cons
 	r.body = body.ptr as *const u8
 	r.body_len = body.len
 
-	return receive_events(&r, id_ptr, id_len, sse_cb_fn, sse_ctx, disconnected, 0 as *bool)
+	local mut_c = (c as u64) as *RemoteClient
+	mut_c.cursor_expired = false
+	return receive_events(&r, id_ptr, id_len, sse_cb_fn, sse_ctx, disconnected, &mut_c.cursor_expired)
 end
 
 export function client_get_request(c: *const RemoteClient, sess_id: *const buf.Buf, req_id: *const buf.Buf, out_body: *buf.Buf, out_status: *i32): bool
@@ -1734,9 +1750,12 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 
 	local st_ptr: *_SseState = &st
 	local st_u = st_ptr as u64
+	local init_get = r.method_len == 3 and buf.bytes_eq(r.method, 3, "GET", 3)
+	local previous: u64 = 0
+	if not init_get and (st.cursor as u64) ~= 0 then previous = st.cursor[0] end
 	local rc = _req_exec_stream(r, &resp, _client_sse_chunk as u64, st_u)
 	if rc == 0 and not _resp_ok(&resp) then _record_http_error(c, &resp) end
-	if (expired as u64) ~= 0 and resp.status_code == 409 then expired[0] = true; return false end
+	if (expired as u64) ~= 0 and (resp.status_code == 410 or st.saw_resync or (init_get and resp.status_code == 409)) then expired[0] = true; return false end
 	if rc == http.HTTP_STREAM_DONE and _resp_ok(&resp) and st.saw_done then
 		return true
 	end
@@ -1759,12 +1778,12 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 	if rc == 0 and not _resp_ok(&resp) then
 		return false
 	end
-	// Resume only after a complete frame. If no progress is possible, reattach and refresh the snapshot.
-	local previous: u64 = 0
+	// Resume only after a complete frame from this stream. If no progress is possible, reattach and refresh the snapshot.
 	while (st.cursor as u64) ~= 0 and st.cursor[0] > previous do
 		previous = st.cursor[0]
 		buf.buf_clear(&st.rx); buf.buf_clear(&st.data)
-		st.seen_data = 0; st.frame_id = 0; st.frame_is_done = false
+		st.scan_pos = 0
+		st.seen_data = 0; st.frame_id = 0; st.frame_is_done = false; st.frame_is_resync = false; st.saw_resync = false
 		local next: _ReqArgs
 		if not _req_init(&next, r.c, "GET", 3, 1) then break end
 		if not _req_url_session(&next, id_ptr, id_len, "/events") or not cursor_header(&next, previous) or
@@ -1774,10 +1793,10 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 		local result = _req_exec_stream(&next, &reply, _client_sse_chunk as u64, st_u)
 		local accepted = _resp_ok(&reply)
 		if result == 0 and not accepted then _record_http_error(c, &reply) end
-		local is_409 = reply.status_code == 409
+		local is_expired = reply.status_code == 410 or reply.status_code == 409 or st.saw_resync
 		http.http_resp_free(&reply)
 		_req_free(&next)
-		if (expired as u64) ~= 0 and is_409 then expired[0] = true; return false end
+		if (expired as u64) ~= 0 and is_expired then expired[0] = true; return false end
 		if result == http.HTTP_STREAM_DONE and accepted and st.saw_done then return true end
 		if st.aborted ~= 0 or result == http.HTTP_ERR_ABORTED then
 			if st.aborted ~= 0 and (disconnected as u64) ~= 0 then disconnected[0] = true end

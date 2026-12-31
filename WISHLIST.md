@@ -141,6 +141,8 @@ Ship small vertical changes with their regression cases. Use isolated homes, moc
 | P1.1 (done) | Faster durable acceptance and duplicate admission | Return `requestId` + `turnId` in ack, consolidate acceptance writes, resolve matching concurrent submissions before `409 session busy`. |
 | P1.2 (done) | Asynchronous tab activation, startup and storage isolation | Remove remaining synchronous startup health checks, initial LINK setup, cold tab history reads, ACP/MCP teardown on focus change, and cold LINK snapshots on the server loop; index receipts by ID. |
 | P1.3 (done) | Observability accuracy and persistent message projection | Fix misattributed timestamps/replay byte counts/loopback buckets; instrument Enter → local feedback → ack → first delta → settlement → ready; keep logical messages across reconnects. |
+| P2.1 (done) | Direct Unix socket Road discovery and degraded/capability feedback | Query Silph Road's local Unix control socket directly before falling back to subprocesses; display degraded tunnel state and outdated-peer capability hints in `/road`. |
+| P2.2 (done) | Explicit replay eviction and seamless client resync | Return HTTP `410` (`event_expired`, `resync: true`) on evicted `Last-Event-ID` cursors and emit SSE `event: resync` on clean frame boundaries when retention overtakes a live reader; resync clients cleanly without failing turns or losing drafts. |
 
 Extend `tests/test_road.py`, `tests/test_server.py`, `tests/test_history.py`, `tests/test_steering.py` and `tests/test_acp.py` where each behavior is observable. Add a Road target to `Makefile` and CI. Change `bench/road_e2e_bench.py` to verify the draft, next accepted prompt and execution counts instead of waiting for a reconnect notice. Silent recovery is valid.
 

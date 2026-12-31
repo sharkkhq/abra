@@ -7434,6 +7434,29 @@ function road_format_rows(pk: *RoadPicker): bool
 		else
 			if not buf.buf_push_cstr(&detail, "Offline") then tui.tui_menu_free(&rows); return false end
 		end
+		if p.path ~= road.PATH_OFFLINE then
+			local global_hub_deg = pk.snap.degraded and (
+				buf.bytes_eq(&pk.snap.degraded_reason[0], pk.snap.degraded_reason_len, "backup_hub", 10) or
+				buf.bytes_eq(&pk.snap.degraded_reason[0], pk.snap.degraded_reason_len, "tcp_fallback", 12) or
+				buf.bytes_eq(&pk.snap.degraded_reason[0], pk.snap.degraded_reason_len, "hub_unreachable", 15))
+			local rptr: *const u8 = &p.degraded_reason[0]
+			local rlen = p.degraded_reason_len
+			if global_hub_deg and (rlen == 0 or buf.bytes_eq(rptr, rlen, "relay_fallback", 14)) then
+				rptr = &pk.snap.degraded_reason[0]
+				rlen = pk.snap.degraded_reason_len
+			end
+			if p.degraded or global_hub_deg then
+				if buf.bytes_eq(rptr, rlen, "backup_hub", 10) then
+					if not buf.buf_push_cstr(&detail, " [backup hub]") then tui.tui_menu_free(&rows); return false end
+				elseif buf.bytes_eq(rptr, rlen, "tcp_fallback", 12) then
+					if not buf.buf_push_cstr(&detail, " [tcp]") then tui.tui_menu_free(&rows); return false end
+				elseif buf.bytes_eq(rptr, rlen, "hub_unreachable", 15) then
+					if not buf.buf_push_cstr(&detail, " [hub unreachable]") then tui.tui_menu_free(&rows); return false end
+				elseif p.degraded then
+					if not buf.buf_push_cstr(&detail, " [degraded]") then tui.tui_menu_free(&rows); return false end
+				end
+			end
+		end
 
 		// Session count / service status
 		if p.status_code == road.PEER_STATUS_AWAITING then
@@ -7456,6 +7479,8 @@ function road_format_rows(pk: *RoadPicker): bool
 			elseif pk.auto_mode then
 				if pk.failed then
 					if not buf.buf_push_cstr(&detail, "  check failed") then tui.tui_menu_free(&rows); return false end
+				elseif p.has_cap_field and (not p.capabilities_known or not p.has_services_cap) then
+					if not buf.buf_push_cstr(&detail, "  outdated client") then tui.tui_menu_free(&rows); return false end
 				elseif p.service_state == road.SERVICE_NONE or pk.done or pk.t.update_fd == 0 then
 					if not buf.buf_push_cstr(&detail, "  no response") then tui.tui_menu_free(&rows); return false end
 				else
@@ -12023,12 +12048,12 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		end
 		return 0
 	end
-	if a.following and a.remote_cli.cursor_expired then
+	if a.remote_cli.cursor_expired then
 		tui.tui_stream_begin(&a.tui_st)
 		t.flags = t.flags & (~1 as u32)
 		t.history_loaded = false; t.history_offset = 0; t.saw_delta = 1
 		if refresh_transcript(a, t) then t.saw_delta = 0; return 0 end
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Turn expired. Could not refresh tab.")
+		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Event stream expired. Could not refresh tab.")
 		return -1
 	end
 	tui.tui_stream_end(&a.tui_st)

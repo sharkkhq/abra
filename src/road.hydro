@@ -10,6 +10,7 @@ import "std/os/poll.asm" as poll
 export const ROAD_PORT: u16 = 7742
 const CMD_TIMEOUT_NS: u64 = 2000000000
 const PROBE_TIMEOUT_NS: u64 = 1500000000
+const UNIX_SOCK_TIMEOUT_NS: u64 = 150000000
 
 export const PATH_OFFLINE: u8 = 0
 export const PATH_DIRECT: u8 = 1
@@ -43,13 +44,25 @@ export struct RoadPeer
 	last_used: i64
 	session_count: i32
 	status_code: u8
+	degraded: bool
+	degraded_reason: [32]u8
+	degraded_reason_len: usize
+	has_cap_field: bool
+	capabilities_known: bool
+	has_services_cap: bool
 end
 
 export struct RoadSnapshot
 	from_json: bool
+	from_unix_sock: bool
 	hub_connected: bool
 	presence_fresh: bool
 	services_available: bool
+	degraded: bool
+	degraded_reason: [32]u8
+	degraded_reason_len: usize
+	active_hub: [64]u8
+	active_hub_len: usize
 	peers: buf.Buf
 	count: usize
 end
@@ -114,9 +127,15 @@ export function snapshot_clear(s: *RoadSnapshot)
 	buf.buf_clear(&s.peers)
 	s.count = 0
 	s.from_json = false
+	s.from_unix_sock = false
 	s.hub_connected = false
 	s.presence_fresh = false
 	s.services_available = false
+	s.degraded = false
+	s.degraded_reason[0] = 0
+	s.degraded_reason_len = 0
+	s.active_hub[0] = 0
+	s.active_hub_len = 0
 end
 
 export function snapshot_at(s: *const RoadSnapshot, idx: usize): *RoadPeer
@@ -244,6 +263,12 @@ export function snapshot_merge_live(dst: *RoadSnapshot, live: *const RoadSnapsho
 	dst.hub_connected = live.hub_connected
 	dst.presence_fresh = live.presence_fresh
 	dst.services_available = live.services_available
+	dst.from_unix_sock = live.from_unix_sock
+	dst.degraded = live.degraded
+	host.mem_copy(&dst.degraded_reason[0], &live.degraded_reason[0], 32)
+	dst.degraded_reason_len = live.degraded_reason_len
+	host.mem_copy(&dst.active_hub[0], &live.active_hub[0], 64)
+	dst.active_hub_len = live.active_hub_len
 	i = 0
 	while i < live.count do
 		local lp = snapshot_at(live, i)
@@ -276,6 +301,12 @@ export function snapshot_merge_live(dst: *RoadSnapshot, live: *const RoadSnapsho
 			dp.service_state = lp.service_state
 			dp.abra_port = lp.abra_port
 			dp.status_code = PEER_STATUS_OK
+			dp.degraded = lp.degraded
+			host.mem_copy(&dp.degraded_reason[0], &lp.degraded_reason[0], 32)
+			dp.degraded_reason_len = lp.degraded_reason_len
+			dp.has_cap_field = lp.has_cap_field
+			dp.capabilities_known = lp.capabilities_known
+			dp.has_services_cap = lp.has_services_cap
 		else
 			if not snapshot_push(dst, lp) then return false end
 		end
@@ -461,6 +492,97 @@ function parse_local_device(raw: *const u8, raw_len: usize, want_ip: *const u8, 
 	return found
 end
 
+function env_value(envp: *const u64, key: *const u8, klen: usize): *const u8
+	if (envp as u64) == 0 then return 0 as *const u8 end
+	local i: usize = 0
+	while envp[i] ~= 0 do
+		local entry = envp[i] as *const u8
+		local elen = buf.cstr_len(entry)
+		if elen > klen and entry[klen] == 61 and buf.bytes_eq(entry, klen, key, klen) then
+			return &entry[klen + 1]
+		end
+		i += 1
+	end
+	return 0 as *const u8
+end
+
+function unix_query_path(sock_path: *const u8, cmd: *const u8, cmd_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if (sock_path as u64) == 0 then return false end
+	local plen = buf.cstr_len(sock_path)
+	if plen == 0 or plen >= 108 then return false end
+	local fd = host.net_unix_open()
+	if fd < 0 then return false end
+	defer do local _cl = host.net_close(fd as i32) end
+
+	local sa: [110]u8
+	host.mem_zero(&sa[0], 110)
+	sa[0] = 1 // AF_UNIX LE
+	sa[1] = 0
+	host.mem_copy(&sa[2], sock_path, plen)
+
+	local rc = host.net_connect_unix(fd, &sa[0], 2 + plen + 1)
+	if rc < 0 and rc ~= -115 and rc ~= -4 then return false end
+
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return false end
+	defer do local _pl = poll.close(&loop) end
+	if poll.add(&loop, fd, 2, 1) ~= 0 then return false end
+
+	local deadline = host.time_mono_ns() + UNIX_SOCK_TIMEOUT_NS
+	local sent: usize = 0
+	local chunk: [1024]u8
+	while true do
+		local now = host.time_mono_ns()
+		if now >= deadline then break end
+		local ev: poll.PollEvent
+		local prc = poll.wait(&loop, &ev, 1, ((deadline - now + 999999) / 1000000) as i32)
+		if prc == -4 then continue end
+		if prc <= 0 then break end
+		if sent < cmd_len then
+			local n = host.fd_write(fd, &cmd[sent], cmd_len - sent)
+			if n == -11 or n == -4 then continue end
+			if n <= 0 then return false end
+			sent += n as usize
+			if sent >= cmd_len then
+				if poll.modify(&loop, fd, 1, 1) ~= 0 then return false end
+			end
+		else
+			local n = host.fd_read(fd, &chunk[0], 1024)
+			if n == -11 or n == -4 then continue end
+			if n == 0 then break end
+			if n < 0 then return false end
+			if out.len + (n as usize) > 262144 then
+				buf.buf_clear(out)
+				return false
+			end
+			if not buf.buf_push_bytes(out, &chunk[0], n as usize) then return false end
+			// Stop once we see a newline-terminated JSON object
+			local k: usize = 0
+			while k < n as usize do
+				if chunk[k] == 10 then
+					// Trim trailing whitespace/newline
+					while out.len > 0 and (out.ptr[out.len - 1] == 10 or out.ptr[out.len - 1] == 13) do
+						out.len -= 1
+					end
+					return out.len > 0
+				end
+				k += 1
+			end
+		end
+	end
+	buf.buf_clear(out)
+	return false
+end
+
+function road_unix_query(envp: *const u64, cmd: *const u8, cmd_len: usize, out: *buf.Buf): bool
+	local env_sock = env_value(envp, "SILPHROAD_CONTROL_SOCK", 22)
+	if (env_sock as u64) ~= 0 and env_sock[0] ~= 0 then
+		return unix_query_path(env_sock, cmd, cmd_len, out)
+	end
+	return unix_query_path("/run/silphroad-client/control.sock", cmd, cmd_len, out)
+end
+
 export function status(envp: *const u64, out: *buf.Buf): bool
 	buf.buf_clear(out)
 	local exe: [4096]u8
@@ -546,15 +668,33 @@ function parse_snapshot(raw: *const u8, raw_len: usize, out: *RoadSnapshot, comb
 		local v, ok = json.json_as_bool_loose(&doc, fresh_idx)
 		if ok then out.presence_fresh = v end
 	end
+	local deg_idx = json.json_obj_get(&doc, 0, "degraded", 8)
+	if deg_idx >= 0 then
+		local v, ok = json.json_as_bool_loose(&doc, deg_idx)
+		if ok then out.degraded = v end
+	end
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 64) then return false end
+	defer buf.buf_free(&tmp)
+	if json_copy_str(&doc, 0, "degraded_reason", 15, &tmp) and tmp.len > 0 then
+		local clen = tmp.len
+		if clen > 31 then clen = 31 end
+		host.mem_copy(&out.degraded_reason[0], tmp.ptr, clen)
+		out.degraded_reason[clen] = 0
+		out.degraded_reason_len = clen
+	end
+	if json_copy_str(&doc, 0, "active_hub", 10, &tmp) and tmp.len > 0 then
+		local clen = tmp.len
+		if clen > 63 then clen = 63 end
+		host.mem_copy(&out.active_hub[0], tmp.ptr, clen)
+		out.active_hub[clen] = 0
+		out.active_hub_len = clen
+	end
 	out.from_json = true
 
 	if peers_idx < 0 then
 		return true
 	end
-
-	local tmp: buf.Buf
-	if not buf.buf_init(&tmp, 64) then return false end
-	defer buf.buf_free(&tmp)
 
 	local n = doc.toks[peers_idx as usize].size as u32
 	local i: u32 = 0
@@ -605,6 +745,42 @@ function parse_snapshot(raw: *const u8, raw_len: usize, out: *RoadSnapshot, comb
 			if jok and jv >= 0 then
 				peer.has_jitter = true
 				peer.jitter_ms = jv as u64
+			end
+		end
+
+		local pdeg_idx = json.json_obj_get(&doc, item, "degraded", 8)
+		if pdeg_idx >= 0 then
+			local pv, pok = json.json_as_bool_loose(&doc, pdeg_idx)
+			if pok then peer.degraded = pv end
+		end
+		if json_copy_str(&doc, item, "degraded_reason", 15, &tmp) and tmp.len > 0 then
+			local clen = tmp.len
+			if clen > 31 then clen = 31 end
+			host.mem_copy(&peer.degraded_reason[0], tmp.ptr, clen)
+			peer.degraded_reason[clen] = 0
+			peer.degraded_reason_len = clen
+		end
+		local ck_idx = json.json_obj_get(&doc, item, "capabilities_known", 18)
+		if ck_idx >= 0 then
+			local cv, cok = json.json_as_bool_loose(&doc, ck_idx)
+			if cok then
+				peer.has_cap_field = true
+				peer.capabilities_known = cv
+			end
+		end
+		local caps_idx = json.json_obj_get(&doc, item, "capabilities", 12)
+		if caps_idx >= 0 and doc.toks[caps_idx as usize].kind == json.JSON_ARR then
+			local cn = doc.toks[caps_idx as usize].size as u32
+			local ci: u32 = 0
+			while ci < cn do
+				local citem = json.json_arr_get(&doc, caps_idx, ci)
+				ci += 1
+				if citem >= 0 and doc.toks[citem as usize].kind == json.JSON_STR then
+					local cp, cl = json.json_raw_slice(&doc, citem)
+					if buf.bytes_eq(cp, cl, "services", 8) then
+						peer.has_services_cap = true
+					end
+				end
 			end
 		end
 
@@ -757,6 +933,11 @@ export function query_peers(envp: *const u64, out: *RoadSnapshot, legacy_status:
 	if not buf.buf_init(&jbuf, 0) then return false end
 	defer buf.buf_free(&jbuf)
 
+	if road_unix_query(envp, "events --once\n", 14, &jbuf) and parse_snapshot(jbuf.ptr, jbuf.len, out, true) then
+		out.from_unix_sock = true
+		return true
+	end
+	snapshot_clear(out)
 	if road_json(envp, &jbuf, "events", true) and parse_snapshot(jbuf.ptr, jbuf.len, out, true) then return true end
 	snapshot_clear(out)
 	if status_json(envp, &jbuf) and parse_status_json(jbuf.ptr, jbuf.len, out) then
@@ -790,11 +971,16 @@ export function discover_listener(envp: *const u64, address: *buf.Buf, device: *
 	local raw: buf.Buf
 	if not buf.buf_init(&raw, 0) then return false end
 	defer buf.buf_free(&raw)
-	if not status_json(envp, &raw) or raw.len == 0 or raw.ptr[0] ~= 123 then return discover(envp, address, device) end
+	local got_json = road_unix_query(envp, "status\n", 7, &raw) and raw.len > 0 and raw.ptr[0] == 123
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+	if not got_json or not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then
+		json.json_doc_free(&doc)
+		json.json_doc_init(&doc)
+		if not status_json(envp, &raw) or raw.len == 0 or raw.ptr[0] ~= 123 then return discover(envp, address, device) end
+		if not json.json_parse(&doc, raw.ptr, raw.len) or doc.toks[0].kind ~= json.JSON_OBJ then return false end
+	end
 	// A successful status without local identity means the tunnel is down.
 	local ip: buf.Buf
 	if not buf.buf_init(&ip, 16) then return false end
@@ -833,8 +1019,18 @@ export function tunnel(envp: *const u64, status_out: *const buf.Buf, address: *b
 		local fallback: buf.Buf
 		if not buf.buf_init(&fallback, 0) then return false end
 		defer buf.buf_free(&fallback)
-		if not status(envp, &fallback) or not parse_silphroad_address(fallback.ptr as *const u8, fallback.len, &ip_tmp) then
-			return false
+		if road_unix_query(envp, "status\n", 7, &fallback) and fallback.len > 0 and fallback.ptr[0] == 123 then
+			local doc: json.JsonDoc
+			json.json_doc_init(&doc)
+			if json.json_parse(&doc, fallback.ptr, fallback.len) and doc.toks[0].kind == json.JSON_OBJ then
+				got_addr = json_copy_str(&doc, 0, "address", 7, &ip_tmp) and address_ok(ip_tmp.ptr, ip_tmp.len)
+			end
+			json.json_doc_free(&doc)
+		end
+		if not got_addr then
+			if not status(envp, &fallback) or not parse_silphroad_address(fallback.ptr as *const u8, fallback.len, &ip_tmp) then
+				return false
+			end
 		end
 	end
 	return resolve_tunnel(envp, &ip_tmp, address, device) and device.len > 0
