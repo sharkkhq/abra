@@ -1,8 +1,18 @@
 # Abra wishlist: responsive clients, recoverable turns
 
-**Proposal, not current behavior.** See [HTTP](docs/HTTP.md) and [TUI](docs/TUI.md) for existing contracts.
+**Living roadmap.** See [HTTP](docs/HTTP.md) and [TUI](docs/TUI.md) for existing contracts.
 
-Make a turn independent of the connection delivering it and the tab displaying it. Use the same rules on loopback and over Road. Keep the native binary, HTTP/SSE, isolated execution workers and append-only journal. Changing transports would not tell us whether a lost prompt ran.
+### Shipped foundation (v0.10.3)
+
+Several core pieces of this roadmap are already implemented:
+
+- Server-side execution phase events (`preparing`, `waiting_for_provider`, `streaming`, `executing_tools`, `waiting_for_tool`, `committing`, `completed`), `src/progress.hydro`, and `src/metrics.hydro`.
+- Request receipts, authenticated request lookup, and terminal `done`/`error`/`cancelled` frame handling.
+- Asynchronous Road attachment, background history reads, and incremental replay.
+
+### Remaining priorities
+
+Make a turn independent of the connection delivering it and the tab displaying it. Use the same rules across loopback, Silph Road, Tailscale and HTTPS. Keep the native binary, HTTP/SSE, isolated execution workers and append-only journal. Changing transports would not tell us whether a lost prompt ran.
 
 Three observations from the Road audit set the priorities:
 
@@ -119,17 +129,18 @@ Measure append and sync costs before batching. Combine related presentation meta
 
 ## Delivery order and release checks
 
-Ship small vertical changes with their regression cases. Start instrumentation in the first slice. Use isolated homes, mock providers, PTYs and controlled delays. Exercise both shared-local and Road sessions.
+Ship small vertical changes with their regression cases. Use isolated homes, mock providers, PTYs and controlled delays. Exercise loopback, Silph Road and explicit HTTP/HTTPS sessions.
 
 | Order | Change | Evidence required |
 | --- | --- | --- |
-| P0.1 | Terminal frame handling; remove inferred success | Delay EOF by one second; split and truncate `done`; send `error` then `done`. Verify prompt readiness and actual outcome. Delay A's LINK, drop B and verify B remains visible. |
-| P0.2 | Asynchronous attachment | Delay health, LINK headers and transcript independently by 500 ms. Type, switch and close tabs mid-flight. Verify draft bytes, input latency and stale-result rejection. |
-| P0.3 | Durable request identity and controls | Drop before and after acceptance, restart, race duplicate submissions and cancel against completion. Count provider and tool invocations; verify conflicting reuse and uncertain dispatch recovery. |
-| P1.1 | Revision sync, scoped reconnect and liveness | Reorder LINK/SSE/snapshot delivery, lose LINK alone, stall heartbeats, keep a provider silent, expire a lease and delete a session. Verify unaffected tabs stay connected. |
-| P1.2 | Incremental replay | Replay more than 1 MiB, one oversized frame and concurrent live output to a slow reader. Verify exact ordering, bounded queues, cursor expiry and fast-reader progress. |
-| P1.3 | Persistent messages and frame scheduling | Switch mid-message, resume twice and compare live, follow and history output, footer count and exact copy bytes under tool bursts. |
-| P2 | Storage isolation and adapter convergence | Inject slow syncs, failed commits and crashes at each checkpoint. Measure unrelated-session latency and verify cancellation and recovery across adapters. |
+| P0.1 (done) | Terminal frame handling; remove inferred success | Delay EOF by one second; split and truncate `done`; send `error` then `done`. Verify prompt readiness and actual outcome. |
+| P0.2 | Display execution phases and immediate local feedback | Show `Sending…` immediately on Enter, then server-emitted phases (`Accepted`, `Preparing context…`, `Waiting for provider`, tool status, `Saving…`) independently of connection state. |
+| P0.3 | Unified remote connection recovery (Road, HTTP, HTTPS, Tailscale) | Background reconnection, SSE idle liveness detection, automatic interrupted-stream resume, and non-blocking recovery across all remote transports. |
+| P0.4 | Persist submission identity and resolve reconnect intent | Persist `requestId` with queued intent; distinguish not-sent, possibly-sent, and accepted submissions during reconnect so Enter never leaves an ignored submission or duplicates execution. |
+| P0.5 | Eliminate fresh connections per prompt (HTTP/HTTPS) | Reuse or pre-establish persistent connections for prompt streams while keeping a separate connection for abort/steering and never auto-retrying uncertain POSTs. |
+| P1.1 | Faster durable acceptance and duplicate admission | Return `requestId` + `turnId` in ack, consolidate acceptance writes, resolve matching concurrent submissions before `409 session busy`. |
+| P1.2 | Asynchronous tab activation, startup and storage isolation | Remove remaining synchronous startup health checks, initial LINK setup, cold tab history reads, ACP/MCP teardown on focus change, and cold LINK snapshots on the server loop; index receipts by ID. |
+| P1.3 | Observability accuracy and persistent message projection | Fix misattributed timestamps/replay byte counts/loopback buckets; instrument Enter → local feedback → ack → first delta → settlement → ready; keep logical messages across reconnects. |
 
 Extend `tests/test_road.py`, `tests/test_server.py`, `tests/test_history.py`, `tests/test_steering.py` and `tests/test_acp.py` where each behavior is observable. Add a Road target to `Makefile` and CI. Change `bench/road_e2e_bench.py` to verify the draft, next accepted prompt and execution counts instead of waiting for a reconnect notice. Silent recovery is valid.
 
