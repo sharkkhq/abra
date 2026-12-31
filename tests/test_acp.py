@@ -287,6 +287,8 @@ def peer():
                     'peer-oscillate events': [120000, 15000, 125000, 18000, 130000],
                     'peer-steps events': [130000, 90000, 55000, 35000],
                     'peer-explicit events': [110000, 25000],
+                    'peer-explicit-repeat events': [120000],
+                    'peer-explicit-next events': [32000],
                 }
                 scenario = next((name for name in snapshots if text.endswith(name)), None)
                 if scenario:
@@ -294,6 +296,9 @@ def peer():
                         update('usage_update', used=used, size=1000000)
                         if scenario == 'peer-explicit events' and used == 110000:
                             update('compaction', beforeTokens=110000, afterTokens=26000, savedTokens=84000)
+                        if scenario == 'peer-explicit-repeat events' and used == 120000:
+                            update('compaction', beforeTokens=120000, afterTokens=30000, savedTokens=90000)
+                            update('context_compacted', beforeTokens=120000, afterTokens=30000, savedTokens=90000)
                     update('agent_message_chunk', content=dict(type='text', text='ack'))
                     send(id=req['id'], result=dict(stopReason='end_turn'))
                     continue
@@ -887,6 +892,8 @@ def peer_compaction_acp(cmd, work, env):
             ('peer-oscillate events', None),
             ('peer-steps events', (130000, 35000, 95000)),
             ('peer-explicit events', (110000, 26000, 84000)),
+            ('peer-explicit-repeat events', (120000, 30000, 90000)),
+            ('peer-explicit-next events', None),
         ]
         def tokens(event):
             return event['beforeTokens'], event['afterTokens'], event['savedTokens']

@@ -156,7 +156,7 @@ export function recent_offset(times: *const buf.Buf, before: u64, span_ms: u64):
 end
 
 export function restore_indexed(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf): bool
-	return replay(s, messages, count, stats, cards, times, 0)
+	return replay(s, messages, count, stats, cards, times, 0, 0)
 end
 
 // Page into request-local buffers. Start at a whole turn even for a tail
@@ -173,12 +173,12 @@ export function restore_page(s: *const sess.Session, times: *const buf.Buf, offs
 	end
 	local stats: Stats
 	local count: u64 = 0
-	return replay(s, messages, &count, &stats, cards, 0 as *buf.Buf, first) and count + base[0] == total
+	return replay(s, messages, &count, &stats, cards, 0 as *buf.Buf, first, base[0]) and count + base[0] == total
 end
 
 // A null message sink builds only metadata and turn positions. Tool call
 // cardinality still matters: missing results occupy synthetic message slots.
-function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf, first: u32): bool
+function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: *Stats, cards: *buf.Buf, times: *buf.Buf, first: u32, base_offset: u64): bool
 	local render = (messages as u64) ~= 0
 	if (times as u64) ~= 0 then buf.buf_clear(times) end
 	if (cards as u64) ~= 0 then buf.buf_clear(cards) end
@@ -210,6 +210,11 @@ function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: 
 	local position: usize = 0
 	local sent: u64 = 0
 	local direct: u64 = 0
+	local has_prev_ctx = false
+	local prev_boundary: u64 = 0
+	local prev_allowance: u64 = 0
+	local prev_coarse = false
+	local prev_folds: u64 = 0
 	local i: usize = 0
 	while i <= ids.len / 4 do
 		local eof = i == ids.len / 4
@@ -246,7 +251,9 @@ function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: 
 				local folds_n: u64 = 0
 				local saved_n: u64 = 0
 				local n, ok = buf.parse_u64(pay.ptr, pay.len)
-				if ok then stats.boundary = n
+				if ok then
+					stats.boundary = n
+					stats.allowance = 0
 				else
 					local doc: json.JsonDoc
 					json.json_doc_init(&doc)
@@ -256,12 +263,16 @@ function replay(s: *const sess.Session, messages: *buf.Buf, count: *u64, stats: 
 					folds_n = counter(&doc, 3); saved_n = counter(&doc, 4)
 				end
 				stats.coarse = (flags & 4) ~= 0
-				if (cards as u64) ~= 0 and (stats.boundary > 0 or folds_n > 0 or saved_n > 0) then
+				local duplicate = has_prev_ctx and stats.boundary == prev_boundary and stats.allowance == prev_allowance and
+					stats.coarse == prev_coarse and folds_n == prev_folds
+				has_prev_ctx = true; prev_boundary = stats.boundary; prev_allowance = stats.allowance
+				prev_coarse = stats.coarse; prev_folds = folds_n
+				if (cards as u64) ~= 0 and not duplicate and (stats.boundary > 0 or folds_n > 0 or saved_n > 0) then
 					local cc: buf.Buf
 					if buf.buf_init(&cc, 128) then
 						local cmode: *const u8 = "excerpt"
 						if stats.coarse then cmode = "coarse" end
-						local cok = buf.buf_push_cstr(&cc, "{\"compaction\":true,\"message\":") and buf.buf_push_u64(&cc, position as u64) and
+						local cok = buf.buf_push_cstr(&cc, "{\"compaction\":true,\"message\":") and buf.buf_push_u64(&cc, base_offset + count[0]) and
 							buf.buf_push_cstr(&cc, ",\"boundary\":") and buf.buf_push_u64(&cc, stats.boundary) and
 							buf.buf_push_cstr(&cc, ",\"folds\":") and buf.buf_push_u64(&cc, folds_n) and
 							buf.buf_push_cstr(&cc, ",\"savedTokens\":") and buf.buf_push_u64(&cc, saved_n) and

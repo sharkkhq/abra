@@ -44,6 +44,7 @@ export struct State
 	coarse: bool
 	allowance: u64 // retained bytes per observation + 1; 1 means reference-only
 	revision: u64
+	compactions: u64
 	rate: u64       // input tokens per KiB, including cached input
 	cached: u64
 	consumed: usize
@@ -118,11 +119,15 @@ export function working(st: *const State, length: usize, fixed: usize): u64
 	return estimate(st, fixed + tail_extra(st, st.consumed) + st.prefix.len + length - st.consumed + 2)
 end
 
-export function pressure(st: *const State, length: usize, fixed: usize, window: u64): bool
-	if st.consumed > length or (st.boundary > 0 and st.consumed == 0) then return true end
+function pressure_trigger(st: *const State, window: u64): u64
 	local trigger = window - window / 8
 	if st.cached == 0 then trigger -= window / 6 end
-	return working(st, length, fixed) > trigger
+	return trigger
+end
+
+export function pressure(st: *const State, length: usize, fixed: usize, window: u64): bool
+	if st.consumed > length or (st.boundary > 0 and st.consumed == 0) then return true end
+	return working(st, length, fixed) > pressure_trigger(st, window)
 end
 
 export function observe(st: *State, bytes: usize, prompt: u64, cached: u64)
@@ -410,12 +415,21 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 	st.window = window
 	st.original = estimate(st, system_len + st.extra + messages.len + 2)
 	local limit = window - window / 8
+	local trigger = pressure_trigger(st, window)
+	local fixed_tok = estimate(st, system_len + 2)
+	local avail: u64 = 0
+	if trigger > fixed_tok then avail = trigger - fixed_tok end
+	local goal = fixed_tok + avail / 2
+	if goal > limit then goal = limit end
+	local keep_tail = window / 3
+	if avail == 0 then keep_tail = 0
+	elseif avail * 2 / 5 < keep_tail then keep_tail = avail * 2 / 5 end
 	local projected = working(st, messages.len, system_len)
 	// Cached prefixes are worth keeping longer. On ordinary turns this is
 	// just a size check and two copies, independent of folded history size.
 	local rebuild = st.boundary > 0 and st.consumed == 0
 	if not force and not pressure(st, messages.len, system_len, window) then return deliver(st, messages, system_len, out) end
-	if window == 0 or estimate(st, system_len + 2) > limit then return false end
+	if window == 0 or fixed_tok > limit then return false end
 	local wrapped: buf.Buf
 	local next: buf.Buf
 	local next_folds: buf.Buf
@@ -448,7 +462,7 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 				if not force and not pressure(st, messages.len, system_len, window) then return deliver(st, messages, system_len, out) end
 				projected = estimate(st, system_len + tail_extra(st, previous) + st.prefix.len + messages.len - previous + 2)
 			end
-			if not force and not rebuild and estimate(st, messages.len - previous) <= window / 3 then cut = i; off = previous; break end
+			if not force and not rebuild and i >= st.boundary and estimate(st, messages.len - previous) <= keep_tail then cut = i; off = previous; break end
 			cut = i; off = previous
 		end
 		previous = (tok.end_off as usize) - 1
@@ -456,10 +470,17 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 		i += 1
 	end
 	local count = doc.toks[0].size as u64
-	if rebuild and st.boundary == count then cut = count; off = messages.len end
+	if rebuild and st.boundary == count then
+		cut = count; off = messages.len
+		if st.allowance > 0 then
+			if not project(&doc, count, (st.allowance - 1) as usize, &st.prefix, &st.folds, st, false) then return false end
+			st.consumed = messages.len; st.revision += 1; rebuild = false
+			if not force and not pressure(st, messages.len, system_len, window) then return deliver(st, messages, system_len, out) end
+			projected = estimate(st, system_len + tail_extra(st, messages.len) + st.prefix.len + 2)
+		end
+	end
 	local rate = st.rate
 	if rate == 0 then rate = 342 end
-	local room = limit - estimate(st, system_len + 2)
 	local reuse = st.consumed > 0
 	local old_mode = st.coarse
 	local committed = false
@@ -473,27 +494,44 @@ export function render(st: *State, messages: *const buf.Buf, system_len: usize, 
 		if allowance == 0 then
 			// Freeze this value for a projection generation. A calibration
 			// update must not change already cached excerpts on cold replay.
-			local share = room / cut
+			local share = avail / cut
 			if share > (messages.len as u64) then share = messages.len as u64 end
 			allowance = 1 + share * 256 / rate
 		end
 		local budget = (allowance - 1) as usize
 		if not project(&doc, cut, budget, &next, &next_folds, st, reuse) then return false end
 		local used = estimate(st, system_len + tail_extra(st, off) + next.len + messages.len - off + 2)
-		if used <= limit then
+		if used <= goal then
 			if next.len < off + st.extra and used < projected and cut >= st.boundary then
 				local tmp = st.prefix; st.prefix = next; next = tmp
 				local ftmp = st.folds; st.folds = next_folds; next_folds = ftmp
 				st.boundary = cut; st.consumed = off; st.revision += 1; st.allowance = allowance; committed = true
+				if not rebuild then st.compactions += 1 end
 			end
 			break
+		elseif used <= limit then
+			if not reuse and allowance <= 1 and st.coarse then
+				if (force or projected > limit or used <= trigger or (projected > used and projected - used >= avail / 8)) and
+					next.len < off + st.extra and used < projected and cut >= st.boundary then
+					local tmp = st.prefix; st.prefix = next; next = tmp
+					local ftmp = st.folds; st.folds = next_folds; next_folds = ftmp
+					st.boundary = cut; st.consumed = off; st.revision += 1; st.allowance = allowance; committed = true
+					if not rebuild then st.compactions += 1 end
+				end
+				break
+			end
+		else
+			if not reuse and allowance <= 1 and st.coarse then
+				if cut < count then cut = count; off = messages.len; reuse = false; allowance = 0
+				else return false end
+				continue
+			end
 		end
-		// Escalate compaction on older history (0..cut) BEFORE touching recent turns.
+		// Escalate older history before touching the recent tail, and never
+		// change the generation while reusing a previous generation's bytes.
 		if reuse then reuse = false
 		elseif allowance > 1 then allowance = 1 + (allowance - 1) / 2
-		elseif not st.coarse then st.coarse = true; allowance = 0
-		elseif cut < count then cut = count; off = messages.len; reuse = false; allowance = 0
-		else return false end
+		elseif not st.coarse then st.coarse = true; allowance = 1 end
 	end
 	if not deliver(st, messages, system_len, out) or st.used > limit then buf.buf_clear(out); return false end
 	return true

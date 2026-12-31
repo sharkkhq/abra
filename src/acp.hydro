@@ -2703,6 +2703,10 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 					end
 				end
 				c.last_context_used = stream.turn_last_used
+			elseif stream.explicit_compaction then
+				// Explicit compaction with no post-compaction usage snapshot resets
+				// the baseline so the next turn cannot infer a duplicate drop.
+				c.last_context_used = 0
 			end
 			return 1
 		end
@@ -2727,6 +2731,15 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			end
 		elseif _str_eq_tok(&doc, kind, "compaction", 10) or _str_eq_tok(&doc, kind, "context_compacted", 17) or
 			_str_eq_tok(&doc, kind, "session_compaction", 18) then
+			if stream.sync_tasks.len > 0 then return 0 end
+			local after = _get_num(&doc, update, "afterTokens")
+			if after > 0 then
+				c.context_used = after
+				c.last_context_used = after
+				stream.turn_last_used = after
+				stream.turn_peak_used = after
+			end
+			if stream.explicit_compaction then return 0 end
 			stream.explicit_compaction = true
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")

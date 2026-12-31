@@ -988,17 +988,6 @@ function format_compaction_notice(out: *buf.Buf, folds: u64, saved: u64, boundar
 	return ok and buf.buf_push_cstr(out, ". Use /context folds to inspect.")
 end
 
-function handoff_notice(t: *tui.TuiState, omitted: u64, before: u64, after: u64)
-	local text: buf.Buf
-	if not buf.buf_init(&text, 128) then return end
-	defer buf.buf_free(&text)
-	if buf.buf_push_cstr(&text, "ACP handoff: ") and buf.buf_push_u64(&text, before) and buf.buf_push_cstr(&text, " to ") and
-		buf.buf_push_u64(&text, after) and buf.buf_push_cstr(&text, " bytes; ") and buf.buf_push_u64(&text, omitted) and
-		buf.buf_push_cstr(&text, " earlier messages omitted. Originals available via session recall.") then
-		tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, text.ptr, text.len)
-	end
-end
-
 function format_peer_compaction_notice(out: *buf.Buf, before: u64, after: u64, saved: u64): bool
 	local ok = buf.buf_push_cstr(out, "Compacted context")
 	if before > 0 and after > 0 then
@@ -1016,10 +1005,6 @@ function format_peer_compaction_notice(out: *buf.Buf, before: u64, after: u64, s
 end
 
 function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, obj: i32)
-	if json.json_obj_get(doc, obj, "handoff", 7) >= 0 then
-		handoff_notice(t, positive_field(doc, obj, "omitted", 0), positive_field(doc, obj, "beforeBytes", 0), positive_field(doc, obj, "afterBytes", 0))
-		return
-	end
 	local notice: buf.Buf
 	local mode: buf.Buf
 	if not buf.buf_init(&notice, 128) or not buf.buf_init(&mode, 16) then
@@ -1089,7 +1074,11 @@ function replay_page(a: *AgentState, pos: u64, doc: *const json.JsonDoc, replace
 				saved = doc.toks[saved as usize].next_sib
 				continue
 			end
-			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 or json.json_obj_get(doc, saved, "handoff", 7) >= 0 then
+			if json.json_obj_get(doc, saved, "handoff", 7) >= 0 then
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 then
 				replay_compaction_notice(t, doc, saved)
 				saved = doc.toks[saved as usize].next_sib
 				continue
@@ -3829,12 +3818,8 @@ function fixed_context(a: *AgentState): usize
 end
 
 function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
-	local prior = a.view.boundary
 	local revision = a.view.revision
-	local coarse = a.view.coarse
-	local allowance = a.view.allowance
-	local prior_folds = context.fold_count(&a.view) as u64
-	local prior_folded = a.view.folded
+	local prior_compactions = a.view.compactions
 	if not context.render(&a.view, &a.messages, fixed_context(a), window_size(a), force, out) then
 		local msg = "Context cannot fit protected instructions and tool exchanges. Check --context-window or pivot."
 		if a.tui_st.raw_active ~= 0 then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, msg)
@@ -3845,8 +3830,7 @@ function render_context(a: *AgentState, force: bool, out: *buf.Buf): bool
 		return false
 	end
 	local fcnt = context.fold_count(&a.view) as u64
-	if a.view.boundary ~= prior or a.view.coarse ~= coarse or a.view.allowance ~= allowance or
-		(fcnt > prior_folds) or (a.view.folded > prior_folded) then
+	if a.view.compactions ~= prior_compactions then
 		if a.has_session ~= 0 then
 			local marker: buf.Buf
 			local _init = buf.buf_init(&marker, 0)
@@ -3914,8 +3898,6 @@ function record_handoff(a: *AgentState, position: u64, omitted: u64, before: usi
 		local _sent = server.server_sse_send(a.sse_out_fd, "handoff", event.ptr, event.len)
 	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 		local _sent = rpc.rpc_emit_line(event.ptr, event.len)
-	elseif a.tui_st.raw_active ~= 0 then
-		handoff_notice(&a.tui_st, omitted, before as u64, after as u64)
 	end
 	return true
 end
@@ -10148,7 +10130,10 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if not mirror_turn(ctx.a, doc, json.json_arr_get(doc, appended, 0)) or not mirror_cards(ctx.a, doc) then ctx.saw_error = 1 end
 		return 0
 	end
-	if json.json_obj_get(doc, 0, "compaction", 10) >= 0 or json.json_obj_get(doc, 0, "handoff", 7) >= 0 then
+	if json.json_obj_get(doc, 0, "handoff", 7) >= 0 then
+		return 0
+	end
+	if json.json_obj_get(doc, 0, "compaction", 10) >= 0 then
 		if ctx.to_tui ~= 0 then
 			replay_compaction_notice(&ctx.a.tui_st, doc, 0)
 		end

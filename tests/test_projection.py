@@ -104,6 +104,15 @@ def exercise(cmd, root, mock):
                 calls = [c['id'] for m in mock.messages for c in m.get('tool_calls', [])]
                 assert calls == [m['tool_call_id'] for m in mock.messages if m['role'] == 'tool']
                 assert policy[1][0] < policy[0][0] and info['journalBytes'] < sum(len(m.get('content') or '') for m in canonical) // 4
+                ccards = [c for c in req(path).get('toolCards', []) if c.get('compaction')]
+                assert ccards, 'Expected recorded compaction cards under 32k window'
+                # Every compaction card must represent a real state change (no phantom rounding duplicates)
+                # and preserve strictly increasing canonical message positions.
+                keys = [(c.get('boundary'), c.get('folds'), c.get('mode')) for c in ccards]
+                assert len(keys) == len(set(keys)), ccards
+                msgs_pos = [c.get('message', 0) for c in ccards]
+                assert all(pos >= 4 for pos in msgs_pos) and all(a < b for a, b in zip(msgs_pos, msgs_pos[1:])), ccards
+        before_compact_cards = [c for c in req(path).get('toolCards', []) if c.get('compaction')]
         before = len(mock.sizes)
         compact = req(path + '/compact', {})
         assert compact['messages'] == len(canonical) and req(path)['messages'] == canonical
@@ -112,10 +121,24 @@ def exercise(cmd, root, mock):
         recalled = req(path + '/tool', {'name': 'read', 'arguments': {'path': 'session:3'}})
         assert 'ITEM_120' in recalled['text']
         assert req(path + '/context')['boundary'] == compact['boundary']
+        reloaded_cards = [c for c in req(path).get('toolCards', []) if c.get('compaction')]
+        assert len(reloaded_cards) == len(before_compact_cards) + 1, (before_compact_cards, reloaded_cards)
+        assert [c.get('message', 0) for c in reloaded_cards[:-1]] == [c.get('message', 0) for c in before_compact_cards], (before_compact_cards, reloaded_cards)
+        assert reloaded_cards[-1].get('boundary') == compact['boundary'] and reloaded_cards[-1].get('message') == len(canonical), reloaded_cards[-1]
         req(path, {'reset': True}, method='PATCH')
         assert req(path + '/context')['boundary'] == 0
         assert req(path + '/tool', {'name': 'read', 'arguments': {'path': 'session:3'}})['isError']
         assert len(mock.sizes) == before
+        # Reloading a compacted session and sending a follow-up turn within headroom must not emit a duplicate compaction.
+        rpath = 'sessions/' + req('sessions', {'contextWindow': 32000}, status=201)['id']
+        for i in range(8):
+            req(rpath + '/prompt', {'message': f'reload-quiet {i}'})
+        req(rpath, {'reload': True}, method='PATCH')
+        pre_reload = [c for c in req(rpath).get('toolCards', []) if c.get('compaction')]
+        assert len(pre_reload) == 1, pre_reload
+        req(rpath + '/prompt', {'message': 'post-reload quiet follow-up'})
+        post_reload = [c for c in req(rpath).get('toolCards', []) if c.get('compaction')]
+        assert len(post_reload) == len(pre_reload), post_reload
         print(f'{rounds} turns (wire bytes, last request, journal bytes), full / folded: {policy}')
         calibrated_replay(req, mock)
     finally:

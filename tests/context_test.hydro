@@ -371,6 +371,83 @@ export function main(): i64
 	check(context.render_acp_handoff(&st, &msgs, 128, &out, &recall_end, &omitted), "overlay handoff call")
 	check(has(&out, "CURRENT_TRANSFORMED") and not has(&out, "CURRENT_CANONICAL") and omitted == 2, "overlay handoff current exact")
 
+	// Compaction counter & hysteresis: no phantom increments on deliver/observe/rebuild,
+	// and one auto-compaction frees enough headroom below uncached trigger so following turns stay quiet.
+	buf.buf_clear(&msgs)
+	local ci: usize = 0
+	while ci < 18 do
+		if ci > 0 then check(buf.buf_push_byte(&msgs, 44), "hyst comma") end
+		check(buf.buf_push_cstr(&msgs, "{\"role\":\"user\",\"content\":\"step "), "hyst u")
+		check(buf.buf_push_u64(&msgs, ci as u64), "hyst u num")
+		check(buf.buf_push_cstr(&msgs, "\"},{\"role\":\"assistant\",\"content\":\"reply "), "hyst a")
+		check(buf.buf_push_u64(&msgs, ci as u64), "hyst a num")
+		check(buf.buf_push_byte(&msgs, 32), "hyst sp")
+		local cj: usize = 0
+		while cj < 20 do
+			check(buf.buf_push_cstr(&msgs, "medium_payload_chunk_0123456789_abcdef_"), "hyst pad")
+			cj += 1
+		end
+		check(buf.buf_push_cstr(&msgs, "\"}"), "hyst a end")
+		ci += 1
+	end
+	context.free(&st)
+	zero_state(&st)
+	local hyst_win: u64 = 7200
+	local hyst_trigger = hyst_win - hyst_win / 8 - hyst_win / 6
+	check(context.render(&st, &msgs, 120, hyst_win, false, &out), "hyst initial compact")
+	check(st.compactions == 1, "hyst single compaction event")
+	check(st.used <= hyst_trigger - hyst_win / 8, "hyst frees real headroom below uncached trigger")
+	// Calibration jitter & normal deliver must not increment st.compactions.
+	context.observe(&st, 4000, 1500, 0)
+	check(context.render(&st, &msgs, 120, hyst_win, false, &out), "hyst rate jitter deliver")
+	check(st.compactions == 1, "no phantom compaction on rate jitter")
+	// Next 3 medium turns should fit in headroom without firing another compaction.
+	local extra_i: usize = 0
+	while extra_i < 3 do
+		check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"follow "), "hyst fu")
+		check(buf.buf_push_u64(&msgs, extra_i as u64), "hyst fu num")
+		check(buf.buf_push_cstr(&msgs, "\"},{\"role\":\"assistant\",\"content\":\"follow reply "), "hyst fa")
+		check(buf.buf_push_u64(&msgs, extra_i as u64), "hyst fa num")
+		check(buf.buf_push_cstr(&msgs, " short_follow_up_text_0123456789_abcdef\"}"), "hyst fa end")
+		check(context.render(&st, &msgs, 120, hyst_win, false, &out), "hyst follow render")
+		extra_i += 1
+	end
+	check(st.compactions == 1, "hyst follow-up turns stay within headroom without micro-compactions")
+	// Cold reload rebuild of persisted boundary must not count as a new compaction.
+	local saved_boundary = st.boundary
+	local saved_allowance = st.allowance
+	local saved_coarse = st.coarse
+	context.free(&st)
+	zero_state(&st)
+	st.boundary = saved_boundary
+	st.allowance = saved_allowance
+	st.coarse = saved_coarse
+	check(context.render(&st, &msgs, 120, hyst_win, false, &out), "hyst cold rebuild")
+	check(st.compactions == 0 and st.boundary == saved_boundary, "cold rebuild does not emit new compaction")
+	// Cold rebuild immediately followed by a new sweep in the same call must count as 1 new compaction.
+	local extra_j: usize = 0
+	while extra_j < 12 do
+		check(buf.buf_push_cstr(&msgs, ",{\"role\":\"user\",\"content\":\"surge "), "surge u")
+		check(buf.buf_push_u64(&msgs, extra_j as u64), "surge u num")
+		check(buf.buf_push_cstr(&msgs, "\"},{\"role\":\"assistant\",\"content\":\"surge reply "), "surge a")
+		check(buf.buf_push_u64(&msgs, extra_j as u64), "surge a num")
+		check(buf.buf_push_byte(&msgs, 32), "surge sp")
+		local sk: usize = 0
+		while sk < 20 do
+			check(buf.buf_push_cstr(&msgs, "surge_payload_chunk_0123456789_abcdef__"), "surge pad")
+			sk += 1
+		end
+		check(buf.buf_push_cstr(&msgs, "\"}"), "surge a end")
+		extra_j += 1
+	end
+	context.free(&st)
+	zero_state(&st)
+	st.boundary = saved_boundary
+	st.allowance = saved_allowance
+	st.coarse = saved_coarse
+	check(context.render(&st, &msgs, 120, hyst_win, false, &out), "cold rebuild plus new sweep")
+	check(st.compactions == 1 and st.boundary > saved_boundary, "cold rebuild plus new sweep counts once")
+
 	context.free(&st)
 	buf.buf_free(&msgs)
 	buf.buf_free(&out)
