@@ -134,13 +134,13 @@ Ship small vertical changes with their regression cases. Use isolated homes, moc
 | Order | Change | Evidence required |
 | --- | --- | --- |
 | P0.1 (done) | Terminal frame handling; remove inferred success | Delay EOF by one second; split and truncate `done`; send `error` then `done`. Verify prompt readiness and actual outcome. |
-| P0.2 | Display execution phases and immediate local feedback | Show `Sending…` immediately on Enter, then server-emitted phases (`Accepted`, `Preparing context…`, `Waiting for provider`, tool status, `Saving…`) independently of connection state. |
-| P0.3 | Unified remote connection recovery (Road, HTTP, HTTPS, Tailscale) | Background reconnection, SSE idle liveness detection, automatic interrupted-stream resume, and non-blocking recovery across all remote transports. |
-| P0.4 | Persist submission identity and resolve reconnect intent | Persist `requestId` with queued intent; distinguish not-sent, possibly-sent, and accepted submissions during reconnect so Enter never leaves an ignored submission or duplicates execution. |
-| P0.5 | Eliminate fresh connections per prompt (HTTP/HTTPS) | Reuse or pre-establish persistent connections for prompt streams while keeping a separate connection for abort/steering and never auto-retrying uncertain POSTs. |
-| P1.1 | Faster durable acceptance and duplicate admission | Return `requestId` + `turnId` in ack, consolidate acceptance writes, resolve matching concurrent submissions before `409 session busy`. |
-| P1.2 | Asynchronous tab activation, startup and storage isolation | Remove remaining synchronous startup health checks, initial LINK setup, cold tab history reads, ACP/MCP teardown on focus change, and cold LINK snapshots on the server loop; index receipts by ID. |
-| P1.3 | Observability accuracy and persistent message projection | Fix misattributed timestamps/replay byte counts/loopback buckets; instrument Enter → local feedback → ack → first delta → settlement → ready; keep logical messages across reconnects. |
+| P0.2 (done) | Display execution phases and immediate local feedback | Show `Sending…` immediately on Enter, then server-emitted phases (`Accepted`, `Preparing context…`, `Waiting for provider`, tool status, `Saving…`) independently of connection state. |
+| P0.3 (done) | Unified remote connection recovery (Road, HTTP, HTTPS, Tailscale) | Background reconnection, SSE idle liveness detection, automatic interrupted-stream resume, and non-blocking recovery across all remote transports. |
+| P0.4 (done) | Persist submission identity and resolve reconnect intent | Persist `requestId` with queued intent; distinguish not-sent, possibly-sent, and accepted submissions during reconnect so Enter never leaves an ignored submission or duplicates execution. |
+| P0.5 (done) | Eliminate fresh connections per prompt (HTTP/HTTPS) | Reuse or pre-establish persistent connections for prompt streams while keeping a separate connection for abort/steering and never auto-retrying uncertain POSTs. |
+| P1.1 (done) | Faster durable acceptance and duplicate admission | Return `requestId` + `turnId` in ack, consolidate acceptance writes, resolve matching concurrent submissions before `409 session busy`. |
+| P1.2 (done) | Asynchronous tab activation, startup and storage isolation | Remove remaining synchronous startup health checks, initial LINK setup, cold tab history reads, ACP/MCP teardown on focus change, and cold LINK snapshots on the server loop; index receipts by ID. |
+| P1.3 (done) | Observability accuracy and persistent message projection | Fix misattributed timestamps/replay byte counts/loopback buckets; instrument Enter → local feedback → ack → first delta → settlement → ready; keep logical messages across reconnects. |
 
 Extend `tests/test_road.py`, `tests/test_server.py`, `tests/test_history.py`, `tests/test_steering.py` and `tests/test_acp.py` where each behavior is observable. Add a Road target to `Makefile` and CI. Change `bench/road_e2e_bench.py` to verify the draft, next accepted prompt and execution counts instead of waiting for a reconnect notice. Silent recovery is valid.
 

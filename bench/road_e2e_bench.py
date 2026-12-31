@@ -17,11 +17,13 @@ and optional Silph Road binary:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import errno
 import http.server
 import json
 import math
 import os
+import platform
 import re
 import select
 import shutil
@@ -38,7 +40,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ABRA = ROOT / "build" / "abra_x64"
+DEFAULT_ABRA = ROOT / "build" / (
+    "abra_a64" if platform.machine() in ("aarch64", "arm64") else "abra_x64"
+)
 DEFAULT_SILPHROAD = ROOT.parent / "silphroad" / "build" / "silphroad"
 
 ANSI_RE = re.compile(
@@ -692,7 +696,8 @@ def bench_warm_remote_and_reconnect(
 
                 # 4c. Forced server restart/reconnect integrity check
                 # Type a draft before restart, force host `abra server restart`,
-                # verify reconnect, finish & submit draft, plus one post-reconnect prompt.
+                # allow silent recovery (do not require a reconnect banner),
+                # finish & submit draft, plus one post-reconnect prompt.
                 tty.send(b"draft-before-")
                 tty.expect(b"draft-before-", timeout=5.0)
                 owner_reconnected.clear()
@@ -704,10 +709,12 @@ def bench_warm_remote_and_reconnect(
                     timeout=10,
                     check=True,
                 )
-                assert owner_reconnected.wait(timeout=15.0), "Road client did not reconnect after server restart"
+                # Wait briefly for the restarted server descriptor & optional reconnect notice;
+                # silent recovery is valid as long as draft, next prompt, and execution counts hold.
+                owner_reconnected.wait(timeout=3.0)
 
                 tty.send(b"after-restart\r")
-                tty.expect(b"echo:draft-before-after-restart", timeout=10.0)
+                tty.expect(b"echo:draft-before-after-restart", timeout=15.0)
 
                 tty.send(b"post-reconnect-check\r")
                 tty.expect(b"echo:post-reconnect-check", timeout=10.0)
@@ -727,8 +734,10 @@ def bench_warm_remote_and_reconnect(
                 received_prompts = list(provider.prompts)
 
             missing_prompts = [p for p in expected_prompts if p not in received_prompts]
+            unexpected_prompts = [p for p in received_prompts if p not in expected_prompts]
             dup_count = len(received_prompts) - len(set(received_prompts))
             draft_preserved = "draft-before-after-restart" in received_prompts
+            exact_multiset = Counter(received_prompts) == Counter(expected_prompts)
         finally:
             if "owner_stop" in locals():
                 owner_stop.set()
@@ -751,9 +760,10 @@ def bench_warm_remote_and_reconnect(
             "expected_prompts": len(expected_prompts),
             "received_prompts": len(received_prompts),
             "lost_prompts": len(missing_prompts),
+            "unexpected_prompts": len(unexpected_prompts),
             "duplicated_prompts": dup_count,
             "draft_preserved": draft_preserved,
-            "pass": (len(missing_prompts) == 0 and dup_count == 0 and draft_preserved),
+            "pass": (exact_multiset and draft_preserved),
         },
     }
 
@@ -859,9 +869,12 @@ def evaluate_checks(results: dict[str, Any]) -> list[dict[str, Any]]:
         },
         {
             "metric": "Remote SSE delta -> PTY display",
-            "measured": f"P50={delta_m['p50_ms']:.2f}ms  P95={delta_m['p95_ms']:.2f}ms",
-            "budget": "report (info)",
-            "pass": delta_m["n"] == 20,
+            "measured": f"P50={delta_m['p50_ms']:.2f}ms  P95={delta_m['p95_ms']:.2f}ms (n={delta_m['n']})",
+            "budget": "P95 < 33.0ms" if results["environment"]["netem"].get("applied_delay_ms", 0) == 0 else "report (netem)",
+            "pass": delta_m["n"] == 20 and (
+                results["environment"]["netem"].get("applied_delay_ms", 0) > 0
+                or delta_m["p95_ms"] < 33.0
+            ),
         },
         {
             "metric": "Restart/reconnect integrity",
@@ -922,11 +935,17 @@ def run_suite(args: argparse.Namespace, in_netns: bool) -> int:
         else {"available": False, "applied_delay_ms": 0, "reason": "not in netns"}
     )
 
+    if args.picker_runs <= 0:
+        raise SystemExit("--picker-runs must be a positive integer")
     local_results = bench_typing_and_tabs(abra_bin)
     picker_results = bench_cached_road_picker(abra_bin, iterations=args.picker_runs)
 
-    if in_netns and args.netem_ms > 0:
+    if args.netem_ms > 0:
+        if not in_netns:
+            raise SystemExit("--netem-ms requires running inside a user network namespace (remove --no-netns)")
         netem_info = setup_netem(args.netem_ms)
+        if netem_info.get("applied_delay_ms", 0) != args.netem_ms:
+            raise SystemExit(f"Failed to apply --netem-ms={args.netem_ms}: {netem_info.get('reason', 'unknown error')}")
     try:
         listen_ip = ROAD_IP if in_netns else "127.0.0.1"
         remote_results = bench_warm_remote_and_reconnect(abra_bin, listen_ip=listen_ip)

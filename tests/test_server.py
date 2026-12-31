@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import shutil
 import socketserver
@@ -701,7 +702,11 @@ def shared_clients(cmd, root, provider):
             info = json.loads(state.read_text())
             assert info['pid'] != previous['pid'] and info['token'] != previous['token']
             url = manage('status').stdout.strip()
+            deadline = time.monotonic() + 4.0
             restored = request('sessions')
+            while not all(s['attached'] for s in restored) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                restored = request('sessions')
             assert {s['id'] for s in restored} == {s['id'] for s in sessions}
             assert all(s['attached'] for s in restored)
             assert request(path)['msg_count'] == 6
@@ -879,12 +884,28 @@ def multi_client_swarm(cmd, root, provider):
                 ev = w.result()
                 assert 'reply hold' in ev and 'event: done' in ev
 
-        # Both queued prompts must complete (409 busy race recovers cleanly) and fan out to all 5 clients.
+        # Both queued prompts must complete (409 busy race recovers cleanly) and fan out to all 5 clients
+        # in either order. Poll all PTYs concurrently so unread peers never stall on the 4 KiB PTY buffer.
         all_ttys = [c1, *peers]
+        end = time.monotonic() + 12
+        while any(
+            b'reply hold' not in t.screen
+            or b'reply from-c2' not in t.screen
+            or b'reply from-c3' not in t.screen
+            for t in all_ttys
+        ):
+            rem = end - time.monotonic()
+            assert rem > 0, [
+                (i, b'reply hold' in t.screen, b'reply from-c2' in t.screen, b'reply from-c3' in t.screen)
+                for i, t in enumerate(all_ttys)
+            ]
+            ready, _, _ = select.select([t.fd for t in all_ttys], [], [], min(0.2, rem))
+            for fd in ready:
+                for t in all_ttys:
+                    if t.fd == fd:
+                        t.screen += os.read(fd, 65536)
+                        break
         for tty in all_ttys:
-            tty.expect(b'reply hold', timeout=10)
-            tty.expect(b'reply from-c2', timeout=10)
-            tty.expect(b'reply from-c3', timeout=10)
             assert b'Remote prompt failed' not in tty.screen
             assert b'Prompt failed' not in tty.screen
             assert b'Shared server unavailable' not in tty.screen
