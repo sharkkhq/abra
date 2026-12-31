@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import select
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -1293,8 +1294,24 @@ if __name__ == '__main__':
         test_p02_async_attachment(cmd)
     else:
         cmd = args or [str(Path(__file__).resolve().parent.parent / 'build/abra_x64')]
-        subprocess.run([
-            'unshare', '-Urnm', 'sh', '-ec',
-            'mount -t sysfs sysfs /sys; ip link set lo up; ip addr add 10.42.1.5/32 dev lo; exec "$@"',
-            'road-test', sys.executable, __file__, '--in-netns', *cmd
-        ], check=True)
+        setup_netns = 'mount -t sysfs sysfs /sys; ip link set lo up; ip addr add 10.42.1.5/32 dev lo; exec "$@"'
+        inner = [sys.executable, __file__, '--in-netns', *cmd]
+        if subprocess.run(['unshare', '-Urnm', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            wrapper = ['unshare', '-Urnm', 'sh', '-ec', setup_netns, 'road-test', *inner]
+        elif os.geteuid() == 0:
+            wrapper = ['unshare', '-nm', 'sh', '-ec', setup_netns, 'road-test', *inner]
+        elif shutil.which('sudo') and subprocess.run(['sudo', '-n', 'unshare', '-nm', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            drop_cmd = (
+                'mount -t sysfs sysfs /sys; ip link set lo up; ip addr add 10.42.1.5/32 dev lo; '
+                'uid="$1"; gid="$2"; path_val="$3"; home_val="$4"; shift 4; '
+                'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups -- '
+                'env PATH="$path_val" HOME="$home_val" "$@"'
+            )
+            wrapper = [
+                'sudo', '-n', 'unshare', '-nm', 'sh', '-ec', drop_cmd,
+                'road-test', str(os.getuid()), str(os.getgid()),
+                os.environ.get('PATH', ''), os.environ.get('HOME', ''), *inner
+            ]
+        else:
+            raise RuntimeError('test_road.py requires unprivileged unshare -Urnm or passwordless sudo unshare -nm')
+        subprocess.run(wrapper, check=True)

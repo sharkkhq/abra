@@ -21,7 +21,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server import api
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / ("build/abra_a64" if os.uname().machine in ("aarch64", "arm64") else "build/abra_x64")
+CMD = (
+    [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
+    if len(sys.argv) > 1
+    else [str(ROOT / ("build/abra_a64" if os.uname().machine in ("aarch64", "arm64") else "build/abra_x64"))]
+)
 
 
 class LargeStreamProvider(http.server.BaseHTTPRequestHandler):
@@ -201,7 +205,7 @@ def test_unix_socket_discovery_and_degraded_ui():
         env["TERM"] = "xterm-256color"
 
         p = PtySession(
-            [str(BIN), "--no-plugins", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--api-key", "k"],
+            [*CMD, "--no-plugins", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--api-key", "k"],
             env=env,
             cwd=tmp,
         )
@@ -240,7 +244,7 @@ def test_replay_eviction_410_and_resync():
         token = "p2-test-token"
         srv_proc = subprocess.Popen(
             [
-                str(BIN), "serve", "--token", token, "--port", "0",
+                *CMD, "serve", "--token", token, "--port", "0",
                 "--no-plugins",
                 "--provider", "openai", "--base-url", f"http://127.0.0.1:{prov_port}/v1",
                 "--api-key", "test-key",
@@ -301,7 +305,7 @@ def test_replay_eviction_410_and_resync():
 
             # Also verify a TUI client attached to this server completes a big turn cleanly without failing
             tui = PtySession(
-                [str(BIN), "--connect", url, "--token", token, "--no-plugins"],
+                [*CMD, "--connect", url, "--token", token, "--no-plugins"],
                 env=env,
                 cwd=tmp,
             )

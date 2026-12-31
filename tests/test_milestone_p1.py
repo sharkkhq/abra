@@ -81,7 +81,7 @@ def raw_link(url, token, sid):
     return buf.decode("utf-8", errors="replace")
 
 
-def run_tests(abra_bin):
+def run_tests(abra_cmd):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         env = dict(HOME=str(root), PATH=os.environ["PATH"])
@@ -97,7 +97,7 @@ def run_tests(abra_bin):
                 "--api-key", "test-key",
             ]
             proc = subprocess.Popen(
-                [abra_bin, "serve", "--token", "tok", "--port", "0", *args],
+                [*abra_cmd, "serve", "--token", "tok", "--port", "0", *args],
                 cwd=root, env=env, stderr=subprocess.PIPE, text=True,
             )
             try:
@@ -156,7 +156,7 @@ def run_tests(abra_bin):
                 mlog = root / "metrics_p1.jsonl"
                 mock.delay_s = 0.0
                 mres = subprocess.run(
-                    [abra_bin, *args, "--no-session", "-p", "metrics-check"],
+                    [*abra_cmd, *args, "--no-session", "-p", "metrics-check"],
                     cwd=root, env=dict(env, ABRA_METRICS_LOG=str(mlog)),
                     text=True, capture_output=True, check=True, timeout=12,
                 )
@@ -171,8 +171,9 @@ def run_tests(abra_bin):
                 proc.wait(timeout=5)
         finally:
             mock.shutdown()
-    print("PASS Milestone P1:", abra_bin)
+    print("PASS Milestone P1:", *abra_cmd)
 
 
 if __name__ == "__main__":
-    run_tests(str(Path(sys.argv[1]).resolve()))
+    cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())] if len(sys.argv) > 1 else [str(Path(__file__).resolve().parent.parent / ("build/abra_a64" if os.uname().machine in ("aarch64", "arm64") else "build/abra_x64"))]
+    run_tests(cmd)
