@@ -281,14 +281,20 @@ def peer():
                     update('agent_message_chunk', content=dict(type='text', text='ack'))
                     send(id=req['id'], result=dict(stopReason='end_turn', usage=usage))
                     continue
-                if text.endswith('peer-compact-1 events'):
-                    update('usage_update', used=120000, size=1000000)
-                    update('agent_message_chunk', content=dict(type='text', text='before compaction'))
-                    send(id=req['id'], result=dict(stopReason='end_turn'))
-                    continue
-                if text.endswith('peer-compact-2 events'):
-                    update('usage_update', used=35000, size=1000000)
-                    update('agent_message_chunk', content=dict(type='text', text='after compaction'))
+                snapshots = {
+                    'peer-compact-1 events': [120000],
+                    'peer-compact-2 events': [35000],
+                    'peer-oscillate events': [120000, 15000, 125000, 18000, 130000],
+                    'peer-steps events': [130000, 90000, 55000, 35000],
+                    'peer-explicit events': [110000, 25000],
+                }
+                scenario = next((name for name in snapshots if text.endswith(name)), None)
+                if scenario:
+                    for used in snapshots[scenario]:
+                        update('usage_update', used=used, size=1000000)
+                        if scenario == 'peer-explicit events' and used == 110000:
+                            update('compaction', beforeTokens=110000, afterTokens=26000, savedTokens=84000)
+                    update('agent_message_chunk', content=dict(type='text', text='ack'))
                     send(id=req['id'], result=dict(stopReason='end_turn'))
                     continue
                 update('agent_message_chunk', 'old', content=dict(type='text', text='stale'))
@@ -777,7 +783,8 @@ def handoff_acp(cmd, work, env):
                              '--provider', 'acp', '--no-plugins'], cwd=root, env=henv,
                             stderr=subprocess.PIPE, text=True)
     try:
-        base = proc.stderr.readline().strip().split()[-1] + '/v1/sessions'
+        url = proc.stderr.readline().strip().split()[-1]
+        base = url + '/v1/sessions'
         headers = {'Authorization': 'Bearer handoff-test', 'Content-Type': 'application/json'}
 
         def call(suffix='', method='POST', **fields):
@@ -786,7 +793,8 @@ def handoff_acp(cmd, work, env):
             with urllib.request.urlopen(req, timeout=20) as response:
                 return json.load(response)
 
-        sid = call()['id']
+        # --connect replays the server's first session.
+        sid = call(method='GET')[0]['id']
         # Build >40 KiB of history in the warm ACP session.
         big = 'X' * 3600
         for i in range(12):
@@ -826,6 +834,15 @@ def handoff_acp(cmd, work, env):
             assert not result['isError'] and 'handoff-turn-0' in result['content'][0]['text'], result
         call(f'/{sid}', method='PATCH', reload=True)
         assert call(f'/{sid}/context', method='GET')['lastHandoff'] == event
+        from test_steering import Terminal
+        tty = Terminal([*cmd, '--connect', url, '--token', 'handoff-test'], root)
+        try:
+            tty.expect(b'warm-after-handoff')
+            chat = '\n'.join(tty.redraw(108))
+            assert final_msg in chat and 'warm-after-handoff' in chat, chat
+            assert 'ACP handoff:' not in chat, chat
+        finally:
+            tty.close()
         # Near-cap requests start cold sessions whose recall guidance is in session/new, not the prompt.
         sessions = len(configs)
         tight = 'x' * 32700
@@ -864,13 +881,28 @@ def peer_compaction_acp(cmd, work, env):
                 raw = r.read().decode()
                 return raw if stream else json.loads(raw)
         sid = call('', title='PeerCompact')['id']
-        s1 = call(f'/{sid}/prompt', stream=True, message='peer-compact-1 events')
-        assert 'event: compaction\n' not in s1, s1
-        s2 = call(f'/{sid}/prompt', stream=True, message='peer-compact-2 events')
-        assert 'event: compaction\n' in s2 and '"peer":true' in s2 and '"beforeTokens":120000' in s2 and '"afterTokens":35000' in s2 and '"savedTokens":85000' in s2, s2
+        cases = [
+            ('peer-compact-1 events', None),
+            ('peer-compact-2 events', (120000, 35000, 85000)),
+            ('peer-oscillate events', None),
+            ('peer-steps events', (130000, 35000, 95000)),
+            ('peer-explicit events', (110000, 26000, 84000)),
+        ]
+        def tokens(event):
+            return event['beforeTokens'], event['afterTokens'], event['savedTokens']
+
+        for message, expected in cases:
+            stream = call(f'/{sid}/prompt', stream=True, message=message)
+            marker = 'event: compaction\n'
+            assert stream.count(marker) == int(expected is not None), (message, stream)
+            if expected:
+                assert stream.index(marker) < stream.index('event: done\n'), stream
+                data = stream.split(marker, 1)[1].splitlines()[0]
+                event = json.loads(data.removeprefix('data: '))
+                assert event['peer'] and tokens(event) == expected, event
         view = call(f'/{sid}', method='GET')
         cards = [c for c in view.get('toolCards', []) if c.get('compaction') and c.get('peer')]
-        assert len(cards) == 1 and cards[0]['savedTokens'] == 85000, view.get('toolCards')
+        assert [tokens(c) for c in cards] == [expected for _, expected in cases if expected], cards
     finally:
         proc.terminate()
         proc.wait(timeout=5)

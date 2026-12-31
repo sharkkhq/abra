@@ -86,7 +86,7 @@ export struct AcpClient
 	current_model:   buf.Buf
 	model_window:    u64
 	context_used:    u64 // live reading or estimate, independent of turn totals
-	last_context_used: u64 // previous usage_update within this warm ACP session
+	last_context_used: u64 // last main-context usage from the previous turn in this warm ACP session
 	tool_bytes:      usize // peer-only observations, never part of Abra's replay budget
 	activity_rd:     i64
 	activity_wr:     i64
@@ -2573,6 +2573,9 @@ end
 struct MessageStream
 	id: buf.Buf
 	sync_tasks: buf.Buf
+	turn_peak_used: u64
+	turn_last_used: u64
+	explicit_compaction: bool
 	between: bool
 	has_text: bool
 end
@@ -2680,14 +2683,26 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				_set_error_cstr(c, "ACP prompt missing stopReason")
 				return -1
 			end
+			local steered = (c.progress as u64) ~= 0 and c.progress.steered
 			if buf.bytes_eq(c.last_stop_reason.ptr, c.last_stop_reason.len, "cancelled", 9) then
 				progress.ack_cancel(c.progress)
 				if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
-				if (c.progress as u64) ~= 0 and c.progress.steered then return 1 end
-				_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
-				return -1
+				if not steered then
+					_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+					return -1
+				end
 			elseif not buf.bytes_eq(c.last_stop_reason.ptr, c.last_stop_reason.len, "end_turn", 8) then
 				_emit_message_end(c, req, stream)
+			end
+			// Intermediate usage dips can recover before the peer finishes the turn.
+			if stream.turn_last_used > 0 then
+				if not steered and not stream.explicit_compaction and stream.turn_peak_used > stream.turn_last_used then
+					local drop = stream.turn_peak_used - stream.turn_last_used
+					if drop >= 8000 and drop * 4 >= stream.turn_peak_used then
+						_emit_peer_compaction(c, stream.turn_peak_used, stream.turn_last_used, drop)
+					end
+				end
+				c.last_context_used = stream.turn_last_used
 			end
 			return 1
 		end
@@ -2710,19 +2725,17 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				stream.between = true
 				_emit_message_end(c, req, stream)
 			end
+		elseif _str_eq_tok(&doc, kind, "compaction", 10) or _str_eq_tok(&doc, kind, "context_compacted", 17) or
+			_str_eq_tok(&doc, kind, "session_compaction", 18) then
+			stream.explicit_compaction = true
 		elseif _str_eq_tok(&doc, kind, "usage_update", 12) then
 			local used = _get_num(&doc, update, "used")
 			local size = _get_num(&doc, update, "size")
 			if size > 0 then c.model_window = size end
-			if used > 0 then
-				if c.last_context_used > 0 and used < c.last_context_used then
-					local drop = c.last_context_used - used
-					if drop >= 8000 and drop * 4 >= c.last_context_used then
-						_emit_peer_compaction(c, c.last_context_used, used, drop)
-					end
-				end
+			if used > 0 and stream.sync_tasks.len == 0 then
 				c.context_used = used
-				c.last_context_used = used
+				stream.turn_last_used = used
+				if used > stream.turn_peak_used then stream.turn_peak_used = used end
 			end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
@@ -2926,6 +2939,9 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	defer buf.buf_free(&stream.id)
 	local _tasks = buf.buf_init(&stream.sync_tasks, 0)
 	defer _free_sync_tasks(&stream.sync_tasks)
+	stream.turn_peak_used = c.last_context_used
+	stream.turn_last_used = 0
+	stream.explicit_compaction = false
 	stream.between = false
 	stream.has_text = false
 	c.msg_start = 0
