@@ -766,6 +766,7 @@ def shared_clients(cmd, root, provider):
         assert request(path)['attached']
         clients[0].send(b'-draft\r')
         clients[0].expect(b'reply unsent-draft')
+        clients[0].expect(b'Follow up')
         assert request(path)['msg_count'] == 14
         peer = Terminal([*args, '--continue'], root)
         try:
@@ -908,6 +909,7 @@ def multi_client_swarm(cmd, root, provider):
         reattach.screen = b''
         provider.release.set()
         reattach.expect(b'reply hold', timeout=10)
+        reattach.expect(b'Follow up', timeout=10)
         assert request(path)['msg_count'] == before_msgs + 2
         assert b'Remote prompt failed' not in reattach.screen
         assert b'Prompt failed' not in reattach.screen

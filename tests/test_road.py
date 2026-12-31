@@ -111,7 +111,7 @@ class InspectProxy(socketserver.StreamRequestHandler):
                             idx = c_buf.index(b'\r\n')
                             line = bytes(c_buf[:idx])
                             del c_buf[:idx + 2]
-                            if line.startswith(b'GET /v1/sessions/'):
+                            if b'GET /v1/sessions/' in line:
                                 if b'/link ' in line:
                                     state['is_link'] = True
                                     if getattr(self.server, 'delay_link_headers', None) and self.server.delay_link_headers.is_set():
@@ -132,10 +132,10 @@ class InspectProxy(socketserver.StreamRequestHandler):
                                         time.sleep(0.5)
                                     with self.server.lock:
                                         self.server.transcript_gets += 1
-                            elif line.startswith(b'GET /v1/health '):
+                            elif b'GET /v1/health ' in line:
                                 if self.server.delay_health.is_set():
                                     time.sleep(0.5)
-                            elif line.startswith(b'POST /v1/sessions/') and b'/prompt ' in line:
+                            elif b'POST /v1/sessions/' in line and b'/prompt ' in line:
                                 if self.server.drop_prompt_immediately.is_set():
                                     with self.server.lock:
                                         self.server.dropped_prompts = getattr(self.server, 'dropped_prompts', 0) + 1

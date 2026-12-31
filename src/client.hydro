@@ -24,12 +24,13 @@ export struct RemoteClient
 	cursor: *u64
 	reads: http.HttpConn
 	controls: http.HttpConn
+	streams: http.HttpConn
 	models: buf.Buf
 	sessions: buf.Buf
 	capabilities: buf.Buf
 	last_error: buf.Buf
 end
-const assert(sizeof(RemoteClient) == 368)
+const assert(sizeof(RemoteClient) == 456)
 
 export struct _ReqArgs
 	c:          *const RemoteClient
@@ -168,6 +169,7 @@ export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize
 	host.mem_zero(c as *u8, sizeof(RemoteClient))
 	http.http_conn_init(&c.reads)
 	http.http_conn_init(&c.controls)
+	http.http_conn_init(&c.streams)
 	c.insecure = insecure
 	c.include_messages = 0
 	c.road = false
@@ -206,6 +208,7 @@ export function client_free(c: *RemoteClient)
 	buf.buf_free(&c.token)
 	http.http_conn_free(&c.reads)
 	http.http_conn_free(&c.controls)
+	http.http_conn_free(&c.streams)
 	buf.buf_free(&c.models)
 	buf.buf_free(&c.sessions)
 	buf.buf_free(&c.capabilities)
@@ -321,8 +324,11 @@ function _req_exec_stream(r: *const _ReqArgs, out: *http.HttpResp, cb_fn: u64, c
 	local opts: http.HttpReqOpts
 	_req_make_opts(r, &opts)
 	opts.progress = r.c.progress
-	if r.c.road then return http.request_on_interface(&opts, out, cb_fn, cb_ctx, &r.c.device[0]) end
-	return http.http_request_stream(&opts, out, cb_fn, cb_ctx)
+	local mc = (r.c as u64) as *RemoteClient
+	local dev: *const u8 = 0 as *const u8
+	if r.c.road then dev = &r.c.device[0] end
+	local no_resend = buf.bytes_eq(r.method, r.method_len, "POST", 4)
+	return http.pooled_stream(&mc.streams, &opts, out, cb_fn, cb_ctx, dev, no_resend, 45000)
 end
 
 function _resp_ok(resp: *const http.HttpResp): bool
@@ -1696,21 +1702,6 @@ function receive_events(r: *const _ReqArgs, id_ptr: *const u8, id_len: usize, ss
 	if st.aborted ~= 0 then
 		if (disconnected as u64) ~= 0 then disconnected[0] = true end
 		return false
-	end
-	if not r.c.road then
-		if rc ~= 0 and (disconnected as u64) ~= 0 then disconnected[0] = true end
-		if rc ~= 0 or not _resp_ok(&resp) then
-			return false
-		end
-		if not _sse_flush_eof(&st, false) then
-			if (disconnected as u64) ~= 0 then disconnected[0] = true end
-			return false
-		end
-		if not st.saw_done then
-			if (disconnected as u64) ~= 0 then disconnected[0] = true end
-			return false
-		end
-		return true
 	end
 	if rc == http.HTTP_ERR_ABORTED or ((r.c.progress as u64) ~= 0 and r.c.progress.cancelled) then
 		return false

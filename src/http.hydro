@@ -1383,19 +1383,19 @@ end
 // Perform an HTTP/1.1 (optionally HTTPS/TLS 1.3) request into `out` (caller must have initialized `out`).
 // Returns 0 when an HTTP response was received (inspect out.status_code); negative on failure.
 export function http_request(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, false, 0 as *const u8, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, false, 0 as *const u8, false, 0)
 end
 
 export function request_on_interface(opts: *const HttpReqOpts, out: *HttpResp, cb: u64, ctx: u64, device: *const u8): i32
 	if (device as u64) == 0 then return _ERR_ARG end
-	return _http_request_impl(0 as *HttpConn, opts, out, cb, ctx, false, device, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, cb, ctx, false, device, false, 0)
 end
 
 // Single public-only bounded request for safe fetch. Enforces resource limits,
 // checks the connected address on each attempt and never follows redirects.
 // HTTPS requires verification against the supplied CA bundle.
 export function http_request_safe(opts: *const HttpReqOpts, out: *HttpResp): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, true, 0 as *const u8, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, 0 as u64, 0 as u64, true, 0 as *const u8, false, 0)
 end
 
 // Perform an HTTP request while streaming decoded 2xx response body bytes to `chunk_cb_fn`.
@@ -1406,13 +1406,13 @@ export function http_request_stream(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0 as *const u8, false)
+	return _http_request_impl(0 as *HttpConn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0 as *const u8, false, 0)
 end
 
 // The owner keeps one pool per remote client, bound to its immutable device.
 export function pooled_read(conn: *HttpConn, opts: *const HttpReqOpts, out: *HttpResp, device: *const u8): i32
 	if not buf.bytes_eq(opts.method, opts.method_len, "GET", 3) then return _ERR_ARG end
-	return _http_request_impl(conn, opts, out, 0, 0, false, device, false)
+	return _http_request_impl(conn, opts, out, 0, 0, false, device, false, 0)
 end
 
 // POST over a pool owned by a single peer, so the whole ordering/handshake
@@ -1421,7 +1421,22 @@ end
 export function pooled_post(conn: *HttpConn, opts: *const HttpReqOpts, out: *HttpResp, device: *const u8): i32
 	if (conn as u64) == 0 or (opts as u64) == 0 or (out as u64) == 0 then return _ERR_ARG end
 	if not buf.bytes_eq(opts.method, opts.method_len, "POST", 4) then return _ERR_ARG end
-	return _http_request_impl(conn, opts, out, 0 as u64, 0 as u64, false, device, true)
+	return _http_request_impl(conn, opts, out, 0 as u64, 0 as u64, false, device, true, 0)
+end
+
+// Stream SSE over a dedicated persistent pool with optional idle liveness deadline.
+// For POST requests pass no_resend=true so uncertain deliveries are never retried.
+export function pooled_stream(
+	conn: *HttpConn,
+	opts: *const HttpReqOpts,
+	out: *HttpResp,
+	chunk_cb_fn: u64,
+	chunk_cb_ctx: u64,
+	device: *const u8,
+	no_resend: bool,
+	sse_idle_ms: u64
+): i32
+	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, device, no_resend, sse_idle_ms)
 end
 
 // Perform an HTTP request with persistent connection + IPv4 DNS reuse via `conn`.
@@ -1432,7 +1447,7 @@ export function http_request_pooled(
 	chunk_cb_fn: u64,
 	chunk_cb_ctx: u64
 ): i32
-	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0 as *const u8, false)
+	return _http_request_impl(conn, opts, out, chunk_cb_fn, chunk_cb_ctx, false, 0 as *const u8, false, 0)
 end
 
 // Only interactive requests need a wakeup while waiting for the next bytes.
@@ -1525,7 +1540,8 @@ function _http_request_impl(
 	chunk_cb_ctx: u64,
 	safe_mode: bool,
 	device: *const u8,
-	no_resend: bool
+	no_resend: bool,
+	sse_idle_ms: u64
 ): i32
 	if (opts as u64) == 0 or (out as u64) == 0 then
 		return _ERR_ARG
@@ -1779,6 +1795,10 @@ function _http_request_impl(
 	local road_sse_idle_ns: u64 = 0
 	if road_handshake then read_deadline = host.time_mono_ns() + _SAFE_IDLE_MS * 1000000
 	elseif (device as u64) ~= 0 and chunk_cb_fn == 0 then read_deadline = host.time_mono_ns() + 15000000000
+	elseif sse_idle_ms > 0 and chunk_cb_fn ~= 0 then
+		// Abra SSE streams emit `: ping` every 15s; missing heartbeats indicates a half-open stream.
+		road_sse_idle_ns = sse_idle_ms * 1000000
+		read_deadline = host.time_mono_ns() + road_sse_idle_ns
 	elseif (device as u64) ~= 0 and chunk_cb_fn ~= 0 then
 		// Road SSE streams emit `: ping` every 15s; 45s without any bytes indicates a half-open stream.
 		road_sse_idle_ns = 45000000000
@@ -1798,6 +1818,8 @@ function _http_request_impl(
 		local live = false
 		local proto_err = false
 		local io_err = false
+		local stream_done = false
+		local done_drain_ns: u64 = 0
 
 		out.status_code = 0
 		out.is_chunked = 0
@@ -1985,11 +2007,17 @@ function _http_request_impl(
 		while true do
 			if safe_mode and host.time_mono_ns() >= safe_deadline_ns then return HTTP_ERR_TIMEOUT end
 			local n: i64 = 0
-			if (opts.progress as u64) ~= 0 or (read_deadline ~= 0 and not is_https) then
+			local eff_dl = read_deadline
+			if stream_done and done_drain_ns ~= 0 and (eff_dl == 0 or done_drain_ns < eff_dl) then
+				eff_dl = done_drain_ns
+			end
+			if (opts.progress as u64) ~= 0 or eff_dl ~= 0 then
 				if is_https then
-					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress, safe_deadline_ns)
+					local tls_dl = safe_deadline_ns
+					if eff_dl ~= 0 and (tls_dl == 0 or eff_dl < tls_dl) then tls_dl = eff_dl end
+					n = _recv_interactive_tls(tls_conn, &tmp[0], 8192, opts.progress, tls_dl)
 				else
-					n = read_interactive(fd, &tmp[0], 8192, opts.progress, read_deadline)
+					n = read_interactive(fd, &tmp[0], 8192, opts.progress, eff_dl)
 				end
 				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end
 			elseif is_https then
@@ -2081,9 +2109,14 @@ function _http_request_impl(
 						body_fed = body_fed + consumed
 						if written > 0 then
 							if cap_body and (body_recv + (written as u64)) > (_SAFE_MAX_BODY as u64) then return HTTP_ERR_LIMIT end
-							local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
-							if drc ~= 0 then
-								return drc
+							if not stream_done then
+								local drc = _deliver_body(out, live, chunk_cb_fn, chunk_cb_ctx, dec_buf.ptr as *const u8, written)
+								if drc == HTTP_STREAM_DONE and (conn as u64) ~= 0 and not server_close then
+									stream_done = true
+									done_drain_ns = host.time_mono_ns() + 50000000
+								elseif drc ~= 0 then
+									return drc
+								end
 							end
 							body_recv = body_recv + (written as u64)
 						end
@@ -2177,6 +2210,9 @@ function _http_request_impl(
 			continue
 		end
 
+		if stream_done and not chunk_done then
+			return HTTP_STREAM_DONE
+		end
 		if io_err then
 			if safe_mode then
 				if (opts.progress as u64) ~= 0 and opts.progress.cancelled then return HTTP_ERR_ABORTED end

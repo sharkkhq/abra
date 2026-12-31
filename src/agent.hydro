@@ -1305,8 +1305,11 @@ function pending_save(a: *AgentState): bool
 	local ok = buf.buf_push_cstr(&data, "{\"v\":1,\"next\":") and buf.buf_push_u64(&data, tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState)) and
 		buf.buf_push_cstr(&data, ",\"items\":[")
 	local text: buf.Buf
+	local req_id: buf.Buf
 	local _t = buf.buf_init(&text, 0)
+	local _rq = buf.buf_init(&req_id, 0)
 	defer buf.buf_free(&text)
+	defer buf.buf_free(&req_id)
 	local total = tui.tui_queue_total(&a.tui_st as *const tui.TuiState)
 	local i: usize = 0
 	while ok and i < total do
@@ -1314,11 +1317,15 @@ function pending_save(a: *AgentState): bool
 		local kind: u32 = 0
 		local state: u32 = 0
 		if tui.tui_queue_get(&a.tui_st as *const tui.TuiState, i, &text, &id, &kind, &state) then
+			local _grq = tui.tui_queue_get_req(&a.tui_st as *const tui.TuiState, i, &req_id)
 			if i > 0 then ok = ok and buf.buf_push_byte(&data, 44) end
 			ok = ok and buf.buf_push_cstr(&data, "{\"id\":") and buf.buf_push_u64(&data, id) and
 				buf.buf_push_cstr(&data, ",\"kind\":") and buf.buf_push_u64(&data, kind as u64) and
-				buf.buf_push_cstr(&data, ",\"state\":") and buf.buf_push_u64(&data, state as u64) and
-				buf.buf_push_cstr(&data, ",\"text\":") and buf.buf_push_json_str(&data, text.ptr as *const u8, text.len) and buf.buf_push_byte(&data, 125)
+				buf.buf_push_cstr(&data, ",\"state\":") and buf.buf_push_u64(&data, state as u64)
+			if req_id.len > 0 then
+				ok = ok and buf.buf_push_cstr(&data, ",\"requestId\":") and buf.buf_push_json_str(&data, req_id.ptr as *const u8, req_id.len)
+			end
+			ok = ok and buf.buf_push_cstr(&data, ",\"text\":") and buf.buf_push_json_str(&data, text.ptr as *const u8, text.len) and buf.buf_push_byte(&data, 125)
 		end
 		i += 1
 	end
@@ -1353,8 +1360,12 @@ function pending_apply_snapshot(a: *AgentState, snap: *const buf.Buf): bool
 	if not buf.buf_init(&uncertain, 0) then return false end
 	defer buf.buf_free(&uncertain)
 	local text: buf.Buf
-	if not buf.buf_init(&text, 0) then return false end
+	local req_id: buf.Buf
+	if not buf.buf_init(&text, 0) or not buf.buf_init(&req_id, 0) then
+		buf.buf_free(&text); buf.buf_free(&req_id); return false
+	end
 	defer buf.buf_free(&text)
+	defer buf.buf_free(&req_id)
 	local n = doc.toks[items as usize].size as u32
 	local j: u32 = 0
 	while j < n do
@@ -1363,10 +1374,12 @@ function pending_apply_snapshot(a: *AgentState, snap: *const buf.Buf): bool
 			local id = pending_field(&doc, item, "id", 2)
 			local kind = pending_field(&doc, item, "kind", 4)
 			local state = pending_field(&doc, item, "state", 5)
+			buf.buf_clear(&req_id)
+			local _hrq = extract_str_arg(&doc, item, "requestId", 9, &req_id)
 			if id > 0 and extract_str_arg(&doc, item, "text", 4, &text) and text.len > 0 then
 				if id >= tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState) then tui.tui_queue_set_next_id(&a.tui_st, id + 1) end
 				if state == 0 then
-					local _added = tui.tui_queue_add_raw(&a.tui_st, id, kind as u32, state as u32, text.ptr as *const u8, text.len)
+					local _added = tui.tui_queue_add_raw_req(&a.tui_st, id, kind as u32, state as u32, text.ptr as *const u8, text.len, req_id.ptr as *const u8, req_id.len)
 				elseif state == 1 or state == 2 then
 					if uncertain.len > 0 then local _nl2 = buf.buf_push_byte(&uncertain, 10) end
 					local _ut2 = buf.buf_push_bytes(&uncertain, text.ptr as *const u8, text.len)
@@ -10003,8 +10016,8 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		queue_dispatch_commit(ctx.a)
 		if ctx.a.following then
 			tui.commit_prompt_to_transcript(&ctx.a.tui_st, tmp)
-			tui.tui_thinking(&ctx.a.tui_st)
 		end
+		tui.tui_set_phase(&ctx.a.tui_st, "Accepted", 8)
 		return 0
 	end
 	if json.json_obj_get(doc, 0, "messageEnd", 10) >= 0 then
@@ -10070,6 +10083,29 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		return 0
 	end
 	if json.json_obj_get(doc, 0, "phase", 5) >= 0 then
+		if ctx.to_tui ~= 0 then
+			local cs: buf.Buf
+			local _csi = buf.buf_init(&cs, 0)
+			defer buf.buf_free(&cs)
+			local cancelling = extract_str_arg(doc, 0, "cancelState", 11, &cs) and
+				(buf.bytes_eq(cs.ptr, cs.len, "requested", 9) or buf.bytes_eq(cs.ptr, cs.len, "acknowledged", 12))
+			if cancelling then
+				tui.tui_set_phase(&ctx.a.tui_st, "Cancelling...", 13)
+			elseif extract_str_arg(doc, 0, "phase", 5, tmp) then
+				if buf.bytes_eq(tmp.ptr, tmp.len, "accepted", 8) then tui.tui_set_phase(&ctx.a.tui_st, "Accepted", 8)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "preparing", 9) then tui.tui_set_phase(&ctx.a.tui_st, "Preparing context...", 20)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "waiting_for_provider", 20) then tui.tui_set_phase(&ctx.a.tui_st, "Waiting for provider", 20)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "streaming", 9) then tui.tui_set_phase(&ctx.a.tui_st, "Streaming...", 12)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "executing_tools", 15) then tui.tui_set_phase(&ctx.a.tui_st, "Running tools", 13)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "waiting_for_tool", 16) then tui.tui_set_phase(&ctx.a.tui_st, "Waiting for tool", 16)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "committing", 10) then tui.tui_set_phase(&ctx.a.tui_st, "Saving...", 9)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "completed", 9) then tui.tui_set_phase(&ctx.a.tui_st, "", 0)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "cancelled", 9) then tui.tui_set_phase(&ctx.a.tui_st, "Cancelled", 9)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "failed", 6) then tui.tui_set_phase(&ctx.a.tui_st, "Failed", 6)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "interrupted", 11) then tui.tui_set_phase(&ctx.a.tui_st, "Interrupted", 11)
+				elseif buf.bytes_eq(tmp.ptr, tmp.len, "uncertain", 9) then tui.tui_set_phase(&ctx.a.tui_st, "Checking status...", 18) end
+			end
+		end
 		return 0
 	end
 	if json.json_obj_get(doc, 0, "sessionUpdate", 13) >= 0 then
@@ -10930,7 +10966,7 @@ function on_road_attach(ctx: u64): bool
 			a.tui_st.update_fd = t.link_fd
 			a.tui_st.on_update = on_session_update
 			a.tui_st.remote_status = tui.REMOTE_ONLINE
-			a.tui_st.follow_ready = (t.flags & 1) ~= 0
+			a.tui_st.follow_ready = (t.flags & 1) ~= 0 or tui.tui_queue_count(&a.tui_st) > 0
 			tabs_sync_tui(a)
 			if not (was_silent and res_ok == 2) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
@@ -11038,6 +11074,46 @@ function on_road_reconnect(ctx: u64): bool
 				end
 				ti += 1
 			end
+		end
+		if t.pending_request_id.len > 0 and t.remote_id.len > 0 then
+			local req_body: buf.Buf
+			local req_st: buf.Buf
+			local _rbi = buf.buf_init(&req_body, 0)
+			local _rsi = buf.buf_init(&req_st, 0)
+			defer buf.buf_free(&req_body)
+			defer buf.buf_free(&req_st)
+			local req_code: i32 = 0
+			if client.client_get_request(&a.remote_cli, &t.remote_id, &t.pending_request_id, &req_body, &req_code) then
+				local rdoc: json.JsonDoc
+				json.json_doc_init(&rdoc)
+				defer json.json_doc_free(&rdoc)
+				if json.json_parse(&rdoc, req_body.ptr, req_body.len) and extract_str_arg(&rdoc, 0, "status", 6, &req_st) then
+					if buf.bytes_eq(req_st.ptr, req_st.len, "completed", 9) then
+						buf.buf_clear(&t.pending_request_id)
+					elseif buf.bytes_eq(req_st.ptr, req_st.len, "running", 7) or buf.bytes_eq(req_st.ptr, req_st.len, "accepted", 8) then
+						t.flags = t.flags | 1
+					elseif buf.bytes_eq(req_st.ptr, req_st.len, "failed", 6) or buf.bytes_eq(req_st.ptr, req_st.len, "cancelled", 9) then
+						buf.buf_clear(&t.pending_request_id)
+					end
+				end
+			elseif req_code == 404 then
+				buf.buf_clear(&t.pending_request_id)
+			end
+		end
+		if not a.remote_cli.road and not a.shared and not a.browse then
+			if refresh_transcript(a, t) then
+				a.tui_st.remote_status = tui.REMOTE_ONLINE
+				sync_tui_status(a)
+				tabs_sync_tui(a)
+				a.tui_st.follow_ready = (t.flags & 1) ~= 0 or tui.tui_queue_count(&a.tui_st) > 0
+				if not was_silent then
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected. Send a prompt to continue.")
+				end
+			else
+				a.tui_st.remote_status = tui.REMOTE_OFFLINE
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Server reachable but session unavailable. Check the session and credentials.")
+			end
+			return true
 		end
 		if start_road_attach(a, t, was_silent, res.ok) then
 			return not was_silent
@@ -11802,7 +11878,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	tui.track_busy_tabs(&a.tui_st, true)
 	defer tui.track_busy_tabs(&a.tui_st, false)
 	if not resume then tui.tui_stream_begin(&a.tui_st) end
-	tui.tui_thinking(&a.tui_st)
+	if a.following then
+		tui.tui_spinner_tick(&a.tui_st, "Following turn...", 17, 0)
+	else
+		tui.tui_spinner_tick(&a.tui_st, "Sending...", 10, 0)
+	end
 	local prior_folded = a.view.folded
 	local rctx: _RemoteSseCtx
 	host.mem_zero(&rctx as *u8, sizeof(_RemoteSseCtx))
@@ -11834,14 +11914,24 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.following then
 		ok = client.follow_turn(&a.remote_cli, &t.remote_id, _remote_sse_cb as u64, (&rctx) as u64, &disconnected)
 	else
-		a.request_seq += 1
 		buf.buf_clear(&t.pending_request_id)
-		local _rid = buf.buf_push_cstr(&t.pending_request_id, "req-") and
-			buf.buf_push_u64(&t.pending_request_id, host.proc_getpid() as u64) and
-			buf.buf_push_byte(&t.pending_request_id, 45) and
-			buf.buf_push_u64(&t.pending_request_id, started_ns) and
-			buf.buf_push_byte(&t.pending_request_id, 45) and
-			buf.buf_push_u64(&t.pending_request_id, a.request_seq)
+		if a.queue_dispatch_id ~= 0 then
+			local _grq2 = tui.tui_queue_get_req_by_id(&a.tui_st as *const tui.TuiState, a.queue_dispatch_id, &t.pending_request_id)
+		end
+		if t.pending_request_id.len == 0 then
+			a.request_seq += 1
+			local _rid = buf.buf_push_cstr(&t.pending_request_id, "req-") and
+				buf.buf_push_u64(&t.pending_request_id, host.proc_getpid() as u64) and
+				buf.buf_push_byte(&t.pending_request_id, 45) and
+				buf.buf_push_u64(&t.pending_request_id, started_ns) and
+				buf.buf_push_byte(&t.pending_request_id, 45) and
+				buf.buf_push_u64(&t.pending_request_id, a.request_seq)
+			if a.queue_dispatch_id ~= 0 and t.pending_request_id.len > 0 then
+				if tui.tui_queue_set_req(&a.tui_st, a.queue_dispatch_id, t.pending_request_id.ptr as *const u8, t.pending_request_id.len) then
+					local _ps = pending_save(a)
+				end
+			end
+		end
 		metrics.turn_init(&a.turn_metrics, t.remote_id.ptr, t.remote_id.len, t.pending_request_id.ptr, t.pending_request_id.len, 0, a.remote_cli.road)
 		a.turn_metrics.submit_ns = started_ns
 		a.turn_metrics.send_ns = host.time_mono_ns()
@@ -11946,12 +12036,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			if rctx.saw_done == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Cancellation unconfirmed; check the session.")
 			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]") end
-		elseif a.remote_cli.road and disconnected then
+		elseif (a.remote_cli.road or (not a.shared and a.tui_st.raw_active ~= 0)) and (disconnected or (ok and rctx.saw_done == 0)) then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Stream interrupted. Check the session before retrying.")
 			reconnect_road(a, t)
 		elseif not rctx.reported then
 			append_prompt_failed_notice(a)
-			if not a.shared and (disconnected or (ok and rctx.saw_done == 0)) and a.tui_st.raw_active ~= 0 then reconnect_remote(a, t) end
 		end
 		return -1
 	end
@@ -12788,13 +12877,13 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _follow = remote_run_prompt(a, 0 as *const u8, 0, 0 as *const buf.Buf, final)
 			continue
 		end
-		if (a.shared or a.browse) and pending_action == 0 then
-			if a.road_reconnect_pid > 0 then
-				if not a.road_silent_relink then a.tui_st.remote_status = tui.REMOTE_RETRY end
-				a.tui_st.update_fd = a.road_reconnect_fd
-				a.tui_st.on_update = on_road_reconnect
-				a.tui_st.on_cancel_reconnect = cancel_road_reconnect
-			elseif a.attach_job.stack.base ~= 0 then
+		if pending_action == 0 and a.road_reconnect_pid > 0 then
+			if not a.road_silent_relink then a.tui_st.remote_status = tui.REMOTE_RETRY end
+			a.tui_st.update_fd = a.road_reconnect_fd
+			a.tui_st.on_update = on_road_reconnect
+			a.tui_st.on_cancel_reconnect = cancel_road_reconnect
+		elseif (a.shared or a.browse) and pending_action == 0 then
+			if a.attach_job.stack.base ~= 0 then
 				a.tui_st.update_fd = a.attach_job.done
 				a.tui_st.on_update = on_road_attach
 				a.tui_st.on_cancel_reconnect = cancel_road_reconnect
@@ -12833,7 +12922,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		// A turn can finish while the user is still editing a queued message.
 		// Hand that draft back to the composer instead of sending stale text.
 		tui.finish_busy_edit(&a.tui_st)
-		local queued = pending_action == 0 and tui.tui_queue_count(&a.tui_st) > 0
+		local queued = pending_action == 0 and a.road_reconnect_pid == 0 and a.attach_job.stack.base == 0 and tui.tui_queue_count(&a.tui_st) > 0
 		local act = tui.TUI_ACT_SUBMIT
 		if pending_action ~= 0 then
 			act = pending_action
@@ -12900,8 +12989,26 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		end
 		if pending_action == 0 and a.road_reconnect_pid > 0 and not queued and (a.tui_st.literal_draft or (not exit_command(&line) and not buf.bytes_starts_with(line.ptr, line.len, "/resume", 7))) then
+			if line.len > 0 then
+				a.request_seq += 1
+				local qreq: buf.Buf
+				if buf.buf_init(&qreq, 64) then
+					defer buf.buf_free(&qreq)
+					local _qrid = buf.buf_push_cstr(&qreq, "req-") and
+						buf.buf_push_u64(&qreq, host.proc_getpid() as u64) and
+						buf.buf_push_byte(&qreq, 45) and
+						buf.buf_push_u64(&qreq, host.time_mono_ns()) and
+						buf.buf_push_byte(&qreq, 45) and
+						buf.buf_push_u64(&qreq, a.request_seq)
+					if tui.tui_queue_push_req(&a.tui_st, line.ptr, line.len, tui.TUI_QUEUE_FOLLOW_UP, qreq.ptr as *const u8, qreq.len) then
+						a.tui_st.literal_draft = false
+						tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Reconnecting · message queued (will send when connected).")
+						continue
+					end
+				end
+			end
 			a.tui_st._pad = a.tui_st._pad | 1
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Reconnecting to Road host — draft preserved.")
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "Reconnecting · draft preserved.")
 			continue
 		end
 		local literal = queued or a.tui_st.literal_draft

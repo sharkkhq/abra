@@ -2177,12 +2177,12 @@ function save_kill_range(t: *TuiState, b: *const buf.Buf, start: usize, end_pos:
 	local _k = buf.buf_push_bytes(&t.kill_buf, src, ep - start)
 end
 
-// Queued messages are stored as 40-byte records in queue_offs:
-// [pool offset, length, stable id, kind (steer/follow-up), durable state].
+// Queued messages are stored as 56-byte records in queue_offs:
+// [pool offset, length, stable id, kind (steer/follow-up), durable state, req_id offset, req_id length].
 // Text bytes stay in queue_pool; edits append replacement text and never
 // change the entry's stable id or its position in the pending order.
-const QUEUE_REC_BYTES: usize = 40
-const QUEUE_REC_WORDS: usize = 5
+const QUEUE_REC_BYTES: usize = 56
+const QUEUE_REC_WORDS: usize = 7
 const QUEUE_KEEP_KIND: u32 = 4294967295
 
 function queue_notify(t: *TuiState)
@@ -2202,7 +2202,10 @@ function queue_record_valid(t: *const TuiState, idx: usize): bool
 	local base = idx * QUEUE_REC_WORDS
 	local off = recs[base] as usize
 	local len = recs[base + 1] as usize
-	return off <= t.queue_pool.len and len <= t.queue_pool.len - off
+	local roff = recs[base + 5] as usize
+	local rlen = recs[base + 6] as usize
+	return off <= t.queue_pool.len and len <= t.queue_pool.len - off and
+		roff <= t.queue_pool.len and rlen <= t.queue_pool.len - roff
 end
 
 function queue_remove_at(t: *TuiState, idx: usize)
@@ -2319,7 +2322,56 @@ function queue_push_ex(t: *TuiState, ptr: *const u8, len: usize, kind: u32, stat
 	recs[base + 2] = id
 	recs[base + 3] = kind as u64
 	recs[base + 4] = state as u64
+	recs[base + 5] = 0
+	recs[base + 6] = 0
 	return true, id
+end
+
+export function tui_queue_set_req(t: *TuiState, id: u64, req_ptr: *const u8, req_len: usize): bool
+	local idx = queue_find_any(t, id)
+	if idx >= queue_count_all(t) then return false end
+	local recs = t.queue_offs.ptr as *u64
+	local base = idx * QUEUE_REC_WORDS
+	if (req_ptr as u64) == 0 or req_len == 0 then
+		recs[base + 5] = 0
+		recs[base + 6] = 0
+		return true
+	end
+	local roff = t.queue_pool.len as u64
+	if not buf.buf_push_bytes(&t.queue_pool, req_ptr, req_len) then return false end
+	recs = t.queue_offs.ptr as *u64
+	recs[base + 5] = roff
+	recs[base + 6] = req_len as u64
+	return true
+end
+
+export function tui_queue_get_req(t: *const TuiState, idx: usize, out_req: *buf.Buf): bool
+	buf.buf_clear(out_req)
+	if not queue_record_valid(t, idx) then return false end
+	local recs = t.queue_offs.ptr as *const u64
+	local base = idx * QUEUE_REC_WORDS
+	local roff = recs[base + 5] as usize
+	local rlen = recs[base + 6] as usize
+	if rlen == 0 then return true end
+	local p = ((t.queue_pool.ptr as u64) + (roff as u64)) as *const u8
+	return buf.buf_push_bytes(out_req, p, rlen)
+end
+
+export function tui_queue_get_req_by_id(t: *const TuiState, id: u64, out_req: *buf.Buf): bool
+	local idx = queue_find_any(t, id)
+	if idx >= queue_count_all(t) then buf.buf_clear(out_req); return false end
+	return tui_queue_get_req(t, idx, out_req)
+end
+
+export function tui_queue_push_req(t: *TuiState, ptr: *const u8, len: usize, kind: u32, req_ptr: *const u8, req_len: usize): bool
+	local ok, id = queue_push_ex(t, ptr, len, kind, TUI_QUEUE_PENDING, 0)
+	if not ok then return false end
+	if (req_ptr as u64) ~= 0 and req_len > 0 then
+		if not tui_queue_set_req(t, id, req_ptr, req_len) then return false end
+	end
+	if len > 0 then t.queue_sel = id end
+	queue_notify(t)
+	return true
 end
 
 function queue_push_kind(t: *TuiState, ptr: *const u8, len: usize, kind: u32): bool
@@ -2385,11 +2437,18 @@ export function tui_queue_get(t: *const TuiState, idx: usize, out: *buf.Buf, id_
 	return true
 end
 
-export function tui_queue_add_raw(t: *TuiState, id: u64, kind: u32, state: u32, ptr: *const u8, len: usize): bool
+export function tui_queue_add_raw_req(t: *TuiState, id: u64, kind: u32, state: u32, ptr: *const u8, len: usize, req_ptr: *const u8, req_len: usize): bool
 	if len == 0 or id == 0 then return false end
 	local ok, made = queue_push_ex(t, ptr, len, kind, state, id)
-	if ok and made ~= 0 then t.queue_sel = made end
+	if ok and made ~= 0 then
+		if (req_ptr as u64) ~= 0 and req_len > 0 then local _sr = tui_queue_set_req(t, made, req_ptr, req_len) end
+		t.queue_sel = made
+	end
 	return ok
+end
+
+export function tui_queue_add_raw(t: *TuiState, id: u64, kind: u32, state: u32, ptr: *const u8, len: usize): bool
+	return tui_queue_add_raw_req(t, id, kind, state, ptr, len, 0 as *const u8, 0)
 end
 
 function queue_clear(t: *TuiState)
@@ -8535,6 +8594,43 @@ end
 
 export function tui_thinking(t: *TuiState)
 	tui_spinner_tick(t, "", 0, 0)
+end
+
+export function tui_set_phase(t: *TuiState, label_ptr: *const u8, label_len: usize)
+	if t.progress_active == 0 then
+		tui_set_progress(t, true)
+	end
+	local unchanged = label_len == t.spinner_label.len and (label_len == 0 or buf.bytes_eq(t.spinner_label.ptr, t.spinner_label.len, label_ptr, label_len))
+	buf.buf_clear(&t.spinner_label)
+	if (label_ptr as u64) ~= 0 and label_len > 0 then
+		local _sl = buf.buf_push_bytes(&t.spinner_label, label_ptr, label_len)
+	end
+	local was_active = t.spinner_active ~= 0
+	local now = host.time_mono_ns()
+	if not was_active or t.spinner_started_ns == 0 then
+		t.spinner_started_ns = now
+		t.spinner_elapsed_ms = 0
+		t.spinner_frame = 0
+	elseif now >= t.spinner_started_ns then
+		t.spinner_elapsed_ms = (now - t.spinner_started_ns) / 1000000
+	end
+	t.spinner_active = 1
+	if t.raw_active ~= 0 and not t.replaying and not unchanged then
+		if not was_active then
+			render_busy_screen(t, false)
+		elseif (t.anim.view as u64) ~= 0 and t.anim.mode == ANIM_BUSY then
+			sync.mutex_lock(&t.anim.lock)
+			if t.anim.mode == ANIM_BUSY and (t.anim.view as u64) ~= 0 then
+				buf.buf_clear(&t.anim.view.spinner_label)
+				if t.spinner_label.len > 0 then
+					local _cp = buf.buf_push_bytes(&t.anim.view.spinner_label, t.spinner_label.ptr, t.spinner_label.len)
+				end
+				t.anim.next_ns = 0
+				sync.cond_signal(&t.anim.wake)
+			end
+			sync.mutex_unlock(&t.anim.lock)
+		end
+	end
 end
 
 export function tui_spinner_tick(t: *TuiState, label_ptr: *const u8, label_len: usize, elapsed_ms: u64)

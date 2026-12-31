@@ -253,6 +253,7 @@ struct Peer
 	state: u32
 	owner: bool
 	sse_started: bool
+	sse_chunked: bool
 	include_messages: bool
 	follow_starts: bool
 	catalog: bool
@@ -477,9 +478,43 @@ function _send_error(fd: *Peer, code: u32, msg_cstr: *const u8): bool
 end
 
 function _send_sse_headers(fd: *Peer): bool
-	fd.sse_started = buf.buf_push_cstr(&fd.output, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n")
+	if fd.sse_chunked then
+		fd.sse_started = buf.buf_push_cstr(&fd.output, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
+	else
+		fd.sse_started = buf.buf_push_cstr(&fd.output, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n")
+	end
 	if not fd.sse_started then fd.closing = true end
 	return fd.sse_started
+end
+
+function _sse_push(p: *Peer, ptr: *const u8, len: usize): bool
+	if len == 0 then return true end
+	if not p.sse_chunked then return buf.buf_push_bytes(&p.output, ptr, len) end
+	local hex: [20]u8
+	local n = len
+	local pos: usize = 0
+	while n > 0 do
+		local d = (n & 15) as u8
+		if d < 10 then hex[pos] = 48 + d else hex[pos] = 87 + d end
+		pos += 1
+		n = n >> 4
+	end
+	local ok = true
+	while ok and pos > 0 do
+		pos -= 1
+		ok = buf.buf_push_byte(&p.output, hex[pos])
+	end
+	return ok and buf.buf_push_cstr(&p.output, "\r\n") and buf.buf_push_bytes(&p.output, ptr, len) and buf.buf_push_cstr(&p.output, "\r\n")
+end
+
+function _sse_push_cstr(p: *Peer, s: *const u8): bool
+	return _sse_push(p, s, buf.cstr_len(s))
+end
+
+function _sse_end(p: *Peer)
+	if p.sse_chunked and p.sse_started then
+		if not buf.buf_push_cstr(&p.output, "0\r\n\r\n") then p.closing = true end
+	end
 end
 
 export function server_sse_send_buf(fd: i64, frame: *buf.Buf, event_cstr: *const u8, data_ptr: *const u8, data_len: usize): bool
@@ -2890,7 +2925,13 @@ function _handle_prompt(r: *const _PromptReq)
 					buf.buf_push_byte(&rb2, 125)
 				if (stream_req or r.accept_sse ~= 0) and not detached then
 					if _send_sse_headers(fd) then
-						local _d1 = buf.buf_push_cstr(&fd.output, "event: done\ndata: ") and buf.buf_push_bytes(&fd.output, rb2.ptr, rb2.len) and buf.buf_push_cstr(&fd.output, "\n\n")
+						local ev: buf.Buf
+						if buf.buf_init(&ev, rb2.len + 32) then
+							defer buf.buf_free(&ev)
+							local _d1 = buf.buf_push_cstr(&ev, "event: done\ndata: ") and buf.buf_push_bytes(&ev, rb2.ptr, rb2.len) and buf.buf_push_cstr(&ev, "\n\n") and _sse_push(fd, ev.ptr, ev.len)
+						else fd.closing = true end
+						_sse_end(fd)
+						fd.state = REPLY
 					end
 				else
 					local _sr3 = _send_json_body(fd, 200, &rb2)
@@ -3444,6 +3485,10 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 					end
 					fd.replay_next = id + 1
 				end
+				if meta.persistent and fd.need == reqbuf.len then
+					fd.persistent = true
+					fd.sse_chunked = true
+				end
 				if not _send_sse_headers(fd) then return end
 				local end_event = _event_end(s)
 				if meta.catchup and fd.replay_next < end_event then
@@ -3461,6 +3506,10 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		end
 		if suffix_len == 6 and buf.bytes_eq(suffix_ptr, 6, "prompt" as *const u8, 6) then
 			if buf.bytes_eq(method_ptr, method_len, "POST" as *const u8, 4) then
+				if meta.persistent and fd.need == reqbuf.len then
+					fd.persistent = true
+					fd.sse_chunked = true
+				end
 				local pr: _PromptReq
 				pr.srv = srv
 				pr.fd = fd
@@ -3733,7 +3782,7 @@ function _refill(srv: *AbraServer, s: *ServerSession, p: *Peer)
 		// A new turn or reset evicted an unread frame. Close after queued bytes,
 		// rather than skipping to a newer event and pretending it is contiguous.
 		_unsubscribe(s, p)
-		p.owner = false; p.state = REPLY
+		p.owner = false; p.persistent = false; p.state = REPLY
 		_arm(srv, p)
 		return
 	end
@@ -3750,23 +3799,23 @@ function _refill(srv: *AbraServer, s: *ServerSession, p: *Peer)
 	if p.output.len >= MAX_LISTENER_BACKLOG then room = 0 end
 	if p.catchup_stage == 1 then
 		local marker = "event: catchup\ndata: {\"catchup\":true}\n\n"
-		if room < buf.cstr_len(marker) then return end
-		if not buf.buf_push_cstr(&p.output, marker) then p.closing = true; return end
+		if room < buf.cstr_len(marker) + 16 then return end
+		if not _sse_push_cstr(p, marker) then p.closing = true; return end
 		room -= buf.cstr_len(marker)
 		p.catchup_stage = 2
 	end
-	while room > 0 do
+	while room > 16 do
 		if p.catchup_stage == 2 and p.replay_next > p.catchup_end then
 			local marker = "event: catchup\ndata: {\"catchup\":false}\n\n"
-			if room < buf.cstr_len(marker) then break end
-			if not buf.buf_push_cstr(&p.output, marker) then p.closing = true; return end
+			if room < buf.cstr_len(marker) + 16 then break end
+			if not _sse_push_cstr(p, marker) then p.closing = true; return end
 			room -= buf.cstr_len(marker)
 			p.catchup_stage = 0
 		end
 		if p.private_offset < p.private.len and p.replay_next >= p.private_after then
 			local size = p.private.len - p.private_offset
-			if size > room then size = room end
-			if not buf.buf_push_bytes(&p.output, &p.private.ptr[p.private_offset], size) then p.closing = true; return end
+			if size > room - 16 then size = room - 16 end
+			if not _sse_push(p, &p.private.ptr[p.private_offset], size) then p.closing = true; return end
 			room -= size
 			p.private_offset += size
 			if p.private_offset == p.private.len then buf.buf_clear(&p.private); p.private_offset = 0 end
@@ -3777,9 +3826,9 @@ function _refill(srv: *AbraServer, s: *ServerSession, p: *Peer)
 		local start: usize = 0
 		if index > 0 then start = ends[index - 1] end
 		local size = ends[index] - start - p.frame_offset
-		if size > room then size = room end
+		if size > room - 16 then size = room - 16 end
 		if size == 0 then break end
-		if not buf.buf_push_bytes(&p.output, &s.events.ptr[start + p.frame_offset], size) then p.closing = true; return end
+		if not _sse_push(p, &s.events.ptr[start + p.frame_offset], size) then p.closing = true; return end
 		room -= size
 		p.frame_offset += size
 		if p.frame_offset == ends[index] - start then
@@ -3789,13 +3838,14 @@ function _refill(srv: *AbraServer, s: *ServerSession, p: *Peer)
 	end
 	if p.catchup_stage == 2 and p.replay_next > p.catchup_end then
 		local marker = "event: catchup\ndata: {\"catchup\":false}\n\n"
-		if room >= buf.cstr_len(marker) then
-			if not buf.buf_push_cstr(&p.output, marker) then p.closing = true; return end
+		if room >= buf.cstr_len(marker) + 16 then
+			if not _sse_push_cstr(p, marker) then p.closing = true; return end
 			p.catchup_stage = 0
 		end
 	end
 	if ((p.state == WATCH and (s.busy == 0 or s.operation > SKILL)) or (p.state == STREAM and s.busy == 0)) and p.replay_next >= end_event and p.catchup_stage == 0 and p.private.len == 0 then
 		_unsubscribe(s, p)
+		_sse_end(p)
 		p.state = REPLY
 	end
 	_arm(srv, p)
@@ -4228,6 +4278,7 @@ function _publish_finish(srv: *AbraServer, s: *ServerSession, text: *const buf.B
 				link = &p.next
 				continue
 			end
+			_sse_end(p)
 		end
 		link[0] = p.next
 		p.state = REPLY
@@ -4539,8 +4590,14 @@ function _service(srv: *AbraServer, p: *Peer, events: u32): bool
 			if not p.persistent then return false end
 			// Only sequential, fully framed reads may reuse this socket. Each
 			// request is independently authenticated and gets a fresh validator.
-			p.state = READING; p.need = 0; p.sent = 0
+			p.state = READING; p.need = 0; p.sent = 0; p.head = 0; p.eof = false
 			p.persistent = false; p.catalog = false; p.validator[0] = 0
+			p.sse_started = false; p.sse_chunked = false
+			p.owner = false; p.include_messages = false; p.follow_starts = false
+			p.replay_next = 0; p.frame_offset = 0; p.replay_until = 0
+			p.catchup_stage = 0; p.private_offset = 0
+			buf.buf_clear(&p.input)
+			buf.buf_clear(&p.private)
 			p.deadline = host.time_mono_ns() + 15000000000
 			if p.output.cap > 65536 then buf.buf_free(&p.output)
 			else buf.buf_clear(&p.output) end
@@ -4591,7 +4648,7 @@ function _maintenance(srv: *AbraServer)
 		if p.lease[0] ~= 0 and not pairing.is_authorized(&srv.access, p.source, &p.lease[0]) then p.closing = true end
 		// STREAM can be waiting for worker acceptance before sending HTTP headers.
 		if heartbeat and not p.closing and p.output.len == 0 and (p.state == FEED or p.state == LINK or p.state == WATCH or (p.state == STREAM and p.sse_started)) then
-			if not buf.buf_push_cstr(&p.output, ": ping\n\n") then p.closing = true end
+			if not _sse_push(p, ": ping\n\n", 8) then p.closing = true end
 			_arm(srv, p)
 		end
 		if p.state ~= STORAGE_JOB and (p.closing or (p.deadline > 0 and p.deadline <= now)) then _disconnect(srv, p)
