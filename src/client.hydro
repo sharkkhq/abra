@@ -121,6 +121,47 @@ region text
 // Client Lifecycle
 // ============================================================================
 
+export function is_loopback(c: *const RemoteClient): bool
+	if (c as u64) == 0 or c.road or c.base_url.len == 0 then return false end
+	local p = c.base_url.ptr as *const u8
+	local n = c.base_url.len
+	local off: usize = 0
+	if n >= 7 and buf.bytes_ieq(p, 7, "http://" as *const u8, 7) then off = 7
+	elseif n >= 8 and buf.bytes_ieq(p, 8, "https://" as *const u8, 8) then off = 8
+	else return false end
+	if off >= n then return false end
+	local host_ptr = ((p as u64) + (off as u64)) as *const u8
+	local rem = n - off
+	local auth_len: usize = 0
+	local at_pos: usize = 0
+	local has_at = false
+	while auth_len < rem and host_ptr[auth_len] ~= 47 do
+		if host_ptr[auth_len] == 64 then
+			at_pos = auth_len
+			has_at = true
+		end
+		auth_len += 1
+	end
+	if has_at then
+		if at_pos + 1 >= auth_len then return false end
+		host_ptr = ((host_ptr as u64) + ((at_pos + 1) as u64)) as *const u8
+		rem = auth_len - (at_pos + 1)
+	else
+		rem = auth_len
+	end
+	local hlen: usize = 0
+	if host_ptr[0] == 91 then // '[' for IPv6 literal
+		while hlen < rem and host_ptr[hlen] ~= 93 do hlen += 1 end
+		if hlen < rem then hlen += 1 end
+	else
+		while hlen < rem and host_ptr[hlen] ~= 58 and host_ptr[hlen] ~= 47 do hlen += 1 end
+	end
+	if hlen == 9 and buf.bytes_eq(host_ptr, 9, "127.0.0.1" as *const u8, 9) then return true end
+	if hlen == 9 and buf.bytes_ieq(host_ptr, 9, "localhost" as *const u8, 9) then return true end
+	if hlen == 5 and buf.bytes_eq(host_ptr, 5, "[::1]" as *const u8, 5) then return true end
+	return false
+end
+
 export function client_init(c: *RemoteClient, url_ptr: *const u8, url_len: usize, tok_ptr: *const u8, tok_len: usize, insecure: u32): bool
 	if (c as u64) == 0 then
 		return false

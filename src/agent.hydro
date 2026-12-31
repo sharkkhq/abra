@@ -60,6 +60,7 @@ export struct SessionTab
 	saw_delta: u32
 	stream_msg_text: buf.Buf
 	stream_msg_started_ns: u64
+	active_turn_id: u64
 	pending_request_id: buf.Buf
 	agent_label: buf.Buf
 	code_mode: bool
@@ -4633,17 +4634,14 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				prov.llm_reply_free(&reply)
 				return -1
 			end
-			local now_done = host.time_mono_ns()
+			local now_durable = host.time_mono_ns()
 			a.turn_metrics.provider_req_ns = reply.timing.sent
 			a.turn_metrics.provider_first_byte_ns = reply.timing.first_byte
-			a.turn_metrics.durable_complete_ns = now_done
-			a.turn_metrics.done_received_ns = now_done
-			a.turn_metrics.composer_ready_ns = now_done
+			a.turn_metrics.durable_complete_ns = now_durable
 			if a.has_session ~= 0 then
 				a.turn_metrics.sync_ns = a.session.last_sync_ns
 				metrics.record_sync(&a.rt_metrics, a.session.last_sync_ns)
 			end
-			emit_turn_metrics_log(a)
 			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
 				a.ui_progress.cancel_state = progress.CANCEL_SETTLED
 				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
@@ -4653,10 +4651,13 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				progress.set_phase(&a.ui_progress, progress.PHASE_COMPLETED)
 			end
 			terminal_phase_emitted = true
+			a.turn_metrics.done_received_ns = host.time_mono_ns()
 			buf.buf_clear(out_final)
 			if final_len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, final_ptr, final_len)
 			end
+			a.turn_metrics.composer_ready_ns = host.time_mono_ns()
+			emit_turn_metrics_log(a)
 			prov.llm_reply_free(&reply)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
 				local _rs = rpc.rpc_emit_event_text("agent_settled", "", 0)
@@ -8379,18 +8380,32 @@ function swap_tab_view(a: *AgentState, t: *SessionTab)
 	id = t.queued_next; t.queued_next = ui.queue_next_id; ui.queue_next_id = id
 end
 
+function is_remote_transport(a: *const AgentState): bool
+	return a.remote_mode ~= 0 and (a.remote_cli.road or not client.is_loopback(&a.remote_cli))
+end
+
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
-	agent_reset_acp_session(a)
-	buf.buf_clear(&a.saved_acp_session)
-	mcp.disconnect(&a.mcp_servers)
+	local tab_t0 = host.time_mono_ns()
 	if idx >= a.tab_count then
 		return
 	end
-	a.active_tab = idx
 	local t = tab_at(a, idx)
 	if (t as u64) == 0 then
 		return
 	end
+	// Keep shared ACP/MCP integrations alive when tab focus stays in the same workspace/model.
+	if a.remote_mode == 0 then
+		local cwd_changed = t.cwd.len > 0 and not buf.bytes_eq(t.cwd.ptr as *const u8, t.cwd.len, a.cwd.ptr as *const u8, a.cwd.len)
+		local model_changed = t.model_spec.len > 0 and not buf.bytes_eq(t.model_spec.ptr as *const u8, t.model_spec.len, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
+		if cwd_changed or model_changed then
+			agent_reset_acp_session(a)
+			buf.buf_clear(&a.saved_acp_session)
+		end
+		if cwd_changed then
+			mcp.disconnect(&a.mcp_servers)
+		end
+	end
+	a.active_tab = idx
 	swap_tab_view(a, t)
 	if a.remote_cli.road and t.history_loaded then
 		local _label = tab_buf_copy(&a.active_agent_name, t.agent_label.ptr, t.agent_label.len)
@@ -8451,13 +8466,20 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	// Restored local tabs have no cached transcript, so replay their history.
 	if a.remote_mode == 0 and a.msg_count > 0 and a.tui_st.tx_count == 0 and t.cursor == 0 then replay_history(a) end
 
-	if t.cursor == 0 and a.remote_mode ~= 0 then
-		if not t.history_loaded then
-			if not refresh_transcript(a, t) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.") end
-		elseif not a.browse then t.refresh_needed = true end
-	end
 	sync_tui_status(a)
 	tabs_sync_tui(a)
+	metrics.record_sample(&a.rt_metrics.tab_activate_us, (host.time_mono_ns() - tab_t0) / 1000)
+	if t.cursor == 0 and a.remote_mode ~= 0 then
+		if not t.history_loaded then
+			if a.tui_st.raw_active ~= 0 and (a.remote_cli.road or a.shared) and a.shared_port > 0 and t.remote_id.len > 0 and a.road_reconnect_pid == 0 then
+				if not start_road_attach(a, t, true, 2) then
+					if not refresh_transcript(a, t) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.") end
+				end
+			else
+				if not refresh_transcript(a, t) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Could not refresh tab.") end
+			end
+		elseif not a.browse then t.refresh_needed = true end
+	end
 end
 
 function tab_switch(a: *AgentState, target_idx: usize, draft: *buf.Buf)
@@ -10013,8 +10035,31 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 	end
 	if ctx.to_tui ~= 0 and extract_str_arg(doc, 0, "message", 7, tmp) then
 		ctx.a.stream_ready = true
+		if ctx.a.turn_metrics.accepted_ns == 0 then
+			ctx.a.turn_metrics.accepted_ns = host.time_mono_ns()
+		end
+		local tab = tab_at(ctx.a, ctx.a.active_tab)
+		local tid_prompt = session_counter(doc, "turnId")
+		local same_turn = false
+		if tid_prompt > 0 then
+			if (tab as u64) ~= 0 and tab.active_turn_id == tid_prompt then same_turn = true end
+			ctx.a.turn_metrics.turn_id = tid_prompt
+			if (tab as u64) ~= 0 then tab.active_turn_id = tid_prompt end
+		end
+		local rid_prompt: buf.Buf
+		if buf.buf_init(&rid_prompt, 0) then
+			defer buf.buf_free(&rid_prompt)
+			if extract_str_arg(doc, 0, "requestId", 9, &rid_prompt) and rid_prompt.len > 0 then
+				if ctx.a.turn_metrics.request_id_len == 0 then
+					metrics.turn_set_request(&ctx.a.turn_metrics, rid_prompt.ptr as *const u8, rid_prompt.len)
+				end
+				if (tab as u64) ~= 0 and tab.pending_request_id.len == 0 then
+					local _cp = tab_buf_copy(&tab.pending_request_id, rid_prompt.ptr as *const u8, rid_prompt.len)
+				end
+			end
+		end
 		queue_dispatch_commit(ctx.a)
-		if ctx.a.following then
+		if ctx.a.following and not (same_turn and (ctx.saw_msg_delta ~= 0 or ((tab as u64) ~= 0 and tab.stream_msg_text.len > 0))) then
 			tui.commit_prompt_to_transcript(&ctx.a.tui_st, tmp)
 		end
 		tui.tui_set_phase(&ctx.a.tui_st, "Accepted", 8)
@@ -10185,7 +10230,10 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			ctx.a.turn_metrics.client_first_delta_ns = delta_now
 		end
 		ctx.a.turn_metrics.last_visible_delta_ns = delta_now
-		ctx.a.turn_metrics.replay_bytes += tmp.len as u64
+		if ctx.a.tui_st.replaying then
+			ctx.a.turn_metrics.replay_bytes += tmp.len as u64
+			ctx.a.rt_metrics.replay_bytes_total += tmp.len as u64
+		end
 		ctx.saw_delta = 1
 		ctx.saw_msg_delta = 1
 		if ctx.to_tui ~= 0 then
@@ -10204,6 +10252,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 				ctx.a.turn_metrics.first_visible_frame_ns = r1
 				local d2f = (r1 - delta_now) / 1000
 				if ctx.a.remote_cli.road then metrics.record_sample(&ctx.a.rt_metrics.delta_to_frame_us_road, d2f)
+				elseif is_remote_transport(ctx.a) then metrics.record_sample(&ctx.a.rt_metrics.delta_to_frame_us_remote, d2f)
 				else metrics.record_sample(&ctx.a.rt_metrics.delta_to_frame_us_loopback, d2f) end
 			end
 		else
@@ -10967,6 +11016,7 @@ function on_road_attach(ctx: u64): bool
 			a.tui_st.on_update = on_session_update
 			a.tui_st.remote_status = tui.REMOTE_ONLINE
 			a.tui_st.follow_ready = (t.flags & 1) ~= 0 or tui.tui_queue_count(&a.tui_st) > 0
+			sync_tui_status(a)
 			tabs_sync_tui(a)
 			if not (was_silent and res_ok == 2) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected to Road session.")
@@ -11092,6 +11142,8 @@ function on_road_reconnect(ctx: u64): bool
 						buf.buf_clear(&t.pending_request_id)
 					elseif buf.bytes_eq(req_st.ptr, req_st.len, "running", 7) or buf.bytes_eq(req_st.ptr, req_st.len, "accepted", 8) then
 						t.flags = t.flags | 1
+						local rtid = session_counter(&rdoc, "turnId")
+						if rtid > 0 then t.active_turn_id = rtid end
 					elseif buf.bytes_eq(req_st.ptr, req_st.len, "failed", 6) or buf.bytes_eq(req_st.ptr, req_st.len, "cancelled", 9) then
 						buf.buf_clear(&t.pending_request_id)
 					end
@@ -11138,6 +11190,9 @@ function start_road_reconnect(a: *AgentState, t: *SessionTab, silent: bool)
 	t.link_fd = -1
 	buf.buf_clear(&t.link_buf)
 	a.road_silent_relink = silent
+	if silent then metrics.record_reconnect(&a.rt_metrics, "silent_relink")
+	elseif a.remote_cli.road then metrics.record_reconnect(&a.rt_metrics, "road_reconnect")
+	else metrics.record_reconnect(&a.rt_metrics, "remote_reconnect") end
 	if not silent then
 		local was_retrying = a.tui_st.remote_status == tui.REMOTE_RETRY
 		a.tui_st.remote_status = tui.REMOTE_RETRY
@@ -11893,6 +11948,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if not resume then
 		buf.buf_clear(&t.stream_msg_text)
 		t.stream_msg_started_ns = started_ns
+		if not a.following then t.active_turn_id = 0 end
 	elseif t.stream_msg_started_ns == 0 then
 		t.stream_msg_started_ns = started_ns
 	end
@@ -11933,6 +11989,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 			end
 		end
 		metrics.turn_init(&a.turn_metrics, t.remote_id.ptr, t.remote_id.len, t.pending_request_id.ptr, t.pending_request_id.len, 0, a.remote_cli.road)
+		metrics.turn_set_remote(&a.turn_metrics, is_remote_transport(a))
 		a.turn_metrics.submit_ns = started_ns
 		a.turn_metrics.send_ns = host.time_mono_ns()
 		a.turn_metrics.queue_depth = tui.tui_queue_count(&a.tui_st) as u64
@@ -11982,12 +12039,14 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.turn_metrics.done_received_ns > 0 and ready_now >= a.turn_metrics.done_received_ns then
 		local d2r = (ready_now - a.turn_metrics.done_received_ns) / 1000
 		if a.remote_cli.road then metrics.record_sample(&a.rt_metrics.done_to_ready_us_road, d2r)
+		elseif is_remote_transport(a) then metrics.record_sample(&a.rt_metrics.done_to_ready_us_remote, d2r)
 		else metrics.record_sample(&a.rt_metrics.done_to_ready_us_loopback, d2r) end
 	end
 	emit_turn_metrics_log(a)
 	if a.following and follow_refreshed and ok and rctx.saw_done ~= 0 and not a.ui_progress.cancelled and rctx.saw_error == 0 and (t.flags & 1) == 0 then
 		if rctx.bridge_notice.len > 0 then tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_WARN, rctx.bridge_notice.ptr, rctx.bridge_notice.len) end
 		buf.buf_clear(&t.pending_request_id)
+		t.active_turn_id = 0
 		if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 		return 0
 	end
@@ -12018,6 +12077,13 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 						return 0
 					elseif buf.bytes_eq(req_st.ptr, req_st.len, "running", 7) or buf.bytes_eq(req_st.ptr, req_st.len, "accepted", 8) then
 						t.flags = t.flags | 1
+						if cursor > 0 then
+							t.cursor = cursor
+							t.saw_delta = rctx.saw_delta
+							t.stream_msg_started_ns = rctx.started_ns
+						end
+						local rtid2 = session_counter(&rdoc, "turnId")
+						if rtid2 > 0 then t.active_turn_id = rtid2 end
 						local _rt2 = refresh_transcript(a, t)
 						sync_tui_status(a)
 						tabs_sync_tui(a)
@@ -12037,6 +12103,11 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Cancellation unconfirmed; check the session.")
 			else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]") end
 		elseif (a.remote_cli.road or (not a.shared and a.tui_st.raw_active ~= 0)) and (disconnected or (ok and rctx.saw_done == 0)) then
+			if cursor > 0 then
+				t.cursor = cursor
+				t.saw_delta = rctx.saw_delta
+				t.stream_msg_started_ns = rctx.started_ns
+			end
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Stream interrupted. Check the session before retrying.")
 			reconnect_road(a, t)
 		elseif not rctx.reported then
@@ -12045,6 +12116,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		return -1
 	end
 	buf.buf_clear(&t.pending_request_id)
+	t.active_turn_id = 0
 	if not a.shared and not a.browse then a.tui_st.remote_status = tui.REMOTE_ONLINE end
 	if not t.rebuilt and out_final.len > 0 then
 		if rctx.model.len == 0 then

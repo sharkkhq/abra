@@ -20,6 +20,7 @@ export struct TurnMetrics
 	request_id_len: u8
 	turn_id: u64
 	is_road: bool
+	is_remote: bool
 	submit_ns: u64
 	send_ns: u64
 	accepted_ns: u64
@@ -54,10 +55,13 @@ export struct RuntimeMetrics
 	last_reconnect_reason: [32]u8
 	last_reconnect_reason_len: u8
 	keystroke_us_loopback: SampleRing
+	keystroke_us_remote: SampleRing
 	keystroke_us_road: SampleRing
 	delta_to_frame_us_loopback: SampleRing
+	delta_to_frame_us_remote: SampleRing
 	delta_to_frame_us_road: SampleRing
 	done_to_ready_us_loopback: SampleRing
+	done_to_ready_us_remote: SampleRing
 	done_to_ready_us_road: SampleRing
 	tab_activate_us: SampleRing
 	sync_us: SampleRing
@@ -86,6 +90,17 @@ export function turn_init(m: *TurnMetrics, sid_ptr: *const u8, sid_len: usize, r
 	m.request_id_len = copy_text(&m.request_id[0], rid_ptr, rid_len, 64)
 	m.turn_id = turn_id
 	m.is_road = is_road
+	m.is_remote = is_road
+end
+
+export function turn_set_remote(m: *TurnMetrics, is_remote: bool)
+	if (m as u64) == 0 then return end
+	m.is_remote = is_remote or m.is_road
+end
+
+export function turn_set_request(m: *TurnMetrics, rid_ptr: *const u8, rid_len: usize)
+	if (m as u64) == 0 then return end
+	m.request_id_len = copy_text(&m.request_id[0], rid_ptr, rid_len, 64)
 end
 
 export function runtime_init(r: *RuntimeMetrics)
@@ -217,19 +232,20 @@ export function turn_to_json(m: *const TurnMetrics, out: *buf.Buf): bool
 	if not buf.buf_push_cstr(out, "{\"session_id\":") or not buf.buf_push_json_str(out, &m.session_id[0], m.session_id_len as usize) or
 		not str_value(out, ",\"request_id\"", &m.request_id[0], m.request_id_len as usize) or
 		not u64_value(out, ",\"turn_id\"", m.turn_id) or not bool_value(out, ",\"is_road\"", m.is_road) or
+		not bool_value(out, ",\"is_remote\"", m.is_remote) or
 		not interval(out, ",\"submit_to_send_ms\"", m.submit_ns, m.send_ns, true) or
-		not cross_interval(out, ",\"send_to_accepted_ms\"", m.send_ns, m.accepted_ns, true, m.is_road) or
-		not cross_interval(out, ",\"submit_to_accepted_ms\"", m.submit_ns, m.accepted_ns, true, m.is_road) or
+		not cross_interval(out, ",\"send_to_accepted_ms\"", m.send_ns, m.accepted_ns, true, m.is_remote) or
+		not cross_interval(out, ",\"submit_to_accepted_ms\"", m.submit_ns, m.accepted_ns, true, m.is_remote) or
 		not interval(out, ",\"accepted_to_provider_req_ms\"", m.accepted_ns, m.provider_req_ns, true) or
 		not interval(out, ",\"provider_req_to_first_byte_ms\"", m.provider_req_ns, m.provider_first_byte_ns, true) or
 		not interval(out, ",\"provider_first_byte_to_server_first_delta_ms\"", m.provider_first_byte_ns, m.server_first_delta_ns, true) or
-		not cross_interval(out, ",\"server_first_delta_to_client_first_delta_ms\"", m.server_first_delta_ns, m.client_first_delta_ns, true, m.is_road) or
+		not cross_interval(out, ",\"server_first_delta_to_client_first_delta_ms\"", m.server_first_delta_ns, m.client_first_delta_ns, true, m.is_remote) or
 		not interval(out, ",\"client_first_delta_to_first_visible_frame_us\"", m.client_first_delta_ns, m.first_visible_frame_ns, false) or
-		not cross_interval(out, ",\"server_first_delta_to_first_visible_frame_ms\"", m.server_first_delta_ns, m.first_visible_frame_ns, true, m.is_road) or
+		not cross_interval(out, ",\"server_first_delta_to_first_visible_frame_ms\"", m.server_first_delta_ns, m.first_visible_frame_ns, true, m.is_remote) or
 		not interval(out, ",\"submit_to_first_visible_frame_ms\"", m.submit_ns, m.first_visible_frame_ns, true) or
 		not interval(out, ",\"first_visible_frame_to_last_visible_delta_ms\"", m.first_visible_frame_ns, m.last_visible_delta_ns, true) or
-		not cross_interval(out, ",\"last_visible_delta_to_durable_complete_ms\"", m.last_visible_delta_ns, m.durable_complete_ns, true, m.is_road) or
-		not cross_interval(out, ",\"durable_complete_to_done_received_ms\"", m.durable_complete_ns, m.done_received_ns, true, m.is_road) or
+		not cross_interval(out, ",\"last_visible_delta_to_durable_complete_ms\"", m.last_visible_delta_ns, m.durable_complete_ns, true, m.is_remote) or
+		not cross_interval(out, ",\"durable_complete_to_done_received_ms\"", m.durable_complete_ns, m.done_received_ns, true, m.is_remote) or
 		not interval(out, ",\"done_received_to_composer_ready_us\"", m.done_received_ns, m.composer_ready_ns, false) or
 		not interval(out, ",\"submit_to_composer_ready_ms\"", m.submit_ns, m.composer_ready_ns, true) or
 		not duration(out, ",\"sync_us\"", m.sync_ns) or not duration(out, ",\"render_us\"", m.render_ns) or
@@ -255,10 +271,13 @@ export function runtime_to_json(r: *const RuntimeMetrics, out: *buf.Buf): bool
 		not u64_value(out, ",\"storage_jobs_total\"", r.storage_jobs_total) or not u64_value(out, ",\"storage_jobs_failed\"", r.storage_jobs_failed) or
 		not str_value(out, ",\"last_reconnect_reason\"", &r.last_reconnect_reason[0], r.last_reconnect_reason_len as usize) or
 		not ring_value(out, ",\"keystroke_us_loopback\"", &r.keystroke_us_loopback) or
+		not ring_value(out, ",\"keystroke_us_remote\"", &r.keystroke_us_remote) or
 		not ring_value(out, ",\"keystroke_us_road\"", &r.keystroke_us_road) or
 		not ring_value(out, ",\"delta_to_frame_us_loopback\"", &r.delta_to_frame_us_loopback) or
+		not ring_value(out, ",\"delta_to_frame_us_remote\"", &r.delta_to_frame_us_remote) or
 		not ring_value(out, ",\"delta_to_frame_us_road\"", &r.delta_to_frame_us_road) or
 		not ring_value(out, ",\"done_to_ready_us_loopback\"", &r.done_to_ready_us_loopback) or
+		not ring_value(out, ",\"done_to_ready_us_remote\"", &r.done_to_ready_us_remote) or
 		not ring_value(out, ",\"done_to_ready_us_road\"", &r.done_to_ready_us_road) or
 		not ring_value(out, ",\"tab_activate_us\"", &r.tab_activate_us) or
 		not ring_value(out, ",\"sync_us\"", &r.sync_us) or not ring_value(out, ",\"loop_lag_us\"", &r.loop_lag_us) then return false end

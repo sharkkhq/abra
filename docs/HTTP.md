@@ -94,11 +94,13 @@ When `attachments` is advertised, `message` may instead be `{"text":"Inspect [fi
 
 For example, `{"skill":"abra","message":"plugins: Add a /hello command"}` sends the bundled plugin reference and the request in one turn. To display the reference without calling a model, `POST /sessions/:id/tool` with `{"name":"read","arguments":{"path":"skill:abra/plugins"}}`. Use `skill:abra` for the topic index.
 
+Matching retries during admission wait for the same durable acceptance. While the turn runs, a retry follows the stream or receives `202` with `duplicate:true`, the original `requestId` and `turnId`, and `sessionRevision`. A settled request returns its terminal status even while another request is being admitted. Reusing the ID with a different payload returns `409`.
+
 Choose one response style:
 
 - Default: wait for JSON `{ok, text, turns, in_tokens, out_tokens}`.
 - `Accept: text/event-stream` or `"stream":true`: receive SSE through `done`. Add `"includeMessages":true` for a `messages` event containing `{append:[...], toolCards?:[...]}` with this turn's new records on the submitting stream.
-- `"async":true`: receive `202` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
+- `"async":true`: receive `202` with `{ok:true, status:"running", turnId, requestId?}` after the durable prompt has been synced (or immediately for an ephemeral turn), then `GET /sessions/:id/events`. The turn runs independently of the submitting connection.
 
 `Abra-Catchup: 1` on a turn's `/events` request asks the server to bracket a nonempty replay with unnumbered `catchup` events (`{"catchup":true}` then `{"catchup":false}`). Apply the numbered events in order but paint once. `done` can include the absolute half-open committed range `[startMessage,endMessage)` to reconcile a live reply with a history delta.
 
@@ -106,7 +108,7 @@ Adjacent text deltas can share a frame. Replay cursors are assigned after batchi
 
 | SSE event | Data |
 | --- | --- |
-| `prompt` | `{message}` before inference. |
+| `prompt` | `{message, turnId, requestId?}` before inference. The server assigns `turnId` and echoes `requestId` if supplied. |
 | `title` | `{chatTitle}` when the model supplies a session name. |
 | `delta` | `{text}` to append. |
 | `phase` | Execution lifecycle transition: `{type:"phase", phase, cancelState}` (`preparing`, `waiting_for_provider`, `streaming`, `executing_tools`, `waiting_for_tool`, `committing`, `completed`, `cancelled`, `failed`, `interrupted`, `uncertain`; `cancelState` is `none`, `requested`, `acknowledged`, `settled`, `unconfirmed`). |
