@@ -174,6 +174,8 @@ alias fs_fsync = osfs.flush
 alias fs_ftruncate = osfs.ftruncate
 // hydro: function fs_file_size(path: *const u8): i64
 alias fs_file_size = osfs.file_size
+// hydro: function fs_path_metadata(path: *const u8, out: *u64): i64
+alias fs_path_metadata = osfs.path_metadata
 // hydro: function fs_handle_size(fd: i64): i64
 alias fs_handle_size = osfs.handle_size
 // hydro: function fs_exists(path: *const u8): u64

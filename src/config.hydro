@@ -1114,4 +1114,222 @@ export function settings_save(s: *const AbraSettings, home_ptr: *const u8, home_
 	return true
 end
 
+// ============================================================================
+// Hot-Reload Configuration Fingerprinting (stat stamps via BLAKE3)
+// ============================================================================
+
+function _fill_stamp_rec(path: *const u8, rec: *u64, out_kind: *u64)
+	local meta: [14]u64
+	host.mem_zero(&meta[0] as *u8, 112)
+	host.mem_zero(rec as *u8, 72)
+	if (out_kind as u64) ~= 0 then out_kind[0] = 0 end
+	if host.fs_path_metadata(path, &meta[0]) == 0 then
+		rec[0] = 1
+		rec[1] = meta[0]   // kind
+		rec[2] = meta[1]   // size
+		rec[3] = meta[2]   // device
+		rec[4] = meta[3]   // inode
+		rec[5] = meta[10]  // mtime
+		rec[6] = meta[11]  // mtime_ns
+		rec[7] = meta[12]  // ctime
+		rec[8] = meta[13]  // ctime_ns
+		if (out_kind as u64) ~= 0 then out_kind[0] = meta[0] end
+	end
+end
+
+function _stamp_path(acc: *buf.Buf, path: *const u8): bool
+	local rec: [9]u64
+	_fill_stamp_rec(path, &rec[0], 0 as *u64)
+	return buf.buf_push_bytes(acc, &rec[0] as *const u8, 72)
+end
+
+function _stamp_joined(acc: *buf.Buf, base: *const u8, base_len: usize, rel: *const u8, tmp: *buf.Buf): bool
+	if not join_path(base, base_len, rel, tmp) then return false end
+	return _stamp_path(acc, tmp.ptr as *const u8)
+end
+
+function _join_bytes(base: *const u8, base_len: usize, name: *const u8, nlen: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if base_len == 0 or nlen == 0 then return false end
+	if not buf.buf_push_bytes(out, base, base_len) then return false end
+	if base[base_len - 1] ~= 47 then
+		if not buf.buf_push_byte(out, 47) then return false end
+	end
+	if not buf.buf_push_bytes(out, name, nlen) then return false end
+	return buf.buf_ensure_nul(out)
+end
+
+function _xor_entry(xor_acc: *u8, scratch: *buf.Buf, tag_ptr: *const u8, tag_len: usize, name_ptr: *const u8, name_len: usize, rec: *const u64)
+	buf.buf_clear(scratch)
+	if tag_len > 0 and not buf.buf_push_bytes(scratch, tag_ptr, tag_len) then return end
+	if not buf.buf_push_byte(scratch, 47) then return end
+	if not buf.buf_push_bytes(scratch, name_ptr, name_len) then return end
+	if not buf.buf_push_bytes(scratch, rec as *const u8, 72) then return end
+	local digest: [32]u8
+	host.blake3_hash(scratch.ptr as *const u8, scratch.len, &digest[0], 32)
+	local k: usize = 0
+	while k < 32 do
+		xor_acc[k] = xor_acc[k] ^ digest[k]
+		k += 1
+	end
+end
+
+function _stamp_subdir_files(dir_path: *const buf.Buf, parent_name: *const u8, parent_len: usize, xor_acc: *u8, count_out: *u64, file_path: *buf.Buf, scratch: *buf.Buf)
+	local fd = host.fs_open_existing(-100, dir_path.ptr as *const u8, 1)
+	if fd < 0 then return end
+	defer do local _c = host.fs_close(fd as i64) end
+	local dbuf: [4096]u8
+	while true do
+		local n = host.fs_getdents64(fd, &dbuf[0], 4096)
+		if n == -4 then continue end
+		if n <= 0 then break end
+		local n_u = n as usize
+		local pos: usize = 0
+		while pos + 19 <= n_u do
+			local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+			local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+			if reclen < 19 or pos + reclen > n_u then break end
+			local name = ((ent as u64) + 19) as *const u8
+			local nlen = buf.cstr_len(name)
+			pos += reclen
+			if nlen == 0 or name[0] == 46 then continue end
+			if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, file_path) then continue end
+			local rec: [9]u64
+			_fill_stamp_rec(file_path.ptr as *const u8, &rec[0], 0 as *u64)
+			_xor_entry(xor_acc, scratch, parent_name, parent_len, name, nlen, &rec[0])
+			count_out[0] += 1
+		end
+	end
+end
+
+function _stamp_dir(acc: *buf.Buf, base: *const u8, base_len: usize, rel: *const u8, dir_path: *buf.Buf, child_path: *buf.Buf, sub_path: *buf.Buf, scratch: *buf.Buf): bool
+	if not join_path(base, base_len, rel, dir_path) then return false end
+	if not _stamp_path(acc, dir_path.ptr as *const u8) then return false end
+	local xor_acc: [32]u8
+	host.mem_zero(&xor_acc[0], 32)
+	local count: u64 = 0
+	local fd = host.fs_open_existing(-100, dir_path.ptr as *const u8, 1)
+	if fd >= 0 then
+		defer do local _c = host.fs_close(fd as i64) end
+		local dbuf: [4096]u8
+		while true do
+			local n = host.fs_getdents64(fd, &dbuf[0], 4096)
+			if n == -4 then continue end
+			if n <= 0 then break end
+			local n_u = n as usize
+			local pos: usize = 0
+			while pos + 19 <= n_u do
+				local ent = ((&dbuf[0] as u64) + (pos as u64)) as *const u8
+				local reclen = (ent[16] as usize) | ((ent[17] as usize) << 8)
+				if reclen < 19 or pos + reclen > n_u then break end
+				local name = ((ent as u64) + 19) as *const u8
+				local nlen = buf.cstr_len(name)
+				pos += reclen
+				if nlen == 0 or name[0] == 46 then continue end
+				if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, child_path) then continue end
+				local rec: [9]u64
+				local kind: u64 = 0
+				_fill_stamp_rec(child_path.ptr as *const u8, &rec[0], &kind)
+				_xor_entry(&xor_acc[0], scratch, "" as *const u8, 0, name, nlen, &rec[0])
+				count += 1
+				if kind == 2 then
+					_stamp_subdir_files(child_path as *const buf.Buf, name, nlen, &xor_acc[0], &count, sub_path, scratch)
+				end
+			end
+		end
+	end
+	if not buf.buf_push_bytes(acc, &count as *const u8, 8) then return false end
+	return buf.buf_push_bytes(acc, &xor_acc[0] as *const u8, 32)
+end
+
+export function config_fingerprint_providers(home_ptr: *const u8, home_len: usize, out_hash: *u8): bool
+	if (out_hash as u64) == 0 then return false end
+	if (home_ptr as u64) == 0 or home_len == 0 then
+		host.blake3_hash("" as *const u8, 0, out_hash, 32)
+		return true
+	end
+	local acc: buf.Buf
+	local tmp: buf.Buf
+	if not buf.buf_init(&acc, 256) then return false end
+	defer buf.buf_free(&acc)
+	if not buf.buf_init(&tmp, 256) then return false end
+	defer buf.buf_free(&tmp)
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/providers.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/copilot-models" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/agy-models" as *const u8, &tmp) then return false end
+	host.blake3_hash(acc.ptr as *const u8, acc.len, out_hash, 32)
+	return true
+end
+
+export function config_fingerprint_global(home_ptr: *const u8, home_len: usize, out_hash: *u8): bool
+	if (out_hash as u64) == 0 then return false end
+	if (home_ptr as u64) == 0 or home_len == 0 then
+		host.blake3_hash("" as *const u8, 0, out_hash, 32)
+		return true
+	end
+	local acc: buf.Buf
+	local tmp: buf.Buf
+	local child: buf.Buf
+	local sub: buf.Buf
+	local scratch: buf.Buf
+	if not buf.buf_init(&acc, 1024) then return false end
+	defer buf.buf_free(&acc)
+	if not buf.buf_init(&tmp, 256) then return false end
+	defer buf.buf_free(&tmp)
+	if not buf.buf_init(&child, 256) then return false end
+	defer buf.buf_free(&child)
+	if not buf.buf_init(&sub, 256) then return false end
+	defer buf.buf_free(&sub)
+	if not buf.buf_init(&scratch, 256) then return false end
+	defer buf.buf_free(&scratch)
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/providers.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/settings.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/mcp.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/copilot-models" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/agy-models" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/allonsy.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/road.trusted" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/SYSTEM.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/APPEND_SYSTEM.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/MEMORY.md" as *const u8, &tmp) then return false end
+	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/skills" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/agents" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/plugins" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	host.blake3_hash(acc.ptr as *const u8, acc.len, out_hash, 32)
+	return true
+end
+
+export function config_fingerprint_project(cwd_ptr: *const u8, cwd_len: usize, out_hash: *u8): bool
+	if (out_hash as u64) == 0 then return false end
+	if (cwd_ptr as u64) == 0 or cwd_len == 0 then
+		host.blake3_hash("" as *const u8, 0, out_hash, 32)
+		return true
+	end
+	local acc: buf.Buf
+	local tmp: buf.Buf
+	local child: buf.Buf
+	local sub: buf.Buf
+	local scratch: buf.Buf
+	if not buf.buf_init(&acc, 768) then return false end
+	defer buf.buf_free(&acc)
+	if not buf.buf_init(&tmp, 256) then return false end
+	defer buf.buf_free(&tmp)
+	if not buf.buf_init(&child, 256) then return false end
+	defer buf.buf_free(&child)
+	if not buf.buf_init(&sub, 256) then return false end
+	defer buf.buf_free(&sub)
+	if not buf.buf_init(&scratch, 256) then return false end
+	defer buf.buf_free(&scratch)
+	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/SYSTEM.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/APPEND_SYSTEM.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/NOTES.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, cwd_ptr, cwd_len, "AGENTS.md" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, cwd_ptr, cwd_len, "CLAUDE.md" as *const u8, &tmp) then return false end
+	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/skills" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/agents" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/plugins" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	host.blake3_hash(acc.ptr as *const u8, acc.len, out_hash, 32)
+	return true
+end
+
 end

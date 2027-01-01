@@ -92,6 +92,29 @@ export function init(s: *State, home: *const buf.Buf): bool
 	return true
 end
 
+export function reload(s: *State): bool
+	if (s as u64) == 0 or not s.ready or s.path.len == 0 then return false end
+	local next: buf.Buf
+	if not buf.buf_init(&next, 0) then return false end
+	defer buf.buf_free(&next)
+	local fd = host.fs_open_existing(-100, s.path.ptr, 0)
+	if fd >= 0 then
+		defer do local _close = host.fs_close(fd as i64) end
+		if (host.fs_owned_mode(fd) & 0xF03F) ~= 0x8000 or buf.read_fd_status(fd as i64, &next) ~= 0 then return false end
+		local i: usize = 0
+		while i < next.len do
+			local start = i
+			while i < next.len and next.ptr[i] ~= 10 do i += 1 end
+			if i == next.len or i - start < 66 or not hex(&next.ptr[start], 64) or next.ptr[start + 64] ~= 32 or not label(&next.ptr[start + 65], i - start - 65) then return false end
+			i += 1
+		end
+	elseif fd ~= -2 then return false end
+	local old = s.trusted
+	s.trusted = next
+	next = old
+	return true
+end
+
 function lookup(s: *State, key: *const u8): usize
 	local i: usize = 0
 	while i < s.trusted.len do
