@@ -26,6 +26,35 @@ export const PROV_COPILOT_OAUTH: u32 = 6
 export const PROV_LEGACY: u32 = 7
 export const PROV_OLLAMA: u32 = 8
 
+export const CAP_CHAT: u32 = 1
+export const CAP_TOOLS: u32 = 2
+export const CAP_NO_TOOLS: u32 = 4
+export const CAP_VISION: u32 = 8
+export const CAP_NO_VISION: u32 = 16
+export const CAP_PARALLEL_TOOLS: u32 = 32
+export const CAP_NO_PARALLEL_TOOLS: u32 = 64
+export const CAP_REASONING: u32 = 128
+export const CAP_ROUTER: u32 = 256
+
+export struct CatalogModel
+	id_off: usize
+	id_len: usize
+	name_off: usize
+	name_len: usize
+	pricing_off: usize
+	pricing_len: usize
+	window: u64
+	flags: u32
+	_pad: u32
+end
+const assert(sizeof(CatalogModel) == 64)
+
+export struct ModelCatalog
+	pool: buf.Buf
+	items: buf.Buf
+	count: usize
+end
+
 // ---- Tool Emission Flags ----
 
 export const TOOL_FLAG_SUBAGENT: u32 = 1
@@ -1111,8 +1140,6 @@ function _array_has(doc: *const json.JsonDoc, array: i32, value: *const u8): boo
 	return false
 end
 
-// Only the selected model may set scheduling policy. In particular, neither
-// max_tokens (output) nor a generic 'tools' capability implies either limit.
 // OpenRouter-style prices are decimal USD per token. Keep the advertised
 // precision and never turn arbitrary catalog text into terminal output.
 function price_value(doc: *const json.JsonDoc, pricing: i32, key: *const u8, out: *buf.Buf): bool
@@ -1126,16 +1153,15 @@ function price_value(doc: *const json.JsonDoc, pricing: i32, key: *const u8, out
 	return buf.buf_push_byte(out, 36) and buf.buf_push_bytes(out, p, n)
 end
 
-function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
-	local caps = _json_get(doc, item, "capabilities")
+function _append_pricing(doc: *const json.JsonDoc, item: i32, out: *buf.Buf)
+	local pricing = _json_get(doc, item, "pricing")
+	local start = out.len
+	if pricing >= 0 and not (price_value(doc, pricing, "prompt", out) and buf.buf_push_byte(out, 47) and
+		price_value(doc, pricing, "completion", out) and buf.buf_push_cstr(out, " in/out per token")) then out.len = start end
+end
+
+function _model_window(doc: *const json.JsonDoc, item: i32, caps: i32): u64
 	local limits = _json_get(doc, caps, "limits")
-	local vision, known = json.json_as_bool_loose(doc, _json_get(doc, _json_get(doc, caps, "supports"), "vision"))
-	cfg.no_images = known and not vision
-	local modes = _json_get(doc, _json_get(doc, item, "architecture"), "input_modalities")
-	if modes < 0 then modes = _json_get(doc, item, "input_modalities") end
-	if modes >= 0 and doc.toks[modes as usize].kind == json.JSON_ARR then
-		cfg.no_images = not _array_has(doc, modes, "image")
-	end
 	local window = _json_field_u64(doc, item, "context_length")
 	if window == 0 then window = _json_field_u64(doc, item, "context_window") end
 	if window == 0 then window = _json_field_u64(doc, item, "contextWindow") end
@@ -1149,25 +1175,52 @@ function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
 	if served == 0 then served = _json_field_u64(doc, _json_get(doc, item, "meta"), "n_ctx") end
 	if served == 0 then served = _json_field_u64(doc, _json_get(doc, item, "top_provider"), "context_length") end
 	if served > 0 and (window == 0 or served < window) then window = served end
-	cfg.model_window = window
-	local pricing = _json_get(doc, item, "pricing")
-	buf.buf_clear(&cfg.pricing)
-	if pricing >= 0 and not (price_value(doc, pricing, "prompt", &cfg.pricing) and buf.buf_push_byte(&cfg.pricing, 47) and
-		price_value(doc, pricing, "completion", &cfg.pricing) and buf.buf_push_cstr(&cfg.pricing, " in/out per token")) then buf.buf_clear(&cfg.pricing) end
-	if cfg.calls_setting ~= CALLS_AUTO then return end
+	return window
+end
+
+function _bool_cap(doc: *const json.JsonDoc, idx: i32, yes: u32, no: u32): u32
+	if idx < 0 or doc.toks[idx as usize].kind ~= json.JSON_BOOL then return 0 end
+	local on, _valid = json.json_as_bool_loose(doc, idx)
+	if on then return yes end
+	return no
+end
+
+function _vision_cap(doc: *const json.JsonDoc, item: i32, supports: i32): u32
+	local flag = _bool_cap(doc, _json_get(doc, item, "supports_image_input"), CAP_VISION, CAP_NO_VISION)
+	if flag ~= 0 then return flag end
+	local modes = _json_get(doc, _json_get(doc, item, "architecture"), "input_modalities")
+	if modes < 0 then modes = _json_get(doc, item, "input_modalities") end
+	if modes >= 0 and doc.toks[modes as usize].kind == json.JSON_ARR then
+		if _array_has(doc, modes, "image") then return CAP_VISION end
+		return CAP_NO_VISION
+	end
+	local vision, known = json.json_as_bool_loose(doc, _json_get(doc, supports, "vision"))
+	if not known then return 0 end
+	if vision then return CAP_VISION end
+	return CAP_NO_VISION
+end
+
+function _parallel_cap(doc: *const json.JsonDoc, item: i32, caps: i32, supports: i32, params: i32): u32
 	local idx = _json_get(doc, item, "parallel_tool_calls")
 	if idx < 0 then idx = _json_get(doc, item, "supports_parallel_tool_calls") end
 	if idx < 0 then idx = _json_get(doc, caps, "parallel_tool_calls") end
-	if idx < 0 then idx = _json_get(doc, _json_get(doc, caps, "supports"), "parallel_tool_calls") end
-	if idx >= 0 and doc.toks[idx as usize].kind == json.JSON_BOOL then
-		local on, valid = json.json_as_bool_loose(doc, idx)
-		if valid then
-			cfg.calls_mode = CALLS_SINGLE
-			if on then cfg.calls_mode = CALLS_MULTI end
-		end
-	elseif idx < 0 and _array_has(doc, _json_get(doc, item, "supported_parameters"), "parallel_tool_calls") then
-		cfg.calls_mode = CALLS_MULTI
-	end
+	if idx < 0 then idx = _json_get(doc, supports, "parallel_tool_calls") end
+	if idx < 0 and _array_has(doc, params, "parallel_tool_calls") then return CAP_PARALLEL_TOOLS end
+	return _bool_cap(doc, idx, CAP_PARALLEL_TOOLS, CAP_NO_PARALLEL_TOOLS)
+end
+
+// Only the selected model may set scheduling policy.
+function _model_caps(cfg: *ProviderCfg, doc: *const json.JsonDoc, item: i32)
+	local caps = _json_get(doc, item, "capabilities")
+	local supports = _json_get(doc, caps, "supports")
+	cfg.no_images = _vision_cap(doc, item, supports) == CAP_NO_VISION
+	cfg.model_window = _model_window(doc, item, caps)
+	buf.buf_clear(&cfg.pricing)
+	_append_pricing(doc, item, &cfg.pricing)
+	if cfg.calls_setting ~= CALLS_AUTO then return end
+	local flag = _parallel_cap(doc, item, caps, supports, _json_get(doc, item, "supported_parameters"))
+	if flag == CAP_PARALLEL_TOOLS then cfg.calls_mode = CALLS_MULTI
+	elseif flag == CAP_NO_PARALLEL_TOOLS then cfg.calls_mode = CALLS_SINGLE end
 end
 
 export function valid_model_id(p: *const u8, n: usize): bool
@@ -1207,7 +1260,76 @@ export function default_window(cfg: *const ProviderCfg): u64
 	return 1000000
 end
 
-function _catalog(cfg: *ProviderCfg, body: *const buf.Buf, ids: *buf.Buf)
+export function model_catalog_init(c: *ModelCatalog)
+	host.mem_zero(c as *u8, sizeof(ModelCatalog))
+end
+
+export function model_catalog_free(c: *ModelCatalog)
+	buf.buf_free(&c.pool)
+	buf.buf_free(&c.items)
+	c.count = 0
+end
+
+export function model_catalog_at(c: *const ModelCatalog, idx: usize): *const CatalogModel
+	if idx >= c.count then return 0 as *const CatalogModel end
+	return &c.items.ptr[idx * sizeof(CatalogModel)] as *const CatalogModel
+end
+
+export function auto_model(id: *const u8, n: usize): bool
+	return buf.bytes_eq(id, n, "auto", 4) or (n >= 5 and buf.bytes_eq(&id[n - 5], 5, "/auto", 5))
+end
+
+function _chat_model(doc: *const json.JsonDoc, item: i32, wire: u32): bool
+	local chat = _json_get(doc, item, "supports_chat")
+	if chat >= 0 and doc.toks[chat as usize].kind == json.JSON_BOOL then
+		local on, _valid = json.json_as_bool_loose(doc, chat)
+		if not on then return false end
+	end
+	local kind, n = json.json_raw_slice(doc, _json_get(doc, item, "kind"))
+	if buf.bytes_ieq(kind, n, "EMBEDDING_MODEL", 15) or buf.bytes_ieq(kind, n, "RERANK_MODEL", 12) or
+		buf.bytes_ieq(kind, n, "IMAGE_MODEL", 11) or buf.bytes_ieq(kind, n, "AUDIO_MODEL", 11) or
+		buf.bytes_ieq(kind, n, "MODERATION_MODEL", 16) or buf.bytes_ieq(kind, n, "TTS_MODEL", 9) or
+		buf.bytes_ieq(kind, n, "TRANSCRIPTION_MODEL", 19) then return false end
+	if wire ~= PROV_GEMINI then return true end
+	local methods = _json_get(doc, item, "supportedGenerationMethods")
+	return methods < 0 or _array_has(doc, methods, "generateContent")
+end
+
+function _catalog_add(out: *ModelCatalog, doc: *const json.JsonDoc, item: i32, wire: u32, id: *const u8, n: usize): bool
+	local m: CatalogModel
+	m.id_off = out.pool.len; m.id_len = n
+	if not buf.buf_push_bytes(&out.pool, id, n) then return false end
+	m.name_off = out.pool.len
+	local name = _json_get(doc, item, "display_name")
+	if name < 0 then name = _json_get(doc, item, "displayName") end
+	if name < 0 and wire ~= PROV_GEMINI and wire ~= PROV_OLLAMA then name = _json_get(doc, item, "name") end
+	if name >= 0 and doc.toks[name as usize].kind == json.JSON_STR then
+		if not _json_tok_string(doc, name, &out.pool) then return false end
+		if buf.bytes_eq(&out.pool.ptr[m.name_off], out.pool.len - m.name_off, id, n) then out.pool.len = m.name_off end
+	end
+	m.name_len = out.pool.len - m.name_off
+	m.pricing_off = out.pool.len
+	_append_pricing(doc, item, &out.pool)
+	m.pricing_len = out.pool.len - m.pricing_off
+	local caps = _json_get(doc, item, "capabilities")
+	local supports = _json_get(doc, caps, "supports")
+	local params = _json_get(doc, item, "supported_parameters")
+	local tools = _bool_cap(doc, _json_get(doc, item, "supports_tools"), CAP_TOOLS, CAP_NO_TOOLS)
+	if tools == 0 then tools = _bool_cap(doc, _json_get(doc, supports, "tool_calls"), CAP_TOOLS, CAP_NO_TOOLS) end
+	if tools == 0 then tools = _bool_cap(doc, _json_get(doc, caps, "tools"), CAP_TOOLS, CAP_NO_TOOLS) end
+	if tools == 0 and _array_has(doc, params, "tools") then tools = CAP_TOOLS end
+	m.window = _model_window(doc, item, caps)
+	m.flags = CAP_CHAT | tools | _vision_cap(doc, item, supports) | _parallel_cap(doc, item, caps, supports, params)
+	if _array_has(doc, params, "reasoning") or _array_has(doc, params, "include_reasoning") then m.flags = m.flags | CAP_REASONING end
+	local kind, len = json.json_raw_slice(doc, _json_get(doc, item, "kind"))
+	if buf.bytes_ieq(kind, len, "ROUTER", 6) or auto_model(id, n) then m.flags = m.flags | CAP_ROUTER end
+	m._pad = 0
+	if not buf.buf_push_bytes(&out.items, &m as *const u8, sizeof(CatalogModel)) then return false end
+	out.count += 1
+	return true
+end
+
+function _catalog(cfg: *ProviderCfg, body: *const buf.Buf, ids: *buf.Buf, out: *ModelCatalog)
 	local doc: json.JsonDoc
 	json.json_doc_init(&doc)
 	defer json.json_doc_free(&doc)
@@ -1234,15 +1356,14 @@ function _catalog(cfg: *ProviderCfg, body: *const buf.Buf, ids: *buf.Buf)
 			if cfg.kind == PROV_GEMINI and buf.bytes_starts_with(id.ptr, id.len, "models/", 7) then start = 7 end
 			local model = ((id.ptr as u64) + (start as u64)) as *const u8
 			local n = id.len - start
-			if (ids as u64) ~= 0 then
-				local usable = valid_model_id(model, n)
-				if cfg.kind == PROV_GEMINI then
-					local methods = _json_get(&doc, i, "supportedGenerationMethods")
-					usable = usable and (methods < 0 or _array_has(&doc, methods, "generateContent"))
-				end
-				if usable and (not buf.buf_push_bytes(ids, model, n) or not buf.buf_push_byte(ids, 10)) then
-					buf.buf_clear(ids)
-					return
+			if (ids as u64) ~= 0 or (out as u64) ~= 0 then
+				if valid_model_id(model, n) and _chat_model(&doc, i, cfg.kind) then
+					if (out as u64) ~= 0 then
+						if not _catalog_add(out, &doc, i, cfg.kind, model, n) then model_catalog_free(out); return end
+					elseif not buf.buf_push_bytes(ids, model, n) or not buf.buf_push_byte(ids, 10) then
+						buf.buf_clear(ids)
+						return
+					end
 				end
 			elseif buf.bytes_eq(model, n, cfg.model.ptr, base) then
 				_model_caps(cfg, &doc, i)
@@ -1270,6 +1391,18 @@ end
 
 // Setup collects model IDs; inference only needs the selected model's metadata.
 export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
+	return _fetch_catalog(cfg, ids, 0 as *ModelCatalog)
+end
+
+export function fetch_catalog_meta(cfg: *ProviderCfg, out: *ModelCatalog): u32
+	buf.buf_clear(&out.pool)
+	buf.buf_clear(&out.items)
+	out.count = 0
+	return _fetch_catalog(cfg, 0 as *buf.Buf, out)
+end
+
+function _fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf, out: *ModelCatalog): u32
+	local listing = (ids as u64) ~= 0 or (out as u64) ~= 0
 	local url: buf.Buf
 	local headers: buf.Buf
 	if not buf.buf_init(&url, 0) then return 0 end
@@ -1278,7 +1411,7 @@ export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	defer buf.buf_free(&headers)
 	if not _base_url(cfg, &url) then return 0 end
 	// OpenAI's official catalog currently publishes IDs only.
-	if (ids as u64) == 0 and buf.bytes_eq(url.ptr, url.len, "https://api.openai.com/v1", 25) then return 0 end
+	if not listing and buf.bytes_eq(url.ptr, url.len, "https://api.openai.com/v1", 25) then return 0 end
 	local path: *const u8 = "/models"
 	if cfg.kind == PROV_OLLAMA then path = "/api/tags"
 	elseif cfg.kind == PROV_ANTHROPIC then path = "/v1/models"
@@ -1290,7 +1423,7 @@ export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	local lookup: Lookup
 	lookup.parent = cfg.progress
 	lookup.deadline = host.time_mono_ns() + 2000000000
-	if (ids as u64) ~= 0 and (cfg.progress as u64) ~= 0 then lookup.deadline = host.time_mono_ns() + 15000000000 end
+	if listing and (cfg.progress as u64) ~= 0 then lookup.deadline = host.time_mono_ns() + 15000000000 end
 	local ui: progress.Progress
 	host.mem_zero(&ui as *u8, sizeof(progress.Progress))
 	ui.ctx = &lookup as u64; ui.on_tick = _lookup_tick
@@ -1309,7 +1442,7 @@ export function fetch_catalog(cfg: *ProviderCfg, ids: *buf.Buf): u32
 	http.http_resp_init(&resp)
 	defer http.http_resp_free(&resp)
 	if http.http_request_pooled(&cfg.conn, &opts, &resp, 0, 0) ~= 0 then return 0 end
-	if resp.status_code == 200 then _catalog(cfg, &resp.body, ids) end
+	if resp.status_code == 200 then _catalog(cfg, &resp.body, ids, out) end
 	return resp.status_code
 end
 
