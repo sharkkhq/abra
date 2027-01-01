@@ -6,6 +6,7 @@ module_version 1, 0, 0
 
 import "asm/host.asm" as host
 import "buf.hydro" as buf
+import "json.hydro" as json
 import "std/toml.hydro" as toml
 import "prompts.hydro" as prompts
 
@@ -196,6 +197,14 @@ function seen_dir_check_or_add(seen_dirs: *buf.Buf, dir: *const u8, dir_len: usi
 	return false, true
 end
 
+function _instruction_names(names: **const u8)
+	names[0] = "AGENTS.override.md"
+	names[1] = "AGENTS.md"
+	names[2] = "AGENTS.MD"
+	names[3] = "CLAUDE.md"
+	names[4] = "CLAUDE.MD"
+end
+
 function try_read_dir_agents(
 	dir_ptr: *const u8,
 	dir_len: usize,
@@ -218,11 +227,7 @@ function try_read_dir_agents(
 	defer buf.buf_free(&p)
 
 	local names: [5]*const u8
-	names[0] = "AGENTS.override.md"
-	names[1] = "AGENTS.md"
-	names[2] = "AGENTS.MD"
-	names[3] = "CLAUDE.md"
-	names[4] = "CLAUDE.MD"
+	_instruction_names(&names[0])
 
 	local i: usize = 0
 	while i < 5 do
@@ -1118,12 +1123,13 @@ end
 // Hot-Reload Configuration Fingerprinting (stat stamps via BLAKE3)
 // ============================================================================
 
-function _fill_stamp_rec(path: *const u8, rec: *u64, out_kind: *u64)
+function _fill_stamp_rec(path: *const u8, rec: *u64, out_kind: *u64): bool
 	local meta: [14]u64
 	host.mem_zero(&meta[0] as *u8, 112)
 	host.mem_zero(rec as *u8, 72)
 	if (out_kind as u64) ~= 0 then out_kind[0] = 0 end
-	if host.fs_path_metadata(path, &meta[0]) == 0 then
+	local status = host.fs_path_metadata(path, &meta[0])
+	if status == 0 then
 		rec[0] = 1
 		rec[1] = meta[0]   // kind
 		rec[2] = meta[1]   // size
@@ -1134,12 +1140,14 @@ function _fill_stamp_rec(path: *const u8, rec: *u64, out_kind: *u64)
 		rec[7] = meta[12]  // ctime
 		rec[8] = meta[13]  // ctime_ns
 		if (out_kind as u64) ~= 0 then out_kind[0] = meta[0] end
+		return true
 	end
+	return status == -2 or status == -20
 end
 
 function _stamp_path(acc: *buf.Buf, path: *const u8): bool
 	local rec: [9]u64
-	_fill_stamp_rec(path, &rec[0], 0 as *u64)
+	if not _fill_stamp_rec(path, &rec[0], 0 as *u64) then return false end
 	return buf.buf_push_bytes(acc, &rec[0] as *const u8, 72)
 end
 
@@ -1159,12 +1167,12 @@ function _join_bytes(base: *const u8, base_len: usize, name: *const u8, nlen: us
 	return buf.buf_ensure_nul(out)
 end
 
-function _xor_entry(xor_acc: *u8, scratch: *buf.Buf, tag_ptr: *const u8, tag_len: usize, name_ptr: *const u8, name_len: usize, rec: *const u64)
+function _xor_entry(xor_acc: *u8, scratch: *buf.Buf, tag_ptr: *const u8, tag_len: usize, name_ptr: *const u8, name_len: usize, rec: *const u64): bool
 	buf.buf_clear(scratch)
-	if tag_len > 0 and not buf.buf_push_bytes(scratch, tag_ptr, tag_len) then return end
-	if not buf.buf_push_byte(scratch, 47) then return end
-	if not buf.buf_push_bytes(scratch, name_ptr, name_len) then return end
-	if not buf.buf_push_bytes(scratch, rec as *const u8, 72) then return end
+	if tag_len > 0 and not buf.buf_push_bytes(scratch, tag_ptr, tag_len) then return false end
+	if not buf.buf_push_byte(scratch, 47) then return false end
+	if not buf.buf_push_bytes(scratch, name_ptr, name_len) then return false end
+	if not buf.buf_push_bytes(scratch, rec as *const u8, 72) then return false end
 	local digest: [32]u8
 	host.blake3_hash(scratch.ptr as *const u8, scratch.len, &digest[0], 32)
 	local k: usize = 0
@@ -1172,17 +1180,19 @@ function _xor_entry(xor_acc: *u8, scratch: *buf.Buf, tag_ptr: *const u8, tag_len
 		xor_acc[k] = xor_acc[k] ^ digest[k]
 		k += 1
 	end
+	return true
 end
 
-function _stamp_subdir_files(dir_path: *const buf.Buf, parent_name: *const u8, parent_len: usize, xor_acc: *u8, count_out: *u64, file_path: *buf.Buf, scratch: *buf.Buf)
+function _stamp_subdir_files(dir_path: *const buf.Buf, parent_name: *const u8, parent_len: usize, xor_acc: *u8, count_out: *u64, file_path: *buf.Buf, scratch: *buf.Buf): bool
 	local fd = host.fs_open_existing(-100, dir_path.ptr as *const u8, 1)
-	if fd < 0 then return end
+	if fd < 0 then return fd == -2 or fd == -20 end
 	defer do local _c = host.fs_close(fd as i64) end
 	local dbuf: [4096]u8
 	while true do
 		local n = host.fs_getdents64(fd, &dbuf[0], 4096)
 		if n == -4 then continue end
-		if n <= 0 then break end
+		if n < 0 then return false end
+		if n == 0 then break end
 		local n_u = n as usize
 		local pos: usize = 0
 		while pos + 19 <= n_u do
@@ -1193,13 +1203,14 @@ function _stamp_subdir_files(dir_path: *const buf.Buf, parent_name: *const u8, p
 			local nlen = buf.cstr_len(name)
 			pos += reclen
 			if nlen == 0 or name[0] == 46 then continue end
-			if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, file_path) then continue end
+			if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, file_path) then return false end
 			local rec: [9]u64
-			_fill_stamp_rec(file_path.ptr as *const u8, &rec[0], 0 as *u64)
-			_xor_entry(xor_acc, scratch, parent_name, parent_len, name, nlen, &rec[0])
+			if not _fill_stamp_rec(file_path.ptr as *const u8, &rec[0], 0 as *u64) then return false end
+			if not _xor_entry(xor_acc, scratch, parent_name, parent_len, name, nlen, &rec[0]) then return false end
 			count_out[0] += 1
 		end
 	end
+	return true
 end
 
 function _stamp_dir(acc: *buf.Buf, base: *const u8, base_len: usize, rel: *const u8, dir_path: *buf.Buf, child_path: *buf.Buf, sub_path: *buf.Buf, scratch: *buf.Buf): bool
@@ -1215,7 +1226,8 @@ function _stamp_dir(acc: *buf.Buf, base: *const u8, base_len: usize, rel: *const
 		while true do
 			local n = host.fs_getdents64(fd, &dbuf[0], 4096)
 			if n == -4 then continue end
-			if n <= 0 then break end
+			if n < 0 then return false end
+			if n == 0 then break end
 			local n_u = n as usize
 			local pos: usize = 0
 			while pos + 19 <= n_u do
@@ -1226,20 +1238,98 @@ function _stamp_dir(acc: *buf.Buf, base: *const u8, base_len: usize, rel: *const
 				local nlen = buf.cstr_len(name)
 				pos += reclen
 				if nlen == 0 or name[0] == 46 then continue end
-				if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, child_path) then continue end
+				if not _join_bytes(dir_path.ptr as *const u8, dir_path.len, name, nlen, child_path) then return false end
 				local rec: [9]u64
 				local kind: u64 = 0
-				_fill_stamp_rec(child_path.ptr as *const u8, &rec[0], &kind)
-				_xor_entry(&xor_acc[0], scratch, "" as *const u8, 0, name, nlen, &rec[0])
+				if not _fill_stamp_rec(child_path.ptr as *const u8, &rec[0], &kind) then return false end
+				if not _xor_entry(&xor_acc[0], scratch, "" as *const u8, 0, name, nlen, &rec[0]) then return false end
 				count += 1
 				if kind == 2 then
-					_stamp_subdir_files(child_path as *const buf.Buf, name, nlen, &xor_acc[0], &count, sub_path, scratch)
+					if not _stamp_subdir_files(child_path as *const buf.Buf, name, nlen, &xor_acc[0], &count, sub_path, scratch) then return false end
 				end
 			end
 		end
-	end
+	elseif fd ~= -2 and fd ~= -20 then return false end
 	if not buf.buf_push_bytes(acc, &count as *const u8, 8) then return false end
 	return buf.buf_push_bytes(acc, &xor_acc[0] as *const u8, 32)
+end
+
+function _stamp_dir_instructions(acc: *buf.Buf, dir_ptr: *const u8, dir_len: usize, tmp: *buf.Buf): bool
+	local names: [5]*const u8
+	_instruction_names(&names[0])
+	local i: usize = 0
+	while i < 5 do
+		if not _stamp_joined(acc, dir_ptr, dir_len, names[i], tmp) then return false end
+		i += 1
+	end
+	return true
+end
+
+function _stamp_extensions(acc: *buf.Buf, base: *const u8, base_len: usize, tmp: *buf.Buf, child: *buf.Buf, sub: *buf.Buf, scratch: *buf.Buf): bool
+	local dirs: [7]*const u8
+	dirs[0] = ".abra/skills"
+	dirs[1] = ".agents/skills"
+	dirs[2] = ".claude/skills"
+	dirs[3] = ".abra/agents"
+	dirs[4] = ".agents/agents"
+	dirs[5] = ".claude/agents"
+	dirs[6] = ".abra/plugins"
+	local i: usize = 0
+	while i < 7 do
+		if not _stamp_dir(acc, base, base_len, dirs[i], tmp, child, sub, scratch) then return false end
+		i += 1
+	end
+	return true
+end
+
+function _stamp_road_manual(acc: *buf.Buf, home_ptr: *const u8, home_len: usize, tmp: *buf.Buf): bool
+	if not join_path(home_ptr, home_len, ".abra/road.json", tmp) then return false end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	local status = buf.read_file_status(tmp.ptr, &data)
+	if status == -2 then return buf.buf_push_byte(acc, 0) end
+	if status ~= 0 then return false end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, data.ptr, data.len) or doc.toks[0].kind ~= json.JSON_OBJ then
+		return buf.buf_push_byte(acc, 1) and buf.buf_push_bytes(acc, data.ptr, data.len)
+	end
+	if not buf.buf_push_byte(acc, 2) then return false end
+	local keys: [3]*const u8
+	keys[0] = "interface"
+	keys[1] = "listen"
+	keys[2] = "peers"
+	local i: usize = 0
+	while i < 3 do
+		local idx = json.json_obj_get(&doc, 0, keys[i], buf.cstr_len(keys[i]))
+		if idx < 0 then
+			if not buf.buf_push_byte(acc, 0) then return false end
+		else
+			local raw, n = json.json_raw_slice(&doc, idx)
+			if not buf.buf_push_byte(acc, 1) or not buf.buf_push_byte(acc, doc.toks[idx as usize].kind) then return false end
+			if not buf.buf_push_bytes(acc, &n as *const u8, sizeof(usize)) or not buf.buf_push_bytes(acc, raw, n) then return false end
+		end
+		i += 1
+	end
+	return true
+end
+
+export function config_fingerprint_trust(home_ptr: *const u8, home_len: usize, out_hash: *u8): bool
+	if (out_hash as u64) == 0 then return false end
+	if (home_ptr as u64) == 0 or home_len == 0 then
+		host.blake3_hash("" as *const u8, 0, out_hash, 32)
+		return true
+	end
+	local tmp: buf.Buf
+	if not buf.buf_init(&tmp, 256) then return false end
+	defer buf.buf_free(&tmp)
+	if not join_path(home_ptr, home_len, ".abra/road.trusted", &tmp) then return false end
+	local rec: [9]u64
+	if not _fill_stamp_rec(tmp.ptr, &rec[0], 0 as *u64) then return false end
+	host.blake3_hash(&rec[0] as *const u8, 72, out_hash, 32)
+	return true
 end
 
 export function config_fingerprint_providers(home_ptr: *const u8, home_len: usize, out_hash: *u8): bool
@@ -1288,13 +1378,16 @@ export function config_fingerprint_global(home_ptr: *const u8, home_len: usize, 
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/copilot-models" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/agy-models" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/allonsy.toml" as *const u8, &tmp) then return false end
+	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/allonsy.json" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/road.trusted" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/SYSTEM.md" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/APPEND_SYSTEM.md" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, home_ptr, home_len, ".abra/MEMORY.md" as *const u8, &tmp) then return false end
-	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/skills" as *const u8, &tmp, &child, &sub, &scratch) then return false end
-	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/agents" as *const u8, &tmp, &child, &sub, &scratch) then return false end
-	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/plugins" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_road_manual(&acc, home_ptr, home_len, &tmp) then return false end
+	if not join_path(home_ptr, home_len, ".abra", &child) then return false end
+	if not _stamp_dir_instructions(&acc, child.ptr, child.len, &tmp) then return false end
+	if not _stamp_dir(&acc, home_ptr, home_len, ".abra/plugin-data", &tmp, &child, &sub, &scratch) then return false end
+	if not _stamp_extensions(&acc, home_ptr, home_len, &tmp, &child, &sub, &scratch) then return false end
 	host.blake3_hash(acc.ptr as *const u8, acc.len, out_hash, 32)
 	return true
 end
@@ -1323,11 +1416,17 @@ export function config_fingerprint_project(cwd_ptr: *const u8, cwd_len: usize, o
 	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/SYSTEM.md" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/APPEND_SYSTEM.md" as *const u8, &tmp) then return false end
 	if not _stamp_joined(&acc, cwd_ptr, cwd_len, ".abra/NOTES.md" as *const u8, &tmp) then return false end
-	if not _stamp_joined(&acc, cwd_ptr, cwd_len, "AGENTS.md" as *const u8, &tmp) then return false end
-	if not _stamp_joined(&acc, cwd_ptr, cwd_len, "CLAUDE.md" as *const u8, &tmp) then return false end
-	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/skills" as *const u8, &tmp, &child, &sub, &scratch) then return false end
-	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/agents" as *const u8, &tmp, &child, &sub, &scratch) then return false end
-	if not _stamp_dir(&acc, cwd_ptr, cwd_len, ".abra/plugins" as *const u8, &tmp, &child, &sub, &scratch) then return false end
+	local i: usize = 0
+	while i < cwd_len do
+		if cwd_ptr[i] == 47 then
+			local dir_len = i
+			if dir_len == 0 then dir_len = 1 end
+			if not _stamp_dir_instructions(&acc, cwd_ptr, dir_len, &tmp) then return false end
+		end
+		i += 1
+	end
+	if cwd_ptr[cwd_len - 1] ~= 47 and not _stamp_dir_instructions(&acc, cwd_ptr, cwd_len, &tmp) then return false end
+	if not _stamp_extensions(&acc, cwd_ptr, cwd_len, &tmp, &child, &sub, &scratch) then return false end
 	host.blake3_hash(acc.ptr as *const u8, acc.len, out_hash, 32)
 	return true
 end
