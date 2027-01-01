@@ -201,8 +201,10 @@ def waits(cmd, root):
             assert 'error' in wait('mixed', job=job, path='gate')
             assert 'error' in wait('invalid', job=job, timeout=0)
             before = time.monotonic()
-            assert 'running' in content(wait('snapshot', job=job, timeout=1))
+            send(rpc('snapshot', 'wait', job=job, timeout=1), rpc('ordered', 'write', path='after-wait', content='ok'))
+            assert 'running' in content(receive('snapshot'))
             assert time.monotonic() - before >= .9
+            assert not receive('ordered')['result']['isError']
             send(rpc('collect', 'wait', job=job), rpc('other', 'bash', command='printf independent'))
             assert 'independent' in content(receive('other'))
             with (root / 'gate').open('r+b', buffering=0) as gate:
@@ -212,7 +214,12 @@ def waits(cmd, root):
             assert 'error' in wait('again', job=job)
 
             failed = wait('failure', job=start('fail', 'printf broken; exit 7'))
-            assert failed['result']['isError'] and 'broken' in content(failed)
+            assert failed['result']['isError'] and 'broken' in content(failed) and '[exit 7' in content(failed)
+            assert failed['result']['_meta']['abra/outcome'] == 'command_failed'
+            job = start('cancel-me', 'read x < gate')
+            send(rpc('waiting', 'wait', job=job), rpc('stop', 'wait', job=job, action='cancel'))
+            assert 'cancelled' in content(receive('waiting')) and 'cancelled' in content(receive('stop'))
+            assert 'error' in wait('collected', job=job)
             job = start('block', 'read x < gate')
             assert 'cancelled' in content(wait('cancel', job=job, action='cancel'))
             assert 'cancelled' in content(wait('cancelled', job=job))
@@ -222,11 +229,12 @@ def waits(cmd, root):
                 send(rpc('exit', 'wait', pid=child.pid), rpc('exists', 'wait', path='ready'),
                      rpc('missing', 'wait', path='absent', timeout=1))
                 missing = receive('missing')
-                assert (missing['result'].get('_meta', {}).get('abra/outcome') == 'timed_out'
-                        or 'timed_out' in content(missing)), missing
+                assert missing['result']['isError'] and missing['result']['_meta']['abra/outcome'] == 'timed_out', missing
                 (root / 'ready').touch()
                 assert not receive('exists')['result']['isError']
             assert not receive('exit')['result']['isError']
+            for args in [dict(pid=0), dict(pid=-1), dict(pid=2**32 + 1), dict(path='gate\0bad'), dict(path='gate', timeout=-1)]:
+                assert wait('bad', **args)['result']['_meta']['abra/outcome'] == 'validation_failed'
             proc.stdin.close()
             assert proc.wait(timeout=5) == 0
             assert not pending and not proc.stdout.read()

@@ -78,6 +78,7 @@ struct Server
 	loop: poll.Poller
 	jobs: *Job
 	background: *Job
+	waiters: usize
 	sequence: u64
 	max_parallel: u32
 	reserved: u32
@@ -663,6 +664,7 @@ end
 
 function detach_waiter(s: *Server, j: *Job, status: *const u8)
 	wait_activity(s, j, status)
+	s.waiters -= 1
 	buf.buf_clear(&j.waiter_id)
 	buf.buf_clear(&j.waiter_key)
 	buf.buf_clear(&j.waiter_token)
@@ -772,7 +774,7 @@ function receive(s: *Server, j: *Job): bool
 		elseif j.frame.ptr[0] == 33 then
 			if j.replied or not send(&s.output, &j.frame.ptr[1], j.frame.len - 1) then return false end
 			j.replied = true
-		elseif s.activity.fd >= 0 then
+		elseif s.activity.fd >= 0 and not j.cancelled then
 			forward_activity(s, j)
 		end
 		buf.buf_clear(&j.frame)
@@ -806,6 +808,7 @@ end
 
 // A wait timeout returns a snapshot, not a cancellation of the worker.
 function service_waiters(s: *Server, now: u64): (u64, bool)
+	if s.waiters == 0 then return 0, true end
 	local next: u64 = 0
 	local j = s.background
 	while (j as u64) ~= 0 do
@@ -953,6 +956,7 @@ function batch_control(s: *Server, doc: *const json.JsonDoc, id: i32, args: i32,
 					(token >= 0 and not push_id(&j.waiter_token, doc, token)) then
 					return false
 				end
+				s.waiters += 1
 				j.waiter_started = started
 				j.waiter_deadline = deadline
 				wait_activity(s, j, 0 as *const u8)
@@ -1236,7 +1240,8 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			end
 		elseif delegation or background or waiting then
 			return send_error(s, &doc, id_i, -32603, "Cannot start tool worker")
-		elseif (s.jobs as u64) ~= 0 then
+		elseif (s.jobs as u64) ~= 0 or s.waiters > 0 then
+			// Ordered callbacks run in this thread; don't strand a waiter deadline.
 			s.blocked = true
 			return resuming or enqueue(s, &doc, id_i, token)
 		end
@@ -1368,7 +1373,7 @@ export function tool_server_run(
 		local deadline, serviced = service_waiters(&s, now)
 		if not serviced then return false end
 		if eof and s.pending.len == 0 and (s.jobs as u64) == 0 and deadline == 0 and s.output.queued.len == 0 then break end
-		if (s.jobs as u64) == 0 then s.blocked = false end
+		if (s.jobs as u64) == 0 and s.waiters == 0 then s.blocked = false end
 		local resuming = s.pending.len > 0 and not s.blocked
 		local buffered = resuming or (not eof and (rpc.has_input(&rx) or not s.watch_input))
 		local wait: i32 = -1
