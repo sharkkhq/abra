@@ -1,0 +1,472 @@
+// Inactive tabs own their buffers. Switching exchanges them with the live view.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "providers_store.hydro" as pstore
+import "tui.hydro" as tui
+import "transcript.hydro" as transcript
+
+export struct State
+	items: buf.Buf
+	closed: buf.Buf
+	count: usize
+	active: usize
+end
+
+export struct QueueScope
+	home: *const buf.Buf
+	envp: *const u64
+	endpoint: *const buf.Buf
+	path: *const buf.Buf
+end
+
+export struct SessionTab
+	title:      buf.Buf
+	remote_id:  buf.Buf
+	server_options: buf.Buf
+	link_fd: i64
+	link_buf:   buf.Buf
+	skip_config_data: bool
+	cwd:        buf.Buf
+	model_spec: buf.Buf
+	messages:   buf.Buf
+	cards:      buf.Buf
+	transcript: tui.Transcript
+	pending_calls: buf.Buf
+	cursor: u64
+	saw_delta: u32
+	stream_msg_text: buf.Buf
+	stream_msg_started_ns: u64
+	active_turn_id: u64
+	pending_request_id: buf.Buf
+	agent_label: buf.Buf
+	code_mode: bool
+	draft:      buf.Buf
+	msg_count:  u64
+	queue_checked: bool
+	queue_lock: i64
+	queue_file: buf.Buf
+	queued_text: buf.Buf
+	queued_items: buf.Buf
+	queued_selection: u64
+	queued_next: u64
+	history_offset: u64
+	history_epoch: u64
+	applied_revision: u64
+	displayed_from: u64
+	displayed_end: u64
+	rebuilt: bool
+	history_loaded: bool
+	compact_tools: bool
+	initial_page: buf.Buf
+	refresh_needed: bool
+	interrupted: bool
+	flags:      u32 // bit0=busy, bit1=unread
+	turns:      u64
+	in_tokens:  u64
+	out_tokens: u64
+	cached_tokens: u64
+	boundary: u64
+	coarse: bool
+	allowance: u64
+	rate: u64
+	cache_read: u64
+	used: u64
+	window: u64
+	literal_draft: bool
+	explicit_file: bool
+	saved_path: buf.Buf
+end
+
+region text
+
+export function at(a: *State, idx: usize): *SessionTab
+	if (a as u64) == 0 or idx >= a.count or (a.items.ptr as u64) == 0 then
+		return 0 as *SessionTab
+	end
+	return ((a.items.ptr as u64) + ((idx as u64) * (sizeof(SessionTab) as u64))) as *SessionTab
+end
+
+export function current(a: *State): *SessionTab
+	return at(a, a.active)
+end
+
+export function release_queue(t: *SessionTab)
+	if t.queue_lock > 0 then local _close = host.fs_close(t.queue_lock) end
+	t.queue_lock = 0
+	t.queue_checked = false
+	buf.buf_free(&t.queue_file)
+end
+
+export function unlink_tab(t: *SessionTab)
+	release_queue(t)
+	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
+	t.link_fd = 0
+	buf.buf_clear(&t.link_buf)
+	t.flags = t.flags & (~1 as u32)
+	buf.buf_clear(&t.remote_id)
+end
+
+export function free_tab(t: *SessionTab)
+	if (t as u64) == 0 then
+		return
+	end
+	buf.buf_free(&t.title)
+	unlink_tab(t)
+	buf.buf_free(&t.link_buf)
+	buf.buf_free(&t.remote_id)
+	buf.buf_free(&t.server_options)
+	buf.buf_free(&t.queued_text)
+	buf.buf_free(&t.queued_items)
+	buf.buf_free(&t.cwd)
+	buf.buf_free(&t.model_spec)
+	buf.buf_free(&t.messages)
+	buf.buf_free(&t.cards)
+	free_tab_stream(t)
+	buf.buf_free(&t.stream_msg_text)
+	t.stream_msg_started_ns = 0
+	buf.buf_free(&t.pending_request_id)
+	buf.buf_free(&t.agent_label)
+	buf.buf_free(&t.initial_page)
+	buf.buf_free(&t.draft)
+	buf.buf_free(&t.saved_path)
+	t.msg_count = 0
+	t.flags = 0
+	t.turns = 0
+	t.in_tokens = 0
+	t.out_tokens = 0
+end
+
+function free_tab_stream(t: *SessionTab)
+	tui.free_transcript(&t.transcript)
+	transcript.clear_pending_calls(&t.pending_calls)
+	buf.buf_free(&t.pending_calls)
+	t.cursor = 0; t.saw_delta = 0
+end
+
+export function free(a: *State)
+	local ti: usize = 0
+	while ti < a.count do
+		local t = at(a, ti)
+		free_tab(t)
+		ti = ti + 1
+	end
+	buf.buf_free(&a.items)
+	while a.closed.len > 0 do
+		a.closed.len -= sizeof(SessionTab)
+		free_tab(&a.closed.ptr[a.closed.len] as *SessionTab)
+	end
+	buf.buf_free(&a.closed)
+	a.count = 0
+	a.active = 0
+end
+
+export function append(a: *State, title_ptr: *const u8, title_len: usize, cwd: *const buf.Buf, remote: bool): i32
+	if not buf.buf_reserve(&a.items, sizeof(SessionTab)) then
+		return -1
+	end
+	local slot = ((a.items.ptr as u64) + ((a.count as u64) * (sizeof(SessionTab) as u64))) as *SessionTab
+	host.mem_zero(slot as *u8, sizeof(SessionTab))
+	local ok = buf.buf_init(&slot.title, 32)
+	ok = ok and buf.buf_init(&slot.remote_id, 0)
+	ok = ok and buf.buf_init(&slot.cwd, cwd.len + 16)
+	ok = ok and buf.buf_init(&slot.model_spec, 64)
+	ok = ok and buf.buf_init(&slot.messages, 0)
+	ok = ok and buf.buf_init(&slot.draft, 0)
+	if not ok then
+		free_tab(slot)
+		return -1
+	end
+	if not buf.buf_assign(&slot.title, title_ptr, title_len) then free_tab(slot); return -1 end
+	if not remote then
+		ok = buf.buf_assign(&slot.cwd, cwd.ptr, cwd.len)
+	elseif a.active < a.count then
+		local parent = at(a, a.active)
+		ok = buf.buf_assign(&slot.cwd, parent.cwd.ptr, parent.cwd.len)
+	end
+	if not ok then free_tab(slot); return -1 end
+	a.count = a.count + 1
+	a.items.len = a.count * (sizeof(SessionTab) as usize)
+	return (a.count - 1) as i32
+end
+
+export function reserve_closed(a: *State): bool
+	return buf.buf_reserve(&a.closed, sizeof(SessionTab))
+end
+
+export function remember(a: *State, idx: usize, shared: bool, browse: bool)
+	// Move ownership, but don't hold journal locks or notification sockets
+	// for closed tabs. Durable tabs load fresh data when reopened.
+	local source = at(a, idx)
+	local saved = &a.closed.ptr[a.closed.len] as *SessionTab
+	saved[0] = source[0]
+	a.closed.len += sizeof(SessionTab)
+	host.mem_zero(source as *u8, sizeof(SessionTab))
+	if shared then unlink_tab(saved)
+	else
+		release_queue(saved)
+		if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
+		saved.link_fd = 0
+		buf.buf_clear(&saved.link_buf)
+	end
+	if saved.saved_path.len > 0 or browse then
+		free_tab_stream(saved)
+		saved.flags = 0
+		buf.buf_free(&saved.messages); buf.buf_free(&saved.cards); saved.msg_count = 0
+		saved.history_offset = 0; saved.history_loaded = false
+	end
+end
+
+export function remove(a: *State, idx: usize)
+	local t = at(a, idx)
+	free_tab(t)
+	local trailing = a.count - idx - 1
+	if trailing > 0 then
+		local src = ((t as u64) + (sizeof(SessionTab) as u64)) as *const u8
+		host.mem_copy(t as *u8, src, trailing * (sizeof(SessionTab) as usize))
+	end
+	a.count = a.count - 1
+	a.items.len = a.count * (sizeof(SessionTab) as usize)
+end
+
+export function reopen(a: *State, ui: *tui.TuiState): i32
+	if a.closed.len == 0 then
+		tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_INFO, "No closed tabs to reopen.")
+		return -1
+	end
+	local top = a.closed.len - sizeof(SessionTab)
+	local saved = &a.closed.ptr[top] as *SessionTab
+	if not buf.buf_reserve(&a.items, sizeof(SessionTab)) then
+		tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_ERR, "Cannot allocate a tab.")
+		return -1
+	end
+	local idx = a.count
+	local slot = &a.items.ptr[a.items.len] as *SessionTab
+	slot[0] = saved[0]
+	a.closed.len = top
+	a.count += 1
+	a.items.len += sizeof(SessionTab)
+	return idx as i32
+end
+
+export function save_draft(t: *SessionTab, ui: *const tui.TuiState, draft: *const buf.Buf)
+	t.literal_draft = ui.literal_draft
+	if (draft as u64) ~= 0 then
+		local _sd = buf.buf_assign(&t.draft, draft.ptr as *const u8, draft.len)
+	else
+		buf.buf_clear(&t.draft)
+	end
+end
+
+export function load_draft(t: *const SessionTab, ui: *tui.TuiState, draft: *buf.Buf)
+	ui.literal_draft = t.literal_draft
+	if (draft as u64) ~= 0 then
+		local _ld = buf.buf_assign(draft, t.draft.ptr as *const u8, t.draft.len)
+		if draft.len > 0 then
+			ui._pad = ui._pad | 1
+		end
+	elseif t.draft.len > 0 and buf.buf_assign(&ui.busy_draft, t.draft.ptr, t.draft.len) then
+		ui.busy_cursor = t.draft.len
+		ui.busy_wrap_width = 0
+	end
+end
+
+export function swap_view(t: *SessionTab, ui: *tui.TuiState, messages: *buf.Buf, cards: *buf.Buf, pending: *buf.Buf)
+	local b = messages[0]; messages[0] = t.messages; t.messages = b
+	b = cards[0]; cards[0] = t.cards; t.cards = b
+	b = pending[0]; pending[0] = t.pending_calls; t.pending_calls = b
+	tui.swap_transcript(ui, &t.transcript)
+	local data = t.queued_text; t.queued_text = ui.queue_pool; ui.queue_pool = data
+	data = t.queued_items; t.queued_items = ui.queue_offs; ui.queue_offs = data
+	local id = t.queued_selection; t.queued_selection = ui.queue_sel; ui.queue_sel = id
+	id = t.queued_next; t.queued_next = ui.queue_next_id; ui.queue_next_id = id
+end
+
+export function swap_history(t: *SessionTab, current: *buf.Buf)
+	local path = current[0]
+	current[0] = t.saved_path
+	t.saved_path = path
+end
+
+export function push_tab_name(dst: *buf.Buf, t: *const SessionTab)
+	local before = dst.len
+	local _title = tui.tui_sanitize_into(dst, t.title.ptr, t.title.len, false)
+	if dst.len == before then local _empty = buf.buf_push_cstr(dst, "New chat") end
+end
+
+function pending_sidecar_path(t: *SessionTab, q: *const QueueScope, out: *buf.Buf, restoring: bool): bool
+	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
+	if q.home.len == 0 or q.home.ptr[0] ~= 47 then return false end
+	if t.queue_lock > 0 then return buf.buf_assign(out, t.queue_file.ptr, t.queue_file.len) and buf.buf_ensure_nul(out) end
+	if not restoring and not pstore.provider_store_ensure_dir(q.envp) then return false end
+	// A second terminal must not dispatch a live client's queue. The lock is
+	// separate from the atomically replaced snapshot and dies with its owner.
+	local scope: buf.Buf
+	if not buf.buf_init(&scope, 0) then return false end
+	defer buf.buf_free(&scope)
+	if (q.endpoint as u64) ~= 0 then
+		if not buf.buf_push_bytes(&scope, q.endpoint.ptr, q.endpoint.len) then return false end
+	end
+	local key: *const buf.Buf = &t.remote_id
+	if t.explicit_file then key = q.path end
+	if not buf.buf_push_byte(&scope, 0) or not buf.buf_push_bytes(&scope, key.ptr, key.len) then return false end
+	local hash: [16]u8
+	host.blake3_hash(scope.ptr, scope.len, &hash[0], 16)
+	buf.buf_clear(out)
+	if not buf.buf_push_bytes(out, q.home.ptr, q.home.len) or not buf.buf_push_cstr(out, "/.abra/pending-") or not buf.buf_push_hex(out, &hash[0], 16) then return false end
+	local prefix = out.len
+	local slot: u64 = 0
+	while true do
+		out.len = prefix
+		if not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, slot) then return false end
+		local stem = out.len
+		if not buf.buf_push_cstr(out, ".lock") or not buf.buf_ensure_nul(out) then return false end
+		if restoring and host.fs_exists(out.ptr) == 0 then buf.buf_clear(out); return true end
+		local fd = host.fs_open_existing(-100, out.ptr, 4)
+		if fd < 0 then return false end
+		local locked = host.fs_flock(fd as i64, 6)
+		if locked == 0 then
+			out.len = stem
+			if buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out) then
+				if (host.fs_exists(out.ptr) ~= 0) ~= restoring then
+					local _skip = host.fs_close(fd as i64)
+					slot += 1
+					continue
+				end
+				if buf.buf_assign(&t.queue_file, out.ptr, out.len) then
+					t.queue_lock = fd as i64
+					return true
+				end
+			end
+		end
+		local _close = host.fs_close(fd as i64)
+		if locked ~= -11 then return false end
+		slot += 1
+	end
+	return false
+end
+
+function pending_sidecar_save(t: *SessionTab, ui: *tui.TuiState, q: *const QueueScope, data: *const buf.Buf): bool
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return false end
+	defer buf.buf_free(&path)
+	if not pending_sidecar_path(t, q, &path, false) then return false end
+	if tui.tui_queue_total(ui) == 0 then
+		local rc = host.fs_unlink(path.ptr)
+		return rc == 0 or rc == -2
+	end
+	return pstore.save_private(path.ptr as *const u8, data)
+end
+
+export function save_queue(t: *SessionTab, ui: *tui.TuiState, q: *const QueueScope): bool
+	local data: buf.Buf
+	if not buf.buf_init(&data, 256) then return false end
+	defer buf.buf_free(&data)
+	local ok = buf.buf_push_cstr(&data, "{\"v\":1,\"next\":") and buf.buf_push_u64(&data, tui.tui_queue_next_id(ui)) and
+		buf.buf_push_cstr(&data, ",\"items\":[")
+	local text: buf.Buf
+	local req_id: buf.Buf
+	local _t = buf.buf_init(&text, 0)
+	local _rq = buf.buf_init(&req_id, 0)
+	defer buf.buf_free(&text)
+	defer buf.buf_free(&req_id)
+	local total = tui.tui_queue_total(ui)
+	local i: usize = 0
+	while ok and i < total do
+		local id: u64 = 0
+		local kind: u32 = 0
+		local state: u32 = 0
+		if tui.tui_queue_get(ui, i, &text, &id, &kind, &state) then
+			local _grq = tui.tui_queue_get_req(ui, i, &req_id)
+			if i > 0 then ok = ok and buf.buf_push_byte(&data, 44) end
+			ok = ok and buf.buf_push_cstr(&data, "{\"id\":") and buf.buf_push_u64(&data, id) and
+				buf.buf_push_cstr(&data, ",\"kind\":") and buf.buf_push_u64(&data, kind as u64) and
+				buf.buf_push_cstr(&data, ",\"state\":") and buf.buf_push_u64(&data, state as u64)
+			if req_id.len > 0 then
+				ok = ok and buf.buf_push_cstr(&data, ",\"requestId\":") and buf.buf_push_json_str(&data, req_id.ptr as *const u8, req_id.len)
+			end
+			ok = ok and buf.buf_push_cstr(&data, ",\"text\":") and buf.buf_push_json_str(&data, text.ptr as *const u8, text.len) and buf.buf_push_byte(&data, 125)
+		end
+		i += 1
+	end
+	ok = ok and buf.buf_push_cstr(&data, "]}")
+	if not ok then return false end
+	return pending_sidecar_save(t, ui, q, &data)
+end
+
+function pending_apply_snapshot(ui: *tui.TuiState, snap: *const buf.Buf): bool
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, snap.ptr as *const u8, snap.len) or doc.count == 0 then return true end
+	local next_id = json.positive_field(&doc, 0, "next", 0)
+	if next_id > 0 then tui.tui_queue_set_next_id(ui, next_id) end
+	local items = json.json_obj_get(&doc, 0, "items", 5)
+	if items < 0 or doc.toks[items as usize].kind ~= json.JSON_ARR then return true end
+	local uncertain: buf.Buf
+	if not buf.buf_init(&uncertain, 0) then return false end
+	defer buf.buf_free(&uncertain)
+	local text: buf.Buf
+	local req_id: buf.Buf
+	if not buf.buf_init(&text, 0) or not buf.buf_init(&req_id, 0) then
+		buf.buf_free(&text); buf.buf_free(&req_id); return false
+	end
+	defer buf.buf_free(&text)
+	defer buf.buf_free(&req_id)
+	local n = doc.toks[items as usize].size as u32
+	local j: u32 = 0
+	while j < n do
+		local item = json.json_arr_get(&doc, items, j)
+		if item >= 0 then
+			local id = json.positive_field(&doc, item, "id", 0)
+			local kind = json.positive_field(&doc, item, "kind", 0)
+			local state = json.positive_field(&doc, item, "state", 0)
+			buf.buf_clear(&req_id)
+			local _hrq = json.string_field(&doc, item, "requestId", 9, &req_id)
+			if id > 0 and json.string_field(&doc, item, "text", 4, &text) and text.len > 0 then
+				if id >= tui.tui_queue_next_id(ui) then tui.tui_queue_set_next_id(ui, id + 1) end
+				if state == 0 then
+					local _added = tui.tui_queue_add_raw_req(ui, id, kind as u32, state as u32, text.ptr as *const u8, text.len, req_id.ptr as *const u8, req_id.len)
+				elseif state == 1 or state == 2 then
+					if uncertain.len > 0 then local _nl2 = buf.buf_push_byte(&uncertain, 10) end
+					local _ut2 = buf.buf_push_bytes(&uncertain, text.ptr as *const u8, text.len)
+				end
+			end
+		end
+		j += 1
+	end
+	if uncertain.len > 0 then
+		if ui.busy_draft.len > 0 then local _nl3 = buf.buf_push_byte(&ui.busy_draft, 10) end
+		local _bd = buf.buf_push_bytes(&ui.busy_draft, uncertain.ptr as *const u8, uncertain.len)
+		ui.busy_cursor = ui.busy_draft.len
+		ui.busy_wrap_width = 0
+		ui.literal_draft = true
+		if ui.raw_active ~= 0 then
+			tui.tui_append_notice_cstr(ui, tui.TUI_NOTIFY_WARN, "Unconfirmed queued message restored to the composer. Verify before retrying.")
+		else
+			local msg = "abra: unconfirmed queued message restored to the composer; verify before retrying.\n"
+			local _warn = host.fd_write_all(host.STDERR_FD, msg, buf.cstr_len(msg))
+		end
+	end
+	return true
+end
+
+export function restore_queue(t: *SessionTab, ui: *tui.TuiState, q: *const QueueScope): bool
+	t.queue_checked = true
+	if t.queue_lock > 0 then return true end
+	local path: buf.Buf
+	if not buf.buf_init(&path, 128) then return false end
+	defer buf.buf_free(&path)
+	if not pending_sidecar_path(t, q, &path, true) then return false end
+	if path.len == 0 then return true end
+	local data: buf.Buf
+	if not buf.buf_init(&data, 0) then return false end
+	defer buf.buf_free(&data)
+	if not buf.read_file_all(path.ptr as *const u8, &data) then return false end
+	if tui.tui_queue_total(ui) > 0 then tui.tui_queue_clear_all(ui) end
+	return pending_apply_snapshot(ui, &data)
+end
+
+end

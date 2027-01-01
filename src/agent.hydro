@@ -31,6 +31,7 @@ import "compact.hydro" as comp
 import "prompts.hydro" as prompts
 import "tui.hydro" as tui
 import "transcript.hydro" as transcript
+import "tabs.hydro" as tabs
 import "shades.hydro" as shade
 import "rpc.hydro" as rpc
 import "server.hydro" as server
@@ -45,64 +46,6 @@ export const MODE_TUI:   u32 = 0
 export const MODE_PRINT: u32 = 1
 export const MODE_JSON:  u32 = 2
 export const MODE_RPC:   u32 = 3
-
-export struct SessionTab
-	title:      buf.Buf
-	remote_id:  buf.Buf
-	server_options: buf.Buf
-	link_fd: i64
-	link_buf:   buf.Buf
-	skip_config_data: bool
-	cwd:        buf.Buf
-	model_spec: buf.Buf
-	messages:   buf.Buf
-	cards:      buf.Buf
-	transcript: tui.Transcript
-	pending_calls: buf.Buf
-	cursor: u64
-	saw_delta: u32
-	stream_msg_text: buf.Buf
-	stream_msg_started_ns: u64
-	active_turn_id: u64
-	pending_request_id: buf.Buf
-	agent_label: buf.Buf
-	code_mode: bool
-	draft:      buf.Buf
-	msg_count:  u64
-	queue_checked: bool
-	queue_lock: i64
-	queue_file: buf.Buf
-	queued_text: buf.Buf
-	queued_items: buf.Buf
-	queued_selection: u64
-	queued_next: u64
-	history_offset: u64
-	history_epoch: u64
-	applied_revision: u64
-	displayed_from: u64
-	displayed_end: u64
-	rebuilt: bool
-	history_loaded: bool
-	compact_tools: bool
-	initial_page: buf.Buf
-	refresh_needed: bool
-	interrupted: bool
-	flags:      u32 // bit0=busy, bit1=unread
-	turns:      u64
-	in_tokens:  u64
-	out_tokens: u64
-	cached_tokens: u64
-	boundary: u64
-	coarse: bool
-	allowance: u64
-	rate: u64
-	cache_read: u64
-	used: u64
-	window: u64
-	literal_draft: bool
-	explicit_file: bool
-	saved_path: buf.Buf
-end
 
 struct ServerContext
 	a: *AgentState
@@ -213,10 +156,7 @@ export struct AgentState
 	no_plugins:         u32
 	provider_configured: u32
 	store_load_failed:  bool
-	tabs:               buf.Buf // growable array of SessionTab
-	closed_tabs:        buf.Buf
-	tab_count:          usize
-	active_tab:         usize
+	tabs:               tabs.State
 	naming:             bool
 	title_text:         *buf.Buf
 	title_request:      *const u8
@@ -351,59 +291,6 @@ function build_safe_envp(envp: *const u64, out: *buf.Buf): bool
 	return buf.buf_push_bytes(out, &zero as *const u8, 8)
 end
 
-function tab_at(a: *AgentState, idx: usize): *SessionTab
-	if (a as u64) == 0 or idx >= a.tab_count or (a.tabs.ptr as u64) == 0 then
-		return 0 as *SessionTab
-	end
-	return ((a.tabs.ptr as u64) + ((idx as u64) * (sizeof(SessionTab) as u64))) as *SessionTab
-end
-
-function release_queue(t: *SessionTab)
-	if t.queue_lock > 0 then local _close = host.fs_close(t.queue_lock) end
-	t.queue_lock = 0
-	t.queue_checked = false
-	buf.buf_free(&t.queue_file)
-end
-
-function unlink_tab(t: *SessionTab)
-	release_queue(t)
-	if t.link_fd > 0 then local _close = host.net_close(t.link_fd as i32) end
-	t.link_fd = 0
-	buf.buf_clear(&t.link_buf)
-	t.flags = t.flags & (~1 as u32)
-	buf.buf_clear(&t.remote_id)
-end
-
-function tab_free_fields(t: *SessionTab)
-	if (t as u64) == 0 then
-		return
-	end
-	buf.buf_free(&t.title)
-	unlink_tab(t)
-	buf.buf_free(&t.link_buf)
-	buf.buf_free(&t.remote_id)
-	buf.buf_free(&t.server_options)
-	buf.buf_free(&t.queued_text)
-	buf.buf_free(&t.queued_items)
-	buf.buf_free(&t.cwd)
-	buf.buf_free(&t.model_spec)
-	buf.buf_free(&t.messages)
-	buf.buf_free(&t.cards)
-	free_tab_stream(t)
-	buf.buf_free(&t.stream_msg_text)
-	t.stream_msg_started_ns = 0
-	buf.buf_free(&t.pending_request_id)
-	buf.buf_free(&t.agent_label)
-	buf.buf_free(&t.initial_page)
-	buf.buf_free(&t.draft)
-	buf.buf_free(&t.saved_path)
-	t.msg_count = 0
-	t.flags = 0
-	t.turns = 0
-	t.in_tokens = 0
-	t.out_tokens = 0
-end
-
 function agent_init(a: *AgentState, envp: *const u64): bool
 	host.mem_zero(a as *u8, sizeof(AgentState))
 	a.envp = envp
@@ -432,7 +319,6 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.pending_calls, 0)
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
-	ok = ok and buf.buf_init(&a.tabs, 0)
 	ok = ok and buf.buf_init(&a.peer_title, 0)
 	ok = ok and buf.buf_init(&a.self_exe, 64)
 	if not ok then
@@ -480,8 +366,8 @@ function agent_free(a: *AgentState)
 	context.free(&a.view)
 	if a.remote_mode ~= 0 and a.no_session ~= 0 then
 		local ci: usize = 0
-		while ci < a.tab_count do
-			local ct = tab_at(a, ci)
+		while ci < a.tabs.count do
+			local ct = tabs.at(&a.tabs, ci)
 			if (ct as u64) ~= 0 and ct.remote_id.len > 0 and (ct.flags & 1) == 0 then
 				local _del = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, ct.remote_id.ptr as *const u8, ct.remote_id.len)
 			end
@@ -505,20 +391,7 @@ function agent_free(a: *AgentState)
 		client.client_free(&a.remote_cli)
 		a.remote_mode = 0
 	end
-	local ti: usize = 0
-	while ti < a.tab_count do
-		local t = tab_at(a, ti)
-		tab_free_fields(t)
-		ti = ti + 1
-	end
-	buf.buf_free(&a.tabs)
-	while a.closed_tabs.len > 0 do
-		a.closed_tabs.len -= sizeof(SessionTab)
-		tab_free_fields(&a.closed_tabs.ptr[a.closed_tabs.len] as *SessionTab)
-	end
-	buf.buf_free(&a.closed_tabs)
-	a.tab_count = 0
-	a.active_tab = 0
+	tabs.free(&a.tabs)
 	prompts.skill_cache_free(&a.skills)
 	plugins.plugins_free(&a.plugins_rt)
 	tui.tui_leave(&a.tui_st)
@@ -924,7 +797,7 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 			end
 			// Keep the currently selected model if the provider name is unchanged.
 			if a.p_cfg.provider_name.len > 0 and buf.bytes_ieq(a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len, staged_p_cfg.provider_name.ptr, staged_p_cfg.provider_name.len) and a.p_cfg.model.len > 0 then
-				if not tab_buf_copy(&staged_p_cfg.model, a.p_cfg.model.ptr, a.p_cfg.model.len) or not buf.buf_ensure_nul(&staged_p_cfg.model) then return false end
+				if not buf.buf_assign(&staged_p_cfg.model, a.p_cfg.model.ptr, a.p_cfg.model.len) or not buf.buf_ensure_nul(&staged_p_cfg.model) then return false end
 			end
 			apply_staged_prov = true
 			next_kind = staged_p_cfg.kind
@@ -1030,7 +903,7 @@ function agent_sync_hot_reload(a: *AgentState, notify: bool)
 			client.prefetch_cancel(&a.prefetch_models)
 			buf.buf_clear(&a.remote_cli.models)
 			local ti: usize = 0
-			while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+			while ti < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, ti).server_options); ti += 1 end
 		end
 		sync_tui_status(a)
 	else
@@ -1074,7 +947,7 @@ function open_history(a: *AgentState, path: *const u8): bool
 	if not buf.buf_init(&cards, 0) then return false end
 	defer buf.buf_free(&cards)
 	if not journal.restore_chat(&next, &messages, &count, &stats, &cards) or (a.automatic and count == 0) then return false end
-	if a.automatic and (not tab_buf_copy(&a.sess_path, path, buf.cstr_len(path)) or not buf.buf_ensure_nul(&a.sess_path)) then return false end
+	if a.automatic and (not buf.buf_assign(&a.sess_path, path, buf.cstr_len(path)) or not buf.buf_ensure_nul(&a.sess_path)) then return false end
 	if a.has_session ~= 0 then sess.session_close(&a.session) end
 	agent_reset_acp_session(a)
 	mcp.disconnect(&a.mcp_servers)
@@ -1109,7 +982,7 @@ end
 // Replay display records through the normal sanitizers. Never run a saved
 // command, tool, plugin or provider while reconstructing the transcript.
 function replay_history(a: *AgentState)
-	local active = tab_at(a, a.active_tab)
+	local active = tabs.current(&a.tabs)
 	local offset: u64 = 0
 	if (active as u64) ~= 0 then offset = active.history_offset end
 	transcript.replay_from(&a.tui_st, &a.messages, &a.cards, offset)
@@ -1201,190 +1074,24 @@ function queue_dispatch_commit(a: *AgentState)
 	end
 end
 
-function pending_sidecar_path(a: *AgentState, out: *buf.Buf, restoring: bool): bool
-	local t = tab_at(a, a.active_tab)
-	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
-	if a.home.len == 0 or a.home.ptr[0] ~= 47 then return false end
-	if t.queue_lock > 0 then return tab_buf_copy(out, t.queue_file.ptr, t.queue_file.len) and buf.buf_ensure_nul(out) end
-	if not restoring and not pstore.provider_store_ensure_dir(a.envp) then return false end
-	// A second terminal must not dispatch a live client's queue. The lock is
-	// separate from the atomically replaced snapshot and dies with its owner.
-	local scope: buf.Buf
-	if not buf.buf_init(&scope, 0) then return false end
-	defer buf.buf_free(&scope)
-	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then
-		if not buf.buf_push_bytes(&scope, a.remote_cli.base_url.ptr, a.remote_cli.base_url.len) then return false end
-	end
-	local key = &t.remote_id
-	if t.explicit_file then key = &a.sess_path end
-	if not buf.buf_push_byte(&scope, 0) or not buf.buf_push_bytes(&scope, key.ptr, key.len) then return false end
-	local hash: [16]u8
-	host.blake3_hash(scope.ptr, scope.len, &hash[0], 16)
-	buf.buf_clear(out)
-	if not buf.buf_push_bytes(out, a.home.ptr, a.home.len) or not buf.buf_push_cstr(out, "/.abra/pending-") or not buf.buf_push_hex(out, &hash[0], 16) then return false end
-	local prefix = out.len
-	local slot: u64 = 0
-	while true do
-		out.len = prefix
-		if not buf.buf_push_byte(out, 45) or not buf.buf_push_u64(out, slot) then return false end
-		local stem = out.len
-		if not buf.buf_push_cstr(out, ".lock") or not buf.buf_ensure_nul(out) then return false end
-		if restoring and host.fs_exists(out.ptr) == 0 then buf.buf_clear(out); return true end
-		local fd = host.fs_open_existing(-100, out.ptr, 4)
-		if fd < 0 then return false end
-		local locked = host.fs_flock(fd as i64, 6)
-		if locked == 0 then
-			out.len = stem
-			if buf.buf_push_cstr(out, ".json") and buf.buf_ensure_nul(out) then
-				if (host.fs_exists(out.ptr) ~= 0) ~= restoring then
-					local _skip = host.fs_close(fd as i64)
-					slot += 1
-					continue
-				end
-				if tab_buf_copy(&t.queue_file, out.ptr, out.len) then
-					t.queue_lock = fd as i64
-					return true
-				end
-			end
-		end
-		local _close = host.fs_close(fd as i64)
-		if locked ~= -11 then return false end
-		slot += 1
-	end
-	return false
-end
-
-function pending_sidecar_save(a: *AgentState, data: *const buf.Buf): bool
-	local path: buf.Buf
-	if not buf.buf_init(&path, 128) then return false end
-	defer buf.buf_free(&path)
-	if not pending_sidecar_path(a, &path, false) then return false end
-	if tui.tui_queue_total(&a.tui_st) == 0 then
-		local rc = host.fs_unlink(path.ptr)
-		return rc == 0 or rc == -2
-	end
-	return pstore.save_private(path.ptr as *const u8, data)
+function queue_scope(a: *AgentState, scope: *tabs.QueueScope)
+	scope.home = &a.home
+	scope.envp = a.envp
+	scope.path = &a.sess_path
+	scope.endpoint = 0 as *const buf.Buf
+	if a.remote_cli.road or (a.remote_mode ~= 0 and not a.browse) then scope.endpoint = &a.remote_cli.base_url end
 end
 
 function pending_save(a: *AgentState): bool
 	if a.mode ~= MODE_TUI or a.no_session ~= 0 then return true end
-	local data: buf.Buf
-	if not buf.buf_init(&data, 256) then return false end
-	defer buf.buf_free(&data)
-	local ok = buf.buf_push_cstr(&data, "{\"v\":1,\"next\":") and buf.buf_push_u64(&data, tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState)) and
-		buf.buf_push_cstr(&data, ",\"items\":[")
-	local text: buf.Buf
-	local req_id: buf.Buf
-	local _t = buf.buf_init(&text, 0)
-	local _rq = buf.buf_init(&req_id, 0)
-	defer buf.buf_free(&text)
-	defer buf.buf_free(&req_id)
-	local total = tui.tui_queue_total(&a.tui_st as *const tui.TuiState)
-	local i: usize = 0
-	while ok and i < total do
-		local id: u64 = 0
-		local kind: u32 = 0
-		local state: u32 = 0
-		if tui.tui_queue_get(&a.tui_st as *const tui.TuiState, i, &text, &id, &kind, &state) then
-			local _grq = tui.tui_queue_get_req(&a.tui_st as *const tui.TuiState, i, &req_id)
-			if i > 0 then ok = ok and buf.buf_push_byte(&data, 44) end
-			ok = ok and buf.buf_push_cstr(&data, "{\"id\":") and buf.buf_push_u64(&data, id) and
-				buf.buf_push_cstr(&data, ",\"kind\":") and buf.buf_push_u64(&data, kind as u64) and
-				buf.buf_push_cstr(&data, ",\"state\":") and buf.buf_push_u64(&data, state as u64)
-			if req_id.len > 0 then
-				ok = ok and buf.buf_push_cstr(&data, ",\"requestId\":") and buf.buf_push_json_str(&data, req_id.ptr as *const u8, req_id.len)
-			end
-			ok = ok and buf.buf_push_cstr(&data, ",\"text\":") and buf.buf_push_json_str(&data, text.ptr as *const u8, text.len) and buf.buf_push_byte(&data, 125)
-		end
-		i += 1
-	end
-	ok = ok and buf.buf_push_cstr(&data, "]}")
-	if not ok then return false end
-	return pending_sidecar_save(a, &data)
+	local scope: tabs.QueueScope
+	queue_scope(a, &scope)
+	return tabs.save_queue(tabs.current(&a.tabs), &a.tui_st, &scope)
 end
 
 function queue_changed(ctx: u64): bool
 	local a = ctx as *AgentState
 	return pending_save(a)
-end
-
-function pending_field(doc: *const json.JsonDoc, item: i32, key: *const u8, klen: usize): u64
-	local idx = json.json_obj_get(doc, item, key, klen)
-	if idx < 0 then return 0 end
-	local v, ok = json.json_as_i64_loose(doc, idx)
-	if ok and v > 0 then return v as u64 end
-	return 0
-end
-
-function pending_apply_snapshot(a: *AgentState, snap: *const buf.Buf): bool
-	local doc: json.JsonDoc
-	json.json_doc_init(&doc)
-	defer json.json_doc_free(&doc)
-	if not json.json_parse(&doc, snap.ptr as *const u8, snap.len) or doc.count == 0 then return true end
-	local next_id = pending_field(&doc, 0, "next", 4)
-	if next_id > 0 then tui.tui_queue_set_next_id(&a.tui_st, next_id) end
-	local items = json.json_obj_get(&doc, 0, "items", 5)
-	if items < 0 or doc.toks[items as usize].kind ~= json.JSON_ARR then return true end
-	local uncertain: buf.Buf
-	if not buf.buf_init(&uncertain, 0) then return false end
-	defer buf.buf_free(&uncertain)
-	local text: buf.Buf
-	local req_id: buf.Buf
-	if not buf.buf_init(&text, 0) or not buf.buf_init(&req_id, 0) then
-		buf.buf_free(&text); buf.buf_free(&req_id); return false
-	end
-	defer buf.buf_free(&text)
-	defer buf.buf_free(&req_id)
-	local n = doc.toks[items as usize].size as u32
-	local j: u32 = 0
-	while j < n do
-		local item = json.json_arr_get(&doc, items, j)
-		if item >= 0 then
-			local id = pending_field(&doc, item, "id", 2)
-			local kind = pending_field(&doc, item, "kind", 4)
-			local state = pending_field(&doc, item, "state", 5)
-			buf.buf_clear(&req_id)
-			local _hrq = json.string_field(&doc, item, "requestId", 9, &req_id)
-			if id > 0 and json.string_field(&doc, item, "text", 4, &text) and text.len > 0 then
-				if id >= tui.tui_queue_next_id(&a.tui_st as *const tui.TuiState) then tui.tui_queue_set_next_id(&a.tui_st, id + 1) end
-				if state == 0 then
-					local _added = tui.tui_queue_add_raw_req(&a.tui_st, id, kind as u32, state as u32, text.ptr as *const u8, text.len, req_id.ptr as *const u8, req_id.len)
-				elseif state == 1 or state == 2 then
-					if uncertain.len > 0 then local _nl2 = buf.buf_push_byte(&uncertain, 10) end
-					local _ut2 = buf.buf_push_bytes(&uncertain, text.ptr as *const u8, text.len)
-				end
-			end
-		end
-		j += 1
-	end
-	if uncertain.len > 0 then
-		if a.tui_st.busy_draft.len > 0 then local _nl3 = buf.buf_push_byte(&a.tui_st.busy_draft, 10) end
-		local _bd = buf.buf_push_bytes(&a.tui_st.busy_draft, uncertain.ptr as *const u8, uncertain.len)
-		a.tui_st.busy_cursor = a.tui_st.busy_draft.len
-		a.tui_st.busy_wrap_width = 0
-		a.tui_st.literal_draft = true
-		if a.tui_st.raw_active ~= 0 then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unconfirmed queued message restored to the composer. Verify before retrying.")
-		else
-			print_stderr("abra: unconfirmed queued message restored to the composer; verify before retrying.\n")
-		end
-	end
-	return true
-end
-
-function pending_restore_sidecar(a: *AgentState): bool
-	local path: buf.Buf
-	if not buf.buf_init(&path, 128) then return false end
-	defer buf.buf_free(&path)
-	if a.no_session ~= 0 then return true end
-	if not pending_sidecar_path(a, &path, true) then return false end
-	if path.len == 0 then return true end
-	local data: buf.Buf
-	if not buf.buf_init(&data, 0) then return false end
-	defer buf.buf_free(&data)
-	if not buf.read_file_all(path.ptr as *const u8, &data) then return false end
-	if tui.tui_queue_total(&a.tui_st as *const tui.TuiState) > 0 then tui.tui_queue_clear_all(&a.tui_st) end
-	return pending_apply_snapshot(a, &data)
 end
 
 function admit_tools(a: *AgentState, through: usize): bool
@@ -1477,7 +1184,7 @@ function agent_append_user_msg(a: *AgentState, text_ptr: *const u8, text_len: us
 	end
 	if not ensure_history(a) or not save_record(a, sess.REC_USER, 0, text_ptr, text_len) then return false end
 	if a.msg_count == 0 and a.has_session ~= 0 and a.mode == MODE_TUI then
-		local t = tab_at(a, a.active_tab)
+		local t = tabs.current(&a.tabs)
 		if (t as u64) ~= 0 and t.title.len > 0 and not save_record(a, sess.REC_SESSION_INFO, journal.CHAT_TITLE, t.title.ptr, t.title.len) then return false end
 	end
 	// The control loop may acknowledge a detached request only after sync.
@@ -2936,7 +2643,7 @@ function save_response_meta(a: *AgentState, started_ns: u64, out_card: *buf.Buf)
 		buf.buf_push_cstr(&card, ",\"message\":") and buf.buf_push_u64(&card, a.msg_count - 1) and
 		buf.buf_push_cstr(&card, ",\"wall_ms\":") and buf.buf_push_u64(&card, ms) and buf.buf_push_byte(&card, 125) and
 		save_record(a, sess.REC_CUSTOM, journal.RESPONSE_META, card.ptr, card.len) and journal.append(&a.cards, card.ptr, card.len)
-	if ok and (out_card as u64) ~= 0 then ok = tab_buf_copy(out_card, card.ptr, card.len) end
+	if ok and (out_card as u64) ~= 0 then ok = buf.buf_assign(out_card, card.ptr, card.len) end
 	return ok
 end
 
@@ -3044,7 +2751,7 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	end
 	if a.naming and buf.bytes_eq(kind.ptr, kind.len, "session_info_update", 19) then
 		// Session metadata is a fallback, never a replacement for the reply header.
-		if json.string_field(doc, idx, "title", 5, &kind) and kind.len > 0 and not tab_buf_copy(&a.peer_title, kind.ptr, kind.len) then a.p_cfg.aborted = 1 end
+		if json.string_field(doc, idx, "title", 5, &kind) and kind.len > 0 and not buf.buf_assign(&a.peer_title, kind.ptr, kind.len) then a.p_cfg.aborted = 1 end
 		return
 	end
 	if buf.bytes_eq(kind.ptr, kind.len, "agent_thought_chunk", 19) then
@@ -3691,8 +3398,8 @@ function sync_tui_status(a: *AgentState)
 	else
 		tui.tui_set_model(&a.tui_st, a.p_cfg.model.ptr as *const u8, a.p_cfg.model.len)
 	end
-	if a.remote_mode ~= 0 and a.active_tab < a.tab_count then
-		local tab = tab_at(a, a.active_tab)
+	if a.remote_mode ~= 0 and a.tabs.active < a.tabs.count then
+		local tab = tabs.current(&a.tabs)
 		tui.tui_set_cwd(&a.tui_st, tab.cwd.ptr, tab.cwd.len)
 	else tui.tui_set_cwd(&a.tui_st, a.cwd.ptr as *const u8, a.cwd.len) end
 	tui.tui_set_agent(&a.tui_st, &a.active_agent_name)
@@ -4059,7 +3766,7 @@ function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *cons
 		local inspected: buf.Buf
 		if not buf.buf_init(&inspected, 0) then return end
 		defer buf.buf_free(&inspected)
-		local tab = tab_at(a, a.active_tab)
+		local tab = tabs.current(&a.tabs)
 		if not load_full_history(a, tab) then return end
 		if context.inspect_message(&a.messages, ord, &inspected) then
 			tui.tui_append_lines(&a.tui_st, inspected.ptr as *const u8, inspected.len, true)
@@ -4076,7 +3783,7 @@ function show_context_ex(a: *AgentState, force: bool, tree: bool, sub_ptr: *cons
 	defer buf.buf_free(&text)
 	local ok = false
 	if a.shared or a.remote_mode ~= 0 then
-		local t = tab_at(a, a.active_tab)
+		local t = tabs.current(&a.tabs)
 		ok = (t as u64) ~= 0 and client.session_context(&a.remote_cli, &t.remote_id, force, &data)
 	else ok = context_report(a, force, &data) end
 	local doc: json.JsonDoc
@@ -4155,7 +3862,7 @@ end
 // Run one complete user prompt through the agent loop until the model finishes.
 export function agent_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	if a.mode == MODE_TUI then
-		local t = tab_at(a, a.active_tab)
+		local t = tabs.current(&a.tabs)
 		if (t as u64) ~= 0 then
 			a.naming = t.title.len == 0
 		end
@@ -5225,7 +4932,7 @@ function configure_launch(a: *AgentState, name: *const u8, n: usize, spec: *cons
 		end
 		if known or buf.bytes_ieq(name, n, spec.ptr, slash) then
 			name = spec.ptr; n = slash
-			if not tab_buf_copy(&a.p_cfg.model, &spec.ptr[slash + 1], spec.len - slash - 1) then return false end
+			if not buf.buf_assign(&a.p_cfg.model, &spec.ptr[slash + 1], spec.len - slash - 1) then return false end
 		end
 	end
 	local idx = pstore.provider_store_find(&a.prov_store, name, n)
@@ -5526,7 +5233,7 @@ function activate_provider(a: *AgentState, entry: *const pstore.SavedProvider)
 		end
 		buf.buf_free(&rdiag)
 		local ti: usize = 0
-		while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+		while ti < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, ti).server_options); ti += 1 end
 	end
 	notify_provider_active(a, entry.name.ptr, entry.name.len, a.p_cfg.model.ptr, a.p_cfg.model.len)
 end
@@ -5957,7 +5664,7 @@ function run_remove_provider_wizard(a: *AgentState)
 			end
 			buf.buf_free(&rdiag)
 			local ti: usize = 0
-			while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+			while ti < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, ti).server_options); ti += 1 end
 		end
 		local msg: buf.Buf
 		if buf.buf_init(&msg, nm.len + 48) then
@@ -6960,7 +6667,7 @@ function models_json_parse_entry(doc: *const json.JsonDoc, idx: i32, out: *buf.B
 end
 
 function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usize): bool
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 or t.remote_id.len == 0 or model_len == 0 then return false end
 	local jb: buf.Buf
 	if not buf.buf_init(&jb, model_len + 32) then
@@ -6971,8 +6678,8 @@ function remote_sync_model(a: *AgentState, model_ptr: *const u8, model_len: usiz
 	ok = ok and buf.buf_push_json_str(&jb, model_ptr, model_len)
 	ok = ok and buf.buf_push_byte(&jb, 125)
 	if not ok or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, jb.ptr, jb.len) or
-		not tab_buf_copy(&a.p_cfg.model, model_ptr, model_len) or not buf.buf_ensure_nul(&a.p_cfg.model) or
-		not tab_buf_copy(&t.model_spec, model_ptr, model_len) then
+		not buf.buf_assign(&a.p_cfg.model, model_ptr, model_len) or not buf.buf_ensure_nul(&a.p_cfg.model) or
+		not buf.buf_assign(&t.model_spec, model_ptr, model_len) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote model update failed.")
 		return false
 	end
@@ -7062,7 +6769,7 @@ function _apply_picked_model(a: *AgentState, pick: i32, out_spec: *const buf.Buf
 	local selected, _effort = acp.split_effort(spec_ptr, spec_len)
 	if levels ~= 0 and buf.bytes_eq(current.ptr, current.len, spec_ptr, selected) then
 		local model = ((spec_ptr as u64) + (prefix as u64)) as *const u8
-		if tab_buf_copy(&a.p_cfg.model, model, spec_len - prefix) and buf.buf_ensure_nul(&a.p_cfg.model) then
+		if buf.buf_assign(&a.p_cfg.model, model, spec_len - prefix) and buf.buf_ensure_nul(&a.p_cfg.model) then
 			notify_model_switched(a, spec_ptr, spec_len)
 		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to change effort.") end
 	elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, spec_ptr, spec_len, a.envp, &a.p_cfg) then
@@ -7351,8 +7058,8 @@ function handle_cmd_settings(a: *AgentState)
 			if choice == 5 or choice == 6 then
 				a.p_cfg.enable_chai = a.settings.default_code_mode_chai
 				// Even Hybrid -> Hybrid needs fresh settings in existing workers.
-				for i in 0 ..< a.tab_count do
-					local tab = tab_at(a, i)
+				for i in 0 ..< a.tabs.count do
+					local tab = tabs.at(&a.tabs, i)
 					buf.buf_clear(&tab.server_options)
 				end
 			end
@@ -7412,7 +7119,7 @@ function apply_agent_by_name(a: *AgentState, name_ptr: *const u8, name_len: usiz
 end
 
 function road_patch(a: *AgentState, field: *const u8, value: *const u8, len: usize)
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local body: buf.Buf
 	local ok = buf.buf_init(&body, 0) and buf.buf_push_cstr(&body, field)
 	defer buf.buf_free(&body)
@@ -7423,7 +7130,7 @@ function road_patch(a: *AgentState, field: *const u8, value: *const u8, len: usi
 end
 
 function road_extension(a: *AgentState, agents: bool, requested: *const u8, len: usize, args: *const u8, size: usize, out: *buf.Buf): bool
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local data: buf.Buf
 	local name: buf.Buf
 	local desc: buf.Buf
@@ -8723,8 +8430,8 @@ function resume_project(a: *AgentState, latest: bool): bool
 		return true
 	end
 	local i: usize = 0
-	while i < a.tab_count do
-		local tab = tab_at(a, i)
+	while i < a.tabs.count do
+		local tab = tabs.at(&a.tabs, i)
 		if buf.bytes_eq(tab.saved_path.ptr, tab.saved_path.len, path, e.path_len) then
 			tab_switch(a, i, 0 as *buf.Buf)
 			return true
@@ -8898,58 +8605,40 @@ end
 // Multi-Session Top-Pinned Tabs
 // ============================================================================
 
-function tab_buf_copy(dst: *buf.Buf, src_ptr: *const u8, src_len: usize): bool
-	if src_len > 0 and (src_ptr as u64) ~= 0 then
-		if not buf.buf_reserve(dst, src_len + 1) then
-			return false
-		end
-		buf.buf_clear(dst)
-		return buf.buf_push_bytes(dst, src_ptr, src_len)
-	end
-	buf.buf_clear(dst)
-	return true
-end
-
 function show_chat_title(a: *AgentState, p: *const u8, n: usize): bool
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 then return false end
 	if t.title.len > 0 then return true end
-	if not tab_buf_copy(&t.title, p, n) then return false end
+	if not buf.buf_assign(&t.title, p, n) then return false end
 	tabs_sync_tui(a)
 	return true
 end
 
 function reset_tab_title(a: *AgentState)
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	buf.buf_clear(&t.title)
 	tabs_sync_tui(a)
 end
 
-function push_tab_name(dst: *buf.Buf, t: *const SessionTab)
-	local before = dst.len
-	local _title = tui.tui_sanitize_into(dst, t.title.ptr, t.title.len, false)
-	if dst.len == before then local _empty = buf.buf_push_cstr(dst, "New chat") end
-end
-
 function tabs_sync_tui(a: *AgentState)
-	if a.tab_count == 0 then
+	if a.tabs.count == 0 then
 		tui.tui_tabs_set(&a.tui_st, 0, 0, 0 as *const u8, 0, 0 as *const u8)
 		return
 	end
 	local titles: buf.Buf
 	local flags: buf.Buf
-	if not buf.buf_init(&titles, a.tab_count * 24) then
+	if not buf.buf_init(&titles, a.tabs.count * 24) then
 		return
 	end
 	defer buf.buf_free(&titles)
-	if not buf.buf_init(&flags, a.tab_count) then
+	if not buf.buf_init(&flags, a.tabs.count) then
 		return
 	end
 	defer buf.buf_free(&flags)
 
 	local i: usize = 0
-	while i < a.tab_count do
-		local t = tab_at(a, i)
+	while i < a.tabs.count do
+		local t = tabs.at(&a.tabs, i)
 		if i > 0 then
 			local _nl = buf.buf_push_byte(&titles, 10)
 		end
@@ -8963,8 +8652,8 @@ function tabs_sync_tui(a: *AgentState)
 				local _peer = buf.buf_push_bytes(&titles, &url.ptr[7], url.len - 7) and buf.buf_push_cstr(&titles, "  ")
 			end
 		end
-		push_tab_name(&titles, t)
-		if i == a.active_tab then tui.tui_window_title(&a.tui_st, &t.title) end
+		tabs.push_tab_name(&titles, t)
+		if i == a.tabs.active then tui.tui_window_title(&a.tui_st, &t.title) end
 		local fl: u8 = 0
 		if (t as u64) ~= 0 then
 			fl = (t.flags & 255) as u8
@@ -8972,59 +8661,33 @@ function tabs_sync_tui(a: *AgentState)
 		local _fp = buf.buf_push_byte(&flags, fl)
 		i = i + 1
 	end
-	tui.tui_tabs_set(&a.tui_st, a.active_tab as u32, a.tab_count as u32, titles.ptr as *const u8, titles.len, flags.ptr as *const u8)
+	tui.tui_tabs_set(&a.tui_st, a.tabs.active as u32, a.tabs.count as u32, titles.ptr as *const u8, titles.len, flags.ptr as *const u8)
 end
 
-function save_tab_model(a: *AgentState, t: *SessionTab): bool
-	if a.remote_mode ~= 0 then return tab_buf_copy(&t.model_spec, a.p_cfg.model.ptr, a.p_cfg.model.len) end
+function save_tab_model(a: *AgentState, t: *tabs.SessionTab): bool
+	if a.remote_mode ~= 0 then return buf.buf_assign(&t.model_spec, a.p_cfg.model.ptr, a.p_cfg.model.len) end
 	if a.provider_configured ~= 0 then return provider_status_label(a, &t.model_spec) end
 	buf.buf_clear(&t.model_spec)
 	return true
 end
 
 function tab_append_empty(a: *AgentState, title_ptr: *const u8, title_len: usize): i32
-	if not buf.buf_reserve(&a.tabs, sizeof(SessionTab)) then
+	local idx = tabs.append(&a.tabs, title_ptr, title_len, &a.cwd, a.remote_mode ~= 0)
+	if idx >= 0 and not save_tab_model(a, tabs.at(&a.tabs, idx as usize)) then
+		tabs.remove(&a.tabs, idx as usize)
 		return -1
 	end
-	local slot = ((a.tabs.ptr as u64) + ((a.tab_count as u64) * (sizeof(SessionTab) as u64))) as *SessionTab
-	host.mem_zero(slot as *u8, sizeof(SessionTab))
-	local ok = buf.buf_init(&slot.title, 32)
-	ok = ok and buf.buf_init(&slot.remote_id, 0)
-	ok = ok and buf.buf_init(&slot.cwd, a.cwd.len + 16)
-	ok = ok and buf.buf_init(&slot.model_spec, 64)
-	ok = ok and buf.buf_init(&slot.messages, 0)
-	ok = ok and buf.buf_init(&slot.draft, 0)
-	if not ok then
-		tab_free_fields(slot)
-		return -1
-	end
-	if not tab_buf_copy(&slot.title, title_ptr, title_len) then tab_free_fields(slot); return -1 end
-	if a.remote_mode == 0 then
-		ok = tab_buf_copy(&slot.cwd, a.cwd.ptr, a.cwd.len)
-	elseif a.active_tab < a.tab_count then
-		local parent = tab_at(a, a.active_tab)
-		ok = tab_buf_copy(&slot.cwd, parent.cwd.ptr, parent.cwd.len)
-	end
-	if not ok or not save_tab_model(a, slot) then tab_free_fields(slot); return -1 end
-	a.tab_count = a.tab_count + 1
-	a.tabs.len = a.tab_count * (sizeof(SessionTab) as usize)
-	return (a.tab_count - 1) as i32
+	return idx
 end
 
-function remote_tab_create(a: *AgentState, t: *SessionTab): bool
+function remote_tab_create(a: *AgentState, t: *tabs.SessionTab): bool
 	return client.client_create_session(&a.remote_cli, t.title.ptr, t.title.len, t.model_spec.ptr, t.model_spec.len, &t.cwd, a.no_session ~= 0, &t.remote_id)
 end
 
-function swap_tab_history(a: *AgentState, t: *SessionTab)
-	local path = a.sess_path
-	a.sess_path = t.saved_path
-	t.saved_path = path
-end
-
 function detach_history(a: *AgentState)
-	if a.shared and a.tab_count > 0 then
-		local t = tab_at(a, a.active_tab)
-		unlink_tab(t)
+	if a.shared and a.tabs.count > 0 then
+		local t = tabs.current(&a.tabs)
+		tabs.unlink_tab(t)
 		t.history_offset = 0
 		t.history_loaded = false
 	end
@@ -9035,49 +8698,30 @@ function detach_history(a: *AgentState)
 end
 
 function tab_save_active(a: *AgentState, draft: *const buf.Buf)
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 then
 		return
 	end
 	if a.remote_cli.road then
-		local _agent = tab_buf_copy(&t.agent_label, a.active_agent_name.ptr, a.active_agent_name.len)
+		local _agent = buf.buf_assign(&t.agent_label, a.active_agent_name.ptr, a.active_agent_name.len)
 		t.code_mode = a.p_cfg.enable_chai ~= 0
 	end
 	t.msg_count = a.msg_count
 	t.boundary = a.view.boundary; t.used = a.view.used; t.window = a.view.window
 	t.coarse = a.view.coarse
 	t.allowance = a.view.allowance; t.rate = a.view.rate; t.cache_read = a.view.cached
-	t.literal_draft = a.tui_st.literal_draft
+	tabs.save_draft(t, &a.tui_st, draft)
 	local _sp = save_tab_model(a, t)
-	if a.remote_mode == 0 then local _sc = tab_buf_copy(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len) end
-	if (draft as u64) ~= 0 then
-		local _sd = tab_buf_copy(&t.draft, draft.ptr as *const u8, draft.len)
-	else
-		buf.buf_clear(&t.draft)
-	end
+	if a.remote_mode == 0 then local _sc = buf.buf_assign(&t.cwd, a.cwd.ptr as *const u8, a.cwd.len) end
 	t.turns = a.turn_count
 	t.in_tokens = a.total_in_tok
 	t.out_tokens = a.total_out_tok
 	t.cached_tokens = a.total_cached_tok
 end
 
-function free_tab_stream(t: *SessionTab)
-	tui.free_transcript(&t.transcript)
-	transcript.clear_pending_calls(&t.pending_calls)
-	buf.buf_free(&t.pending_calls)
-	t.cursor = 0; t.saw_delta = 0
-end
-
-function swap_tab_view(a: *AgentState, t: *SessionTab)
-	local b = a.messages; a.messages = t.messages; t.messages = b
-	b = a.cards; a.cards = t.cards; t.cards = b
-	b = a.pending_calls; a.pending_calls = t.pending_calls; t.pending_calls = b
-	tui.swap_transcript(&a.tui_st, &t.transcript)
-	local ui = &a.tui_st
-	local data = t.queued_text; t.queued_text = ui.queue_pool; ui.queue_pool = data
-	data = t.queued_items; t.queued_items = ui.queue_offs; ui.queue_offs = data
-	local id = t.queued_selection; t.queued_selection = ui.queue_sel; ui.queue_sel = id
-	id = t.queued_next; t.queued_next = ui.queue_next_id; ui.queue_next_id = id
+function swap_tab_view(a: *AgentState, t: *tabs.SessionTab)
+	tabs.swap_view(t, &a.tui_st, &a.messages, &a.cards, &a.pending_calls)
+	if a.shared then tabs.swap_history(t, &a.sess_path) end
 end
 
 function is_remote_transport(a: *const AgentState): bool
@@ -9086,10 +8730,10 @@ end
 
 function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	local tab_t0 = host.time_mono_ns()
-	if idx >= a.tab_count then
+	if idx >= a.tabs.count then
 		return
 	end
-	local t = tab_at(a, idx)
+	local t = tabs.at(&a.tabs, idx)
 	if (t as u64) == 0 then
 		return
 	end
@@ -9105,14 +8749,13 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 			mcp.disconnect(&a.mcp_servers)
 		end
 	end
-	a.active_tab = idx
+	a.tabs.active = idx
 	swap_tab_view(a, t)
 	if a.remote_cli.road and t.history_loaded then
-		local _label = tab_buf_copy(&a.active_agent_name, t.agent_label.ptr, t.agent_label.len)
+		local _label = buf.buf_assign(&a.active_agent_name, t.agent_label.ptr, t.agent_label.len)
 		a.p_cfg.enable_chai = 0; if t.code_mode then a.p_cfg.enable_chai = 1 end
 	end
 	if a.shared then
-		swap_tab_history(a, t)
 		a.automatic = a.no_session == 0 and not t.explicit_file
 	end
 	a.msg_count = t.msg_count
@@ -9120,29 +8763,19 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 	a.view.boundary = t.boundary; a.view.used = t.used; a.view.window = t.window
 	a.view.coarse = t.coarse
 	a.view.allowance = t.allowance; a.view.rate = t.rate; a.view.cached = t.cache_read
-	a.tui_st.literal_draft = t.literal_draft
+	tabs.load_draft(t, &a.tui_st, draft)
 	a.turn_count = t.turns
 	a.total_in_tok = t.in_tokens
 	a.total_out_tok = t.out_tokens
 	a.total_cached_tok = t.cached_tokens
 	t.flags = t.flags & (~2 as u32) // clear unread bit
 
-	if (draft as u64) ~= 0 then
-		local _ld = tab_buf_copy(draft, t.draft.ptr as *const u8, t.draft.len)
-		if draft.len > 0 then
-			a.tui_st._pad = a.tui_st._pad | 1
-		end
-	elseif t.draft.len > 0 and tab_buf_copy(&a.tui_st.busy_draft, t.draft.ptr, t.draft.len) then
-		a.tui_st.busy_cursor = t.draft.len
-		a.tui_st.busy_wrap_width = 0
-	end
-
 	if a.remote_mode == 0 and t.cwd.len > 0 and not buf.bytes_eq(t.cwd.ptr as *const u8, t.cwd.len, a.cwd.ptr as *const u8, a.cwd.len) then
 		local tmp_dir: buf.Buf
 		if buf.buf_init(&tmp_dir, t.cwd.len + 1) then
 			if buf.buf_push_bytes(&tmp_dir, t.cwd.ptr as *const u8, t.cwd.len) and buf.buf_ensure_nul(&tmp_dir) then
 				if host.fs_chdir(tmp_dir.ptr as *const u8) == 0 then
-					if tab_buf_copy(&a.cwd, tmp_dir.ptr as *const u8, tmp_dir.len) and buf.buf_ensure_nul(&a.cwd) then
+					if buf.buf_assign(&a.cwd, tmp_dir.ptr as *const u8, tmp_dir.len) and buf.buf_ensure_nul(&a.cwd) then
 						a.cm_ctx.cwd_cstr = a.cwd.ptr as *const u8
 						local _rb = agent_rebuild_system_prompt(a)
 					end
@@ -9154,7 +8787,7 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 
 	if t.model_spec.len > 0 then
 		if a.remote_mode ~= 0 then
-			local _rm = tab_buf_copy(&a.p_cfg.model, t.model_spec.ptr as *const u8, t.model_spec.len)
+			local _rm = buf.buf_assign(&a.p_cfg.model, t.model_spec.ptr as *const u8, t.model_spec.len)
 			local _rmn = buf.buf_ensure_nul(&a.p_cfg.model)
 		elseif pstore.provider_store_resolve_model(&a.prov_store as *const pstore.ProviderStore, t.model_spec.ptr as *const u8, t.model_spec.len, a.envp, &a.p_cfg) then
 			a.provider_configured = 1
@@ -9183,15 +8816,14 @@ function tab_load_active(a: *AgentState, idx: usize, draft: *buf.Buf)
 end
 
 function tab_switch(a: *AgentState, target_idx: usize, draft: *buf.Buf)
-	if target_idx >= a.tab_count or target_idx == a.active_tab then
+	if target_idx >= a.tabs.count or target_idx == a.tabs.active then
 		return
 	end
 	stop_page(a)
 	stop_road_attach(a)
 	if a.road_silent_relink then stop_road_reconnect(a) end
 	tab_save_active(a, draft as *const buf.Buf)
-	swap_tab_view(a, tab_at(a, a.active_tab))
-	if a.shared then swap_tab_history(a, tab_at(a, a.active_tab)) end
+	swap_tab_view(a, tabs.current(&a.tabs))
 	tab_load_active(a, target_idx, draft)
 end
 
@@ -9202,32 +8834,29 @@ end
 function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usize, draft: *buf.Buf, seed: *buf.Buf): bool
 	stop_page(a)
 	stop_road_attach(a)
-	if a.tab_count > 0 then
+	if a.tabs.count > 0 then
 		tab_save_active(a, draft as *const buf.Buf)
 	end
 	local idx = tab_append_empty(a, title_ptr, title_len)
 	if idx < 0 then
 		return false
 	end
-	local t = tab_at(a, idx as usize)
+	local t = tabs.at(&a.tabs, idx as usize)
 	local created = true
 	if a.remote_mode ~= 0 then
 		if (seed as u64) ~= 0 then created = client.create_json(&a.remote_cli, seed, &t.remote_id)
 		else created = remote_tab_create(a, t) end
 	end
 	if not created then
-		tab_free_fields(t)
-		a.tab_count -= 1
-		a.tabs.len = a.tab_count * sizeof(SessionTab)
+		tabs.remove(&a.tabs, idx as usize)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to create remote session.")
 		return false
 	end
-	swap_tab_view(a, tab_at(a, a.active_tab))
+	swap_tab_view(a, tabs.current(&a.tabs))
 	if a.shared then
-		swap_tab_history(a, tab_at(a, a.active_tab))
 		a.automatic = a.no_session == 0
 	end
-	a.active_tab = idx as usize
+	a.tabs.active = idx as usize
 	context.free(&a.view)
 	a.tui_st.literal_draft = false
 	agent_reset_acp_session(a)
@@ -9251,35 +8880,20 @@ function tab_create_seeded(a: *AgentState, title_ptr: *const u8, title_len: usiz
 end
 
 function tab_reopen(a: *AgentState, draft: *buf.Buf)
-	if a.closed_tabs.len == 0 then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "No closed tabs to reopen.")
-		return
-	end
-	local top = a.closed_tabs.len - sizeof(SessionTab)
-	local saved = &a.closed_tabs.ptr[top] as *SessionTab
-	if not buf.buf_reserve(&a.tabs, sizeof(SessionTab)) then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot allocate a tab.")
-		return
-	end
-	local idx = a.tab_count
-	local slot = &a.tabs.ptr[a.tabs.len] as *SessionTab
-	slot[0] = saved[0]
-	a.closed_tabs.len = top
-	a.tab_count += 1
-	a.tabs.len += sizeof(SessionTab)
-	tab_switch(a, idx, draft)
+	local idx = tabs.reopen(&a.tabs, &a.tui_st)
+	if idx >= 0 then tab_switch(a, idx as usize, draft) end
 end
 
 function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
-	if a.tab_count == 0 or idx >= a.tab_count then
+	if a.tabs.count == 0 or idx >= a.tabs.count then
 		return false
 	end
-	if a.tab_count > 1 and (tab_at(a, idx).flags & 1) ~= 0 then
+	if a.tabs.count > 1 and (tabs.at(&a.tabs, idx).flags & 1) ~= 0 then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Return to the background tab before closing it.")
 		return false
 	end
 	local remember = a.remote_mode == 0 or a.browse
-	if remember and not buf.buf_reserve(&a.closed_tabs, sizeof(SessionTab)) then
+	if remember and not tabs.reserve_closed(&a.tabs) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Cannot save the closed tab.")
 		return false
 	end
@@ -9287,56 +8901,27 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 	stop_page(a)
 	stop_road_attach(a)
 	if a.road_silent_relink then stop_road_reconnect(a) end
-	if a.tab_count == 1 and not tab_create(a, "", 0, draft) then return false end
-	if idx == a.active_tab then
+	if a.tabs.count == 1 and not tab_create(a, "", 0, draft) then return false end
+	if idx == a.tabs.active then
 		if remember then tab_save_active(a, draft) end
-		swap_tab_view(a, tab_at(a, idx))
-		if a.shared then swap_tab_history(a, tab_at(a, idx)) end
+		swap_tab_view(a, tabs.at(&a.tabs, idx))
 	end
-	if remember then
-		// Move ownership, but don't hold journal locks or notification sockets
-		// for closed tabs. Durable tabs load fresh data when reopened.
-		local source = tab_at(a, idx)
-		local saved = &a.closed_tabs.ptr[a.closed_tabs.len] as *SessionTab
-		saved[0] = source[0]
-		a.closed_tabs.len += sizeof(SessionTab)
-		host.mem_zero(source as *u8, sizeof(SessionTab))
-		if a.shared then unlink_tab(saved)
-		else
-			release_queue(saved)
-			if saved.link_fd > 0 then local _close = host.net_close(saved.link_fd as i32) end
-			saved.link_fd = 0
-			buf.buf_clear(&saved.link_buf)
-		end
-		if saved.saved_path.len > 0 or a.browse then
-			free_tab_stream(saved)
-			saved.flags = 0
-			buf.buf_free(&saved.messages); buf.buf_free(&saved.cards); saved.msg_count = 0
-			saved.history_offset = 0; saved.history_loaded = false
-		end
-	end
-	local t = tab_at(a, idx)
+	if remember then tabs.remember(&a.tabs, idx, a.shared, a.browse) end
+	local t = tabs.at(&a.tabs, idx)
 	if a.remote_mode ~= 0 and not a.browse and t.remote_id.len > 0 and (t.flags & 1) == 0 then
 		local _dc = client.client_delete_session(&a.remote_cli as *const client.RemoteClient, t.remote_id.ptr as *const u8, t.remote_id.len)
 	end
-	tab_free_fields(t)
-	local trailing = a.tab_count - idx - 1
-	if trailing > 0 then
-		local src = ((t as u64) + (sizeof(SessionTab) as u64)) as *const u8
-		host.mem_copy(t as *u8, src, trailing * (sizeof(SessionTab) as usize))
-	end
-	a.tab_count = a.tab_count - 1
-	a.tabs.len = a.tab_count * (sizeof(SessionTab) as usize)
+	tabs.remove(&a.tabs, idx)
 
-	if idx == a.active_tab then
+	if idx == a.tabs.active then
 		local new_idx = idx
-		if new_idx >= a.tab_count then
-			new_idx = a.tab_count - 1
+		if new_idx >= a.tabs.count then
+			new_idx = a.tabs.count - 1
 		end
 		tab_load_active(a, new_idx, draft)
 	else
-		if idx < a.active_tab then
-			a.active_tab = a.active_tab - 1
+		if idx < a.tabs.active then
+			a.tabs.active = a.tabs.active - 1
 		end
 		tabs_sync_tui(a)
 	end
@@ -9344,7 +8929,7 @@ function tab_close(a: *AgentState, idx: usize, draft: *buf.Buf): bool
 end
 
 function tab_rename_active(a: *AgentState, name_ptr: *const u8, name_len: usize)
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 then return end
 	local name: buf.Buf
 	if not buf.buf_init(&name, 0) then return end
@@ -9378,7 +8963,7 @@ function tab_rename_active(a: *AgentState, name_ptr: *const u8, name_len: usize)
 			return
 		end
 	elseif not save_record(a, sess.REC_SESSION_INFO, journal.CHAT_TITLE, np, nl) then return end
-	if not tab_buf_copy(&t.title, np, nl) then
+	if not buf.buf_assign(&t.title, np, nl) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to rename chat.")
 		return
 	end
@@ -9387,7 +8972,7 @@ function tab_rename_active(a: *AgentState, name_ptr: *const u8, name_len: usize)
 end
 
 function handle_cmd_tabs(a: *AgentState, draft: *buf.Buf)
-	if a.tab_count == 0 then
+	if a.tabs.count == 0 then
 		return
 	end
 	local menu: tui.TuiMenu
@@ -9402,12 +8987,12 @@ function handle_cmd_tabs(a: *AgentState, draft: *buf.Buf)
 	defer buf.buf_free(&desc)
 
 	local i: usize = 0
-	while i < a.tab_count do
-		local t = tab_at(a, i)
+	while i < a.tabs.count do
+		local t = tabs.at(&a.tabs, i)
 		buf.buf_clear(&lbl)
 		buf.buf_clear(&desc)
-		push_tab_name(&lbl, t)
-		if i == a.active_tab then
+		tabs.push_tab_name(&lbl, t)
+		if i == a.tabs.active then
 			local _n5 = buf.buf_push_cstr(&lbl, " *")
 		end
 		if (t as u64) ~= 0 and t.model_spec.len > 0 then
@@ -9421,8 +9006,8 @@ function handle_cmd_tabs(a: *AgentState, draft: *buf.Buf)
 		i = i + 1
 	end
 
-	local choice = tui.tui_select(&a.tui_st, "Switch Tab", &menu as *const tui.TuiMenu, a.active_tab as i32, true)
-	if choice >= 0 and (choice as usize) < a.tab_count then
+	local choice = tui.tui_select(&a.tui_st, "Switch Tab", &menu as *const tui.TuiMenu, a.tabs.active as i32, true)
+	if choice >= 0 and (choice as usize) < a.tabs.count then
 		tab_switch(a, choice as usize, draft)
 	end
 end
@@ -9444,13 +9029,13 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 	local al = e - s
 
 	if buf.bytes_ieq(ap, al, "next", 4) then
-		if a.tab_count > 1 then
-			tab_switch(a, (a.active_tab + 1) % a.tab_count, draft)
+		if a.tabs.count > 1 then
+			tab_switch(a, (a.tabs.active + 1) % a.tabs.count, draft)
 		end
 		return
 	elseif buf.bytes_ieq(ap, al, "prev", 4) then
-		if a.tab_count > 1 then
-			tab_switch(a, (a.active_tab + a.tab_count - 1) % a.tab_count, draft)
+		if a.tabs.count > 1 then
+			tab_switch(a, (a.tabs.active + a.tabs.count - 1) % a.tabs.count, draft)
 		end
 		return
 	elseif buf.bytes_ieq(ap, al, "new", 3) then
@@ -9469,7 +9054,7 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 		tab_reopen(a, draft)
 		return
 	elseif buf.bytes_ieq(ap, al, "close", 5) then
-		local _cl = tab_close(a, a.active_tab, draft)
+		local _cl = tab_close(a, a.tabs.active, draft)
 		return
 	elseif al > 6 and buf.bytes_ieq(ap, 6, "close ", 6) then
 		local cp = ((ap as u64) + 6) as *const u8
@@ -9479,7 +9064,7 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 			cl = cl - 1
 		end
 		local cnum, cok = buf.parse_u64(cp, cl)
-		if cok and cnum >= 1 and (cnum as usize) <= a.tab_count then
+		if cok and cnum >= 1 and (cnum as usize) <= a.tabs.count then
 			local _cl2 = tab_close(a, (cnum as usize) - 1, draft)
 		else
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Invalid tab index.")
@@ -9494,14 +9079,14 @@ function handle_cmd_tab(a: *AgentState, arg_ptr: *const u8, arg_len: usize, draf
 	end
 
 	local num, nok = buf.parse_u64(ap, al)
-	if nok and num >= 1 and (num as usize) <= a.tab_count then
+	if nok and num >= 1 and (num as usize) <= a.tabs.count then
 		tab_switch(a, (num as usize) - 1, draft)
 		return
 	end
 
 	local i: usize = 0
-	while i < a.tab_count do
-		local t = tab_at(a, i)
+	while i < a.tabs.count do
+		local t = tabs.at(&a.tabs, i)
 		if (t as u64) ~= 0 and t.title.len == al and buf.bytes_ieq(t.title.ptr as *const u8, t.title.len, ap, al) then
 			tab_switch(a, i, draft)
 			return
@@ -9538,7 +9123,7 @@ end
 // Shared journals belong to the server. Fork a committed prefix into a new
 // tab without moving the head seen by other terminals or including a partial turn.
 function fork_snapshot(a: *AgentState, tree: bool, arg: *const u8, n: usize): bool
-	local source = tab_at(a, a.active_tab)
+	local source = tabs.current(&a.tabs)
 	local raw: buf.Buf
 	local body: buf.Buf
 	local text: buf.Buf
@@ -9609,11 +9194,11 @@ function fork_snapshot(a: *AgentState, tree: bool, arg: *const u8, n: usize): bo
 		if not buf.buf_push_cstr(&body, ",\"messages\":[") or not buf.buf_push_bytes(&body, p, size) or not buf.buf_push_cstr(&body, "]}") then return false end
 	end
 	if not tab_create_seeded(a, arg, n, 0 as *buf.Buf, &body) then return false end
-	local dest = tab_at(a, a.active_tab)
-	if a.shared and (not tab_buf_copy(&a.messages, p, size) or not shared_session(a, dest)) then return false end
+	local dest = tabs.current(&a.tabs)
+	if a.shared and (not buf.buf_assign(&a.messages, p, size) or not shared_session(a, dest)) then return false end
 	if not refresh_transcript(a, dest) then return false end
 	if tree then
-		if not tab_buf_copy(&a.tui_st.busy_draft, text.ptr, text.len) then return false end
+		if not buf.buf_assign(&a.tui_st.busy_draft, text.ptr, text.len) then return false end
 		a.tui_st.busy_cursor = text.len
 		a.tui_st.literal_draft = true
 	end
@@ -9657,7 +9242,7 @@ function command_export(a: *AgentState, arg_ptr: *const u8, arg_len: usize)
 	local md: buf.Buf
 	if not buf.buf_init(&md, 1024) then return end
 	defer buf.buf_free(&md)
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local title: *const buf.Buf = 0 as *const buf.Buf
 	if (t as u64) ~= 0 then title = &t.title end
 	if not load_full_history(a, t) then return end
@@ -9774,8 +9359,8 @@ function resume_all(a: *AgentState): bool
 		return true
 	end
 	i = 0
-	while i < a.tab_count do
-		local tab = tab_at(a, i)
+	while i < a.tabs.count do
+		local tab = tabs.at(&a.tabs, i)
 		if buf.bytes_eq(tab.saved_path.ptr as *const u8, tab.saved_path.len, path, e.path_len) then
 			tab_switch(a, i, 0 as *buf.Buf)
 			return true
@@ -9786,7 +9371,7 @@ function resume_all(a: *AgentState): bool
 	local previous: buf.Buf
 	if not buf.buf_init(&previous, a.cwd.len + 1) then return false end
 	defer buf.buf_free(&previous)
-	if not tab_buf_copy(&previous, a.cwd.ptr, a.cwd.len) then return false end
+	if not buf.buf_assign(&previous, a.cwd.ptr, a.cwd.len) then return false end
 	if e.cwd_len > 0 and e.cwd_off + e.cwd_len <= pool.len then
 		local cp = ((pool.ptr as u64) + (e.cwd_off as u64)) as *const u8
 		if not buf.bytes_eq(cp, e.cwd_len, a.cwd.ptr as *const u8, a.cwd.len) then
@@ -10087,17 +9672,17 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if s.lease >= 0 then
 			if not sess.open_locked(&a.session, s.lease, false) then return -1 end
 			a.has_session = 1
-			if not tab_buf_copy(&a.sess_path, s.file.ptr, s.file.len) or not buf.buf_ensure_nul(&a.sess_path) then return -1 end
+			if not buf.buf_assign(&a.sess_path, s.file.ptr, s.file.len) or not buf.buf_ensure_nul(&a.sess_path) then return -1 end
 		end
 		if s.cwd.len > 0 then
 			if not buf.buf_ensure_nul(&s.cwd) or host.fs_chdir(s.cwd.ptr) ~= 0 then return -1 end
-			if not tab_buf_copy(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
+			if not buf.buf_assign(&a.cwd, s.cwd.ptr, s.cwd.len) or not buf.buf_ensure_nul(&a.cwd) then return -1 end
 			a.cm_ctx.cwd_cstr = a.cwd.ptr
 		end
 		clear_model_catalog(a)
 		a.shared_worker = s.local_client
 		// Forked workers must not share the parent's provider cache key.
-		if not tab_buf_copy(&a.p_cfg.cache_key, s.id.ptr, s.id.len) then return -1 end
+		if not buf.buf_assign(&a.p_cfg.cache_key, s.id.ptr, s.id.len) then return -1 end
 		if s.local_client then
 			if s.no_plugins then a.no_plugins = 1 end
 			if s.no_mcp then a.no_mcp = true end
@@ -10105,7 +9690,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			if s.trust then a.trust_project = 1 end
 			if s.reverse then a.acp_reverse = 1 end
 			if s.insecure and s.endpoint.len == 0 then a.p_cfg.insecure_tls = 1 end
-			if s.system.len > 0 then local _sys = tab_buf_copy(&a.sys_override, s.system.ptr, s.system.len) end
+			if s.system.len > 0 then local _sys = buf.buf_assign(&a.sys_override, s.system.ptr, s.system.len) end
 			load_user_settings(a)
 			if a.prov_store_path.len > 0 then
 				local _load = pstore.provider_store_load(&a.prov_store, a.prov_store_path.ptr)
@@ -10116,13 +9701,13 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 			// A per-client endpoint can only use the key supplied with it.
 			// Never redirect a credential from the server's provider store.
 			local start = s.launch_prefix.len
-			if start == 0 or start >= s.model.len or not tab_buf_copy(&a.p_cfg.provider_name, s.model.ptr, start - 1) then return -1 end
+			if start == 0 or start >= s.model.len or not buf.buf_assign(&a.p_cfg.provider_name, s.model.ptr, start - 1) then return -1 end
 			if s.insecure then a.p_cfg.insecure_tls = 1 end
 			a.p_cfg.kind = pstore.wire_cstr_to_kind(s.wire.ptr, s.wire.len)
 			prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
-			if not tab_buf_copy(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
-				not tab_buf_copy(&a.p_cfg.api_key, s.key.ptr, s.key.len) or not buf.buf_ensure_nul(&a.p_cfg.api_key) or
-				not tab_buf_copy(&a.p_cfg.model, ((s.model.ptr as u64) + (start as u64)) as *const u8, s.model.len - start) or not buf.buf_ensure_nul(&a.p_cfg.model) then return -1 end
+			if not buf.buf_assign(&a.p_cfg.base_url, s.endpoint.ptr, s.endpoint.len) or not buf.buf_ensure_nul(&a.p_cfg.base_url) or
+				not buf.buf_assign(&a.p_cfg.api_key, s.key.ptr, s.key.len) or not buf.buf_ensure_nul(&a.p_cfg.api_key) or
+				not buf.buf_assign(&a.p_cfg.model, ((s.model.ptr as u64) + (start as u64)) as *const u8, s.model.len - start) or not buf.buf_ensure_nul(&a.p_cfg.model) then return -1 end
 		elseif s.model.len > 0 and (s.local_client or not buf.bytes_eq(s.model.ptr, s.model.len, ctx.default_spec.ptr, ctx.default_spec.len)) then
 			if not pstore.provider_store_resolve_model(&a.prov_store, s.model.ptr, s.model.len, a.envp, &a.p_cfg) then return -1 end
 		elseif not pstore.saved_provider_apply(&ctx.baseline, a.envp, &a.p_cfg) then return -1
@@ -10305,10 +9890,10 @@ function server_hot_reload(host_ctx: u64, srv: *server.AbraServer, diag: *buf.Bu
 			a.provider_configured = 1
 			ctx.baseline.wire = a.p_cfg.kind
 			ctx.baseline.parallel_tool_calls = a.p_cfg.calls_setting
-			if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
-				not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
-				not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
-				not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return false end
+			if not buf.buf_assign(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
+				not buf.buf_assign(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
+				not buf.buf_assign(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
+				not buf.buf_assign(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return false end
 		else
 			_clear_active_provider(a)
 			if ctx.baseline.api_key.len > 0 then host.mem_zero(ctx.baseline.api_key.ptr, ctx.baseline.api_key.len) end
@@ -10419,8 +10004,8 @@ function shared_locked(a: *AgentState, gate: i64, action: u32): bool
 			// descriptions without unlocking the parent's history writers.
 			if a.has_session ~= 0 then local _file = host.fs_close(a.session.fd) end
 			local j: usize = 0
-			while j < a.tab_count do
-				local tab = tab_at(a, j)
+			while j < a.tabs.count do
+				local tab = tabs.at(&a.tabs, j)
 				if tab.queue_lock > 0 then local _queue = host.fs_close(tab.queue_lock) end
 				if tab.link_fd > 0 then local _link = host.fs_close(tab.link_fd) end
 				j += 1
@@ -10654,10 +10239,10 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	defer pstore.saved_provider_free(&ctx.baseline)
 	ctx.baseline.wire = a.p_cfg.kind
 	ctx.baseline.parallel_tool_calls = a.p_cfg.calls_setting
-	if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
-		not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
-		not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
-		not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return 1 end
+	if not buf.buf_assign(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
+		not buf.buf_assign(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
+		not buf.buf_assign(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
+		not buf.buf_assign(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return 1 end
 	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&ctx as *ServerContext) as u64)
 	defer server.server_free(&srv)
 	srv.envp = a.envp
@@ -10667,7 +10252,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	srv.code_mode = a.p_cfg.enable_chai ~= 0
 	srv.subagents = (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0
 	ctx.default_spec = &srv.default_model
-	if not tab_buf_copy(&srv.default_cwd, a.cwd.ptr, a.cwd.len) or (a.provider_configured ~= 0 and not provider_status_label(&a, &srv.default_model)) then return 1 end
+	if not buf.buf_assign(&srv.default_cwd, a.cwd.ptr, a.cwd.len) or (a.provider_configured ~= 0 and not provider_status_label(&a, &srv.default_model)) then return 1 end
 	if not describe_server(&a, &srv) then return 1 end
 
 	local had_tok = tok_buf.len > 0
@@ -10720,7 +10305,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	if sidx0 >= 0 then
 		local s0 = server.server_session_at(&srv, sidx0 as usize)
 		if (s0 as u64) ~= 0 and a.provider_configured ~= 0 then
-			local _pl0 = tab_buf_copy(&s0.model, srv.default_model.ptr, srv.default_model.len)
+			local _pl0 = buf.buf_assign(&s0.model, srv.default_model.ptr, srv.default_model.len)
 		end
 	end
 
@@ -10768,7 +10353,7 @@ function shell_tick(ctx: u64): bool
 	if a.aborting then return true end
 	if a.remote_cli.cursor[0] ~= 0 then
 		a.aborting = true
-		local t = tab_at(a, a.active_tab)
+		local t = tabs.current(&a.tabs)
 		if client.control_start(&a.ctrl_job, &a.remote_cli, &t.remote_id, "/abort", client.CTRL_ABORT) then return false end
 	end
 	return true
@@ -10803,7 +10388,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		if ctx.a.turn_metrics.accepted_ns == 0 then
 			ctx.a.turn_metrics.accepted_ns = host.time_mono_ns()
 		end
-		local tab = tab_at(ctx.a, ctx.a.active_tab)
+		local tab = tabs.current(&ctx.a.tabs)
 		local tid_prompt = session_counter(doc, "turnId")
 		local same_turn = false
 		if tid_prompt > 0 then
@@ -10819,7 +10404,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 					metrics.turn_set_request(&ctx.a.turn_metrics, rid_prompt.ptr as *const u8, rid_prompt.len)
 				end
 				if (tab as u64) ~= 0 and tab.pending_request_id.len == 0 then
-					local _cp = tab_buf_copy(&tab.pending_request_id, rid_prompt.ptr as *const u8, rid_prompt.len)
+					local _cp = buf.buf_assign(&tab.pending_request_id, rid_prompt.ptr as *const u8, rid_prompt.len)
 				end
 			end
 		end
@@ -10846,7 +10431,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 				local meta = json.json_obj_get(doc, 0, "response", 8)
 				if not transcript.response_fields(doc, meta, &m_model, &m_agent, &m_wall) then
 					local _dm = display_spec(&m_model, ctx.a.tui_st.model_label.ptr, ctx.a.tui_st.model_label.len, false)
-					local _da = tab_buf_copy(&m_agent, ctx.a.active_agent_name.ptr, ctx.a.active_agent_name.len)
+					local _da = buf.buf_assign(&m_agent, ctx.a.active_agent_name.ptr, ctx.a.active_agent_name.len)
 					if ctx.started_ns > 0 then m_wall = (host.time_mono_ns() - ctx.started_ns) / 1000000 end
 				end
 				tui.tui_response_meta(&ctx.a.tui_st, mp, &m_agent, &m_model, m_wall)
@@ -10939,7 +10524,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		read_metrics(ctx.a, doc)
 		ctx.saw_done = 1
 		if ctx.to_tui ~= 0 and json.json_obj_get(doc, 0, "startMessage", 12) >= 0 then
-			local tab = tab_at(ctx.a, ctx.a.active_tab)
+			local tab = tabs.current(&ctx.a.tabs)
 			local first = session_counter(doc, "startMessage")
 			if tab.displayed_end == 0 or tab.displayed_end ~= first then tab.displayed_from = first end
 			tab.displayed_end = session_counter(doc, "endMessage")
@@ -10975,7 +10560,7 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 				if ctx.to_tui ~= 0 then tui.tui_stream_delta(&ctx.a.tui_st, tmp.ptr, tmp.len)
 				else local _w1 = host.fd_write_all(host.STDOUT_FD, tmp.ptr, tmp.len) end
 			end
-			if (ctx.out_final as u64) ~= 0 and not tab_buf_copy(ctx.out_final, tmp.ptr, tmp.len) then return 1 end
+			if (ctx.out_final as u64) ~= 0 and not buf.buf_assign(ctx.out_final, tmp.ptr, tmp.len) then return 1 end
 		end
 		return 0
 	end
@@ -11117,7 +10702,7 @@ function directory_page(a: *AgentState, cwd: *buf.Buf, prefetched: *client.Prefe
 		return 1
 	end
 	if choice < first_child then
-		if not tab_buf_copy(cwd, parent.ptr, parent.len) then client.prefetch_cancel(prefetched); return -1 end
+		if not buf.buf_assign(cwd, parent.ptr, parent.len) then client.prefetch_cancel(prefetched); return -1 end
 	else
 		client.prefetch_cancel(prefetched)
 		if cwd.ptr[cwd.len - 1] ~= 47 and not buf.buf_push_byte(cwd, 47) then return -1 end
@@ -11291,8 +10876,8 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 	end
 	if a.remote_cli.road then tui.road_load(&a.tui_st, "Linking the event stream...") end
 	local i: usize = 0
-	while i < a.tab_count do
-		local existing = tab_at(a, i)
+	while i < a.tabs.count do
+		local existing = tabs.at(&a.tabs, i)
 		if buf.bytes_eq(existing.remote_id.ptr, existing.remote_id.len, field.ptr, field.len) then
 			if existing.link_fd <= 0 then
 				existing.history_loaded = false
@@ -11300,7 +10885,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 				existing.link_fd = client.link_session(&a.remote_cli, a.shared_port, &field)
 				if existing.link_fd < 0 then return -1 end
 			end
-			if i == a.active_tab and existing.cursor == 0 and not refresh_transcript(a, existing) then return -1 end
+			if i == a.tabs.active and existing.cursor == 0 and not refresh_transcript(a, existing) then return -1 end
 			tab_switch(a, i, 0 as *buf.Buf)
 			return 1
 		end
@@ -11313,7 +10898,7 @@ function browse_session_page(a: *AgentState, heading: *const u8): i32
 	if fd < 0 then return attach_error end
 	local idx = tab_append_empty(a, "", 0)
 	if idx < 0 then local _close = host.net_close(fd as i32); return attach_error end
-	local t = tab_at(a, idx as usize)
+	local t = tabs.at(&a.tabs, idx as usize)
 	t.link_fd = fd
 	t.initial_page = page; host.mem_zero(&page as *u8, sizeof(buf.Buf))
 	local old = t.remote_id; t.remote_id = field; field = old
@@ -11358,13 +10943,13 @@ function remote_populate_tabs(a: *AgentState)
 						if id_b.len > 0 then
 							local tidx = tab_append_empty(a, title_b.ptr as *const u8, title_b.len)
 							if tidx >= 0 then
-								local t = tab_at(a, tidx as usize)
-								local _cr = tab_buf_copy(&t.remote_id, id_b.ptr as *const u8, id_b.len)
+								local t = tabs.at(&a.tabs, tidx as usize)
+								local _cr = buf.buf_assign(&t.remote_id, id_b.ptr as *const u8, id_b.len)
 								if cwd_b.len > 0 then
-									local _cc = tab_buf_copy(&t.cwd, cwd_b.ptr as *const u8, cwd_b.len)
+									local _cc = buf.buf_assign(&t.cwd, cwd_b.ptr as *const u8, cwd_b.len)
 								end
 								if mod_b.len > 0 then
-									local _cm = tab_buf_copy(&t.model_spec, mod_b.ptr as *const u8, mod_b.len)
+									local _cm = buf.buf_assign(&t.model_spec, mod_b.ptr as *const u8, mod_b.len)
 								end
 								t.turns = json.positive_field(&doc, oidx, "turns", 0)
 								t.in_tokens = json.positive_field(&doc, oidx, "in_tokens", 0)
@@ -11386,16 +10971,16 @@ function remote_populate_tabs(a: *AgentState)
 		json.json_doc_free(&doc)
 	end
 
-	if a.tab_count == 0 then
+	if a.tabs.count == 0 then
 		local tidx0 = tab_append_empty(a, "", 0)
 		if tidx0 >= 0 then
-			local t0 = tab_at(a, tidx0 as usize)
+			local t0 = tabs.at(&a.tabs, tidx0 as usize)
 			local _cs = remote_tab_create(a, t0)
 		end
 	end
-	if a.tab_count > 0 then
-		a.active_tab = 0
-		local t0 = tab_at(a, 0)
+	if a.tabs.count > 0 then
+		a.tabs.active = 0
+		local t0 = tabs.at(&a.tabs, 0)
 		if (t0 as u64) ~= 0 then
 			a.turn_count = t0.turns
 			a.total_in_tok = t0.in_tokens
@@ -11403,7 +10988,7 @@ function remote_populate_tabs(a: *AgentState)
 			a.total_cached_tok = t0.cached_tokens
 			a.view.used = t0.used; a.view.window = t0.window
 			if t0.model_spec.len > 0 then
-				local _cm0 = tab_buf_copy(&a.p_cfg.model, t0.model_spec.ptr as *const u8, t0.model_spec.len)
+				local _cm0 = buf.buf_assign(&a.p_cfg.model, t0.model_spec.ptr as *const u8, t0.model_spec.len)
 				local _cm0n = buf.buf_ensure_nul(&a.p_cfg.model)
 			end
 		end
@@ -11414,7 +10999,7 @@ function session_counter(doc: *const json.JsonDoc, key: *const u8): u64
 	return json.positive_field(doc, 0, key, 0)
 end
 
-function apply_turn_snapshot(a: *AgentState, t: *SessionTab, doc: *const json.JsonDoc): bool
+function apply_turn_snapshot(a: *AgentState, t: *tabs.SessionTab, doc: *const json.JsonDoc): bool
 	local cursor = session_counter(doc, "turnCursor")
 	if cursor == 0 then return true end
 	local frame = json.json_arr_get(doc, json.json_obj_get(doc, 0, "turnFrames", 10), 0)
@@ -11442,11 +11027,11 @@ function apply_turn_snapshot(a: *AgentState, t: *SessionTab, doc: *const json.Js
 	return true
 end
 
-function refresh_transcript(a: *AgentState, t: *SessionTab): bool
+function refresh_transcript(a: *AgentState, t: *tabs.SessionTab): bool
 	return fetch_transcript(a, t, not t.history_loaded, t.history_offset, true, false)
 end
 
-function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u64, refresh: bool, background: bool): bool
+function fetch_transcript(a: *AgentState, t: *tabs.SessionTab, recent: bool, start: u64, refresh: bool, background: bool): bool
 	local incremental = refresh and not recent and t.history_epoch ~= 0
 	local data: buf.Buf
 	local _init = buf.buf_init(&data, 0)
@@ -11533,7 +11118,7 @@ function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u
 		end
 	elseif changed or count ~= a.msg_count or (t.history_epoch ~= 0 and epoch ~= t.history_epoch) or t.saw_delta ~= 0 then
 		buf.buf_clear(&a.cards)
-		if not transcript.mirror_cards(&a.cards, &doc) or not tab_buf_copy(&a.messages, ptr, len) then return false end
+		if not transcript.mirror_cards(&a.cards, &doc) or not buf.buf_assign(&a.messages, ptr, len) then return false end
 		a.msg_count = count
 		t.history_offset = offset
 		t.rebuilt = true
@@ -11554,7 +11139,7 @@ function fetch_transcript(a: *AgentState, t: *SessionTab, recent: bool, start: u
 	return true
 end
 
-function load_full_history(a: *AgentState, t: *SessionTab): bool
+function load_full_history(a: *AgentState, t: *tabs.SessionTab): bool
 	if (t as u64) == 0 then return false end
 	if t.history_offset == 0 and not t.compact_tools and not t.refresh_needed then return true end
 	if fetch_transcript(a, t, false, 0, false, false) and t.history_offset == 0 and not t.compact_tools then return true end
@@ -11564,7 +11149,7 @@ end
 
 function load_output(ctx: u64, key: u64, out: *buf.Buf): bool
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local pending = a.page_read.stack.base ~= 0
 	stop_page(a)
 	defer do if pending and not start_refresh(a, t) then print_stderr("abra: could not restart session refresh.\n") end end
@@ -11583,7 +11168,7 @@ end
 
 function load_older(ctx: u64)
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 or t.history_offset == 0 or a.tui_st.spinner_active ~= 0 then return end
 	stop_page(a)
 	local scroll = a.tui_st.tx_scroll
@@ -11731,7 +11316,7 @@ function stop_road_reconnect(a: *AgentState)
 	a.tui_st.on_cancel_reconnect = nil
 end
 
-function build_refresh_query(a: *AgentState, t: *SessionTab, out: *buf.Buf): bool
+function build_refresh_query(a: *AgentState, t: *tabs.SessionTab, out: *buf.Buf): bool
 	buf.buf_clear(out)
 	local recent = not t.history_loaded
 	local incremental = not recent and t.history_epoch ~= 0
@@ -11764,7 +11349,7 @@ function on_road_attach(ctx: u64): bool
 	a.tui_st.update_fd = 0
 	a.tui_st.on_update = on_session_update
 	a.tui_st.on_cancel_reconnect = nil
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	// Reject stale completions (e.g. tab switched or closed while attach was in flight).
 	if gen ~= a.attach_gen or (t as u64) == 0 or not buf.bytes_eq(t.remote_id.ptr, t.remote_id.len, sess_id.ptr, sess_id.len) then
 		if fd > 0 then local _cl = host.net_close(fd as i32) end
@@ -11807,7 +11392,7 @@ function on_road_attach(ctx: u64): bool
 	return true
 end
 
-function start_road_attach(a: *AgentState, t: *SessionTab, silent: bool, res_ok: u8): bool
+function start_road_attach(a: *AgentState, t: *tabs.SessionTab, silent: bool, res_ok: u8): bool
 	stop_road_attach(a)
 	local query: buf.Buf
 	if not buf.buf_init(&query, 64) then return false end
@@ -11837,7 +11422,7 @@ end
 
 function on_road_reconnect(ctx: u64): bool
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local was_silent = a.road_silent_relink
 	local res: RoadReconnectResult
 	host.mem_zero(&res as *u8, sizeof(RoadReconnectResult))
@@ -11884,9 +11469,9 @@ function on_road_reconnect(ctx: u64): bool
 		if not (was_silent and res.ok == 2) then
 			// Reset inactive tabs' stale link sockets only on full reconnect (lease/endpoint change).
 			local ti: usize = 0
-			while ti < a.tab_count do
-				if ti ~= a.active_tab then
-					local other = tab_at(a, ti)
+			while ti < a.tabs.count do
+				if ti ~= a.tabs.active then
+					local other = tabs.at(&a.tabs, ti)
 					if other.link_fd > 0 then local _ocl = host.net_close(other.link_fd as i32) end
 					other.link_fd = 0
 					buf.buf_clear(&other.link_buf)
@@ -11950,7 +11535,7 @@ function on_road_reconnect(ctx: u64): bool
 end
 
 // Non-blocking background reconnect: keeps the composer live and preserves the user's draft.
-function start_road_reconnect(a: *AgentState, t: *SessionTab, silent: bool)
+function start_road_reconnect(a: *AgentState, t: *tabs.SessionTab, silent: bool)
 	stop_road_reconnect(a)
 	stop_page(a)
 	client.prefetch_cancel(&a.prefetch_sessions)
@@ -12037,13 +11622,13 @@ function start_road_reconnect(a: *AgentState, t: *SessionTab, silent: bool)
 	a.tui_st.on_cancel_reconnect = cancel_road_reconnect
 end
 
-function reconnect_road(a: *AgentState, t: *SessionTab)
+function reconnect_road(a: *AgentState, t: *tabs.SessionTab)
 	start_road_reconnect(a, t, false)
 end
 
 // Explicit URLs have no idle link or local discovery. Retry only the read,
 // never the prompt, and keep the original endpoint and session identity.
-function reconnect_remote(a: *AgentState, t: *SessionTab)
+function reconnect_remote(a: *AgentState, t: *tabs.SessionTab)
 	local info: buf.Buf
 	local _init = buf.buf_init(&info, 0)
 	defer buf.buf_free(&info)
@@ -12074,14 +11659,14 @@ function reconnect_shared(a: *AgentState, restart: bool)
 	end
 	// Inactive tabs rebind from their own history and options when selected.
 	local i: usize = 0
-	while i < a.tab_count do
-		unlink_tab(tab_at(a, i))
+	while i < a.tabs.count do
+		tabs.unlink_tab(tabs.at(&a.tabs, i))
 		i += 1
 	end
 	a.tui_st.update_fd = 0
 	clear_model_catalog(a)
 	if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	while true do
 		a.shared_port = 0
 		if shared_session(a, t) then
@@ -12089,7 +11674,7 @@ function reconnect_shared(a: *AgentState, restart: bool)
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reconnected. Send a prompt to continue.")
 			return
 		end
-		unlink_tab(t)
+		tabs.unlink_tab(t)
 		if not tui.reconnect_wait(&a.tui_st) then
 			a.shared_port = 0
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Disconnected. Use /restart to start the shared server.")
@@ -12101,13 +11686,13 @@ end
 function stop_page(a: *AgentState)
 	if a.page_read.stack.base == 0 then return end
 	local _stopped = client.finish_page(&a.page_read, 0 as *buf.Buf)
-	if a.tab_count > 0 then a.tui_st.update_fd = tab_at(a, a.active_tab).link_fd else a.tui_st.update_fd = 0 end
+	if a.tabs.count > 0 then a.tui_st.update_fd = tabs.current(&a.tabs).link_fd else a.tui_st.update_fd = 0 end
 	a.tui_st.on_update = on_session_update
 end
 
 function page_ready(ctx: u64): bool
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	a.tui_st.update_fd = t.link_fd
 	a.tui_st.on_update = on_session_update
 	if not client.finish_page(&a.page_read, &t.initial_page) or not refresh_transcript(a, t) then
@@ -12118,7 +11703,7 @@ function page_ready(ctx: u64): bool
 	return true
 end
 
-function start_refresh(a: *AgentState, t: *SessionTab): bool
+function start_refresh(a: *AgentState, t: *tabs.SessionTab): bool
 	t.refresh_needed = true
 	if not fetch_transcript(a, t, not t.history_loaded, t.history_offset, true, true) then return false end
 	a.tui_st.update_fd = a.page_read.done
@@ -12128,7 +11713,7 @@ end
 
 function on_session_update(ctx: u64): bool
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	local bytes: [4096]u8
 	local n = host.net_recv_some(t.link_fd, &bytes[0], 4096)
 	if n == -11 or n == -4 then return false end
@@ -12218,7 +11803,7 @@ function on_session_update(ctx: u64): bool
 				buf.buf_clear(&a.remote_cli.capabilities)
 				clear_model_catalog(a)
 				local ti: usize = 0
-				while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+				while ti < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, ti).server_options); ti += 1 end
 			end
 			if pairing_pending and not road_admin(a, false, true, 0 as *const u8) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.")
@@ -12277,16 +11862,16 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	if not buf.buf_push_bytes(&next, path, len) or not buf.buf_ensure_nul(&next) then return false end
 	local old = a.sess_path; a.sess_path = next; next = old
 	// --continue binds when the initial tab is created.
-	if a.tab_count == 0 then return true end
-	local t = tab_at(a, a.active_tab)
-	local pending: SessionTab
-	host.mem_zero(&pending as *u8, sizeof(SessionTab))
-	defer tab_free_fields(&pending)
+	if a.tabs.count == 0 then return true end
+	local t = tabs.current(&a.tabs)
+	local pending: tabs.SessionTab
+	host.mem_zero(&pending as *u8, sizeof(tabs.SessionTab))
+	defer tabs.free_tab(&pending)
 	if not shared_session(a, &pending) then
 		old = a.sess_path; a.sess_path = next; next = old
 		return false
 	end
-	release_queue(t)
+	tabs.release_queue(t)
 	t.history_offset = pending.history_offset
 	t.history_loaded = pending.history_loaded
 	t.history_epoch = pending.history_epoch
@@ -12309,7 +11894,7 @@ function resume_shared(a: *AgentState, path: *const u8, len: usize): bool
 	return true
 end
 
-function shared_session(a: *AgentState, t: *SessionTab): bool
+function shared_session(a: *AgentState, t: *tabs.SessionTab): bool
 	if a.shared_port == 0 then
 		client.prefetch_cancel(&a.prefetch_sessions)
 		client.prefetch_cancel(&a.prefetch_models)
@@ -12368,10 +11953,10 @@ function shared_session(a: *AgentState, t: *SessionTab): bool
 		buf.buf_clear(&t.link_buf)
 		if from_disk then t.link_fd = client.link_snapshot(&a.remote_cli, a.shared_port, &t.remote_id, &t.initial_page)
 		else t.link_fd = client.link_session(&a.remote_cli, a.shared_port, &t.remote_id) end
-		if t.link_fd < 0 then buf.buf_clear(&t.initial_page); unlink_tab(t); return false end
-		if from_disk and not refresh_transcript(a, t) then unlink_tab(t); return false end
+		if t.link_fd < 0 then buf.buf_clear(&t.initial_page); tabs.unlink_tab(t); return false end
+		if from_disk and not refresh_transcript(a, t) then tabs.unlink_tab(t); return false end
 	end
-	return tab_buf_copy(&t.server_options, body.ptr, public_len)
+	return buf.buf_assign(&t.server_options, body.ptr, public_len)
 end
 
 function remote_session_busy(a: *AgentState): bool
@@ -12381,7 +11966,7 @@ end
 // Recover from a 409 "session busy" race without dropping prompts or spin-looping.
 // Only auto-queues when a live streaming turn is confirmed so interactive() blocks
 // in follow mode instead of tight-looping on a non-streaming busy/writing state.
-function recover_busy_prompt(a: *AgentState, t: *SessionTab, prompt_ptr: *const u8, prompt_len: usize): i32
+function recover_busy_prompt(a: *AgentState, t: *tabs.SessionTab, prompt_ptr: *const u8, prompt_len: usize): i32
 	buf.buf_clear(&t.pending_request_id)
 	local rt_ok = refresh_transcript(a, t)
 	if rt_ok and not t.rebuilt then transcript.replay_from(&a.tui_st, &a.messages, &a.cards, t.history_offset) end
@@ -12396,7 +11981,7 @@ function recover_busy_prompt(a: *AgentState, t: *SessionTab, prompt_ptr: *const 
 			local qid = tui.tui_queue_next_id(&a.tui_st)
 			if tui.tui_queue_add_raw(&a.tui_st, qid, tui.TUI_QUEUE_FOLLOW_UP, tui.TUI_QUEUE_PENDING, prompt_ptr, prompt_len) then
 				local _qs = pending_save(a)
-			elseif tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
+			elseif buf.buf_assign(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
 				a.tui_st.busy_cursor = prompt_len
 				a.tui_st.busy_wrap_width = 0
 				a.tui_st.literal_draft = true
@@ -12415,7 +12000,7 @@ function recover_busy_prompt(a: *AgentState, t: *SessionTab, prompt_ptr: *const 
 		local _rel2 = tui.tui_queue_release(&a.tui_st, a.queue_dispatch_id)
 		a.queue_dispatch_id = 0
 		tui.tui_queue_restore(&a.tui_st)
-	elseif prompt_len > 0 and tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
+	elseif prompt_len > 0 and buf.buf_assign(&a.tui_st.busy_draft, prompt_ptr, prompt_len) then
 		a.tui_st.busy_cursor = prompt_len
 		a.tui_st.busy_wrap_width = 0
 		a.tui_st.literal_draft = true
@@ -12448,12 +12033,12 @@ end
 
 function save_remote_allonsy(ctx: u64, previous: *buf.Buf, data: *const u8, n: usize): bool
 	local a = ctx as *AgentState
-	local t = tab_at(a, a.active_tab)
-	return client.save_allonsy(&a.remote_cli, &t.remote_id, previous, data, n) and tab_buf_copy(previous, data, n)
+	local t = tabs.current(&a.tabs)
+	return client.save_allonsy(&a.remote_cli, &t.remote_id, previous, data, n) and buf.buf_assign(previous, data, n)
 end
 
 function remote_allonsy(a: *AgentState): bool
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 or t.remote_id.len == 0 then return false end
 	local page: buf.Buf
 	local settings: buf.Buf
@@ -12492,7 +12077,7 @@ function command_mcp(a: *AgentState, line: *const buf.Buf)
 	defer buf.buf_free(&name)
 	defer buf.buf_free(&out)
 	if reconnect and line.len > 15 then ok = ok and buf.buf_push_bytes(&name, &line.ptr[15], line.len - 15) end
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if a.shared or a.remote_mode ~= 0 then
 		if (t as u64) == 0 or (a.shared and t.remote_id.len == 0 and not shared_session(a, t)) or t.remote_id.len == 0 then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Session unavailable.")
@@ -12545,7 +12130,7 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 			a.plugins_rt.needs_prompt_rebuild = 0
 			if a.shared then
 				local i: usize = 0
-				while i < a.tab_count do buf.buf_clear(&tab_at(a, i).server_options); i += 1 end
+				while i < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, i).server_options); i += 1 end
 			end
 			if not agent_rebuild_system_prompt(a) then tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to rebuild system prompt.") end
 		end
@@ -12559,7 +12144,7 @@ function busy_command(ctx: u64, action: u32): bool
 	local a = ctx as *AgentState
 	local ui = &a.tui_st
 	local line = &ui.busy_draft
-	local tab = tab_at(a, a.active_tab)
+	local tab = tabs.current(&a.tabs)
 	local server_turn = (tab as u64) ~= 0 and (tab.flags & 1) ~= 0
 	if action == tui.TUI_ACT_SUBMIT then
 		if exit_command(line) then
@@ -12610,7 +12195,7 @@ function busy_command(ctx: u64, action: u32): bool
 	end
 	if action >= tui.TUI_ACT_TAB_GOTO_BASE then
 		local idx = (action - tui.TUI_ACT_TAB_GOTO_BASE) as usize
-		if idx >= a.tab_count or idx == a.active_tab then return false end
+		if idx >= a.tabs.count or idx == a.tabs.active then return false end
 	end
 	ui.busy_action = action
 	// Slash actions are consumed by the outer dispatcher after SSE unwinds.
@@ -12643,7 +12228,7 @@ function _server_tick(ctx: u64): bool
 	end
 	if a.abort_pending and not client.control_active(&a.ctrl_job) then
 		a.abort_pending = false
-		local active = tab_at(a, a.active_tab)
+		local active = tabs.current(&a.tabs)
 		return not client.control_start(&a.ctrl_job, &a.remote_cli, &active.remote_id, "/abort", client.CTRL_ABORT)
 	end
 	if a.aborting then return false end
@@ -12651,7 +12236,7 @@ function _server_tick(ctx: u64): bool
 	if not a.stream_ready then return false end
 	local pending = tui.tui_queue_has_steer(&a.tui_st)
 	if a.steering ~= pending and not client.control_active(&a.ctrl_job) then
-		local t = tab_at(a, a.active_tab)
+		local t = tabs.current(&a.tabs)
 		a.steering = pending
 		local action = "/steer"
 		local kind = client.CTRL_STEER
@@ -12672,7 +12257,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	local suspended = false
 	defer do
 		if not suspended then
-			local cur_t = tab_at(a, a.active_tab)
+			local cur_t = tabs.current(&a.tabs)
 			if (cur_t as u64) ~= 0 then
 				buf.buf_clear(&cur_t.stream_msg_text)
 				cur_t.stream_msg_started_ns = 0
@@ -12683,7 +12268,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 		end
 	end
 	a.ui_progress.cancelled = false
-	local t = tab_at(a, a.active_tab)
+	local t = tabs.current(&a.tabs)
 	if (t as u64) == 0 then
 		return -1
 	end
@@ -12715,7 +12300,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	defer buf.buf_free(&files)
 	if not a.following and (skill as u64) == 0 and not attachments.upload(&a.home, prompt_ptr, prompt_len, &files) then
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Attachment unavailable. Reattach the file before sending.")
-		if a.queue_dispatch_id == 0 then local _keep = tab_buf_copy(&a.tui_st.busy_draft, prompt_ptr, prompt_len); a.tui_st.busy_cursor = prompt_len end
+		if a.queue_dispatch_id == 0 then local _keep = buf.buf_assign(&a.tui_st.busy_draft, prompt_ptr, prompt_len); a.tui_st.busy_cursor = prompt_len end
 		return -1
 	end
 	buf.buf_clear(out_final)
@@ -12925,7 +12510,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if not t.rebuilt and out_final.len > 0 then
 		if rctx.model.len == 0 then
 			local _model = display_spec(&rctx.model, a.tui_st.model_label.ptr, a.tui_st.model_label.len, false)
-			local _agent = tab_buf_copy(&rctx.agent, a.active_agent_name.ptr, a.active_agent_name.len)
+			local _agent = buf.buf_assign(&rctx.agent, a.active_agent_name.ptr, a.active_agent_name.len)
 			rctx.wall_ms = (host.time_mono_ns() - rctx.started_ns) / 1000000
 		end
 		tui.tui_response_meta(&a.tui_st, out_final, &rctx.agent, &rctx.model, rctx.wall_ms)
@@ -13686,8 +13271,8 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		remote_populate_tabs(a)
 	else
 		if tab_append_empty(a, "", 0) < 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
-		a.active_tab = 0
-		local first = tab_at(a, 0)
+		a.tabs.active = 0
+		local first = tabs.at(&a.tabs, 0)
 		first.explicit_file = not a.automatic and a.no_session == 0 and a.sess_path.len > 0
 		if not shared_session(a, first) then
 			print_stderr("Failed to register shared Abra session. Check journal access and server version.\n")
@@ -13720,11 +13305,11 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 	sync_tui_status(a)
 	tabs_sync_tui(a)
 	append_tui_banner(a)
-	if a.remote_mode ~= 0 and a.tab_count > 0 then
+	if a.remote_mode ~= 0 and a.tabs.count > 0 then
 		if a.browse and a.remote_cli.road then
 			tui.road_load(&a.tui_st, "Replaying the remote journal...")
 		end
-		local loaded = refresh_transcript(a, tab_at(a, 0))
+		local loaded = refresh_transcript(a, tabs.at(&a.tabs, 0))
 		if not loaded and a.browse then
 			if not a.remote_cli.road then tui.tui_leave(&a.tui_st); print_stderr("Cannot load the selected shared session.\n") end
 			return 1
@@ -13741,14 +13326,14 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 
 	while true do
 		sync_tui_status(a)
-		local active = tab_at(a, a.active_tab)
+		local active = tabs.current(&a.tabs)
 		local pending_action = a.tui_st.busy_action
 		a.tui_st.busy_action = 0
 		if (active as u64) == 0 then print_stderr("Cannot open chat tab.\n"); return 1 end
 		if pending_action == 0 and (active.flags & 1) ~= 0 then
 			if (a.tui_st._pad & 1) ~= 0 then
 				a.tui_st._pad = a.tui_st._pad & (~1 as u32)
-				if not tab_buf_copy(&a.tui_st.busy_draft, line.ptr, line.len) then return 1 end
+				if not buf.buf_assign(&a.tui_st.busy_draft, line.ptr, line.len) then return 1 end
 				a.tui_st.busy_cursor = line.len
 				a.tui_st.busy_wrap_width = 0
 				tui.update_busy_commands(&a.tui_st)
@@ -13792,8 +13377,9 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			end
 		end
 		if active.remote_id.len > 0 and not active.queue_checked and a.no_session == 0 then
-			active.queue_checked = true
-			if active.queue_lock == 0 and not pending_restore_sidecar(a) then
+			local scope: tabs.QueueScope
+			queue_scope(a, &scope)
+			if not tabs.restore_queue(active, &a.tui_st, &scope) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Cannot restore this terminal's pending messages.")
 			end
 		end
@@ -13805,7 +13391,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 		local act = tui.TUI_ACT_SUBMIT
 		if pending_action ~= 0 then
 			act = pending_action
-			if not tab_buf_copy(&line, a.tui_st.busy_draft.ptr, a.tui_st.busy_draft.len) then return 1 end
+			if not buf.buf_assign(&line, a.tui_st.busy_draft.ptr, a.tui_st.busy_draft.len) then return 1 end
 			if act ~= tui.TUI_ACT_SUBMIT then a.tui_st._pad = a.tui_st._pad | 1 end
 			buf.buf_clear(&a.tui_st.busy_draft)
 			a.tui_st.busy_cursor = 0
@@ -13840,13 +13426,13 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _tn = tab_create(a, "" as *const u8, 0, &line)
 			continue
 		elseif act == tui.TUI_ACT_TAB_NEXT then
-			if a.tab_count > 1 then
-				tab_switch(a, (a.active_tab + 1) % a.tab_count, &line)
+			if a.tabs.count > 1 then
+				tab_switch(a, (a.tabs.active + 1) % a.tabs.count, &line)
 			end
 			continue
 		elseif act == tui.TUI_ACT_TAB_PREV then
-			if a.tab_count > 1 then
-				tab_switch(a, (a.active_tab + a.tab_count - 1) % a.tab_count, &line)
+			if a.tabs.count > 1 then
+				tab_switch(a, (a.tabs.active + a.tabs.count - 1) % a.tabs.count, &line)
 			end
 			continue
 		elseif act == tui.TUI_ACT_TAB_REOPEN then
@@ -13857,7 +13443,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif act >= tui.TUI_ACT_TAB_GOTO_BASE then
 			local gidx = (act - tui.TUI_ACT_TAB_GOTO_BASE) as usize
-			if gidx < a.tab_count then
+			if gidx < a.tabs.count then
 				tab_switch(a, gidx, &line)
 			end
 			continue
@@ -13900,7 +13486,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		end
 		if literal then
-			local lit_tab = tab_at(a, a.active_tab)
+			local lit_tab = tabs.current(&a.tabs)
 			if (lit_tab as u64) ~= 0 then buf.buf_clear(&lit_tab.draft) end
 			local _queued = agent_run_prompt(a, line.ptr, line.len, final)
 			if a.queue_dispatch_id ~= 0 then
@@ -14005,7 +13591,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 				prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
 				if a.shared or a.remote_mode ~= 0 then
 					local ti: usize = 0
-					while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+					while ti < a.tabs.count do buf.buf_clear(&tabs.at(&a.tabs, ti).server_options); ti += 1 end
 				end
 				sync_tui_status(a)
 				if srv_unsupported then
@@ -14032,7 +13618,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/pivot", 6) then
 			if a.remote_mode ~= 0 or not a.automatic then
-				local t = tab_at(a, a.active_tab)
+				local t = tabs.current(&a.tabs)
 				local reset = "{\"reset\":true,\"title\":\"\"}"
 				if (t as u64) == 0 or not client.client_patch_session(&a.remote_cli, t.remote_id.ptr, t.remote_id.len, reset, buf.cstr_len(reset)) then
 					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Remote conversation reset failed.")
@@ -14201,7 +13787,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _sd1 = buf.buf_init(&sw_d1, 0)
 			handle_cmd_tabs(a, &sw_d1)
 			if sw_d1.len > 0 then
-				local _cd1 = tab_buf_copy(&line, sw_d1.ptr as *const u8, sw_d1.len)
+				local _cd1 = buf.buf_assign(&line, sw_d1.ptr as *const u8, sw_d1.len)
 			end
 			buf.buf_free(&sw_d1)
 			continue
@@ -14210,7 +13796,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _sd2 = buf.buf_init(&sw_d2, 0)
 			handle_cmd_tabs(a, &sw_d2)
 			if sw_d2.len > 0 then
-				local _cd2 = tab_buf_copy(&line, sw_d2.ptr as *const u8, sw_d2.len)
+				local _cd2 = buf.buf_assign(&line, sw_d2.ptr as *const u8, sw_d2.len)
 			end
 			buf.buf_free(&sw_d2)
 			continue
@@ -14219,7 +13805,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _sd3 = buf.buf_init(&sw_d3, 0)
 			handle_cmd_tab(a, ((line.ptr as u64) + 5) as *const u8, line.len - 5, &sw_d3)
 			if sw_d3.len > 0 then
-				local _cd3 = tab_buf_copy(&line, sw_d3.ptr as *const u8, sw_d3.len)
+				local _cd3 = buf.buf_assign(&line, sw_d3.ptr as *const u8, sw_d3.len)
 			end
 			buf.buf_free(&sw_d3)
 			continue
@@ -14274,7 +13860,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unknown or malformed command. Use /help for commands.")
 			continue
 		end
-		local sent_tab = tab_at(a, a.active_tab)
+		local sent_tab = tabs.current(&a.tabs)
 		if (sent_tab as u64) ~= 0 then buf.buf_clear(&sent_tab.draft) end
 		local _rp = agent_run_prompt(a, line.ptr, line.len, final)
 	end
