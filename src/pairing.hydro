@@ -112,17 +112,32 @@ export function reload(s: *State): bool
 	local old = s.trusted
 	s.trusted = next
 	next = old
+	local off: usize = 0
+	while off < s.entries.len do
+		local e = at(s, off)
+		if _buf_has_key(&old, &e.key[0]) and lookup(s, &e.key[0]) == s.trusted.len then e.expires = 0 end
+		off += sizeof(Entry)
+	end
+	sweep(s)
 	return true
 end
 
-function lookup(s: *State, key: *const u8): usize
+function _buf_lookup(b: *const buf.Buf, key: *const u8): usize
 	local i: usize = 0
-	while i < s.trusted.len do
-		if buf.bytes_eq(&s.trusted.ptr[i], 64, key, 64) then return i end
-		while s.trusted.ptr[i] ~= 10 do i += 1 end
+	while i < b.len do
+		if buf.bytes_eq(&b.ptr[i], 64, key, 64) then return i end
+		while b.ptr[i] ~= 10 do i += 1 end
 		i += 1
 	end
 	return i
+end
+
+function _buf_has_key(b: *const buf.Buf, key: *const u8): bool
+	return _buf_lookup(b, key) ~= b.len
+end
+
+function lookup(s: *State, key: *const u8): usize
+	return _buf_lookup(&s.trusted, key)
 end
 
 function at(s: *State, off: usize): *Entry

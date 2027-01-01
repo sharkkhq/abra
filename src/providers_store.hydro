@@ -846,7 +846,10 @@ function _reload_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const
 	if not buf.buf_init(&ids, 0) then return false end
 	defer buf.buf_free(&ids)
 	local status = buf.read_file_status(path.ptr, &ids)
-	if status == -2 then buf.buf_clear(dst) end
+	if status == -2 then
+		buf.buf_clear(dst)
+		return true
+	end
 	if status ~= 0 or ids.len == 0 or ids.ptr[ids.len - 1] ~= 10 then return false end
 	local i: usize = 0
 	while i < ids.len do
@@ -861,6 +864,13 @@ function _reload_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const
 	host.mem_copy(dst as *u8, &ids as *const u8, sizeof(buf.Buf))
 	host.mem_zero(&ids as *u8, sizeof(buf.Buf))
 	return true
+end
+
+export function preserve_model_caches(dst: *ProviderStore, src: *const ProviderStore): bool
+	buf.buf_clear(&dst.seat_models)
+	buf.buf_clear(&dst.acp_models)
+	if src.seat_models.len > 0 and not buf.buf_push_bytes(&dst.seat_models, src.seat_models.ptr, src.seat_models.len) then return false end
+	return src.acp_models.len == 0 or buf.buf_push_bytes(&dst.acp_models, src.acp_models.ptr, src.acp_models.len)
 end
 
 export function reload_seat_models(s: *ProviderStore, envp: *const u64): bool
