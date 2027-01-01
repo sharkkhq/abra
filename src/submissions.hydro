@@ -1,0 +1,410 @@
+// Per-session submission identity, admission and .req receipt projection.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "session.hydro" as session
+
+export struct State
+	requests_loaded: bool
+	cancel_pending: bool
+	pending_status: u8
+	turn_seq: u64
+	active_turn_id: u64
+	active_request_id: buf.Buf
+	active_payload_hash: u64
+	requests: buf.Buf
+	req_index: buf.Buf
+end
+
+const REQ_ACCEPTED: u8 = 1
+const REQ_RUNNING: u8 = 2
+export const REQ_COMPLETED: u8 = 3
+const REQ_CANCELLED: u8 = 4
+const REQ_FAILED: u8 = 5
+
+export struct RequestReceipt
+	req_id: [64]u8
+	req_id_len: u8
+	status: u8
+	_pad: [6]u8
+	turn_id: u64
+	payload_hash: u64
+	revision: u64
+end
+
+export const NEW: u8 = 0
+export const CONFLICT: u8 = 1
+export const WAIT: u8 = 2
+export const FOLLOW: u8 = 3
+export const REPLAY: u8 = 4
+export const BUSY: u8 = 5
+
+region text
+
+export function free(s: *State)
+	buf.buf_free(&s.active_request_id)
+	buf.buf_free(&s.requests)
+	buf.buf_free(&s.req_index)
+	host.mem_zero(s as *u8, sizeof(State))
+end
+
+function _fnv1a(ptr: *const u8, len: usize): u64
+	local h: u64 = 14695981039346656037
+	local i: usize = 0
+	while i < len do
+		h = (h ^ (ptr[i] as u64)) * 1099511628211
+		i += 1
+	end
+	return h
+end
+
+export function valid_id(ptr: *const u8, len: usize): bool
+	if (ptr as u64) == 0 or len == 0 or len > 64 then return false end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		local ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 58 or c == 95
+		if not ok then return false end
+		i += 1
+	end
+	return true
+end
+
+export function status_name(st: u8): *const u8
+	if st == REQ_ACCEPTED then return "accepted" end
+	if st == REQ_RUNNING then return "running" end
+	if st == REQ_COMPLETED then return "completed" end
+	if st == REQ_CANCELLED then return "cancelled" end
+	if st == REQ_FAILED then return "failed" end
+	return "unknown"
+end
+
+// One-based indices survive relocation of the receipt array. No deletions.
+function _request_slot(s: *State, ptr: *const u8, len: usize): *usize
+	local slots = s.req_index.ptr as *usize
+	local mask = s.req_index.len / sizeof(usize) - 1
+	local i = (_fnv1a(ptr, len) as usize) & mask
+	local arr = s.requests.ptr as *RequestReceipt
+	while slots[i] ~= 0 do
+		local rec = &arr[slots[i] - 1]
+		if buf.bytes_eq(&rec.req_id[0], rec.req_id_len as usize, ptr, len) then break end
+		i = (i + 1) & mask
+	end
+	return &slots[i]
+end
+
+export function find(s: *State, ptr: *const u8, len: usize): *RequestReceipt
+	if (s as u64) == 0 or len == 0 or len > 64 or s.req_index.len == 0 then return 0 as *RequestReceipt end
+	local slot = _request_slot(s, ptr, len)
+	if slot[0] == 0 then return 0 as *RequestReceipt end
+	local arr = s.requests.ptr as *RequestReceipt
+	return &arr[slot[0] - 1]
+end
+
+function _request_reserve(s: *State): bool
+	if not buf.buf_reserve(&s.requests, sizeof(RequestReceipt)) then return false end
+	local count = s.requests.len / sizeof(RequestReceipt)
+	if count < s.req_index.len / sizeof(usize) / 2 then return true end
+	local size = s.req_index.len * 2
+	if size == 0 then size = 16 * sizeof(usize) end
+	if not buf.buf_reserve(&s.req_index, size - s.req_index.len) then return false end
+	s.req_index.len = size
+	host.mem_zero(s.req_index.ptr, size)
+	local arr = s.requests.ptr as *RequestReceipt
+	local i: usize = 0
+	while i < count do
+		local slot = _request_slot(s, &arr[i].req_id[0], arr[i].req_id_len as usize)
+		slot[0] = i + 1
+		i += 1
+	end
+	return true
+end
+
+function _request_publish(s: *State)
+	local rec = &s.requests.ptr[s.requests.len] as *RequestReceipt
+	local slot = _request_slot(s, &rec.req_id[0], rec.req_id_len as usize)
+	s.requests.len += sizeof(RequestReceipt)
+	slot[0] = s.requests.len / sizeof(RequestReceipt)
+end
+
+function _request_upsert(s: *State, ptr: *const u8, len: usize, turn_id: u64, hash: u64, status: u8, rev: u64, publish: bool): *RequestReceipt
+	local existing = find(s, ptr, len)
+	if (existing as u64) ~= 0 then
+		if turn_id ~= 0 then existing.turn_id = turn_id end
+		if hash ~= 0 then existing.payload_hash = hash end
+		existing.status = status
+		existing.revision = rev
+		return existing
+	end
+	if not _request_reserve(s) then return 0 as *RequestReceipt end
+	local dst = &s.requests.ptr[s.requests.len] as *RequestReceipt
+	host.mem_zero(dst as *u8, sizeof(RequestReceipt))
+	host.mem_copy(&dst.req_id[0], ptr, len)
+	dst.req_id_len = len as u8
+	dst.status = status
+	dst.turn_id = turn_id
+	dst.payload_hash = hash
+	dst.revision = rev
+	if publish then _request_publish(s) end
+	return dst
+end
+
+function _requests_sidecar_path(file: *const buf.Buf, out: *buf.Buf): bool
+	if file.len == 0 then return false end
+	buf.buf_clear(out)
+	return buf.buf_push_bytes(out, file.ptr, file.len) and buf.buf_push_cstr(out, ".req") and buf.buf_ensure_nul(out)
+end
+
+export function load(s: *State, file: *const buf.Buf, revision: *u64): bool
+	if s.requests_loaded then return true end
+	// A failed load can leave a partial projection. Rebuild both arrays together.
+	buf.buf_clear(&s.requests)
+	buf.buf_clear(&s.req_index)
+	if file.len == 0 then
+		s.requests_loaded = true
+		return true
+	end
+	local path: buf.Buf
+	local raw: buf.Buf
+	if not buf.buf_init(&path, file.len + 8) or not buf.buf_init(&raw, 0) then
+		buf.buf_free(&path); buf.buf_free(&raw); return false
+	end
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&raw)
+	if not _requests_sidecar_path(file, &path) then return false end
+	local fd = host.fs_open_ro(path.ptr)
+	if fd < 0 then
+		if fd == -2 then
+			// ENOENT: no durable request sidecar yet.
+			s.requests_loaded = true
+			return true
+		end
+		return false
+	end
+	defer do local _cl = host.fs_close(fd) end
+	local tmp: [4096]u8
+	while true do
+		local n = host.fd_read(fd, &tmp[0], 4096)
+		if n == -4 then continue end
+		if n < 0 then return false end
+		if n == 0 then break end
+		if not buf.buf_push_bytes(&raw, &tmp[0], n as usize) then return false end
+	end
+	local p: usize = 0
+	local valid_end: usize = 0
+	while p < raw.len do
+		local nl = p
+		while nl < raw.len and raw.ptr[nl] ~= 10 do nl += 1 end
+		if nl >= raw.len then break end
+		local line_len = nl - p
+		// Format: <req_id>\t<turn_id>\t<hash>\t<status>\t<rev>
+		local t1, f1 = buf.bytes_find(&raw.ptr[p], line_len, "\t", 1, 0)
+		local t2: usize = 0
+		local f2 = false
+		local t3: usize = 0
+		local f3 = false
+		local t4: usize = 0
+		local f4 = false
+		if f1 then
+			local tt2, tf2 = buf.bytes_find(&raw.ptr[p], line_len, "\t", 1, t1 + 1)
+			t2 = tt2; f2 = tf2
+		end
+		if f2 then
+			local tt3, tf3 = buf.bytes_find(&raw.ptr[p], line_len, "\t", 1, t2 + 1)
+			t3 = tt3; f3 = tf3
+		end
+		if f3 then
+			local tt4, tf4 = buf.bytes_find(&raw.ptr[p], line_len, "\t", 1, t3 + 1)
+			t4 = tt4; f4 = tf4
+		end
+		if f1 and f2 and f3 and f4 and valid_id(&raw.ptr[p], t1) then
+			local tid, ok1 = buf.parse_u64(&raw.ptr[p + t1 + 1], t2 - t1 - 1)
+			local hsh, ok2 = buf.parse_u64(&raw.ptr[p + t2 + 1], t3 - t2 - 1)
+			local stv, ok3 = buf.parse_u64(&raw.ptr[p + t3 + 1], t4 - t3 - 1)
+			local rev, ok4 = buf.parse_u64(&raw.ptr[p + t4 + 1], line_len - t4 - 1)
+			if ok1 and ok2 and ok3 and ok4 then
+				local u = _request_upsert(s, &raw.ptr[p], t1, tid, hsh, stv as u8, rev, true)
+				if (u as u64) == 0 then return false end
+				if tid > s.turn_seq then s.turn_seq = tid end
+				if rev > revision[0] then revision[0] = rev end
+			end
+		end
+		p = nl + 1
+		valid_end = p
+	end
+	if valid_end < raw.len then
+		// Recover from a torn trailing write so future appends start on a clean line boundary.
+		local tfd = host.fs_open_rw_create(path.ptr)
+		if tfd >= 0 then
+			local _tr = host.fs_ftruncate(tfd, valid_end as u64)
+			local _sy = host.fs_fsync(tfd)
+			local _tc = host.fs_close(tfd)
+		end
+	end
+	// Any receipt left in REQ_ACCEPTED across a restart has no live worker in this process.
+	local rcnt = s.requests.len / sizeof(RequestReceipt)
+	local recs = s.requests.ptr as *RequestReceipt
+	local ri: usize = 0
+	while ri < rcnt do
+		if recs[ri].status == REQ_ACCEPTED then
+			recs[ri].status = REQ_FAILED
+		end
+		ri += 1
+	end
+	s.requests_loaded = true
+	return true
+end
+
+export function persist(file: *const buf.Buf, rec: *const RequestReceipt, stats: *session.Session): bool
+	if file.len == 0 or (rec as u64) == 0 then return true end
+	local path: buf.Buf
+	local line: buf.Buf
+	if not buf.buf_init(&path, file.len + 8) or not buf.buf_init(&line, 128) then
+		buf.buf_free(&path); buf.buf_free(&line); return false
+	end
+	defer buf.buf_free(&path)
+	defer buf.buf_free(&line)
+	if not _requests_sidecar_path(file, &path) then return false end
+	local ok = buf.buf_push_bytes(&line, &rec.req_id[0], rec.req_id_len as usize) and
+		buf.buf_push_byte(&line, 9) and buf.buf_push_u64(&line, rec.turn_id) and
+		buf.buf_push_byte(&line, 9) and buf.buf_push_u64(&line, rec.payload_hash) and
+		buf.buf_push_byte(&line, 9) and buf.buf_push_u64(&line, rec.status as u64) and
+		buf.buf_push_byte(&line, 9) and buf.buf_push_u64(&line, rec.revision) and
+		buf.buf_push_byte(&line, 10)
+	if not ok then return false end
+	local fd = host.fs_open_rw_create(path.ptr)
+	if fd < 0 then return false end
+	defer do local _cl = host.fs_close(fd) end
+	local off = host.fs_seek(fd, 0, host.SEEK_END)
+	if off < 0 then return false end
+	if host.fd_write_all(fd, line.ptr, line.len) == (line.len as i64) and session.fsync_measured(stats, fd) and
+		not stats.fail_commit and (off > 0 or session.sync_parent_measured(stats, path.ptr)) then return true end
+	// Never leave a rejected acceptance visible to the next process.
+	if host.fs_ftruncate(fd, off as u64) < 0 or not session.fsync_measured(stats, fd) then host.proc_exit(2) end
+	return false
+end
+
+export function fingerprint(msg: *const buf.Buf, doc: *const json.JsonDoc, skill: i32, envelope: i32): u64
+	local payload_hash = _fnv1a(msg.ptr, msg.len)
+	if skill >= 0 then
+		local sraw, slen = json.json_raw_slice(doc, skill)
+		payload_hash = payload_hash ^ (_fnv1a(sraw, slen) * 1099511628211)
+	end
+	if envelope >= 0 then
+		local fidx = json.json_obj_get(doc, envelope, "files", 5)
+		if fidx >= 0 then
+			local fraw, flen = json.json_raw_slice(doc, fidx)
+			payload_hash = payload_hash ^ (_fnv1a(fraw, flen) * 1099511628211)
+		end
+	end
+	return payload_hash
+end
+
+export function classify(s: *State, id: *const buf.Buf, hash: u64, busy: bool, writing: bool, pending: bool): (u8, *RequestReceipt)
+	local rec = find(s, id.ptr, id.len)
+	if (rec as u64) ~= 0 then
+		if rec.payload_hash ~= hash then return CONFLICT, rec end
+		if (rec.status == REQ_ACCEPTED or rec.status == REQ_RUNNING) and busy and rec.turn_id == s.active_turn_id then
+			if rec.status == REQ_ACCEPTED and pending then return WAIT, rec end
+			return FOLLOW, rec
+		end
+		return REPLAY, rec
+	end
+	// An acceptance awaiting fsync isn't visible in the index yet.
+	if writing and pending and id.len > 0 and buf.bytes_eq(s.active_request_id.ptr, s.active_request_id.len, id.ptr, id.len) then
+		if s.active_payload_hash ~= hash then return CONFLICT, rec end
+		return WAIT, rec
+	end
+	if writing or busy then return BUSY, rec end
+	return NEW, rec
+end
+
+export function begin_turn(s: *State, id: *const buf.Buf): bool
+	s.turn_seq += 1
+	s.active_turn_id = s.turn_seq
+	buf.buf_clear(&s.active_request_id)
+	return buf.buf_push_bytes(&s.active_request_id, id.ptr, id.len)
+end
+
+export function admit(s: *State, hash: u64, revision: u64, durable: bool): *RequestReceipt
+	local id = &s.active_request_id
+	local rec = _request_upsert(s, id.ptr, id.len, s.active_turn_id, hash, REQ_ACCEPTED, revision, not durable)
+	if durable then
+		s.active_payload_hash = hash
+		s.cancel_pending = false
+	end
+	return rec
+end
+
+export function cancel_admission(s: *State)
+	s.cancel_pending = true
+end
+
+export function publish_admission(s: *State): bool
+	_request_publish(s)
+	local cancelled = s.cancel_pending
+	s.cancel_pending = false
+	return cancelled
+end
+
+export function reject(s: *State)
+	buf.buf_clear(&s.active_request_id)
+	s.active_turn_id = 0
+	s.cancel_pending = false
+end
+
+function _active(s: *State): *RequestReceipt
+	return find(s, s.active_request_id.ptr, s.active_request_id.len)
+end
+
+export function abort_turn(s: *State, cancelled: bool): *RequestReceipt
+	local rec = _active(s)
+	if (rec as u64) ~= 0 then
+		if cancelled then rec.status = REQ_CANCELLED
+		else rec.status = REQ_FAILED end
+	end
+	reject(s)
+	return rec
+end
+
+export function running(s: *State)
+	local rec = _active(s)
+	if (rec as u64) ~= 0 then rec.status = REQ_RUNNING end
+end
+
+export function settling(s: *const State): bool
+	return s.pending_status ~= 0
+end
+
+export function settle(s: *State, revision: u64, persisted: bool)
+	local rec = _active(s)
+	rec.revision = revision
+	rec.status = s.pending_status
+	if not persisted then rec.status = REQ_FAILED end
+	s.pending_status = 0
+end
+
+// Stage a durable terminal record without changing the visible receipt.
+export function finish(s: *State, revision: u64, ok: bool, cancelling: bool, durable: bool, final: *RequestReceipt): bool
+	local rec = _active(s)
+	if (rec as u64) == 0 then return false end
+	s.pending_status = REQ_FAILED
+	if ok then s.pending_status = REQ_COMPLETED
+	elseif cancelling then s.pending_status = REQ_CANCELLED end
+	if not durable then
+		settle(s, revision, true)
+		return false
+	end
+	final[0] = rec[0]
+	final.status = s.pending_status
+	final.revision = revision
+	return true
+end
+
+export function published(s: *State)
+	buf.buf_clear(&s.active_request_id)
+end
+
+end
