@@ -540,6 +540,45 @@ export function client_list_models(c: *RemoteClient, out_json: *buf.Buf): bool
 	return read_json(c, &r, &c.models, out_json)
 end
 
+// Reloading configuration replaces the host's catalogs and retires its idle
+// workers, so every cached picker list on this client is stale too. Returns 1
+// on success, 0 when the server predates the endpoint (404/405), and -1 on a
+// real failure, leaving the server's diagnostic in out_err.
+export function client_reload(c: *RemoteClient, out_err: *buf.Buf): i32
+	if (c as u64) == 0 then return -1 end
+	c.last_status = 0
+	buf.buf_clear(&c.last_error)
+	if (out_err as u64) ~= 0 then buf.buf_clear(out_err) end
+	local r: _ReqArgs
+	if not _req_init(&r, c, "POST" as *const u8, 4, 0) then return -1 end
+	defer _req_free(&r)
+	if not _req_url_root(&r, "/v1/reload" as *const u8, 10) then return -1 end
+	r.body = "{}" as *const u8
+	r.body_len = 2
+	local resp: http.HttpResp
+	http.http_resp_init(&resp)
+	defer http.http_resp_free(&resp)
+	local opts: http.HttpReqOpts
+	_req_make_opts(&r, &opts)
+	local device: *const u8 = 0 as *const u8
+	if c.road then device = &c.device[0] end
+	if http.pooled_post(&c.controls, &opts, &resp, device) ~= 0 then return -1 end
+	if _resp_ok(&resp) then
+		buf.buf_clear(&c.models)
+		buf.buf_clear(&c.capabilities)
+		return 1
+	end
+	if resp.status_code == 404 or resp.status_code == 405 then
+		c.last_status = resp.status_code as i32
+		return 0
+	end
+	_record_http_error(c, &resp)
+	if (out_err as u64) ~= 0 and c.last_error.len > 0 then
+		local _cp = buf.buf_push_bytes(out_err, c.last_error.ptr as *const u8, c.last_error.len)
+	end
+	return -1
+end
+
 export function client_list_sessions(c: *RemoteClient, out_json: *buf.Buf): bool
 	if (c as u64) == 0 or (out_json as u64) == 0 then
 		return false

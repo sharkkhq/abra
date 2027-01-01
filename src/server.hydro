@@ -11,6 +11,7 @@ import "pairing.hydro" as pairing
 import "road.hydro" as discovery
 import "progress.hydro" as progress
 import "json.hydro" as json
+import "config.hydro" as cfgmod
 import "attachments.hydro" as attachments
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
@@ -118,6 +119,7 @@ export struct ServerSession
 	subagents: bool
 	cancelling: bool
 	cancel_pending: bool
+	reload_pending: bool // worker must be replaced once its turn commits
 	requests_loaded: bool
 	writing: bool
 	settling: bool
@@ -206,6 +208,14 @@ export struct AbraServer
 	catalog_dirty: bool
 	queue_serial: u64
 	queued: usize
+	envp: *const u64
+	reload_cb_fn: u64 // function(u64, *AbraServer, *buf.Buf): bool
+	config_hash: [32]u8
+	failed_config_hash: [32]u8
+	config_hash_valid: bool
+	failed_hash_valid: bool
+	models_cache: buf.Buf
+	models_cache_ns: u64
 end
 
 // Poller user data for listening sockets; peer pointers are never this small.
@@ -983,6 +993,7 @@ export function server_init(srv: *AbraServer, prov_store: *pstore.ProviderStore,
 	local _ti = buf.buf_init(&srv.token, 0)
 	local _ri = buf.buf_init(&srv.road_token, 0)
 	local _si = buf.buf_init(&srv.sessions, 0)
+	local _mi = buf.buf_init(&srv.models_cache, 0)
 end
 
 export function server_free(srv: *AbraServer)
@@ -1031,6 +1042,7 @@ export function server_free(srv: *AbraServer)
 		i = i + 1
 	end
 	buf.buf_free(&srv.sessions)
+	buf.buf_free(&srv.models_cache)
 	buf.buf_free(&srv.token)
 	buf.buf_free(&srv.road_token)
 	if srv.road_pid > 0 then
@@ -1046,6 +1058,86 @@ export function server_free(srv: *AbraServer)
 	srv.prov_store = 0 as *pstore.ProviderStore
 	srv.prompt_cb_fn = 0
 	srv.host_ctx = 0
+	srv.reload_cb_fn = 0
+	srv.envp = 0 as *const u64
+	srv.config_hash_valid = false
+	srv.failed_hash_valid = false
+	srv.models_cache_ns = 0
+end
+
+// Notify every global feed that configuration was replaced. Frames are
+// metadata only, so they are never sequenced into a session's replay buffer.
+function _config_changed(srv: *AbraServer)
+	local frame = "event: config\ndata: {\"reloaded\":true}\n\n"
+	local flen = buf.cstr_len(frame)
+	local peers = srv.peers.ptr as *const u64
+	local i: usize = 0
+	while i < srv.peers.len / 8 do
+		local p = peers[i] as *Peer
+		i += 1
+		if p.state ~= FEED then continue end
+		if (p.output.len - p.sent) + flen > MAX_LISTENER_BACKLOG then
+			p.owner = false
+			p.closing = true
+			continue
+		end
+		local start_len = p.output.len
+		if not _sse_push(p, frame, flen) or p.output.len - p.sent > MAX_LISTENER_BACKLOG then
+			p.output.len = start_len
+			p.owner = false
+			p.closing = true
+			continue
+		end
+		_arm(srv, p)
+	end
+end
+
+// One owner for configuration refresh: the fingerprint decides whether an
+// edit is new, so a broken file is validated once rather than on every tick.
+// Successful reloads drop cached catalogs and retire idle workers; busy ones
+// finish their turn first so a committed answer is never torn mid-flight.
+export function server_check_config(srv: *AbraServer, force: bool, diag: *buf.Buf): bool
+	if (srv as u64) == 0 or srv.reload_cb_fn == 0 or srv.home.len == 0 then
+		if force and (srv as u64) ~= 0 then
+			buf.buf_clear(&srv.models_cache)
+			srv.models_cache_ns = 0
+		end
+		return true
+	end
+	local next_hash: [32]u8
+	if not cfgmod.config_fingerprint_global(srv.home.ptr, srv.home.len, &next_hash[0]) then
+		return false
+	end
+	if not force then
+		if srv.config_hash_valid and buf.bytes_eq(&srv.config_hash[0], 32, &next_hash[0], 32) then return true end
+		if srv.failed_hash_valid and buf.bytes_eq(&srv.failed_config_hash[0], 32, &next_hash[0], 32) then return false end
+	end
+	local cb = srv.reload_cb_fn as function(u64, *AbraServer, *buf.Buf): bool
+	local ok = cb(srv.host_ctx, srv, diag)
+	if not ok then
+		host.mem_copy(&srv.failed_config_hash[0], &next_hash[0], 32)
+		srv.failed_hash_valid = true
+		return false
+	end
+	host.mem_copy(&srv.config_hash[0], &next_hash[0], 32)
+	srv.config_hash_valid = true
+	srv.failed_hash_valid = false
+	buf.buf_clear(&srv.models_cache)
+	srv.models_cache_ns = 0
+	if srv.access.ready then
+		local _pr = pairing.reload(&srv.access)
+	end
+	local i: usize = 0
+	while i < srv.session_count do
+		local s = server_session_at(srv, i)
+		if s.worker ~= 0 then
+			if s.busy == 0 then _retire(srv, s)
+			else s.reload_pending = true end
+		end
+		i += 1
+	end
+	_config_changed(srv)
+	return true
 end
 
 function _token_bytes_ok(tok_ptr: *const u8, tok_len: usize): bool
@@ -2197,7 +2289,15 @@ function _handle_health(srv: *const AbraServer, fd: *Peer)
 	local _sr = _send_json_body(fd, 200, &b)
 end
 
-function _handle_models(srv: *const AbraServer, fd: *Peer)
+// Provider discovery can spawn probes, so the rendered picker list is cached
+// for a minute and dropped on any configuration or model change.
+function _handle_models(srv: *AbraServer, fd: *Peer)
+	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+	local now = host.time_mono_ns()
+	if srv.models_cache.len > 0 and srv.models_cache_ns > 0 and now - srv.models_cache_ns < 60000000000 then
+		local _cached = _send_json_body(fd, 200, &srv.models_cache)
+		return
+	end
 	local b: buf.Buf
 	if not buf.buf_init(&b, 256) then
 		local _se = _send_error(fd, 500, "oom" as *const u8)
@@ -2206,7 +2306,8 @@ function _handle_models(srv: *const AbraServer, fd: *Peer)
 	defer buf.buf_free(&b)
 	local ok = true
 	if (srv.prov_store as u64) ~= 0 then
-		ok = pstore.provider_store_models_json(srv.prov_store, &b)
+		if (srv.envp as u64) ~= 0 then ok = pstore.picker_models_json(srv.prov_store, srv.envp, &b)
+		else ok = pstore.provider_store_models_json(srv.prov_store, &b) end
 	else
 		ok = buf.buf_push_cstr(&b, "[]" as *const u8)
 	end
@@ -2214,7 +2315,12 @@ function _handle_models(srv: *const AbraServer, fd: *Peer)
 		local _se2 = _send_error(fd, 500, "oom" as *const u8)
 		return
 	end
-	local _sr = _send_json_body(fd, 200, &b)
+	if _buf_assign(&srv.models_cache, b.ptr as *const u8, b.len) then
+		srv.models_cache_ns = now
+		local _sr = _send_json_body(fd, 200, &srv.models_cache)
+	else
+		local _sr = _send_json_body(fd, 200, &b)
+	end
 end
 
 // Catalog order survives restart. Scan backwards so an edit or a new turn
@@ -2312,6 +2418,7 @@ function _handle_list_sessions(srv: *const AbraServer, fd: *Peer)
 end
 
 function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8, body_len: usize)
+	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
 	local title_b: buf.Buf
 	local cwd_b: buf.Buf
 	local model_b: buf.Buf
@@ -3357,6 +3464,33 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		srv.stop_flag = 1
 		return
 	end
+	if buf.bytes_eq(path_ptr, path_len, "/v1/reload", 10) then
+		if not post then local _s405r = _send_error(fd, 405, "method not allowed" as *const u8); return end
+		// Reloading rewrites host state, which only the host itself may own.
+		if fd.road then local _denied = _send_error(fd, 403, "reload disabled over road"); return end
+		fd.persistent = meta.persistent and fd.need == reqbuf.len
+		local diag: buf.Buf
+		if not buf.buf_init(&diag, 128) then local _oom = _send_error(fd, 500, "oom"); return end
+		defer buf.buf_free(&diag)
+		if server_check_config(srv, true, &diag) then
+			local _ok = _send_response(fd, 200, "application/json", "{\"ok\":true}", 11)
+			return
+		end
+		local b: buf.Buf
+		if not buf.buf_init(&b, diag.len + 32) then local _oom2 = _send_error(fd, 500, "oom"); return end
+		defer buf.buf_free(&b)
+		local ok = buf.buf_push_cstr(&b, "{\"error\":" as *const u8)
+		if diag.len > 0 then
+			ok = ok and buf.buf_push_json_str(&b, diag.ptr as *const u8, diag.len)
+		else
+			local msg = "reload failed"
+			ok = ok and buf.buf_push_json_str(&b, msg as *const u8, buf.cstr_len(msg))
+		end
+		ok = ok and buf.buf_push_byte(&b, 125)
+		if not ok then local _oom3 = _send_error(fd, 500, "oom"); return end
+		local _bad = _send_json_body(fd, 400, &b)
+		return
+	end
 	if get then
 		fd.catalog = buf.bytes_eq(path_ptr, path_len, "/v1/capabilities", 16) or buf.bytes_eq(path_ptr, path_len, "/v1/models", 10) or
 			buf.bytes_eq(path_ptr, path_len, "/v1/sessions", 12) or buf.bytes_eq(path_ptr, path_len, "/v1/tools", 9) or buf.bytes_eq(path_ptr, path_len, "/v1/providers", 13)
@@ -3364,12 +3498,15 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		fd.persistent = fd.catalog and meta.persistent and fd.need == reqbuf.len
 	end
 	if get and buf.bytes_eq(path_ptr, path_len, "/v1/capabilities", 16) then
+		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
 		local _cap = _send_json_body(fd, 200, &srv.capabilities)
 		return
 	elseif get and buf.bytes_eq(path_ptr, path_len, "/v1/providers", 13) then
+		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
 		local _providers = _send_json_body(fd, 200, &srv.providers)
 		return
 	elseif get and buf.bytes_eq(path_ptr, path_len, "/v1/tools", 9) then
+		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
 		local _tools = _send_json_body(fd, 200, &srv.tools)
 		return
 	end
@@ -4157,6 +4294,15 @@ function _retire(srv: *AbraServer, s: *ServerSession)
 	end
 end
 
+// A worker loaded before the last reload keeps the old prompt and provider
+// configuration, so it is replaced as soon as its committed turn is done.
+function _retire_if_reloaded(srv: *AbraServer, s: *ServerSession)
+	if s.reload_pending and s.busy == 0 then
+		s.reload_pending = false
+		_retire(srv, s)
+	end
+end
+
 function _recv_exact(fd: i64, ptr: *u8, len: usize): bool
 	local off: usize = 0
 	while off < len do
@@ -4261,6 +4407,8 @@ function _worker(srv: *AbraServer, s: *ServerSession, fd: i64)
 end
 
 function _start_turn(srv: *AbraServer, s: *ServerSession, msg: *const buf.Buf): bool
+	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+	_retire_if_reloaded(srv, s)
 	if s.worker ~= 0 and (s.worker as *Peer).closing then _retire(srv, s) end
 	if s.writing then return false end
 	if s.worker == 0 and s.file.len > 0 and not hydrate(s) then return false end
@@ -4570,6 +4718,13 @@ function _drain_worker(srv: *AbraServer, p: *Peer): bool
 			_finish(srv, s, &text, ok)
 			buf.buf_clear(&p.input)
 			p.deadline = host.time_mono_ns() + 60000000000
+			// A worker kept across a reload still holds the old prompt and
+			// provider configuration. Retire it now that its turn committed;
+			// the next turn forks a worker from the current configuration.
+			if s.reload_pending and s.busy == 0 then
+				s.reload_pending = false
+				return false
+			end
 			return (ok or c.status == (REJECTED as i64)) and not (s.local_client and s.links == 0)
 		end
 		local end_pos, found = buf.bytes_find(data, n, "\n\n", 2, p.head)
@@ -4864,6 +5019,7 @@ end
 function _maintenance(srv: *AbraServer)
 	local now = host.time_mono_ns()
 	srv.last_sweep = now
+	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
 	if srv.home.len > 0 and (srv.last_artifact_gc == 0 or now >= srv.last_artifact_gc + 3600000000000) then
 		local pid = host.proc_fork()
 		if pid == 0 then
@@ -4916,6 +5072,7 @@ function _maintenance(srv: *AbraServer)
 				_notify(srv, s, "deleted", false)
 				_remove_session(srv, i)
 			end
+			_retire_if_reloaded(srv, s)
 		end
 	end
 end
