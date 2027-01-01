@@ -3531,7 +3531,10 @@ function append_card_outcome(a: *AgentState, card: *buf.Buf, out: *const tools.T
 		save_record(a, sess.REC_CUSTOM, journal.TOOL_CARD, card.ptr, card.len) and journal.append(&a.cards, card.ptr, card.len)
 end
 
-// ACP tool updates describe work already in progress. Never dispatch them a second time.
+function acp_waiting(a: *AgentState)
+	tui.tui_spinner_tick(&a.tui_st, "Waiting on ACP", 14, 0)
+end
+
 function acp_warning(ctx: u64, warning: *const u8, idle: bool)
 	local a = ctx as *AgentState
 	if a.sse_out_fd >= 0 then
@@ -3543,12 +3546,14 @@ function acp_warning(ctx: u64, warning: *const u8, idle: bool)
 			server.server_sse_send(a.sse_out_fd, "warning", event.ptr, event.len)
 		buf.buf_free(&event)
 	elseif a.mode == MODE_TUI then
-		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, warning)
+		if idle then acp_waiting(a)
+		else tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, warning) end
 	elseif a.mode == MODE_JSON or a.mode == MODE_RPC then
 		local _warn = rpc.rpc_emit_event_text("warning", warning, buf.cstr_len(warning))
 	else print_stderr(warning); print_stderr("\n") end
 end
 
+// ACP tool updates describe work already in progress. Never dispatch them a second time.
 function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local a = ctx as *AgentState
 	local kind: buf.Buf
@@ -11435,13 +11440,10 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 		return 0
 	end
 	if json.json_obj_get(doc, 0, "acpIdle", 7) >= 0 then
-		if extract_str_arg(doc, 0, "warning", 7, tmp) and tmp.len > 0 then
-			if ctx.to_tui ~= 0 then
-				tui.tui_append_notice(&ctx.a.tui_st, tui.TUI_NOTIFY_WARN, tmp.ptr, tmp.len)
-			else
-				local _warn = host.fd_write_all(2, tmp.ptr, tmp.len)
-				print_stderr("\n")
-			end
+		if ctx.to_tui ~= 0 then acp_waiting(ctx.a)
+		elseif extract_str_arg(doc, 0, "warning", 7, tmp) and tmp.len > 0 then
+			local _warn = host.fd_write_all(2, tmp.ptr, tmp.len)
+			print_stderr("\n")
 		end
 		return 0
 	end

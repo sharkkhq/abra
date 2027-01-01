@@ -234,6 +234,17 @@ def peer():
                 assert mcp_replies(proc.stdout, requests)[1]['result']['isError']
                 done = dict(sessionUpdate='tool_call_update', toolCallId='probe', status='failed', rawOutput='duplicate')
                 send(method='session/update', params=dict(sessionId=sid, update=done))
+            if text.endswith('quiet gaps'):
+                time.sleep(.5)
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='agent_thought_chunk', content=dict(type='text', text='private'))))
+                time.sleep(.5)
+            if text.endswith('reasoning progress'):
+                for count in range(1, 11):
+                    send(method='session/update', params=dict(sessionId=sid, update=dict(
+                        sessionUpdate='usage_update', used=42,
+                        _meta=dict(antigravity=dict(turnUsage=dict(reasoningTokens=count))))))
+                    time.sleep(.1)
             if text.endswith(('idle provider', 'foreground wait')):
                 background = text.endswith('idle provider')
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
@@ -255,7 +266,8 @@ def peer():
                         send(id=902, method='ping', params={})
                         assert json.loads(sys.stdin.readline())['id'] == 902
                         send(method='session/update', params=dict(sessionId=sid, update=dict(
-                            sessionUpdate='usage_update', used=42)))
+                            sessionUpdate='usage_update', used=42,
+                            _meta=dict(antigravity=dict(turnUsage=dict(reasoningTokens=1))))))
                         send(method='session/update', params=dict(sessionId='stale', update=dict(
                             sessionUpdate='agent_message_chunk', content=dict(type='text', text='ignored'))))
                 else:
@@ -590,8 +602,12 @@ def history(cmd, work, env):
                 assert post(f'/{a}/prompt', message=message)['text'] == answer
             assert json.loads((work / 'requests').read_text().splitlines()[-1]) == [fresh[0], message]
 
-        events = post(f'/{a}/prompt', message='foreground wait', stream=True)
-        assert 'acpIdle' not in events and 'ack' in events, events
+        # Progress restarts the timeout, but shouldn't re-arm the notice.
+        events = post(f'/{a}/prompt', message='quiet gaps', stream=True)
+        assert events.count('"acpIdle":true') == 1 and 'ack' in events, events
+        for message in ('reasoning progress', 'foreground wait'):
+            events = post(f'/{a}/prompt', message=message, stream=True)
+            assert 'acpIdle' not in events and 'ack' in events, events
         events = post(f'/{a}/prompt', message='idle provider', stream=True)
         assert '"toolCallId":"lost"' in events.replace(' ', ''), events
         assert events.count('"acpIdle":true') == 1 and 'reconnect with history' in events, events
@@ -717,6 +733,7 @@ def recall_acp(cmd, work, env):
 def interactive(cmd, work, env):
     """Exercise Esc without text deltas, then pivot a saved conversation and reopen it."""
     args = [*cmd, '--provider', 'acp', '--session', 'saved.abra']
+    env = dict(env, ABRA_ACP_IDLE_WARN_MS='320')
     master, slave = os.openpty()
     termios.tcsetwinsize(slave, (32, 110))
     proc = subprocess.Popen(args, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
@@ -772,6 +789,7 @@ def interactive(cmd, work, env):
         assert 'UNFINISHED' in replay and replay.endswith('recover here'), replay
         os.write(master, b'quiet-turn\r')
         expect(b'waiting-for-cancel')
+        assert b'no foreground tools' not in expect(b'Waiting on ACP')
         os.write(master, b'\x1b')
         expect(b'[aborted]')
         os.write(master, b'/pivot\r')

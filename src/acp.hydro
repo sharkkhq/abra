@@ -2234,7 +2234,7 @@ export function acp_client_cancel(c: *AcpClient): bool
 	return ok
 end
 
-function _read_usage(c: *const AcpClient, req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32)
+function _read_usage(c: *const AcpClient, req: *AcpPromptReq, doc: *const json.JsonDoc, usage: i32, stream: *MessageStream)
 	if usage < 0 then return end
 	local obj = json.json_tok_get(doc, usage)
 	if obj.kind ~= json.JSON_OBJ or obj.size == 0 then return end
@@ -2269,6 +2269,11 @@ function _read_usage(c: *const AcpClient, req: *AcpPromptReq, doc: *const json.J
 		end
 		req.prompt_tokens = total_in
 		req.cached_tokens = cached
+	end
+	// Reasoning can advance without a text delta or a change in context size.
+	if stream.sync_tasks.len == 0 then
+		if (has_out and raw_out ~= req.completion_tokens) or reasoning > stream.turn_reasoning then stream.activity_seen = true end
+		if reasoning > 0 then stream.turn_reasoning = reasoning end
 	end
 	if has_out then req.completion_tokens = raw_out end
 end
@@ -2578,6 +2583,7 @@ struct MessageStream
 	sync_tasks: buf.Buf
 	turn_peak_used: u64
 	turn_last_used: u64
+	turn_reasoning: u64
 	explicit_compaction: bool
 	between: bool
 	has_text: bool
@@ -2710,7 +2716,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 				_set_error_cstr(c, "malformed ACP response" as *const u8)
 				return -1
 			end
-			_read_usage(c, req, &doc, _get(&doc, result, "usage"))
+			_read_usage(c, req, &doc, _get(&doc, result, "usage"), stream)
 			local stop = _get(&doc, result, "stopReason" as *const u8)
 			if not json.json_unescape(&doc, stop, &c.last_stop_reason) then
 				_set_error_cstr(c, "ACP prompt missing stopReason")
@@ -2788,9 +2794,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
-			local previous = req.completion_tokens
-			_read_usage(c, req, &doc, turn_usage)
-			if req.completion_tokens ~= previous and stream.sync_tasks.len == 0 then stream.activity_seen = true end
+			_read_usage(c, req, &doc, turn_usage, stream)
 			if stream.has_text and (turn_usage >= 0 or (not c.copilot and stream.id.len == 0)) then
 				stream.between = true
 				_emit_message_end(c, req, stream)
@@ -3001,6 +3005,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	defer _free_sync_tasks(&stream.sync_tasks)
 	stream.turn_peak_used = c.last_context_used
 	stream.turn_last_used = 0
+	stream.turn_reasoning = 0
 	stream.explicit_compaction = false
 	stream.between = false
 	stream.has_text = false
@@ -3072,10 +3077,8 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 		if cancel_until == 0 then
 			local now = host.time_mono_ns()
 			local busy = stream.sync_tasks.len > 0 or terminal_running(c) or (c.foreground_busy ~= nil and c.foreground_busy(c.update_ctx))
-			if stream.activity_seen or busy or was_busy then
-				last_activity = now
-				idle_warned = false
-			end
+			// Progress renews the timeout, not the once-per-prompt notice.
+			if stream.activity_seen or busy or was_busy then last_activity = now end
 			was_busy = busy
 			local quiet_ms = (now - last_activity) / 1000000
 			if stop_ms > 0 and quiet_ms >= stop_ms then
@@ -3085,6 +3088,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 				return false
 			end
 			if not idle_warned and warn_ms > 0 and quiet_ms >= warn_ms and c.on_warning ~= nil then
+				progress.set_phase(c.progress, progress.PHASE_WAITING_PROVIDER)
 				c.on_warning(c.update_ctx, "Waiting for the ACP provider; no foreground tools are running. Press Esc to cancel.", true)
 				idle_warned = true
 			end
