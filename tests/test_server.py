@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from test_queue import follow_up
 from test_steering import Terminal
 
 SKILL = Path(__file__).resolve().parents[1] / 'skills/abra'
@@ -102,6 +103,8 @@ class RoadProxy(socketserver.StreamRequestHandler):
     """Cut one idle link and truncate prompt SSE after the first complete event."""
     def handle(self):
         request = self.rfile.readline()
+        if not request:
+            return
         lines = []
         while line := self.rfile.readline():
             if line == b'\r\n':
@@ -874,10 +877,10 @@ def multi_client_swarm(cmd, root, provider):
             # Wait briefly so watchers subscribe before releasing the turn.
             time.sleep(0.15)
             # Queue concurrent follow-ups from two different following clients while busy!
-            peers[0].send(b'from-c2\r')
-            peers[0].expect(b'queued', timeout=5)
-            peers[1].send(b'from-c3\r')
-            peers[1].expect(b'queued', timeout=5)
+            peers[0].send(follow_up('from-c2'))
+            peers[0].expect(b'queued 1', timeout=5)
+            peers[1].send(follow_up('from-c3'))
+            peers[1].expect(b'queued 1', timeout=5)
 
             provider.release.set()
             for w in watchers:
@@ -914,7 +917,10 @@ def multi_client_swarm(cmd, root, provider):
         for tty in peers:
             tty.close()
         peers.clear()
+        # All clients can see the last delta before the server commits its messages.
+        assert 'event: done' in request(path + '/events', stream=True)
         before_msgs = request(path)['msg_count']
+        assert before_msgs == 8  # seed, hold, and two follow-ups
         provider.started.clear()
         provider.release.clear()
         c1.send(b'hold\r')
