@@ -106,6 +106,11 @@ struct ServerContext
 	baseline: pstore.SavedProvider
 	default_spec: *const buf.Buf
 	initialized: bool
+	cli_code_selected: bool
+	cli_subagents_selected: bool
+	cli_endpoint_pinned: bool
+	worker_proj_hash: [32]u8
+	worker_proj_valid: bool
 end
 
 struct _RemoteSseCtx
@@ -191,6 +196,7 @@ export struct AgentState
 	prov_store_path:  buf.Buf
 	model_pool: buf.Buf
 	model_options: buf.Buf
+	model_variants: buf.Buf
 	role_sources: buf.Buf
 	pending_calls: buf.Buf
 	cm_ctx:           cm.CodeModeCtx
@@ -274,6 +280,14 @@ export struct AgentState
 	prompt_prefix_changes: u64
 	turn_metrics:          metrics.TurnMetrics
 	rt_metrics:            metrics.RuntimeMetrics
+	global_cfg_hash:       [32]u8
+	project_cfg_hash:      [32]u8
+	failed_local_hash:     [32]u8
+	cfg_hashes_valid:      bool
+	failed_local_valid:    bool
+	reloading:             bool
+	cli_endpoint_pinned:   bool
+	cli_code_selected:     bool
 end
 
 region text
@@ -411,7 +425,7 @@ function agent_init(a: *AgentState, envp: *const u64): bool
 	ok = ok and buf.buf_init(&a.messages, 8192)
 	ok = ok and buf.buf_init(&a.sess_path, 256)
 	ok = ok and buf.buf_init(&a.prov_store_path, 0)
-	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0) and buf.buf_init(&a.role_sources, 0)
+	ok = ok and buf.buf_init(&a.model_pool, 0) and buf.buf_init(&a.model_options, 0) and buf.buf_init(&a.model_variants, 0) and buf.buf_init(&a.role_sources, 0)
 	ok = ok and buf.buf_init(&a.pending_calls, 0)
 	ok = ok and buf.buf_init(&a.active_agent_name, 0)
 	ok = ok and buf.buf_init(&a.active_agent_body, 0)
@@ -518,6 +532,7 @@ function agent_free(a: *AgentState)
 	buf.buf_free(&a.prov_store_path)
 	buf.buf_free(&a.model_pool)
 	buf.buf_free(&a.model_options)
+	buf.buf_free(&a.model_variants)
 	buf.buf_free(&a.role_sources)
 	clear_pending_calls(a)
 	buf.buf_free(&a.pending_calls)
@@ -666,12 +681,22 @@ function sync_acp_client(a: *AgentState): bool
 	return true
 end
 
-function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSettings, mcp_names: *const buf.Buf, out: *buf.Buf, meta: *cfgmod.PromptMeta): bool
+function build_prompt_staged(
+	a: *AgentState,
+	settings: *const cfgmod.AbraSettings,
+	mcp_names: *const buf.Buf,
+	tool_flags: u32,
+	enable_chai: u32,
+	calls_mode: u16,
+	prov_kind: u32,
+	out: *buf.Buf,
+	meta: *cfgmod.PromptMeta
+): bool
 	buf.buf_clear(out)
 	host.mem_zero(meta as *u8, sizeof(cfgmod.PromptMeta))
-	local prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
-	local prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
-	local insist = settings.insist_code_mode ~= 0 and a.p_cfg.enable_chai ~= 0 and a.readonly_mode == 0
+	local prompt_single = calls_mode == prov.CALLS_SINGLE
+	local prompt_acp = prov_kind == prov.PROV_ACP or prov_kind == prov.PROV_COPILOT_OAUTH
+	local insist = settings.insist_code_mode ~= 0 and enable_chai ~= 0 and a.readonly_mode == 0
 	if a.sys_override.len > 0 then
 		if not buf.buf_push_bytes(out, a.sys_override.ptr as *const u8, a.sys_override.len) then
 			return false
@@ -680,7 +705,7 @@ function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSetting
 		meta.used_custom_system = 1
 	else
 		local flags: u32 = 0
-		if (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0 then
+		if (tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0 then
 			flags = flags | 1
 		end
 		if a.trust_project ~= 0 then
@@ -691,7 +716,7 @@ function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSetting
 		end
 		if a.readonly_mode ~= 0 then flags = flags | 8 end
 		if prompt_single then flags = flags | 16 end
-		if a.p_cfg.enable_chai ~= 0 and not insist then flags = flags | 32 end
+		if enable_chai ~= 0 and not insist then flags = flags | 32 end
 		if prompt_acp then flags = flags | 64 end
 		if not cfgmod.build_system_prompt_ex(
 			a.home.ptr as *const u8, a.home.len,
@@ -705,7 +730,7 @@ function build_prompt_staged(a: *AgentState, settings: *const cfgmod.AbraSetting
 	if mcp_names.len > 0 then
 		if not buf.buf_push_cstr(out, "\nAvailable MCP servers: ") or not buf.buf_push_bytes(out, mcp_names.ptr, mcp_names.len) or
 			not buf.buf_push_cstr(out, ". Use mcp with {server} to discover tools, then {server, tool, arguments} to call one.\n") then return false end
-		if a.p_cfg.enable_chai ~= 0 and not buf.buf_push_cstr(out, "In Chai use api(server) and tools.mcp(server, tool, json_arguments_string).\n") then return false end
+		if enable_chai ~= 0 and not buf.buf_push_cstr(out, "In Chai use api(server) and tools.mcp(server, tool, json_arguments_string).\n") then return false end
 	end
 	if a.active_agent_body.len > 0 then
 		if not buf.buf_push_cstr(out, "\n\n# Active Agent: ") then
@@ -755,15 +780,19 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	if not buf.buf_init(&next_prompt, a.sys_prompt.len + 256) then return false end
 	defer buf.buf_free(&next_prompt)
 	local next_meta: cfgmod.PromptMeta
-	if not build_prompt_staged(a, &a.settings, &a.mcp_servers.names, &next_prompt, &next_meta) then
+	if not build_prompt_staged(a, &a.settings, &a.mcp_servers.names, a.p_cfg.tool_flags, a.p_cfg.enable_chai, a.p_cfg.calls_mode, a.p_cfg.kind, &next_prompt, &next_meta) then
 		return false
 	end
 	return commit_staged_prompt(a, &next_prompt, &next_meta)
 end
 
 // Transactional configuration & context reload: validate settings.toml, providers.toml,
-// mcp.toml, and staged prompt build before mutating any live AgentState.
+// mcp.toml, cached model lists, effective provider resolution, and staged prompt build
+// before mutating any live AgentState.
 function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
+	if a.reloading then return true end
+	a.reloading = true
+	defer do a.reloading = false end
 	if (diag as u64) ~= 0 then buf.buf_clear(diag) end
 
 	// 1. Stage & validate settings.toml
@@ -782,7 +811,7 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 		end
 	end
 
-	// 2. Stage & validate providers.toml (if present)
+	// 2. Stage & validate providers.toml (if present) and model caches
 	local next_pstore: pstore.ProviderStore
 	pstore.provider_store_init(&next_pstore)
 	local pstore_committed = false
@@ -795,6 +824,10 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 			if (diag as u64) ~= 0 then local _d = buf.buf_push_cstr(diag, "providers.toml: failed to load provider entries") end
 			return false
 		end
+		local _pe = pstore.provider_store_populate_env(&next_pstore, a.envp)
+		if not pstore.preserve_model_caches(&next_pstore, &a.prov_store) then return false end
+		local _rs = pstore.reload_seat_models(&next_pstore, a.envp)
+		local _ra = pstore.reload_acp_models(&next_pstore, a.envp)
 	end
 
 	// 3. Stage & validate mcp.toml (if enabled)
@@ -816,18 +849,68 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 		end
 	end
 
+	// 4. Derive effective settings, tool flags, and active provider resolution BEFORE staging prompt
+	local next_enable_chai = a.p_cfg.enable_chai
+	if a.readonly_mode ~= 0 then
+		next_enable_chai = 0
+	elseif not a.cli_code_selected then
+		if next_settings.default_code_mode_chai ~= 0 then next_enable_chai = 1 else next_enable_chai = 0 end
+	end
+	local next_tool_flags: u32 = 0
+	if a.readonly_mode ~= 0 then
+		next_tool_flags = prov.TOOL_FLAG_READONLY
+	elseif a.is_subagent == 0 and a.no_subagents == 0 then
+		if a.explicit_subagents ~= 0 or (next_settings.subagents_enabled ~= 0 and (a.mode == MODE_TUI or a.in_serve ~= 0)) then
+			next_tool_flags = prov.TOOL_FLAG_SUBAGENT
+		end
+	end
+	if next_mcp.names.len > 0 then next_tool_flags = next_tool_flags | prov.TOOL_FLAG_MCP end
+
+	local staged_p_cfg: prov.ProviderCfg
+	prov.provider_cfg_init(&staged_p_cfg)
+	defer prov.provider_cfg_free(&staged_p_cfg)
+	local apply_staged_prov = false
+	local clear_staged_prov = false
+	local next_kind = a.p_cfg.kind
+	local next_calls: u16 = a.p_cfg.calls_mode
+	if has_pstore and not a.cli_endpoint_pinned and a.remote_mode == 0 and a.in_serve == 0 then
+		local idx: i32 = -1
+		if a.p_cfg.provider_name.len > 0 then
+			idx = pstore.provider_store_find(&next_pstore, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len)
+		end
+		if idx < 0 and next_pstore.active_name.len > 0 then
+			idx = pstore.provider_store_find(&next_pstore, next_pstore.active_name.ptr, next_pstore.active_name.len)
+		end
+		if idx < 0 and next_pstore.count > 0 then idx = 0 end
+		if idx >= 0 then
+			if not pstore.provider_store_apply(&next_pstore, idx as usize, a.envp, &staged_p_cfg) then
+				if (diag as u64) ~= 0 then local _dp = buf.buf_push_cstr(diag, "providers.toml: failed to resolve active provider") end
+				return false
+			end
+			// Keep the currently selected model if the provider name is unchanged.
+			if a.p_cfg.provider_name.len > 0 and buf.bytes_ieq(a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len, staged_p_cfg.provider_name.ptr, staged_p_cfg.provider_name.len) and a.p_cfg.model.len > 0 then
+				if not tab_buf_copy(&staged_p_cfg.model, a.p_cfg.model.ptr, a.p_cfg.model.len) or not buf.buf_ensure_nul(&staged_p_cfg.model) then return false end
+			end
+			apply_staged_prov = true
+			next_kind = staged_p_cfg.kind
+			next_calls = staged_p_cfg.calls_mode
+		elseif a.provider_configured ~= 0 then
+			clear_staged_prov = true
+		end
+	end
+
+	// 5. Stage system prompt build using staged settings, flags & MCP names
 	prompts.skill_cache_invalidate(&a.skills)
-	// 4. Stage system prompt build using staged settings & MCP names
 	local next_prompt: buf.Buf
 	if not buf.buf_init(&next_prompt, a.sys_prompt.len + 256) then return false end
 	defer buf.buf_free(&next_prompt)
 	local next_meta: cfgmod.PromptMeta
-	if not build_prompt_staged(a, &next_settings, &next_mcp.names, &next_prompt, &next_meta) then
+	if not build_prompt_staged(a, &next_settings, &next_mcp.names, next_tool_flags, next_enable_chai, next_calls, next_kind, &next_prompt, &next_meta) then
 		if (diag as u64) ~= 0 then local _d = buf.buf_push_cstr(diag, "failed to build system prompt") end
 		return false
 	end
 
-	// 5. Commit all staged state atomically
+	// 6. Commit all staged state atomically
 	agent_reset_acp_session(a)
 	cfgmod.settings_free(&a.settings)
 	a.settings = next_settings
@@ -837,7 +920,23 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 		pstore.provider_store_free(&a.prov_store)
 		a.prov_store = next_pstore
 		pstore_committed = true
-		local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
+	end
+
+	if apply_staged_prov then
+		a.p_cfg.kind = staged_p_cfg.kind
+		a.p_cfg.calls_setting = staged_p_cfg.calls_setting
+		local _c1 = tab_buf_copy(&a.p_cfg.provider_name, staged_p_cfg.provider_name.ptr, staged_p_cfg.provider_name.len) and buf.buf_ensure_nul(&a.p_cfg.provider_name)
+		local _c2 = tab_buf_copy(&a.p_cfg.base_url, staged_p_cfg.base_url.ptr, staged_p_cfg.base_url.len) and buf.buf_ensure_nul(&a.p_cfg.base_url)
+		local _c3 = tab_buf_copy(&a.p_cfg.api_key, staged_p_cfg.api_key.ptr, staged_p_cfg.api_key.len) and buf.buf_ensure_nul(&a.p_cfg.api_key)
+		local _c4 = tab_buf_copy(&a.p_cfg.model, staged_p_cfg.model.ptr, staged_p_cfg.model.len) and buf.buf_ensure_nul(&a.p_cfg.model)
+		a.provider_configured = 1
+	elseif clear_staged_prov then
+		if a.p_cfg.api_key.len > 0 then host.mem_zero(a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) end
+		buf.buf_clear(&a.p_cfg.provider_name)
+		buf.buf_clear(&a.p_cfg.base_url)
+		buf.buf_clear(&a.p_cfg.api_key)
+		buf.buf_clear(&a.p_cfg.model)
+		a.provider_configured = 0
 	end
 
 	mcp.registry_free(&a.mcp_servers)
@@ -846,22 +945,81 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 	a.cm_ctx.mcp_servers = &a.mcp_servers
 	a.mcp_invalid = false
 	a.schema_bytes = 0
-	a.p_cfg.tool_flags = 0
-	if a.readonly_mode ~= 0 then
-		a.p_cfg.tool_flags = prov.TOOL_FLAG_READONLY
-		a.p_cfg.enable_chai = 0
-	elseif a.is_subagent == 0 and a.no_subagents == 0 then
-		if a.explicit_subagents ~= 0 or (a.settings.subagents_enabled ~= 0 and (a.mode == MODE_TUI or a.in_serve ~= 0)) then
-			a.p_cfg.tool_flags = prov.TOOL_FLAG_SUBAGENT
-		end
-	end
-	if a.mcp_servers.names.len > 0 then a.p_cfg.tool_flags = a.p_cfg.tool_flags | prov.TOOL_FLAG_MCP end
+	a.p_cfg.tool_flags = next_tool_flags
+	a.p_cfg.enable_chai = next_enable_chai
 
 	clear_model_catalog(a)
-	buf.buf_clear(&a.prov_store.seat_models)
-	buf.buf_clear(&a.prov_store.acp_models)
 	local _rp = plugins.load_runtime(&a.plugins_rt, a.home.ptr as *const u8, a.home.len, a.cwd.ptr as *const u8, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
 	return commit_staged_prompt(a, &next_prompt, &next_meta)
+end
+
+function _combined_cfg_hash(a: *const AgentState, out_global: *u8, out_project: *u8, out_combined: *u8): bool
+	if not cfgmod.config_fingerprint_global(a.home.ptr as *const u8, a.home.len, out_global) then return false end
+	if not cfgmod.config_fingerprint_project(a.cwd.ptr as *const u8, a.cwd.len, out_project) then return false end
+	local both: [64]u8
+	host.mem_copy(&both[0], out_global, 32)
+	host.mem_copy(&both[32], out_project, 32)
+	host.blake3_hash(&both[0] as *const u8, 64, out_combined, 32)
+	return true
+end
+
+function agent_record_cfg_hashes(a: *AgentState)
+	local comb: [32]u8
+	if _combined_cfg_hash(a as *const AgentState, &a.global_cfg_hash[0], &a.project_cfg_hash[0], &comb[0]) then
+		a.cfg_hashes_valid = true
+		a.failed_local_valid = false
+	end
+end
+
+// Automatic hot-reload of global (~/.abra/*) and project (.abra/*, AGENTS.md)
+// config files whenever their stat fingerprints change on disk.
+function agent_sync_hot_reload(a: *AgentState, notify: bool)
+	if a.remote_mode ~= 0 or a.in_serve ~= 0 or a.reloading then return end
+	local ghash: [32]u8
+	local phash: [32]u8
+	local comb: [32]u8
+	if not _combined_cfg_hash(a as *const AgentState, &ghash[0], &phash[0], &comb[0]) then return end
+	if not a.cfg_hashes_valid then
+		host.mem_copy(&a.global_cfg_hash[0], &ghash[0] as *const u8, 32)
+		host.mem_copy(&a.project_cfg_hash[0], &phash[0] as *const u8, 32)
+		a.cfg_hashes_valid = true
+		return
+	end
+	if buf.bytes_eq(&a.global_cfg_hash[0] as *const u8, 32, &ghash[0] as *const u8, 32) and
+		buf.bytes_eq(&a.project_cfg_hash[0] as *const u8, 32, &phash[0] as *const u8, 32) then
+		return
+	end
+	if a.failed_local_valid and buf.bytes_eq(&a.failed_local_hash[0] as *const u8, 32, &comb[0] as *const u8, 32) then
+		return
+	end
+	local diag: buf.Buf
+	if not buf.buf_init(&diag, 128) then return end
+	defer buf.buf_free(&diag)
+	if agent_reload_transactional(a, &diag) then
+		host.mem_copy(&a.global_cfg_hash[0], &ghash[0] as *const u8, 32)
+		host.mem_copy(&a.project_cfg_hash[0], &phash[0] as *const u8, 32)
+		a.failed_local_valid = false
+		prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
+		if a.shared then
+			client.prefetch_cancel(&a.prefetch_models)
+			buf.buf_clear(&a.remote_cli.models)
+			local ti: usize = 0
+			while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+		end
+		sync_tui_status(a)
+	else
+		host.mem_copy(&a.failed_local_hash[0], &comb[0] as *const u8, 32)
+		a.failed_local_valid = true
+		if notify and a.tui_st.raw_active ~= 0 and diag.len > 0 then
+			local err_msg: buf.Buf
+			if buf.buf_init(&err_msg, diag.len + 48) then
+				local _em = buf.buf_push_cstr(&err_msg, "Hot reload skipped (previous config kept): ") and
+					buf.buf_push_bytes(&err_msg, diag.ptr as *const u8, diag.len)
+				tui.tui_append_notice(&a.tui_st, tui.TUI_NOTIFY_WARN, err_msg.ptr as *const u8, err_msg.len)
+				buf.buf_free(&err_msg)
+			end
+		end
+	end
 end
 
 function agent_append_msg_raw(a: *AgentState, obj_ptr: *const u8, obj_len: usize): bool
@@ -3637,35 +3795,352 @@ function display_provider(out: *buf.Buf, p: *const u8, n: usize): bool
 	if buf.bytes_ieq(p, n, "openai-responses", 16) then return buf.buf_push_cstr(out, "OpenAI Responses") end
 	if buf.bytes_ieq(p, n, "anthropic", 9) then return buf.buf_push_cstr(out, "Anthropic") end
 	if buf.bytes_ieq(p, n, "deepseek", 8) then return buf.buf_push_cstr(out, "DeepSeek") end
+	if buf.bytes_ieq(p, n, "fireworks", 9) then return buf.buf_push_cstr(out, "Fireworks") end
 	if buf.bytes_ieq(p, n, "gemini", 6) then return buf.buf_push_cstr(out, "Google Gemini") end
 	if buf.bytes_ieq(p, n, "openrouter", 10) then return buf.buf_push_cstr(out, "OpenRouter") end
+	if buf.bytes_ieq(p, n, "xai", 3) then return buf.buf_push_cstr(out, "xAI") end
+	if buf.bytes_ieq(p, n, "groq", 4) then return buf.buf_push_cstr(out, "Groq") end
+	if buf.bytes_ieq(p, n, "together", 8) then return buf.buf_push_cstr(out, "Together") end
+	if buf.bytes_ieq(p, n, "mistral", 7) then return buf.buf_push_cstr(out, "Mistral") end
+	if buf.bytes_ieq(p, n, "cerebras", 8) then return buf.buf_push_cstr(out, "Cerebras") end
+	if buf.bytes_ieq(p, n, "bedrock", 7) then return buf.buf_push_cstr(out, "AWS Bedrock") end
+	if buf.bytes_ieq(p, n, "vertex", 6) then return buf.buf_push_cstr(out, "Google Vertex") end
+	if buf.bytes_ieq(p, n, "azure", 5) then return buf.buf_push_cstr(out, "Azure OpenAI") end
+	if buf.bytes_ieq(p, n, "perplexity", 10) then return buf.buf_push_cstr(out, "Perplexity") end
+	if buf.bytes_ieq(p, n, "cohere", 6) then return buf.buf_push_cstr(out, "Cohere") end
+	if buf.bytes_ieq(p, n, "lmstudio", 8) or buf.bytes_ieq(p, n, "lm-studio", 9) then return buf.buf_push_cstr(out, "LM Studio") end
+	if buf.bytes_ieq(p, n, "vllm", 4) then return buf.buf_push_cstr(out, "vLLM") end
+	if buf.bytes_ieq(p, n, "llamacpp", 8) or buf.bytes_ieq(p, n, "llama-cpp", 9) then return buf.buf_push_cstr(out, "llama.cpp") end
 	return buf.buf_push_bytes(out, p, n)
 end
 
-function display_model(out: *buf.Buf, p: *const u8, n: usize): bool
-	if buf.bytes_eq(p, n, "auto", 4) then return buf.buf_push_cstr(out, "Auto") end
+struct _ModelRoute
+	raw_base_off: usize
+	raw_base_len: usize
+	route_ptr: *const u8
+	route_len: usize
+	unwrapped: bool
+	from_routers: bool
+	is_auto: bool
+end
+
+function _is_digit(c: u8): bool
+	return c >= 48 and c <= 57
+end
+
+function _is_alpha(c: u8): bool
+	return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+function _to_upper(c: u8): u8
+	if c >= 97 and c <= 122 then return c - 32 end
+	return c
+end
+
+function _ends_with_ci(p: *const u8, n: usize, sfx: *const u8, slen: usize): bool
+	if n <= slen then return false end
+	return buf.bytes_ieq(((p as u64) + ((n - slen) as u64)) as *const u8, slen, sfx, slen)
+end
+
+function _is_colon_route_tag(p: *const u8, n: usize): bool
+	return buf.bytes_ieq(p, n, "free", 4) or buf.bytes_ieq(p, n, "nitro", 5) or
+		buf.bytes_ieq(p, n, "floor", 5) or buf.bytes_ieq(p, n, "online", 6) or
+		buf.bytes_ieq(p, n, "exacto", 6) or buf.bytes_ieq(p, n, "extended", 8) or
+		buf.bytes_ieq(p, n, "thinking", 8)
+end
+
+function _parse_model_route(p: *const u8, n: usize, out: *_ModelRoute)
+	host.mem_zero(out as *u8, sizeof(_ModelRoute))
+	out.raw_base_off = 0
+	out.raw_base_len = n
+	if n == 0 then return end
+	if buf.bytes_ieq(p, n, "auto", 4) or (n > 5 and buf.bytes_ieq(((p as u64) + ((n - 5) as u64)) as *const u8, 5, "/auto", 5)) then
+		out.is_auto = true
+		return
+	end
+	// Unwrap Fireworks/cloud namespaces: accounts/<org>/models/<slug> or accounts/<org>/routers/<slug>
+	if n > 17 and buf.bytes_starts_with(p, n, "accounts/", 9) then
+		local org_end, found = buf.bytes_find(p, n, "/", 1, 9)
+		if found and org_end > 9 then
+			local after = org_end + 1
+			if after + 7 < n and buf.bytes_starts_with(((p as u64) + (after as u64)) as *const u8, n - after, "models/", 7) then
+				out.raw_base_off = after + 7
+				out.raw_base_len = n - out.raw_base_off
+				out.unwrapped = true
+			elseif after + 8 < n and buf.bytes_starts_with(((p as u64) + (after as u64)) as *const u8, n - after, "routers/", 8) then
+				out.raw_base_off = after + 8
+				out.raw_base_len = n - out.raw_base_off
+				out.unwrapped = true
+				out.from_routers = true
+				local sp = ((p as u64) + (out.raw_base_off as u64)) as *const u8
+				local sn = out.raw_base_len
+				if sn > 5 and buf.bytes_ieq(sp, 5, "spot-", 5) then
+					out.route_ptr = "spot"
+					out.route_len = 4
+					out.raw_base_off += 5
+					out.raw_base_len -= 5
+				elseif _ends_with_ci(sp, sn, "-flex-spot", 10) then
+					out.route_ptr = "flex-spot"; out.route_len = 9; out.raw_base_len -= 10
+				elseif _ends_with_ci(sp, sn, "-us-spot", 8) then
+					out.route_ptr = "us-spot"; out.route_len = 7; out.raw_base_len -= 8
+				elseif _ends_with_ci(sp, sn, "-ultrafast", 10) then
+					out.route_ptr = "ultrafast"; out.route_len = 9; out.raw_base_len -= 10
+				elseif _ends_with_ci(sp, sn, "-fast", 5) then
+					out.route_ptr = "fast"; out.route_len = 4; out.raw_base_len -= 5
+				elseif _ends_with_ci(sp, sn, "-flex", 5) then
+					out.route_ptr = "flex"; out.route_len = 4; out.raw_base_len -= 5
+				elseif _ends_with_ci(sp, sn, "-spot", 5) then
+					out.route_ptr = "spot"; out.route_len = 4; out.raw_base_len -= 5
+				elseif _ends_with_ci(sp, sn, "-us", 3) then
+					out.route_ptr = "us"; out.route_len = 2; out.raw_base_len -= 3
+				else
+					out.route_ptr = "router"; out.route_len = 6
+				end
+				return
+			end
+		end
+	end
+	// OpenRouter/provider colon route suffixes (:free, :nitro, :floor, :online, :exacto, :extended, :thinking)
+	local bp = ((p as u64) + (out.raw_base_off as u64)) as *const u8
+	local bn = out.raw_base_len
+	local ci = bn
+	while ci > 0 do
+		ci -= 1
+		if bp[ci] == 58 then
+			local tag = ((bp as u64) + ((ci + 1) as u64)) as *const u8
+			local tlen = bn - ci - 1
+			if ci > 0 and _is_colon_route_tag(tag, tlen) then
+				out.route_ptr = tag
+				out.route_len = tlen
+				out.raw_base_len = ci
+			end
+			break
+		elseif bp[ci] == 47 then
+			break
+		end
+	end
+end
+
+function _display_route_label(out: *buf.Buf, p: *const u8, n: usize): bool
+	if buf.bytes_ieq(p, n, "standard", 8) then return buf.buf_push_cstr(out, "Standard") end
+	if buf.bytes_ieq(p, n, "ultrafast", 9) then return buf.buf_push_cstr(out, "Ultrafast") end
+	if buf.bytes_ieq(p, n, "fast", 4) then return buf.buf_push_cstr(out, "Fast") end
+	if buf.bytes_ieq(p, n, "spot", 4) then return buf.buf_push_cstr(out, "Spot") end
+	if buf.bytes_ieq(p, n, "flex", 4) then return buf.buf_push_cstr(out, "Flex") end
+	if buf.bytes_ieq(p, n, "flex-spot", 9) then return buf.buf_push_cstr(out, "Flex Spot") end
+	if buf.bytes_ieq(p, n, "us", 2) then return buf.buf_push_cstr(out, "US") end
+	if buf.bytes_ieq(p, n, "us-spot", 7) then return buf.buf_push_cstr(out, "US Spot") end
+	if buf.bytes_ieq(p, n, "router", 6) then return buf.buf_push_cstr(out, "Router") end
+	if buf.bytes_ieq(p, n, "free", 4) then return buf.buf_push_cstr(out, "Free") end
+	if buf.bytes_ieq(p, n, "nitro", 5) then return buf.buf_push_cstr(out, "Nitro") end
+	if buf.bytes_ieq(p, n, "floor", 5) then return buf.buf_push_cstr(out, "Floor") end
+	if buf.bytes_ieq(p, n, "online", 6) then return buf.buf_push_cstr(out, "Online") end
+	if buf.bytes_ieq(p, n, "exacto", 6) then return buf.buf_push_cstr(out, "Exacto") end
+	if buf.bytes_ieq(p, n, "extended", 8) then return buf.buf_push_cstr(out, "Extended") end
+	if buf.bytes_ieq(p, n, "thinking", 8) then return buf.buf_push_cstr(out, "Thinking") end
+	return buf.buf_push_bytes(out, p, n)
+end
+
+function _route_description(p: *const u8, n: usize): *const u8
+	if buf.bytes_ieq(p, n, "standard", 8) then return "base model endpoint" end
+	if buf.bytes_ieq(p, n, "ultrafast", 9) then return "lowest latency router" end
+	if buf.bytes_ieq(p, n, "fast", 4) then return "low latency router" end
+	if buf.bytes_ieq(p, n, "spot", 4) then return "discounted spot capacity" end
+	if buf.bytes_ieq(p, n, "flex", 4) then return "flexible capacity router" end
+	if buf.bytes_ieq(p, n, "flex-spot", 9) then return "flexible spot capacity" end
+	if buf.bytes_ieq(p, n, "us", 2) then return "US-region router" end
+	if buf.bytes_ieq(p, n, "us-spot", 7) then return "US-region spot capacity" end
+	if buf.bytes_ieq(p, n, "router", 6) then return "managed router endpoint" end
+	if buf.bytes_ieq(p, n, "free", 4) then return "free tier route" end
+	if buf.bytes_ieq(p, n, "nitro", 5) then return "throughput-optimized route" end
+	if buf.bytes_ieq(p, n, "floor", 5) then return "lowest-price route" end
+	if buf.bytes_ieq(p, n, "online", 6) then return "web-search enabled route" end
+	if buf.bytes_ieq(p, n, "exacto", 6) then return "higher tool-call accuracy route" end
+	if buf.bytes_ieq(p, n, "extended", 8) then return "extended context route" end
+	if buf.bytes_ieq(p, n, "thinking", 8) then return "reasoning-enabled route" end
+	return "provider route"
+end
+
+function _route_rank(p: *const u8, n: usize): u32
+	if buf.bytes_ieq(p, n, "standard", 8) then return 0 end
+	if buf.bytes_ieq(p, n, "ultrafast", 9) then return 1 end
+	if buf.bytes_ieq(p, n, "fast", 4) then return 2 end
+	if buf.bytes_ieq(p, n, "us", 2) then return 3 end
+	if buf.bytes_ieq(p, n, "flex", 4) then return 4 end
+	if buf.bytes_ieq(p, n, "spot", 4) then return 5 end
+	if buf.bytes_ieq(p, n, "flex-spot", 9) then return 6 end
+	if buf.bytes_ieq(p, n, "us-spot", 7) then return 7 end
+	if buf.bytes_ieq(p, n, "router", 6) then return 8 end
+	if buf.bytes_ieq(p, n, "free", 4) then return 9 end
+	if buf.bytes_ieq(p, n, "nitro", 5) then return 10 end
+	if buf.bytes_ieq(p, n, "floor", 5) then return 11 end
+	return 20
+end
+
+function _push_ctx_short(out: *buf.Buf, window: u64): bool
+	if window >= 1000000 then
+		local m = window / 1000000
+		local tenth = (window % 1000000) / 100000
+		if window == 1048576 or window == 2097152 or window == 4194304 then tenth = 0 end
+		if not buf.buf_push_u64(out, m) then return false end
+		if tenth > 0 then
+			if not buf.buf_push_byte(out, 46) or not buf.buf_push_u64(out, tenth) then return false end
+		end
+		return buf.buf_push_cstr(out, "M ctx")
+	elseif window >= 1000 then
+		return buf.buf_push_u64(out, window / 1000) and buf.buf_push_cstr(out, "K ctx")
+	end
+	return buf.buf_push_u64(out, window) and buf.buf_push_cstr(out, " ctx")
+end
+
+function _push_pretty_token(out: *buf.Buf, tok: *const u8, tlen: usize, is_last: bool): bool
+	if tlen == 0 then return true end
+	// 4-digit MMDD snapshot date at the tail (e.g. 1214, 1017, 1209)
+	if is_last and tlen == 4 and _is_digit(tok[0]) and _is_digit(tok[1]) and _is_digit(tok[2]) and _is_digit(tok[3]) and
+		(tok[0] == 48 or tok[0] == 49) then
+		return buf.buf_push_byte(out, 40) and buf.buf_push_bytes(out, tok, 4) and buf.buf_push_byte(out, 41)
+	end
+	if buf.bytes_ieq(tok, tlen, "vl", 2) then return buf.buf_push_cstr(out, "VL") end
+	if buf.bytes_ieq(tok, tlen, "oss", 3) then return buf.buf_push_cstr(out, "OSS") end
+	if buf.bytes_ieq(tok, tlen, "nvfp4", 5) then return buf.buf_push_cstr(out, "NVFP4") end
+	if buf.bytes_ieq(tok, tlen, "fp8", 3) then return buf.buf_push_cstr(out, "FP8") end
+	if buf.bytes_ieq(tok, tlen, "fp16", 4) then return buf.buf_push_cstr(out, "FP16") end
+	if buf.bytes_ieq(tok, tlen, "bf16", 4) then return buf.buf_push_cstr(out, "BF16") end
+	if buf.bytes_ieq(tok, tlen, "it", 2) then return buf.buf_push_cstr(out, "IT") end
+	if buf.bytes_ieq(tok, tlen, "moe", 3) then return buf.buf_push_cstr(out, "MoE") end
+	if buf.bytes_ieq(tok, tlen, "xl", 2) then return buf.buf_push_cstr(out, "XL") end
+	// Version / parameter tokens: v4p1 -> V4.1, 5p3 -> 5.3, 120b -> 120B, a95b -> A95B, 2p4t -> 2.4T
+	local has_digit = false
+	local i: usize = 0
+	while i < tlen do
+		if _is_digit(tok[i]) then has_digit = true; break end
+		i += 1
+	end
+	if has_digit then
+		local j: usize = 0
+		while j < tlen do
+			local c = tok[j]
+			if j == 0 and _is_alpha(c) then
+				c = _to_upper(c)
+			elseif (c == 112 or c == 80) and j > 0 and j + 1 < tlen and _is_digit(tok[j - 1]) and _is_digit(tok[j + 1]) then
+				c = 46 // 'p' between digits -> '.'
+			elseif j + 1 == tlen and j > 0 and _is_digit(tok[j - 1]) and (c == 98 or c == 109 or c == 116) then
+				c = _to_upper(c) // trailing b/m/t size suffix -> B/M/T
+			end
+			if not buf.buf_push_byte(out, c) then return false end
+			j += 1
+		end
+		return true
+	end
+	if not buf.buf_push_byte(out, _to_upper(tok[0])) then return false end
+	if tlen > 1 then return buf.buf_push_bytes(out, ((tok as u64) + 1) as *const u8, tlen - 1) end
+	return true
+end
+
+function _push_pretty_tail(out: *buf.Buf, p: *const u8, n: usize, start: usize, claude: bool, gpt: bool): bool
+	local i = start
+	local first_sep = true
+	while i < n do
+		local sep = p[i]
+		if sep == 45 then
+			local prev_digit = i > 0 and _is_digit(p[i - 1])
+			local next_digit = i + 1 < n and _is_digit(p[i + 1])
+			if claude and prev_digit and next_digit then
+				if not buf.buf_push_byte(out, 46) then return false end
+			elseif gpt and first_sep and i == 3 then
+				if not buf.buf_push_byte(out, 45) then return false end
+			else
+				if not buf.buf_push_byte(out, 32) then return false end
+			end
+			first_sep = false
+			i += 1
+		elseif i > start then
+			if not buf.buf_push_byte(out, 32) then return false end
+		end
+		local tstart = i
+		while i < n and p[i] ~= 45 do i += 1 end
+		local tlen = i - tstart
+		if tlen > 0 then
+			if not _push_pretty_token(out, ((p as u64) + (tstart as u64)) as *const u8, tlen, i == n) then return false end
+		end
+	end
+	return true
+end
+
+function _unwrap_vendor_prefix(p: *const u8, n: usize): usize
+	local slash, found = buf.bytes_find(p, n, "/", 1, 0)
+	if not found or slash == 0 or slash + 1 >= n then return 0 end
+	// Only unwrap well-known model vendor namespaces (OpenRouter / multi-vendor catalogs).
+	if buf.bytes_ieq(p, slash, "anthropic", 9) or buf.bytes_ieq(p, slash, "openai", 6) or
+		buf.bytes_ieq(p, slash, "google", 6) or buf.bytes_ieq(p, slash, "deepseek", 8) or
+		buf.bytes_ieq(p, slash, "qwen", 4) or buf.bytes_ieq(p, slash, "meta-llama", 10) or
+		buf.bytes_ieq(p, slash, "mistralai", 9) or buf.bytes_ieq(p, slash, "x-ai", 4) or
+		buf.bytes_ieq(p, slash, "moonshotai", 10) or buf.bytes_ieq(p, slash, "minimax", 7) or
+		buf.bytes_ieq(p, slash, "z-ai", 4) or buf.bytes_ieq(p, slash, "nvidia", 6) or
+		buf.bytes_ieq(p, slash, "cohere", 6) or buf.bytes_ieq(p, slash, "perplexity", 10) or
+		buf.bytes_ieq(p, slash, "nousresearch", 12) then
+		return slash + 1
+	end
+	return 0
+end
+
+function _display_base_model(out: *buf.Buf, p: *const u8, n: usize, unwrapped: bool): bool
+	if buf.bytes_ieq(p, n, "auto", 4) then return buf.buf_push_cstr(out, "Auto") end
+	if buf.bytes_ieq(p, n, "firerouter/auto", 15) then return buf.buf_push_cstr(out, "FireRouter Auto") end
+	if buf.bytes_ieq(p, n, "openrouter/auto", 15) then return buf.buf_push_cstr(out, "OpenRouter Auto") end
+	if n > 5 and buf.bytes_ieq(((p as u64) + ((n - 5) as u64)) as *const u8, 5, "/auto", 5) then
+		return display_provider(out, p, n - 5) and buf.buf_push_cstr(out, " Auto")
+	end
+	local voff = _unwrap_vendor_prefix(p, n)
+	if voff > 0 then
+		p = ((p as u64) + (voff as u64)) as *const u8
+		n -= voff
+		unwrapped = true
+	end
 	local claude = buf.bytes_starts_with(p, n, "claude-", 7)
 	local gpt = buf.bytes_starts_with(p, n, "gpt-", 4)
 	local family: *const u8 = ""
-	if claude then family = "Claude"
-	elseif gpt then family = "GPT"
-	elseif buf.bytes_starts_with(p, n, "gemini-", 7) then family = "Gemini"
-	elseif buf.bytes_starts_with(p, n, "mai-", 4) then family = "MAI"
-	elseif buf.bytes_starts_with(p, n, "grok-", 5) then family = "Grok"
-	elseif buf.bytes_starts_with(p, n, "deepseek-", 9) then family = "DeepSeek"
-	else return buf.buf_push_bytes(out, p, n) end
-	if not buf.buf_push_cstr(out, family) then return false end
-	local i = buf.cstr_len(family)
-	while i < n do
-		local c = p[i]
-		if c == 45 then
-			if claude and p[i - 1] >= 48 and p[i - 1] <= 57 and i + 1 < n and p[i + 1] >= 48 and p[i + 1] <= 57 then c = 46
-			elseif not gpt or i ~= 3 then c = 32 end
-		elseif p[i - 1] == 45 and c >= 97 and c <= 122 then c -= 32 end
-		if not buf.buf_push_byte(out, c) then return false end
-		i += 1
+	local consume: usize = 0
+	local need_space = false
+	if claude then family = "Claude"; consume = 6
+	elseif gpt then family = "GPT"; consume = 3
+	elseif buf.bytes_starts_with(p, n, "gemini-", 7) then family = "Gemini"; consume = 6
+	elseif buf.bytes_starts_with(p, n, "mai-", 4) then family = "MAI"; consume = 3
+	elseif buf.bytes_starts_with(p, n, "grok-", 5) then family = "Grok"; consume = 4
+	elseif buf.bytes_starts_with(p, n, "deepseek-", 9) then family = "DeepSeek"; consume = 8
+	elseif buf.bytes_starts_with(p, n, "qwen-", 5) then family = "Qwen"; consume = 4
+	elseif n > 4 and buf.bytes_starts_with(p, n, "qwen", 4) and _is_digit(p[4]) then family = "Qwen"; consume = 4; need_space = true
+	elseif buf.bytes_starts_with(p, n, "glm-", 4) then family = "GLM"; consume = 3
+	elseif buf.bytes_starts_with(p, n, "kimi-", 5) then family = "Kimi"; consume = 4
+	elseif buf.bytes_starts_with(p, n, "minimax-", 8) then family = "MiniMax"; consume = 7
+	elseif buf.bytes_starts_with(p, n, "llama-", 6) then family = "Llama"; consume = 5
+	elseif n > 5 and buf.bytes_starts_with(p, n, "llama", 5) and _is_digit(p[5]) then family = "Llama"; consume = 5; need_space = true
+	elseif buf.bytes_starts_with(p, n, "nemotron-", 9) then family = "Nemotron"; consume = 8
+	elseif buf.bytes_starts_with(p, n, "mistral-", 8) then family = "Mistral"; consume = 7
+	elseif buf.bytes_starts_with(p, n, "mixtral-", 8) then family = "Mixtral"; consume = 7
+	elseif buf.bytes_starts_with(p, n, "codestral-", 10) then family = "Codestral"; consume = 9
+	elseif buf.bytes_starts_with(p, n, "devstral-", 9) then family = "Devstral"; consume = 8
+	elseif n > 2 and buf.bytes_starts_with(p, n, "hy", 2) and _is_digit(p[2]) then family = "HY"; consume = 2; need_space = true
+	elseif buf.bytes_starts_with(p, n, "ember-", 6) then family = "Ember"; consume = 5
+	elseif buf.bytes_eq(p, n, "inkling", 7) or buf.bytes_starts_with(p, n, "inkling-", 8) then family = "Inkling"; consume = 7
+	elseif buf.bytes_starts_with(p, n, "muse-", 5) then family = "Muse"; consume = 4
+	elseif unwrapped then
+		return _push_pretty_tail(out, p, n, 0, false, false)
+	else
+		return buf.buf_push_bytes(out, p, n)
 	end
-	return true
+	if not buf.buf_push_cstr(out, family) then return false end
+	if need_space and consume < n and not buf.buf_push_byte(out, 32) then return false end
+	return _push_pretty_tail(out, p, n, consume, claude, gpt)
+end
+
+function display_model(out: *buf.Buf, p: *const u8, n: usize): bool
+	local r: _ModelRoute
+	_parse_model_route(p, n, &r)
+	local bp = ((p as u64) + (r.raw_base_off as u64)) as *const u8
+	if not _display_base_model(out, bp, r.raw_base_len, r.unwrapped) then return false end
+	if r.route_len == 0 then return true end
+	return buf.buf_push_cstr(out, " · ") and _display_route_label(out, r.route_ptr, r.route_len)
 end
 
 function model_parts(p: *const u8, n: usize): (usize, usize)
@@ -5202,6 +5677,7 @@ end
 function clear_model_catalog(a: *AgentState)
 	buf.buf_clear(&a.model_pool)
 	buf.buf_clear(&a.model_options)
+	buf.buf_clear(&a.model_variants)
 	buf.buf_clear(&a.role_sources)
 end
 
@@ -5519,6 +5995,21 @@ function activate_provider(a: *AgentState, entry: *const pstore.SavedProvider)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Provider applied, but failed writing ~/.abra/providers.toml.")
 		return
 	end
+	if a.shared then
+		client.prefetch_cancel(&a.prefetch_models)
+		buf.buf_clear(&a.remote_cli.models)
+		local rdiag: buf.Buf
+		local _ri = buf.buf_init(&rdiag, 64)
+		local rr = client.client_reload(&a.remote_cli, &rdiag)
+		if rr == 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Saved provider, but running server predates hot reload (run /restart).")
+		elseif rr < 0 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Saved provider, but server hot reload failed (run /reload or /restart).")
+		end
+		buf.buf_free(&rdiag)
+		local ti: usize = 0
+		while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+	end
 	notify_provider_active(a, entry.name.ptr, entry.name.len, a.p_cfg.model.ptr, a.p_cfg.model.len)
 end
 
@@ -5563,6 +6054,34 @@ function custom_provider_name(url: *const buf.Buf, name: *buf.Buf): bool
 	return name.len > 0 or buf.buf_push_bytes(name, ((url.ptr as u64) + (parts[2] as u64)) as *const u8, parts[3] as usize)
 end
 
+function _push_meta_detail(out: *buf.Buf, window: u64, flags: u32, pricing_ptr: *const u8, pricing_len: usize): bool
+	if window > 0 and not _push_ctx_short(out, window) then return false end
+	if (flags & prov.CAP_NO_TOOLS) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_cstr(out, "no tools") then return false end
+	end
+	if (flags & prov.CAP_VISION) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_cstr(out, "vision") then return false end
+	end
+	if (flags & prov.CAP_REASONING) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_cstr(out, "reasoning") then return false end
+	end
+	if (flags & prov.CAP_PARALLEL_TOOLS) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_cstr(out, "parallel calls") then return false end
+	elseif (flags & prov.CAP_NO_PARALLEL_TOOLS) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_cstr(out, "single call") then return false end
+	end
+	if pricing_len > 0 and (pricing_ptr as u64) ~= 0 then
+		if out.len > 0 and not buf.buf_push_cstr(out, " · ") then return false end
+		if not buf.buf_push_bytes(out, pricing_ptr, pricing_len) then return false end
+	end
+	return true
+end
+
 function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bool
 	// Probe with only the new endpoint's credentials, leaving the live route intact on Esc.
 	local cfg: prov.ProviderCfg
@@ -5573,14 +6092,14 @@ function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bo
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "API key environment variable is empty or unset.")
 		return false
 	end
-	local ids: buf.Buf
-	local _init = buf.buf_init(&ids, 0)
-	defer buf.buf_free(&ids)
+	local cat: prov.ModelCatalog
+	prov.model_catalog_init(&cat)
+	defer prov.model_catalog_free(&cat)
 	cfg.insecure_tls = a.p_cfg.insecure_tls
 	a.ui_progress.cancelled = false
 	cfg.progress = &a.ui_progress
 	tui.tui_spinner_tick(&a.tui_st, "Looking up models", 17, 0)
-	local status = prov.fetch_catalog(&cfg, &ids)
+	local status = prov.fetch_catalog_meta(&cfg, &cat)
 	if cfg.api_key.len > 0 then host.mem_zero(cfg.api_key.ptr, cfg.api_key.len) end
 	tui.tui_spinner_clear(&a.tui_st)
 	if tui.tui_queue_count(&a.tui_st) > 0 then tui.tui_queue_restore(&a.tui_st) end
@@ -5589,7 +6108,7 @@ function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bo
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Model lookup denied. Check your API key and permissions.")
 		return false
 	end
-	if ids.len == 0 then
+	if cat.count == 0 then
 		local hint = "Enter a model ID"
 		if status == 0 then hint = "Connection failed or timed out; enter model ID"
 		elseif status == 200 then hint = "No usable IDs returned; enter model ID"
@@ -5599,20 +6118,162 @@ function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bo
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter a model ID without spaces.")
 		return false
 	end
+	local pool: buf.Buf
+	local recs: buf.Buf
+	local variants: buf.Buf
+	local pretty: buf.Buf
+	local detail: buf.Buf
+	local spec_tmp: buf.Buf
+	if not buf.buf_init(&pool, 2048) or not buf.buf_init(&recs, cat.count * sizeof(_ModelOption)) or
+		not buf.buf_init(&variants, cat.count * sizeof(_RouteVariant)) or
+		not buf.buf_init(&pretty, 128) or not buf.buf_init(&detail, 128) or not buf.buf_init(&spec_tmp, 128) then
+		buf.buf_free(&pool); buf.buf_free(&recs); buf.buf_free(&variants)
+		buf.buf_free(&pretty); buf.buf_free(&detail); buf.buf_free(&spec_tmp)
+		return false
+	end
+	defer buf.buf_free(&pool)
+	defer buf.buf_free(&recs)
+	defer buf.buf_free(&variants)
+	defer buf.buf_free(&pretty)
+	defer buf.buf_free(&detail)
+	defer buf.buf_free(&spec_tmp)
+	local pfx_len = entry.name.len + 1
+	local i: usize = 0
+	while i < cat.count do
+		local m = prov.model_catalog_at(&cat, i)
+		local id_p = ((cat.pool.ptr as u64) + (m.id_off as u64)) as *const u8
+		buf.buf_clear(&spec_tmp)
+		if not buf.buf_push_bytes(&spec_tmp, entry.name.ptr, entry.name.len) or not buf.buf_push_byte(&spec_tmp, 47) or not buf.buf_push_bytes(&spec_tmp, id_p, m.id_len) then return false end
+		local dn_p = 0 as *const u8
+		if m.name_len > 0 then dn_p = ((cat.pool.ptr as u64) + (m.name_off as u64)) as *const u8 end
+		local pr_p = 0 as *const u8
+		if m.pricing_len > 0 then pr_p = ((cat.pool.ptr as u64) + (m.pricing_off as u64)) as *const u8 end
+		if not _model_add(false, &pool, &recs, &variants, &spec_tmp, 0, m.window, m.flags, dn_p, m.name_len, pr_p, m.pricing_len) then return false end
+		i += 1
+	end
+	local options = recs.ptr as *const _ModelOption
+	local count = recs.len / sizeof(_ModelOption)
+	if count == 0 then return false end
+	local has_models = false
+	local has_routers = false
+	i = 0
+	while i < count do
+		if options[i].is_router then has_routers = true else has_models = true end
+		i += 1
+	end
+	local split_groups = has_models and has_routers
 	local menu: tui.TuiMenu
 	tui.tui_menu_init(&menu)
 	defer tui.tui_menu_free(&menu)
-	local start: usize = 0
-	while start < ids.len do
-		local stop, found = buf.bytes_find(ids.ptr, ids.len, "\n", 1, start)
-		if not found or not tui.tui_menu_add(&menu, ((ids.ptr as u64) + (start as u64)) as *const u8, stop - start, "", 0) then return false end
-		start = stop + 1
+	if split_groups then menu.group_count = 2 end
+	i = 0
+	while i < count do
+		local opt = &options[i]
+		local full_label = _model_spec_ptr(&pool, opt)
+		local label = ((full_label as u64) + (pfx_len as u64)) as *const u8
+		local label_len = opt.base_len - pfx_len
+		buf.buf_clear(&pretty)
+		buf.buf_clear(&detail)
+		if split_groups then
+			if not opt.is_router then
+				if not buf.buf_push_cstr(&pretty, "Models/") then return false end
+			else
+				if not buf.buf_push_cstr(&pretty, "Routers/") then return false end
+			end
+		end
+		if opt.display_len > 0 and opt.variant_count <= 1 then
+			if not buf.buf_push_bytes(&pretty, ((pool.ptr as u64) + (opt.display_off as u64)) as *const u8, opt.display_len) then return false end
+		elseif opt.variant_count > 1 then
+			local mr: _ModelRoute
+			_parse_model_route(label, label_len, &mr)
+			if not _display_base_model(&pretty, ((label as u64) + (mr.raw_base_off as u64)) as *const u8, mr.raw_base_len, mr.unwrapped) then return false end
+		elseif not display_model(&pretty, label, label_len) then return false end
+		local pr_p = 0 as *const u8
+		if opt.pricing_len > 0 then pr_p = ((pool.ptr as u64) + (opt.pricing_off as u64)) as *const u8 end
+		if not _push_meta_detail(&detail, opt.window, opt.flags, pr_p, opt.pricing_len) then return false end
+		if opt.variant_count > 1 then
+			if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return false end
+			local shown: u32 = 0
+			local extra: u32 = 0
+			local vi = opt.first_variant
+			while vi >= 0 do
+				local v = _variant_at(&variants, vi)
+				if not v.is_standard then
+					if shown < 4 then
+						if shown > 0 and not buf.buf_push_cstr(&detail, ", ") then return false end
+						local vrp = ((pool.ptr as u64) + (v.route_off as u64)) as *const u8
+						if not buf.buf_push_bytes(&detail, vrp, v.route_len) then return false end
+						shown += 1
+					else
+						extra += 1
+					end
+				end
+				vi = v.next
+			end
+			if shown == 0 then
+				if not buf.buf_push_u64(&detail, opt.variant_count as u64) or not buf.buf_push_cstr(&detail, " routes") then return false end
+			elseif extra > 0 then
+				if not buf.buf_push_cstr(&detail, " +") or not buf.buf_push_u64(&detail, extra as u64) then return false end
+			end
+		end
+		if not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return false end
+		tui.tui_menu_alias(&menu, label, label_len)
+		if opt.variant_count > 1 then
+			local vi = opt.first_variant
+			while vi >= 0 do
+				local v = _variant_at(&variants, vi)
+				tui.tui_menu_alias(&menu, " ", 1)
+				tui.tui_menu_alias(&menu, ((pool.ptr as u64) + (v.route_off as u64)) as *const u8, v.route_len)
+				tui.tui_menu_alias(&menu, " ", 1)
+				tui.tui_menu_alias(&menu, ((pool.ptr as u64) + ((v.spec_off + pfx_len) as u64)) as *const u8, v.spec_len - pfx_len)
+				vi = v.next
+			end
+		end
+		i += 1
 	end
 	local choice: i32 = 0
 	if menu.count > 1 then choice = tui.tui_select(&a.tui_st, "Select Model", &menu, 0, true) end
-	if choice < 0 then return false end
-	local model, len = tui.menu_get_label(&menu, choice as usize)
-	return buf.buf_push_bytes(&entry.default_model, model, len)
+	if choice < 0 or (choice as usize) >= count then return false end
+	local sel = &options[choice as usize]
+	if sel.variant_count > 1 then
+		local rmenu: tui.TuiMenu
+		tui.tui_menu_init(&rmenu)
+		defer tui.tui_menu_free(&rmenu)
+		local vpicks: buf.Buf
+		if not buf.buf_init(&vpicks, (sel.variant_count as usize) * 4) then return false end
+		defer buf.buf_free(&vpicks)
+		local vi = sel.first_variant
+		while vi >= 0 do
+			local v = _variant_at(&variants, vi)
+			buf.buf_clear(&pretty)
+			buf.buf_clear(&detail)
+			local vrp = ((pool.ptr as u64) + (v.route_off as u64)) as *const u8
+			if not _display_route_label(&pretty, vrp, v.route_len) then return false end
+			if not buf.buf_push_cstr(&detail, _route_description(vrp, v.route_len)) then return false end
+			if v.window > 0 then
+				if not buf.buf_push_cstr(&detail, " · ") or not _push_ctx_short(&detail, v.window) then return false end
+			end
+			if not tui.tui_menu_add(&rmenu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return false end
+			tui.tui_menu_alias(&rmenu, vrp, v.route_len)
+			tui.tui_menu_alias(&rmenu, " ", 1)
+			tui.tui_menu_alias(&rmenu, ((pool.ptr as u64) + ((v.spec_off + pfx_len) as u64)) as *const u8, v.spec_len - pfx_len)
+			if not buf.buf_push_bytes(&vpicks, &vi as *const u8, 4) then return false end
+			vi = v.next
+		end
+		buf.buf_clear(&pretty)
+		local sl = ((_model_spec_ptr(&pool, sel) as u64) + (pfx_len as u64)) as *const u8
+		local smr: _ModelRoute
+		_parse_model_route(sl, sel.base_len - pfx_len, &smr)
+		if not buf.buf_push_cstr(&pretty, "Select route · ") or
+			not _display_base_model(&pretty, ((sl as u64) + (smr.raw_base_off as u64)) as *const u8, smr.raw_base_len, smr.unwrapped) or
+			not buf.buf_ensure_nul(&pretty) then return false end
+		local rchoice = tui.tui_select(&a.tui_st, pretty.ptr, &rmenu, 0, true)
+		if rchoice < 0 or (rchoice as usize) >= rmenu.count then return false end
+		local chosen_vi = (vpicks.ptr as *const i32)[rchoice as usize]
+		local chosen_v = _variant_at(&variants, chosen_vi)
+		return buf.buf_push_bytes(&entry.default_model, ((pool.ptr as u64) + ((chosen_v.spec_off + pfx_len) as u64)) as *const u8, chosen_v.spec_len - pfx_len)
+	end
+	return buf.buf_push_bytes(&entry.default_model, ((_model_spec_ptr(&pool, sel) as u64) + (pfx_len as u64)) as *const u8, sel.base_len - pfx_len)
 end
 
 function run_custom_provider_wizard(a: *AgentState)
@@ -5637,6 +6298,36 @@ function run_custom_provider_wizard(a: *AgentState)
 	custom_provider_details(a, &entry)
 end
 
+function _trim_ascii_buf(b: *buf.Buf)
+	local start: usize = 0
+	while start < b.len and b.ptr[start] <= 32 do start += 1 end
+	local stop = b.len
+	while stop > start and b.ptr[stop - 1] <= 32 do stop -= 1 end
+	local n = stop - start
+	if start > 0 and n > 0 then
+		host.mem_copy(b.ptr, ((b.ptr as u64) + (start as u64)) as *const u8, n)
+	end
+	b.len = n
+	if n > 0 then local _z = buf.buf_ensure_nul(b) end
+end
+
+function _reserved_custom_provider_name(ptr: *const u8, len: usize): bool
+	return buf.bytes_ieq(ptr, len, "acp", 3) or buf.bytes_ieq(ptr, len, "github-copilot", 14)
+end
+
+function _valid_custom_provider_name(ptr: *const u8, len: usize): bool
+	if (ptr as u64) == 0 or len == 0 then return false end
+	local i: usize = 0
+	while i < len do
+		local c = ptr[i]
+		if c <= 32 or c == 127 or c == 47 or c == 34 or c == 39 or c == 92 or c == 35 or c == 91 or c == 93 or c == 61 then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
 function custom_provider_details(a: *AgentState, entry: *pstore.SavedProvider)
 	local hint = "https://api.example.com/v1"
 	if entry.wire == prov.PROV_OLLAMA then hint = "http://localhost:11434" end
@@ -5645,13 +6336,27 @@ function custom_provider_details(a: *AgentState, entry: *pstore.SavedProvider)
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Enter an HTTP or HTTPS base URL without credentials, query or fragment.")
 		return
 	end
-	if pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) >= 0 then
-		if not tui.tui_input(&a.tui_st, "Provider name already in use", "Choose a unique name", false, &entry.name) then return end
-		local _slash, qualified = buf.bytes_find(entry.name.ptr, entry.name.len, "/", 1, 0)
-		if entry.name.len == 0 or qualified or pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) >= 0 then
-			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Choose a unique provider name without slashes.")
-			return
+	local name_title: *const u8 = "Provider name"
+	local name_hint: *const u8 = "e.g. fireworks"
+	while true do
+		if not tui.tui_input(&a.tui_st, name_title, name_hint, false, &entry.name) then return end
+		_trim_ascii_buf(&entry.name)
+		if not _valid_custom_provider_name(entry.name.ptr, entry.name.len) then
+			name_title = "Invalid provider name"
+			name_hint = "No spaces, slashes, quotes or = [ ] #"
+			continue
 		end
+		if _reserved_custom_provider_name(entry.name.ptr, entry.name.len) then
+			name_title = "Reserved provider name"
+			name_hint = "Choose a custom name (not acp or github-copilot)"
+			continue
+		end
+		if pstore.provider_store_find(&a.prov_store, entry.name.ptr, entry.name.len) >= 0 then
+			name_title = "Provider name already in use"
+			name_hint = "Choose a unique name"
+			continue
+		end
+		break
 	end
 	if not tui.tui_input(&a.tui_st, "API key (masked · empty for env or none)", "sk-...", true, &entry.api_key) then
 		return
@@ -5705,6 +6410,21 @@ function run_remove_provider_wizard(a: *AgentState)
 	if pstore.provider_store_remove(&a.prov_store, nm.ptr as *const u8, nm.len) then
 		local _sv = save_provider_store(a)
 		local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
+		if a.shared then
+			client.prefetch_cancel(&a.prefetch_models)
+			buf.buf_clear(&a.remote_cli.models)
+			local rdiag: buf.Buf
+			local _ri = buf.buf_init(&rdiag, 64)
+			local rr = client.client_reload(&a.remote_cli, &rdiag)
+			if rr == 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Removed provider, but running server predates hot reload (run /restart).")
+			elseif rr < 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Removed provider, but server hot reload failed (run /reload or /restart).")
+			end
+			buf.buf_free(&rdiag)
+			local ti: usize = 0
+			while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+		end
 		local msg: buf.Buf
 		if buf.buf_init(&msg, nm.len + 48) then
 			local _m1 = buf.buf_push_cstr(&msg, "Removed provider ")
@@ -5753,16 +6473,17 @@ function handle_cmd_provider(a: *AgentState, adding: bool)
 		i = i + 1
 	end
 
-	local presets: [6]*const u8
+	local presets: [7]*const u8
 	presets[0] = "deepseek"
 	presets[1] = "openai"
 	presets[2] = "anthropic"
 	presets[3] = "gemini"
 	presets[4] = "openrouter"
-	presets[5] = "github-copilot"
+	presets[5] = "fireworks"
+	presets[6] = "github-copilot"
 	local preset_cnt: usize = 0
 	local pi: usize = 0
-	while pi < 6 do
+	while pi < 7 do
 		local name = presets[pi]
 		local len = buf.cstr_len(name)
 		if pstore.provider_store_find(&a.prov_store, name, len) < 0 then
@@ -5810,12 +6531,34 @@ function handle_cmd_provider(a: *AgentState, adding: bool)
 	end
 end
 
+struct _RouteVariant
+	spec_off: usize
+	spec_len: usize
+	route_off: usize
+	route_len: usize
+	window: u64
+	flags: u32
+	is_standard: bool
+	next: i32
+end
+
 struct _ModelOption
 	window: u64
 	spec_off: usize
 	base_len: usize
 	provider_len: usize
+	group_off: usize
+	group_len: usize
+	display_off: usize
+	display_len: usize
+	pricing_off: usize
+	pricing_len: usize
+	flags: u32
 	levels: u32
+	first_variant: i32
+	variant_count: u32
+	is_router: bool
+	has_base: bool
 	plain: bool
 	qualified_effort: bool
 end
@@ -5824,8 +6567,16 @@ function _model_spec_ptr(pool: *const buf.Buf, o: *const _ModelOption): *const u
 	return ((pool.ptr as u64) + (o.spec_off as u64)) as *const u8
 end
 
-// Sort the cached records once. Keep the provider's order within each group,
-// including its preferred default and any merged effort variants.
+function _variant_at(variants: *const buf.Buf, idx: i32): *const _RouteVariant
+	return ((variants.ptr as u64) + ((idx as u64) * (sizeof(_RouteVariant) as u64))) as *const _RouteVariant
+end
+
+function _variant_at_mut(variants: *buf.Buf, idx: i32): *_RouteVariant
+	return ((variants.ptr as u64) + ((idx as u64) * (sizeof(_RouteVariant) as u64))) as *_RouteVariant
+end
+
+// Sort the cached records once. Keep models before routers within each provider,
+// preserving the provider's order within each section.
 function _provider_before(pool: *const buf.Buf, a: *const _ModelOption, b: *const _ModelOption): bool
 	local ap = _model_spec_ptr(pool, a)
 	local bp = _model_spec_ptr(pool, b)
@@ -5843,35 +6594,197 @@ function _provider_before(pool: *const buf.Buf, a: *const _ModelOption, b: *cons
 		i += 1
 	end
 	if a.provider_len ~= b.provider_len then return a.provider_len < b.provider_len end
-	return tie > 0 and ap[tie - 1] < bp[tie - 1]
+	if tie > 0 then return ap[tie - 1] < bp[tie - 1] end
+	if a.is_router ~= b.is_router then return not a.is_router end
+	return false
 end
 
-// One record per provider/model. A saved default may precede the other variants
-// by many entries, so collect levels by base name, independent of catalog order.
-function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const buf.Buf, efforts: u32, window: u64): bool
+function _variant_insert(pool: *buf.Buf, variants: *buf.Buf, opt: *_ModelOption, spec_off: usize, spec_len: usize, route_ptr: *const u8, route_len: usize, window: u64, flags: u32, is_std: bool): bool
+	// Deduplicate by spec or route key within the same model option.
+	local cur = opt.first_variant
+	local sp = ((pool.ptr as u64) + (spec_off as u64)) as *const u8
+	while cur >= 0 do
+		local cv = _variant_at_mut(variants, cur)
+		local csp = ((pool.ptr as u64) + (cv.spec_off as u64)) as *const u8
+		local crp = ((pool.ptr as u64) + (cv.route_off as u64)) as *const u8
+		if buf.bytes_eq(csp, cv.spec_len, sp, spec_len) or buf.bytes_ieq(crp, cv.route_len, route_ptr, route_len) then
+			if cv.window == 0 then cv.window = window end
+			cv.flags = cv.flags | flags
+			return true
+		end
+		cur = cv.next
+	end
+	local roff = pool.len
+	if not buf.buf_push_bytes(pool, route_ptr, route_len) then return false end
+	local v: _RouteVariant
+	v.spec_off = spec_off
+	v.spec_len = spec_len
+	v.route_off = roff
+	v.route_len = route_len
+	v.window = window
+	v.flags = flags
+	v.is_standard = is_std
+	v.next = -1
+	local idx = (variants.len / sizeof(_RouteVariant)) as i32
+	if not buf.buf_push_bytes(variants, &v as *const u8, sizeof(_RouteVariant)) then return false end
+	local rank = _route_rank(route_ptr, route_len)
+	local prev: i32 = -1
+	cur = opt.first_variant
+	while cur >= 0 do
+		local cv = _variant_at(variants, cur)
+		local crp = ((pool.ptr as u64) + (cv.route_off as u64)) as *const u8
+		if rank < _route_rank(crp, cv.route_len) then break end
+		prev = cur
+		cur = cv.next
+	end
+	_variant_at_mut(variants, idx).next = cur
+	if prev < 0 then opt.first_variant = idx else _variant_at_mut(variants, prev).next = idx end
+	opt.variant_count += 1
+	return true
+end
+
+// One record per provider/model. Merges effort variants AND provider routing
+// options (ultrafast, spot, flex, us, etc.) under a single entry regardless of
+// catalog order, while separating pure/standalone routers into their own section.
+function _model_add(
+	acp_wire: bool,
+	pool: *buf.Buf,
+	recs: *buf.Buf,
+	variants: *buf.Buf,
+	spec: *const buf.Buf,
+	levels: u32,
+	window: u64,
+	flags: u32,
+	display_ptr: *const u8,
+	display_len: usize,
+	pricing_ptr: *const u8,
+	pricing_len: usize
+): bool
 	local sp = spec.ptr as *const u8
 	local slash, prefixed = buf.bytes_find(sp, spec.len, "/", 1, 0)
 	local o: _ModelOption
+	host.mem_zero(&o as *u8, sizeof(_ModelOption))
 	o.window = window
-	o.spec_off = pool.len
 	o.base_len = spec.len
 	o.provider_len = 0
 	if prefixed and slash + 1 < spec.len then o.provider_len = slash end
-	o.levels = efforts
-	o.qualified_effort = efforts ~= 0
+	o.flags = flags
+	o.levels = levels
+	o.qualified_effort = levels ~= 0
 	o.plain = true
+	o.first_variant = -1
+	local model_off: usize = 0
+	if o.provider_len > 0 then model_off = o.provider_len + 1 end
+	local model_ptr = ((sp as u64) + (model_off as u64)) as *const u8
+	local model_len = spec.len - model_off
+
 	if not o.qualified_effort and (acp_wire or not prefixed) then
-		local prefix: usize = 0
-		if prefixed then prefix = slash + 1 end
-		local base, level = acp.acp_split_effort_variant(((sp as u64) + (prefix as u64)) as *const u8, spec.len - prefix)
+		local base, level = acp.acp_split_effort_variant(model_ptr, model_len)
 		if level > 0 then
 			o.plain = false
-			o.base_len = prefix + base
+			o.base_len = model_off + base
 			local suffix = ((sp as u64) + ((o.base_len + 1) as u64)) as *const u8
 			o.levels = acp.acp_effort_bit(suffix, level)
+			model_len = base
 		end
 	end
-	if acp_wire or not prefixed or efforts ~= 0 then
+
+	local mr: _ModelRoute
+	_parse_model_route(model_ptr, model_len, &mr)
+	local is_pure_router = mr.is_auto or ((flags & prov.CAP_ROUTER) ~= 0 and not mr.from_routers)
+	local route_groupable = (not is_pure_router) and (mr.unwrapped or mr.route_len > 0)
+
+	if route_groupable then
+		local gkey: buf.Buf
+		if not buf.buf_init(&gkey, o.provider_len + mr.raw_base_len + 2) then return false end
+		defer buf.buf_free(&gkey)
+		if o.provider_len > 0 then
+			if not buf.buf_push_bytes(&gkey, sp, o.provider_len) or not buf.buf_push_byte(&gkey, 47) then return false end
+		end
+		if not buf.buf_push_bytes(&gkey, ((model_ptr as u64) + (mr.raw_base_off as u64)) as *const u8, mr.raw_base_len) then return false end
+		local rptr: *const u8 = "standard"
+		local rlen: usize = 8
+		local is_std = true
+		if mr.route_len > 0 then
+			rptr = mr.route_ptr
+			rlen = mr.route_len
+			is_std = false
+		end
+		local spec_off = pool.len
+		if not buf.buf_push_bytes(pool, sp, o.base_len) then return false end
+		local options = recs.ptr as *_ModelOption
+		local count = recs.len / sizeof(_ModelOption)
+		local i: usize = 0
+		while i < count do
+			local ex = &options[i]
+			if ex.group_len > 0 and buf.bytes_ieq(((pool.ptr as u64) + (ex.group_off as u64)) as *const u8, ex.group_len, gkey.ptr, gkey.len) then
+				if ex.window == 0 then ex.window = window end
+				if (flags & prov.CAP_TOOLS) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_TOOLS)) | prov.CAP_TOOLS end
+				if (flags & prov.CAP_VISION) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_VISION)) | prov.CAP_VISION end
+				if (flags & prov.CAP_PARALLEL_TOOLS) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_PARALLEL_TOOLS)) | prov.CAP_PARALLEL_TOOLS end
+				if (flags & prov.CAP_REASONING) ~= 0 then ex.flags = ex.flags | prov.CAP_REASONING end
+				if display_len > 0 and (is_std or ex.display_len == 0) then
+					local doff = pool.len
+					if not buf.buf_push_bytes(pool, display_ptr, display_len) then return false end
+					ex.display_off = doff
+					ex.display_len = display_len
+				end
+				if pricing_len > 0 and ex.pricing_len == 0 then
+					local poff = pool.len
+					if not buf.buf_push_bytes(pool, pricing_ptr, pricing_len) then return false end
+					ex.pricing_off = poff
+					ex.pricing_len = pricing_len
+				end
+				if is_std and not ex.has_base then
+					ex.has_base = true
+					ex.spec_off = spec_off
+					ex.base_len = o.base_len
+					if ex.is_router then
+						ex.is_router = false
+						local pos = i
+						while pos > 0 and _provider_before(pool, &options[pos], &options[pos - 1]) do
+							local tmp = options[pos]
+							options[pos] = options[pos - 1]
+							options[pos - 1] = tmp
+							pos -= 1
+						end
+						ex = &options[pos]
+					end
+				end
+				return _variant_insert(pool, variants, ex, spec_off, o.base_len, rptr, rlen, window, flags, is_std)
+			end
+			i += 1
+		end
+		o.spec_off = spec_off
+		o.group_off = pool.len
+		o.group_len = gkey.len
+		if not buf.buf_push_bytes(pool, gkey.ptr, gkey.len) then return false end
+		if display_len > 0 then
+			o.display_off = pool.len; o.display_len = display_len
+			if not buf.buf_push_bytes(pool, display_ptr, display_len) then return false end
+		end
+		if pricing_len > 0 then
+			o.pricing_off = pool.len; o.pricing_len = pricing_len
+			if not buf.buf_push_bytes(pool, pricing_ptr, pricing_len) then return false end
+		end
+		o.is_router = mr.from_routers
+		o.has_base = is_std
+		if not _variant_insert(pool, variants, &o, spec_off, o.base_len, rptr, rlen, window, flags, is_std) then return false end
+		if not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
+		options = recs.ptr as *_ModelOption
+		local pos = recs.len / sizeof(_ModelOption)
+		while pos > 0 and _provider_before(pool, &o, &options[pos - 1]) do
+			options[pos] = options[pos - 1]
+			pos -= 1
+		end
+		options[pos] = o
+		recs.len += sizeof(_ModelOption)
+		return true
+	end
+
+	o.is_router = is_pure_router
+	o.has_base = not is_pure_router
+	if acp_wire or not prefixed or levels ~= 0 then
 		local options = recs.ptr as *_ModelOption
 		local i: usize = 0
 		while i < recs.len / sizeof(_ModelOption) do
@@ -5879,12 +6792,23 @@ function _model_add(acp_wire: bool, pool: *buf.Buf, recs: *buf.Buf, spec: *const
 				if options[i].window == 0 then options[i].window = window end
 				options[i].levels = options[i].levels | o.levels
 				options[i].plain = options[i].plain or o.plain
+				options[i].flags = options[i].flags | flags
 				return true
 			end
 			i += 1
 		end
 	end
-	if not buf.buf_push_bytes(pool, sp, o.base_len) or not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
+	o.spec_off = pool.len
+	if not buf.buf_push_bytes(pool, sp, o.base_len) then return false end
+	if display_len > 0 then
+		o.display_off = pool.len; o.display_len = display_len
+		if not buf.buf_push_bytes(pool, display_ptr, display_len) then return false end
+	end
+	if pricing_len > 0 then
+		o.pricing_off = pool.len; o.pricing_len = pricing_len
+		if not buf.buf_push_bytes(pool, pricing_ptr, pricing_len) then return false end
+	end
+	if not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
 	local options = recs.ptr as *_ModelOption
 	local pos = recs.len / sizeof(_ModelOption)
 	while pos > 0 and _provider_before(pool, &o, &options[pos - 1]) do
@@ -5917,7 +6841,11 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 		if mjson.len == 0 then return true end
 		got = true
 	elseif a.remote_mode ~= 0 then
-		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models, a.remote_cli.progress) end
+		// Leave type-ahead for the picker, not the busy-turn composer.
+		local prev_prog = a.remote_cli.progress
+		a.remote_cli.progress = 0 as *progress.Progress
+		defer do a.remote_cli.progress = prev_prog end
+		if a.remote_cli.models.len == 0 then local _pm = client.prefetch_take(&a.prefetch_models, &a.remote_cli.models, 0 as *progress.Progress) end
 		if a.remote_cli.models.len > 0 then
 			got = buf.buf_push_bytes(&mjson, a.remote_cli.models.ptr, a.remote_cli.models.len)
 		else
@@ -5945,11 +6873,41 @@ function _model_list_load(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict
 	return add_model_catalog(a, pool, recs, strict, &doc, 0)
 end
 
+function _json_cap_flags(doc: *const json.JsonDoc, ei: i32): u32
+	local flags: u32 = 0
+	local kidx = json.json_obj_get(doc, ei, "kind", 4)
+	if kidx >= 0 then
+		local kp, kn = json.json_raw_slice(doc, kidx)
+		if buf.bytes_ieq(kp, kn, "router", 6) then flags = flags | prov.CAP_ROUTER end
+	end
+	local v, vk = json.json_as_bool_loose(doc, json.json_obj_get(doc, ei, "vision", 6))
+	if vk then
+		if v then flags = flags | prov.CAP_VISION else flags = flags | prov.CAP_NO_VISION end
+	end
+	local t, tk = json.json_as_bool_loose(doc, json.json_obj_get(doc, ei, "tools", 5))
+	if tk then
+		if t then flags = flags | prov.CAP_TOOLS else flags = flags | prov.CAP_NO_TOOLS end
+	end
+	local pt, ptk = json.json_as_bool_loose(doc, json.json_obj_get(doc, ei, "parallelTools", 13))
+	if ptk then
+		if pt then flags = flags | prov.CAP_PARALLEL_TOOLS else flags = flags | prov.CAP_NO_PARALLEL_TOOLS end
+	end
+	local r, rk = json.json_as_bool_loose(doc, json.json_obj_get(doc, ei, "reasoning", 9))
+	if rk and r then flags = flags | prov.CAP_REASONING end
+	return flags
+end
+
 function add_model_catalog(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, strict: bool, doc: *const json.JsonDoc, idx: i32): bool
 	if idx < 0 or doc.toks[idx as usize].kind ~= json.JSON_ARR then return false end
 	local tmp: buf.Buf
+	local disp: buf.Buf
+	local price: buf.Buf
 	if not buf.buf_init(&tmp, 128) then return false end
 	defer buf.buf_free(&tmp)
+	if not buf.buf_init(&disp, 0) then return false end
+	defer buf.buf_free(&disp)
+	if not buf.buf_init(&price, 0) then return false end
+	defer buf.buf_free(&price)
 	local ei = json.json_arr_get(doc, idx, 0)
 	while ei >= 0 do
 		if models_json_parse_entry(doc, ei, &tmp) and tmp.len > 0 then
@@ -5961,14 +6919,21 @@ function add_model_catalog(a: *AgentState, pool: *buf.Buf, recs: *buf.Buf, stric
 				is_acp = buf.bytes_starts_with(tmp.ptr, tmp.len, "acp/", 4) or buf.bytes_starts_with(tmp.ptr, tmp.len, "acp-gemini/", 11)
 			end
 			local levels = acp.effort_options(doc, json.json_obj_get(doc, ei, "efforts", 7))
-			if not _model_add(is_acp, pool, recs, &tmp, levels, positive_field(doc, ei, "contextWindow", 0)) then return false end
+			local flags = _json_cap_flags(doc, ei)
+			buf.buf_clear(&disp)
+			local dn = json.json_obj_get(doc, ei, "displayName", 11)
+			if dn >= 0 and doc.toks[dn as usize].kind == json.JSON_STR then local _d = json.json_unescape(doc, dn, &disp) end
+			buf.buf_clear(&price)
+			local pr = json.json_obj_get(doc, ei, "pricing", 7)
+			if pr >= 0 and doc.toks[pr as usize].kind == json.JSON_STR then local _p = json.json_unescape(doc, pr, &price) end
+			if not _model_add(is_acp, pool, recs, &a.model_variants, &tmp, levels, positive_field(doc, ei, "contextWindow", 0), flags, disp.ptr, disp.len, price.ptr, price.len) then return false end
 		end
 		ei = doc.toks[ei as usize].next_sib
 	end
 	if strict then return true end
 	// An endpoint supplied on the command line need not have a saved entry.
 	local _prefix, active_levels = active_deepseek(a, &tmp)
-	if active_levels ~= 0 then return _model_add(false, pool, recs, &tmp, active_levels, a.view.window) end
+	if active_levels ~= 0 then return _model_add(false, pool, recs, &a.model_variants, &tmp, active_levels, a.view.window, 0, 0 as *const u8, 0, 0 as *const u8, 0) end
 	return true
 end
 
@@ -6003,12 +6968,18 @@ function role_model(ctx: u64, title: *const u8, spec: *buf.Buf, result: *buf.Buf
 end
 
 function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf, requested: *const u8): i32
+	return _pick_model_spec_ex(a, title, mode, out_spec, requested, 0 as *const u8, false)
+end
+
+function _pick_model_spec_ex(a: *AgentState, title: *const u8, mode: u32, out_spec: *buf.Buf, requested: *const u8, route_req: *const u8, route_only: bool): i32
 	// Share the grouped catalog, but select the current model for each caller.
 	local pool = &a.model_pool
 	local recs = &a.model_options
+	local variants = &a.model_variants
 	local roles = mode == PICK_ROLE or mode == RESOLVE_ROLE
 	// Remote Allonsy preloads the host's strict catalog with its settings.
 	local preloaded = roles and a.remote_mode ~= 0
+	if not preloaded and mode ~= RESOLVE_ROLE then agent_sync_hot_reload(a, false) end
 	if not preloaded and (a.role_sources.len > 0) ~= roles then clear_model_catalog(a) end
 	if not preloaded and (roles or recs.len == 0) then
 		local spec = 0 as *const buf.Buf
@@ -6048,11 +7019,12 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	if not buf.buf_init(&pretty, 128) then return 0 end
 	defer buf.buf_free(&pretty)
 	local detail: buf.Buf
-	if not buf.buf_init(&detail, 64) then return 0 end
+	if not buf.buf_init(&detail, 128) then return 0 end
 	defer buf.buf_free(&detail)
 	local options = recs.ptr as *const _ModelOption
 	local init_sel: i32 = 0
 	local current_level: u32 = 0
+	local current_variant: i32 = -1
 	local slash, qualified = buf.bytes_find(cur_ptr, cur_len, "/", 1, 0)
 	local cur_model_off: usize = 0
 	if qualified then cur_model_off = slash + 1 end
@@ -6063,8 +7035,30 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	while i < count do
 		local opt = &options[i]
 		local label = _model_spec_ptr(pool, opt)
-		if opt.provider_len > 0 and (i == 0 or not buf.bytes_eq(label, opt.provider_len, _model_spec_ptr(pool, &options[i - 1]), options[i - 1].provider_len)) then
+		if opt.provider_len > 0 and (i == 0 or opt.is_router ~= options[i - 1].is_router or
+			not buf.bytes_eq(label, opt.provider_len, _model_spec_ptr(pool, &options[i - 1]), options[i - 1].provider_len)) then
 			menu.group_count += 1
+		end
+		local matched_here = false
+		local matched_var: i32 = -1
+		if opt.variant_count > 0 then
+			local vi = opt.first_variant
+			while vi >= 0 do
+				local v = _variant_at(variants, vi)
+				local vsp = ((pool.ptr as u64) + (v.spec_off as u64)) as *const u8
+				local vbase = vsp
+				local vn = v.spec_len
+				if not qualified and opt.provider_len > 0 then
+					vbase = ((vsp as u64) + ((opt.provider_len + 1) as u64)) as *const u8
+					vn -= opt.provider_len + 1
+				end
+				if buf.bytes_eq(cur_ptr, cur_len, vbase, vn) then
+					matched_here = true
+					matched_var = vi
+					break
+				end
+				vi = v.next
+			end
 		end
 		local base = label
 		local n = opt.base_len
@@ -6072,7 +7066,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			base = ((label as u64) + ((opt.provider_len + 1) as u64)) as *const u8
 			n -= opt.provider_len + 1
 		end
-		local same = buf.bytes_eq(cur_ptr, cur_len, base, n)
+		local same = matched_here or buf.bytes_eq(cur_ptr, cur_len, base, n)
 		if not same and roles and not qualified and cur_len > 0 then
 			// Name-only assignments predate provider-qualified role IDs.
 			buf.buf_clear(&pretty)
@@ -6081,6 +7075,7 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		if same then
 			init_sel = (menu_base + i) as i32
 			current_level = 0
+			current_variant = matched_var
 			matches += 1
 		elseif opt.levels ~= 0 and cur_len > n + 1 and buf.bytes_starts_with(cur_ptr, cur_len, base, n) then
 			local level: usize = 0
@@ -6091,25 +7086,51 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 			if (opt.levels & bit) ~= 0 then
 				init_sel = (menu_base + i) as i32
 				current_level = bit
+				current_variant = matched_var
 				matches += 1
 			end
 		end
-		if mode ~= RESOLVE_ROLE and (requested as u64) == 0 then
+		if mode ~= RESOLVE_ROLE and (requested as u64) == 0 and not route_only then
 			buf.buf_clear(&pretty)
 			buf.buf_clear(&detail)
 			local window = opt.window
 			local active = mode == PICK_SESSION and matches > 0 and init_sel == (menu_base + i) as i32
 			if active and a.p_cfg.model_window > 0 then window = a.p_cfg.model_window end
-			if window > 0 and (not buf.buf_push_u64(&detail, window) or not buf.buf_push_cstr(&detail, " context")) then return 0 end
+			local dflags = opt.flags
 			if active and a.p_cfg.calls_mode ~= prov.CALLS_AUTO then
-				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
-				local mode_label = "single call"
-				if a.p_cfg.calls_mode == prov.CALLS_MULTI then mode_label = "parallel calls" end
-				if not buf.buf_push_cstr(&detail, mode_label) then return 0 end
+				dflags = dflags & (~(prov.CAP_PARALLEL_TOOLS | prov.CAP_NO_PARALLEL_TOOLS))
+				if a.p_cfg.calls_mode == prov.CALLS_MULTI then dflags = dflags | prov.CAP_PARALLEL_TOOLS
+				else dflags = dflags | prov.CAP_NO_PARALLEL_TOOLS end
 			end
-			if active and a.p_cfg.pricing.len > 0 then
+			local pr_p = 0 as *const u8
+			local pr_n: usize = 0
+			if active and a.p_cfg.pricing.len > 0 then pr_p = a.p_cfg.pricing.ptr; pr_n = a.p_cfg.pricing.len
+			elseif opt.pricing_len > 0 then pr_p = ((pool.ptr as u64) + (opt.pricing_off as u64)) as *const u8; pr_n = opt.pricing_len end
+			if not _push_meta_detail(&detail, window, dflags, pr_p, pr_n) then return 0 end
+			if opt.variant_count > 1 then
 				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
-				if not buf.buf_push_bytes(&detail, a.p_cfg.pricing.ptr, a.p_cfg.pricing.len) then return 0 end
+				local shown: u32 = 0
+				local extra: u32 = 0
+				local vi = opt.first_variant
+				while vi >= 0 do
+					local v = _variant_at(variants, vi)
+					if not v.is_standard then
+						if shown < 4 then
+							if shown > 0 and not buf.buf_push_cstr(&detail, ", ") then return 0 end
+							local vrp = ((pool.ptr as u64) + (v.route_off as u64)) as *const u8
+							if not buf.buf_push_bytes(&detail, vrp, v.route_len) then return 0 end
+							shown += 1
+						else
+							extra += 1
+						end
+					end
+					vi = v.next
+				end
+				if shown == 0 then
+					if not buf.buf_push_u64(&detail, opt.variant_count as u64) or not buf.buf_push_cstr(&detail, " routes") then return 0 end
+				elseif extra > 0 then
+					if not buf.buf_push_cstr(&detail, " +") or not buf.buf_push_u64(&detail, extra as u64) then return 0 end
+				end
 			end
 			if opt.levels ~= 0 then
 				if detail.len > 0 and not buf.buf_push_cstr(&detail, " · ") then return 0 end
@@ -6118,8 +7139,33 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 				while bits ~= 0 do bits = bits & (bits - 1); count_levels += 1 end
 				if not buf.buf_push_u64(&detail, count_levels) or not buf.buf_push_cstr(&detail, " efforts") then return 0 end
 			end
-			if not display_spec(&pretty, label, opt.base_len, true) or not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return 0 end
+			if opt.provider_len > 0 then
+				if not display_provider(&pretty, label, opt.provider_len) then return 0 end
+				if opt.is_router and not buf.buf_push_cstr(&pretty, " · Routers") then return 0 end
+				if not buf.buf_push_byte(&pretty, 47) then return 0 end
+			end
+			if opt.display_len > 0 and opt.variant_count <= 1 then
+				if not buf.buf_push_bytes(&pretty, ((pool.ptr as u64) + (opt.display_off as u64)) as *const u8, opt.display_len) then return 0 end
+			elseif opt.variant_count > 1 then
+				local m_off: usize = 0
+				if opt.provider_len > 0 then m_off = opt.provider_len + 1 end
+				local mr: _ModelRoute
+				_parse_model_route(((label as u64) + (m_off as u64)) as *const u8, opt.base_len - m_off, &mr)
+				if not _display_base_model(&pretty, ((label as u64) + ((m_off + mr.raw_base_off) as u64)) as *const u8, mr.raw_base_len, mr.unwrapped) then return 0 end
+			elseif not display_spec(&pretty, label, opt.base_len, false) then return 0 end
+			if not tui.tui_menu_add(&menu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return 0 end
 			tui.tui_menu_alias(&menu, label, opt.base_len)
+			if opt.variant_count > 1 then
+				local vi = opt.first_variant
+				while vi >= 0 do
+					local v = _variant_at(variants, vi)
+					tui.tui_menu_alias(&menu, " ", 1)
+					tui.tui_menu_alias(&menu, ((pool.ptr as u64) + (v.route_off as u64)) as *const u8, v.route_len)
+					tui.tui_menu_alias(&menu, " ", 1)
+					tui.tui_menu_alias(&menu, ((pool.ptr as u64) + (v.spec_off as u64)) as *const u8, v.spec_len)
+					vi = v.next
+				end
+			end
 		end
 		i += 1
 	end
@@ -6128,17 +7174,28 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 		local opt = &options[init_sel as usize]
 		if current_level == 0 and not opt.plain then return 0 end
 		buf.buf_clear(out_spec)
-		if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, opt), opt.base_len) then return 0 end
+		if current_variant >= 0 then
+			local v = _variant_at(variants, current_variant)
+			if not buf.buf_push_bytes(out_spec, ((pool.ptr as u64) + (v.spec_off as u64)) as *const u8, v.spec_len) then return 0 end
+		else
+			if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, opt), opt.base_len) then return 0 end
+		end
 		if current_level == 0 then return 1 end
 		return set_model_effort(out_spec, opt.qualified_effort, ctz32(current_level))
 	end
 	if matches ~= 1 then
 		init_sel = 0
 		current_level = 0
+		current_variant = -1
 	end
 	local custom_idx = (menu_base + count) as i32
 	local choice = init_sel
-	if (requested as u64) ~= 0 then
+	if route_only then
+		if matches ~= 1 or options[init_sel as usize].variant_count <= 1 then
+			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "The active model has no provider route options. Use /model to switch.")
+			return 0
+		end
+	elseif (requested as u64) ~= 0 then
 		if matches ~= 1 or options[init_sel as usize].levels == 0 then
 			tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_INFO, "The active model has no effort options. Use /model to switch.")
 			return 0
@@ -6190,8 +7247,78 @@ function _pick_model_spec(a: *AgentState, title: *const u8, mode: u32, out_spec:
 	if rel >= count then return 0 end
 	local sel = &options[rel]
 	buf.buf_clear(out_spec)
-	if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
-	if sel.levels == 0 then return 1 end
+	if sel.variant_count > 1 and (requested as u64) == 0 then
+		if (route_req as u64) ~= 0 and route_req[0] ~= 0 then
+			local rlen = buf.cstr_len(route_req)
+			local vi = sel.first_variant
+			local found_v: i32 = -1
+			while vi >= 0 do
+				local v = _variant_at(variants, vi)
+				local vrp = ((pool.ptr as u64) + (v.route_off as u64)) as *const u8
+				if buf.bytes_ieq(vrp, v.route_len, route_req, rlen) then found_v = vi; break end
+				vi = v.next
+			end
+			if found_v < 0 then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Unsupported route. Use /route to see available options.")
+				return 0
+			end
+			local chosen_v = _variant_at(variants, found_v)
+			if not buf.buf_push_bytes(out_spec, ((pool.ptr as u64) + (chosen_v.spec_off as u64)) as *const u8, chosen_v.spec_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+		else
+			local rmenu: tui.TuiMenu
+			tui.tui_menu_init(&rmenu)
+			defer tui.tui_menu_free(&rmenu)
+			local vpicks: buf.Buf
+			if not buf.buf_init(&vpicks, (sel.variant_count as usize) * 4) then return 0 end
+			defer buf.buf_free(&vpicks)
+			local init_route: i32 = 0
+			local vi = sel.first_variant
+			while vi >= 0 do
+				local v = _variant_at(variants, vi)
+				if choice == init_sel and current_variant == vi then init_route = rmenu.count as i32 end
+				buf.buf_clear(&pretty)
+				buf.buf_clear(&detail)
+				local vrp = ((pool.ptr as u64) + (v.route_off as u64)) as *const u8
+				if not _display_route_label(&pretty, vrp, v.route_len) then return 0 end
+				local rdesc = _route_description(vrp, v.route_len)
+				if not buf.buf_push_cstr(&detail, rdesc) then return 0 end
+				if v.window > 0 then
+					if not buf.buf_push_cstr(&detail, " · ") or not _push_ctx_short(&detail, v.window) then return 0 end
+				end
+				if not tui.tui_menu_add(&rmenu, pretty.ptr, pretty.len, detail.ptr, detail.len) then return 0 end
+				tui.tui_menu_alias(&rmenu, vrp, v.route_len)
+				tui.tui_menu_alias(&rmenu, " ", 1)
+				tui.tui_menu_alias(&rmenu, ((pool.ptr as u64) + (v.spec_off as u64)) as *const u8, v.spec_len)
+				if not buf.buf_push_bytes(&vpicks, &vi as *const u8, 4) then return 0 end
+				vi = v.next
+			end
+			buf.buf_clear(&pretty)
+			local sl = _model_spec_ptr(pool, sel)
+			local sm_off: usize = 0
+			if sel.provider_len > 0 then sm_off = sel.provider_len + 1 end
+			local smr: _ModelRoute
+			_parse_model_route(((sl as u64) + (sm_off as u64)) as *const u8, sel.base_len - sm_off, &smr)
+			if not buf.buf_push_cstr(&pretty, "Select route · ") or
+				not _display_base_model(&pretty, ((sl as u64) + ((sm_off + smr.raw_base_off) as u64)) as *const u8, smr.raw_base_len, smr.unwrapped) or
+				not buf.buf_ensure_nul(&pretty) then return 0 end
+			local rchoice = tui.tui_select(&a.tui_st, pretty.ptr, &rmenu, init_route, true)
+			if rchoice < 0 or (rchoice as usize) >= rmenu.count then return 0 end
+			local chosen_vi = (vpicks.ptr as *const i32)[rchoice as usize]
+			local chosen_v = _variant_at(variants, chosen_vi)
+			if not buf.buf_push_bytes(out_spec, ((pool.ptr as u64) + (chosen_v.spec_off as u64)) as *const u8, chosen_v.spec_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+		end
+	elseif current_variant >= 0 and choice == init_sel then
+		local cv = _variant_at(variants, current_variant)
+		if not buf.buf_push_bytes(out_spec, ((pool.ptr as u64) + (cv.spec_off as u64)) as *const u8, cv.spec_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	else
+		if not buf.buf_push_bytes(out_spec, _model_spec_ptr(pool, sel), sel.base_len) or not buf.buf_ensure_nul(out_spec) then return 0 end
+	end
+	if route_only or sel.levels == 0 then
+		if route_only and current_level ~= 0 and sel.levels ~= 0 then
+			return set_model_effort(out_spec, sel.qualified_effort, ctz32(current_level))
+		end
+		return 1
+	end
 	if (requested as u64) ~= 0 and requested[0] ~= 0 then
 		local len = buf.cstr_len(requested)
 		if sel.plain and buf.bytes_ieq(requested, len, "default", 7) then return 1 end
@@ -6366,13 +7493,7 @@ function handle_cmd_acp(a: *AgentState, arg_ptr: *const u8, arg_len: usize): boo
 	return false
 end
 
-function handle_cmd_model(a: *AgentState, requested: *const u8)
-	local out_spec: buf.Buf
-	if not buf.buf_init(&out_spec, 128) then
-		return
-	end
-	defer buf.buf_free(&out_spec)
-	local pick = _pick_model_spec(a, "Select Model", PICK_SESSION, &out_spec, requested)
+function _apply_picked_model(a: *AgentState, pick: i32, out_spec: *const buf.Buf)
 	if pick == 0 or pick == 2 or out_spec.len == 0 then
 		return
 	end
@@ -6402,6 +7523,26 @@ function handle_cmd_model(a: *AgentState, requested: *const u8)
 	else
 		tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, "Failed to switch model.")
 	end
+end
+
+function handle_cmd_model(a: *AgentState, requested: *const u8)
+	local out_spec: buf.Buf
+	if not buf.buf_init(&out_spec, 128) then
+		return
+	end
+	defer buf.buf_free(&out_spec)
+	local pick = _pick_model_spec(a, "Select Model", PICK_SESSION, &out_spec, requested)
+	_apply_picked_model(a, pick, &out_spec)
+end
+
+function handle_cmd_route(a: *AgentState, requested: *const u8)
+	local out_spec: buf.Buf
+	if not buf.buf_init(&out_spec, 128) then
+		return
+	end
+	defer buf.buf_free(&out_spec)
+	local pick = _pick_model_spec_ex(a, "Select Route", PICK_SESSION, &out_spec, 0 as *const u8, requested, true)
+	_apply_picked_model(a, pick, &out_spec)
 end
 
 function pick_subagent_default_model(a: *AgentState): bool
@@ -9299,6 +10440,20 @@ function worker_action(a: *AgentState, op: u8, ptr: *const u8, len: usize, out: 
 	defer buf.buf_free(&name)
 	if not json.json_parse(&doc, ptr, len) then return false end
 	if op == server.SAVE_ALLONSY then
+		if a.model_options.len == 0 then
+			local models: buf.Buf
+			if not buf.buf_init(&models, 0) then return false end
+			defer buf.buf_free(&models)
+			if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _cp = pstore.ensure_copilot_oauth(&a.prov_store) end
+			if pstore.role_models_json(&a.prov_store, a.envp, &a.role_sources, 0 as *const buf.Buf, &models) and models.len > 0 then
+				local catalog: json.JsonDoc
+				json.json_doc_init(&catalog)
+				defer json.json_doc_free(&catalog)
+				if json.json_parse(&catalog, models.ptr, models.len) then
+					local _am = add_model_catalog(a, &a.model_pool, &a.model_options, true, &catalog, 0)
+				end
+			end
+		end
 		local previous: buf.Buf
 		if not buf.buf_init(&previous, 0) then return false end
 		defer buf.buf_free(&previous)
@@ -9363,6 +10518,21 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		clear_model_catalog(a)
 		if not agent_rebuild_system_prompt(a) then return -1 end
 	end
+	if ctx.initialized and s.operation <= server.SKILL then
+		local cur_proj: [32]u8
+		if cfgmod.config_fingerprint_project(a.cwd.ptr as *const u8, a.cwd.len, &cur_proj[0]) then
+			if not ctx.worker_proj_valid or not buf.bytes_eq(&ctx.worker_proj_hash[0] as *const u8, 32, &cur_proj[0] as *const u8, 32) then
+				prompts.skill_cache_invalidate(&a.skills)
+				if s.agent.len > 0 then
+					local _aa = apply_agent_by_name(a, s.agent.ptr, s.agent.len, false)
+				end
+				local _rlp = plugins.load_runtime(&a.plugins_rt, a.home.ptr, a.home.len, a.cwd.ptr, a.cwd.len, a.trust_project ~= 0, a.no_plugins == 0)
+				if not agent_rebuild_system_prompt(a) then return -1 end
+				host.mem_copy(&ctx.worker_proj_hash[0], &cur_proj[0] as *const u8, 32)
+				ctx.worker_proj_valid = true
+			end
+		end
+	end
 	if not ctx.initialized then
 		if s.lease >= 0 then
 			if not sess.open_locked(&a.session, s.lease, false) then return -1 end
@@ -9416,6 +10586,7 @@ function _server_prompt_cb(host_ctx: u64, s: *server.ServerSession, text_ptr: *c
 		if s.agent.len > 0 and not apply_agent_by_name(a, s.agent.ptr, s.agent.len, false) then return -1 end
 		sync_tool_flags(a)
 		if not agent_rebuild_system_prompt(a) then return -1 end
+		ctx.worker_proj_valid = cfgmod.config_fingerprint_project(a.cwd.ptr as *const u8, a.cwd.len, &ctx.worker_proj_hash[0])
 		// Fork provides a private copy. Keep a single growing transcript here.
 		buf.buf_free(&a.messages)
 		a.messages = s.messages
@@ -9543,11 +10714,13 @@ end
 
 function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 	local caps = &srv.capabilities
+	buf.buf_clear(caps)
 	local ok = buf.buf_push_cstr(caps, "{\"version\":1,\"stream\":true,\"async\":true,\"abort\":true,\"events\":true,\"steer\":true,\"history\":true,\"historyTail\":true,\"historyRecent\":true,\"attachments\":true,\"catalogETags\":true,\"toolCalls\":true,\"cwd\":") and buf.buf_push_json_str(caps, a.cwd.ptr, a.cwd.len)
 	ok = ok and json_switch(caps, ",\"readOnly\":", srv.readonly) and json_switch(caps, ",\"codeMode\":", srv.code_mode) and json_switch(caps, ",\"subagents\":", srv.subagents)
 	ok = ok and buf.buf_push_cstr(caps, ",\"defaultModel\":") and buf.buf_push_json_str(caps, srv.default_model.ptr, srv.default_model.len) and describe_extensions(a, caps)
 	// Public provider metadata is an allowlist. Never serialize SavedProvider.
 	local providers = &srv.providers
+	buf.buf_clear(providers)
 	ok = ok and buf.buf_push_byte(providers, 91)
 	local i: usize = 0
 	while i < a.prov_store.count do
@@ -9559,7 +10732,58 @@ function describe_server(a: *AgentState, srv: *server.AbraServer): bool
 		ok = ok and buf.buf_push_cstr(providers, ",\"defaultModel\":") and buf.buf_push_json_str(providers, p.default_model.ptr, p.default_model.len) and buf.buf_push_byte(providers, 125)
 		i += 1
 	end
+	buf.buf_clear(&srv.tools)
 	return ok and buf.buf_push_byte(providers, 93) and prov.provider_build_tools_mcp(&srv.tools, srv.code_mode, a.p_cfg.tool_flags)
+end
+
+function server_hot_reload(host_ctx: u64, srv: *server.AbraServer, diag: *buf.Buf): bool
+	local ctx = host_ctx as *ServerContext
+	if (ctx as u64) == 0 or (ctx.a as u64) == 0 then return false end
+	local a = ctx.a
+	a.cli_code_selected = ctx.cli_code_selected
+	a.cli_endpoint_pinned = ctx.cli_endpoint_pinned
+	if not agent_reload_transactional(a, diag) then return false end
+	if not ctx.cli_endpoint_pinned then
+		local idx: i32 = -1
+		if a.prov_store.active_name.len > 0 then
+			idx = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr, a.prov_store.active_name.len)
+		elseif a.prov_store.count > 0 then
+			idx = 0
+		end
+		if idx >= 0 then
+			if not pstore.provider_store_apply(&a.prov_store, idx as usize, a.envp, &a.p_cfg) then return false end
+			a.provider_configured = 1
+			ctx.baseline.wire = a.p_cfg.kind
+			ctx.baseline.parallel_tool_calls = a.p_cfg.calls_setting
+			if not tab_buf_copy(&ctx.baseline.base_url, a.p_cfg.base_url.ptr, a.p_cfg.base_url.len) or
+				not tab_buf_copy(&ctx.baseline.api_key, a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) or
+				not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
+				not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return false end
+		else
+			if a.p_cfg.api_key.len > 0 then host.mem_zero(a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) end
+			if ctx.baseline.api_key.len > 0 then host.mem_zero(ctx.baseline.api_key.ptr, ctx.baseline.api_key.len) end
+			buf.buf_clear(&a.p_cfg.provider_name)
+			buf.buf_clear(&a.p_cfg.base_url)
+			buf.buf_clear(&a.p_cfg.api_key)
+			buf.buf_clear(&a.p_cfg.model)
+			buf.buf_clear(&ctx.baseline.name)
+			buf.buf_clear(&ctx.baseline.base_url)
+			buf.buf_clear(&ctx.baseline.api_key)
+			buf.buf_clear(&ctx.baseline.default_model)
+			buf.buf_clear(&srv.default_model)
+			a.provider_configured = 0
+		end
+	end
+	if a.p_cfg.kind == prov.PROV_ACP then local _ea = pstore.provider_store_ensure_acp(&a.prov_store) end
+	if a.p_cfg.kind == prov.PROV_COPILOT_OAUTH then local _ec = pstore.ensure_copilot_oauth(&a.prov_store) end
+	srv.readonly = a.readonly_mode ~= 0
+	srv.code_mode = a.p_cfg.enable_chai ~= 0
+	srv.subagents = (a.p_cfg.tool_flags & prov.TOOL_FLAG_SUBAGENT) ~= 0
+	if a.provider_configured ~= 0 then
+		buf.buf_clear(&srv.default_model)
+		local _dm = provider_status_label(a, &srv.default_model)
+	end
+	return describe_server(a, srv)
 end
 
 struct Startup
@@ -9878,6 +11102,9 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 	local ctx: ServerContext
 	host.mem_zero(&ctx as *u8, sizeof(ServerContext))
 	ctx.a = &a
+	ctx.cli_code_selected = code_selected
+	ctx.cli_subagents_selected = a.explicit_subagents ~= 0 or a.no_subagents ~= 0
+	ctx.cli_endpoint_pinned = cli_base_url_forced or cli_api_key_forced or explicit_model or prov_len > 0
 	pstore.saved_provider_init(&ctx.baseline)
 	defer pstore.saved_provider_free(&ctx.baseline)
 	ctx.baseline.wire = a.p_cfg.kind
@@ -9888,6 +11115,8 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return 1 end
 	server.server_init(&srv, &a.prov_store, _server_prompt_cb as u64, (&ctx as *ServerContext) as u64)
 	defer server.server_free(&srv)
+	srv.envp = a.envp
+	srv.reload_cb_fn = server_hot_reload as u64
 	srv.cleanup_fn = _worker_cleanup as u64
 	srv.readonly = a.readonly_mode ~= 0
 	srv.code_mode = a.p_cfg.enable_chai ~= 0
@@ -9912,6 +11141,7 @@ function run_subcmd_serve(argc: i64, argv: *const u64, envp: *const u64, boot: *
 		print_stderr("Error: cannot open durable session catalog\n")
 		return 1
 	end
+	srv.config_hash_valid = cfgmod.config_fingerprint_global(srv.home.ptr, srv.home.len, &srv.config_hash[0])
 
 	local banner: buf.Buf
 	if buf.buf_init(&banner, 192) then
@@ -11391,6 +12621,8 @@ function on_session_update(ctx: u64): bool
 			local saw_event = false
 			local needs_refresh = false
 			local pairing_pending = false
+			local config_reloaded = false
+			local skip_config_data = false
 			local pos: usize = 0
 			while pos < t.link_buf.len do
 				local nl = pos
@@ -11404,6 +12636,15 @@ function on_session_update(ctx: u64): bool
 				if llen == 0 or lp[0] == 58 then continue end
 				if a.shared and buf.bytes_eq(lp, llen, "event: pairing", 14) then
 					pairing_pending = true
+					continue
+				end
+				if buf.bytes_eq(lp, llen, "event: config", 13) then
+					config_reloaded = true
+					skip_config_data = true
+					continue
+				end
+				if skip_config_data and buf.bytes_starts_with(lp, llen, "data:", 5) then
+					skip_config_data = false
 					continue
 				end
 				if buf.bytes_starts_with(lp, llen, "event:", 6) then continue end
@@ -11436,6 +12677,14 @@ function on_session_update(ctx: u64): bool
 				local rem = t.link_buf.len - pos
 				if rem > 0 then host.mem_copy(t.link_buf.ptr, ((t.link_buf.ptr as u64) + (pos as u64)) as *const u8, rem) end
 				t.link_buf.len = rem
+			end
+			if config_reloaded then
+				client.prefetch_cancel(&a.prefetch_models)
+				buf.buf_clear(&a.remote_cli.models)
+				buf.buf_clear(&a.remote_cli.capabilities)
+				clear_model_catalog(a)
+				local ti: usize = 0
+				while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
 			end
 			if pairing_pending and not road_admin(a, false, true, 0 as *const u8) then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Road request expired or already handled.")
@@ -11734,7 +12983,7 @@ function info_command(a: *AgentState, line: *const buf.Buf): bool
 		return true
 	end
 	if buf.bytes_eq(line.ptr, line.len, "/help", 5) then
-		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /rename [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nAttachments: Ctrl+V clipboard image or copied files · /attach <local path>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
+		local help_txt: *const u8 = "Commands: /help /config /settings /provider [name] /copilot /acp [model] /model [id] /route [opt] /effort [level]\nWorkspace: /tab [action] /tabs /new [name] /rename [name] /resume [all] /fork [name] /export [--tools] [file] /road /cd <dir> /tree [node] /context /compact /pivot /clear /reload /restart /quit /exit\nTools: /allonsy /skills /skill <name> [args] /agent [name|off] /plugins /mcp /code-mode <hybrid|off>\nAttachments: Ctrl+V clipboard image or copied files · /attach <local path>\nShortcuts: Enter steer · Ctrl+Enter follow-up · Alt+↑/↓ reorder queued · Alt+E edit queued · Shift+Enter newline · Up/Down history · Tab complete · !cmd shell · ^O tools · Esc abort\nLive activity: Ctrl+G or click a counter · ↑↓ switch jobs · Esc back to chat\nTabs: Ctrl+T new · Ctrl+Shift+T reopen · click or Alt+Left/Right or Ctrl+PgUp/PgDn switch · Alt+1..9 jump · hover × close\nScroll: mouse wheel · PgUp/PgDn · Shift+Up/Down\nCopilot: /copilot to authorize with GitHub or refresh your models\nGemini: /acp [refresh|neon|hydrogen|carbon|helium|acp/<model>]\n"
 		tui.tui_append_lines(&a.tui_st, help_txt, buf.cstr_len(help_txt), true)
 	elseif buf.bytes_eq(line.ptr, line.len, "/clear", 6) then
 		tui.tui_clear_transcript(&a.tui_st)
@@ -11910,6 +13159,7 @@ function remote_run_prompt(a: *AgentState, prompt_ptr: *const u8, prompt_len: us
 	if a.following then
 		if not resume and t.saw_delta ~= 0 then replay_history(a) end
 	elseif a.shared then
+		agent_sync_hot_reload(a, true)
 		if not shared_session(a, t) then
 			if remote_session_busy(a) and a.tui_st.raw_active ~= 0 and (skill as u64) == 0 then
 				return recover_busy_prompt(a, t, prompt_ptr, prompt_len)
@@ -12752,6 +14002,8 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		end
 	end
 	load_user_settings(&a)
+	a.cli_code_selected = explicit_code_mode
+	a.cli_endpoint_pinned = cli_base_url_forced or cli_api_key_forced or explicit_model or prov_len > 0
 	if (not explicit_code_mode) and a.settings.default_code_mode_chai ~= 0 and a.readonly_mode == 0 then
 		a.p_cfg.enable_chai = 1
 	end
@@ -12767,6 +14019,7 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		print_stderr("Error: failed building system prompt\n")
 		return 1
 	end
+	agent_record_cfg_hashes(&a)
 
 	a.automatic = not a.browse and a.no_session == 0 and a.sess_path.len == 0 and connect_url_len == 0 and a.is_subagent == 0 and a.mode ~= MODE_RPC
 	if resume_latest and not a.automatic then
@@ -13218,11 +14471,26 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			if a.remote_cli.road then road_patch(a, "{\"reload\":true", 0 as *const u8, 0); continue end
 			local diag: buf.Buf
 			local _di = buf.buf_init(&diag, 128)
-			if agent_reload_transactional(a, &diag) then
+			local srv_ok = true
+			local srv_unsupported = false
+			if a.shared or a.remote_mode ~= 0 then
+				local rr = client.client_reload(&a.remote_cli, &diag)
+				if rr < 0 then srv_ok = false
+				elseif rr == 0 then srv_unsupported = true end
+			end
+			if srv_ok and agent_reload_transactional(a, &diag) then
+				agent_record_cfg_hashes(a)
 				prov.reset_model(&a.p_cfg, a.p_cfg.calls_setting)
-				if a.shared then buf.buf_clear(&tab_at(a, a.active_tab).server_options) end
+				if a.shared or a.remote_mode ~= 0 then
+					local ti: usize = 0
+					while ti < a.tab_count do buf.buf_clear(&tab_at(a, ti).server_options); ti += 1 end
+				end
 				sync_tui_status(a)
-				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt, configuration & project context.")
+				if srv_unsupported then
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "Reloaded local context, but server predates /v1/reload (run /restart).")
+				else
+					tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_OK, "Reloaded system prompt, configuration & project context.")
+				end
 			else
 				local err_msg: buf.Buf
 				if buf.buf_init(&err_msg, diag.len + 64) then
@@ -13342,9 +14610,11 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			handle_cmd_copilot(a)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/provider", 9) then
+			agent_sync_hot_reload(a, false)
 			handle_cmd_provider(a, false)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/provider ", 10) then
+			agent_sync_hot_reload(a, false)
 			handle_cmd_provider_direct(a, ((line.ptr as u64) + 10) as *const u8, line.len - 10)
 			continue
 		elseif buf.bytes_eq(line.ptr as *const u8, line.len, "/acp", 4) then
@@ -13352,6 +14622,12 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/acp ", 5) then
 			local _acp1 = handle_cmd_acp(a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
+			continue
+		elseif buf.bytes_eq(line.ptr, line.len, "/route", 6) or buf.bytes_starts_with(line.ptr, line.len, "/route ", 7) then
+			local start: usize = 6
+			while start < line.len and line.ptr[start] == 32 do start += 1 end
+			while line.len > start and line.ptr[line.len - 1] == 32 do line.len -= 1 end
+			if buf.buf_ensure_nul(&line) then handle_cmd_route(a, ((line.ptr as u64) + (start as u64)) as *const u8) end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/effort", 7) or buf.bytes_starts_with(line.ptr, line.len, "/effort ", 8) then
 			local start: usize = 7
