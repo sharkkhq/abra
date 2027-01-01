@@ -17,6 +17,7 @@ import "recall.hydro" as recall
 import "storage.hydro" as storage
 import "context.hydro" as context
 import "config.hydro" as cfgmod
+import "http.hydro" as http
 import "provider.hydro" as prov
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
@@ -50,6 +51,7 @@ export struct SessionTab
 	server_options: buf.Buf
 	link_fd: i64
 	link_buf:   buf.Buf
+	skip_config_data: bool
 	cwd:        buf.Buf
 	model_spec: buf.Buf
 	messages:   buf.Buf
@@ -786,6 +788,37 @@ function agent_rebuild_system_prompt(a: *AgentState): bool
 	return commit_staged_prompt(a, &next_prompt, &next_meta)
 end
 
+function _clear_active_provider(a: *AgentState)
+	http.http_conn_close(&a.p_cfg.conn)
+	if a.p_cfg.api_key.len > 0 then host.mem_zero(a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) end
+	if a.p_cfg.copilot_token.len > 0 then host.mem_zero(a.p_cfg.copilot_token.ptr, a.p_cfg.copilot_token.len) end
+	buf.buf_clear(&a.p_cfg.provider_name)
+	buf.buf_clear(&a.p_cfg.base_url)
+	buf.buf_clear(&a.p_cfg.api_key)
+	buf.buf_clear(&a.p_cfg.model)
+	buf.buf_clear(&a.p_cfg.copilot_token)
+	buf.buf_clear(&a.p_cfg.copilot_api_url)
+	a.p_cfg.copilot_expires_at = 0
+	a.p_cfg.kind = prov.PROV_OPENAI_COMPAT
+	prov.reset_model(&a.p_cfg, prov.CALLS_AUTO)
+	a.provider_configured = 0
+end
+
+function _swap_provider_endpoint(dst: *prov.ProviderCfg, src: *prov.ProviderCfg)
+	http.http_conn_close(&dst.conn)
+	if dst.api_key.len > 0 then host.mem_zero(dst.api_key.ptr, dst.api_key.len) end
+	if dst.copilot_token.len > 0 then host.mem_zero(dst.copilot_token.ptr, dst.copilot_token.len) end
+	buf.buf_clear(&dst.copilot_token)
+	buf.buf_clear(&dst.copilot_api_url)
+	dst.copilot_expires_at = 0
+	dst.kind = src.kind
+	local tmp = dst.provider_name; dst.provider_name = src.provider_name; src.provider_name = tmp
+	tmp = dst.base_url; dst.base_url = src.base_url; src.base_url = tmp
+	tmp = dst.api_key; dst.api_key = src.api_key; src.api_key = tmp
+	tmp = dst.model; dst.model = src.model; src.model = tmp
+	prov.reset_model(dst, src.calls_setting)
+end
+
 // Transactional configuration & context reload: validate settings.toml, providers.toml,
 // mcp.toml, cached model lists, effective provider resolution, and staged prompt build
 // before mutating any live AgentState.
@@ -920,23 +953,14 @@ function agent_reload_transactional(a: *AgentState, diag: *buf.Buf): bool
 		pstore.provider_store_free(&a.prov_store)
 		a.prov_store = next_pstore
 		pstore_committed = true
+		a.store_load_failed = false
 	end
 
 	if apply_staged_prov then
-		a.p_cfg.kind = staged_p_cfg.kind
-		a.p_cfg.calls_setting = staged_p_cfg.calls_setting
-		local _c1 = tab_buf_copy(&a.p_cfg.provider_name, staged_p_cfg.provider_name.ptr, staged_p_cfg.provider_name.len) and buf.buf_ensure_nul(&a.p_cfg.provider_name)
-		local _c2 = tab_buf_copy(&a.p_cfg.base_url, staged_p_cfg.base_url.ptr, staged_p_cfg.base_url.len) and buf.buf_ensure_nul(&a.p_cfg.base_url)
-		local _c3 = tab_buf_copy(&a.p_cfg.api_key, staged_p_cfg.api_key.ptr, staged_p_cfg.api_key.len) and buf.buf_ensure_nul(&a.p_cfg.api_key)
-		local _c4 = tab_buf_copy(&a.p_cfg.model, staged_p_cfg.model.ptr, staged_p_cfg.model.len) and buf.buf_ensure_nul(&a.p_cfg.model)
+		_swap_provider_endpoint(&a.p_cfg, &staged_p_cfg)
 		a.provider_configured = 1
 	elseif clear_staged_prov then
-		if a.p_cfg.api_key.len > 0 then host.mem_zero(a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) end
-		buf.buf_clear(&a.p_cfg.provider_name)
-		buf.buf_clear(&a.p_cfg.base_url)
-		buf.buf_clear(&a.p_cfg.api_key)
-		buf.buf_clear(&a.p_cfg.model)
-		a.provider_configured = 0
+		_clear_active_provider(a)
 	end
 
 	mcp.registry_free(&a.mcp_servers)
@@ -3817,6 +3841,8 @@ end
 struct _ModelRoute
 	raw_base_off: usize
 	raw_base_len: usize
+	org_off: usize
+	org_len: usize
 	route_ptr: *const u8
 	route_len: usize
 	unwrapped: bool
@@ -3864,10 +3890,14 @@ function _parse_model_route(p: *const u8, n: usize, out: *_ModelRoute)
 		if found and org_end > 9 then
 			local after = org_end + 1
 			if after + 7 < n and buf.bytes_starts_with(((p as u64) + (after as u64)) as *const u8, n - after, "models/", 7) then
+				out.org_off = 9
+				out.org_len = org_end - 9
 				out.raw_base_off = after + 7
 				out.raw_base_len = n - out.raw_base_off
 				out.unwrapped = true
 			elseif after + 8 < n and buf.bytes_starts_with(((p as u64) + (after as u64)) as *const u8, n - after, "routers/", 8) then
+				out.org_off = 9
+				out.org_len = org_end - 9
 				out.raw_base_off = after + 8
 				out.raw_base_len = n - out.raw_base_off
 				out.unwrapped = true
@@ -5773,6 +5803,7 @@ function _picker_input_pending(ctx: u64): bool
 end
 
 function refresh_catalog(a: *AgentState, copilot: bool, interactive: bool): bool
+	if not interactive and a.tui_st.raw_active ~= 0 and _picker_input_pending(0) then return false end
 	local fresh: buf.Buf
 	if not buf.buf_init(&fresh, 0) then return false end
 	defer buf.buf_free(&fresh)
@@ -6119,23 +6150,22 @@ function choose_provider_model(a: *AgentState, entry: *pstore.SavedProvider): bo
 		return false
 	end
 	local pool: buf.Buf
-	local recs: buf.Buf
-	local variants: buf.Buf
-	local pretty: buf.Buf
-	local detail: buf.Buf
-	local spec_tmp: buf.Buf
-	if not buf.buf_init(&pool, 2048) or not buf.buf_init(&recs, cat.count * sizeof(_ModelOption)) or
-		not buf.buf_init(&variants, cat.count * sizeof(_RouteVariant)) or
-		not buf.buf_init(&pretty, 128) or not buf.buf_init(&detail, 128) or not buf.buf_init(&spec_tmp, 128) then
-		buf.buf_free(&pool); buf.buf_free(&recs); buf.buf_free(&variants)
-		buf.buf_free(&pretty); buf.buf_free(&detail); buf.buf_free(&spec_tmp)
-		return false
-	end
+	if not buf.buf_init(&pool, 2048) then return false end
 	defer buf.buf_free(&pool)
+	local recs: buf.Buf
+	if not buf.buf_init(&recs, cat.count * sizeof(_ModelOption)) then return false end
 	defer buf.buf_free(&recs)
+	local variants: buf.Buf
+	if not buf.buf_init(&variants, cat.count * sizeof(_RouteVariant)) then return false end
 	defer buf.buf_free(&variants)
+	local pretty: buf.Buf
+	if not buf.buf_init(&pretty, 128) then return false end
 	defer buf.buf_free(&pretty)
+	local detail: buf.Buf
+	if not buf.buf_init(&detail, 128) then return false end
 	defer buf.buf_free(&detail)
+	local spec_tmp: buf.Buf
+	if not buf.buf_init(&spec_tmp, 128) then return false end
 	defer buf.buf_free(&spec_tmp)
 	local pfx_len = entry.name.len + 1
 	local i: usize = 0
@@ -6312,7 +6342,7 @@ function _trim_ascii_buf(b: *buf.Buf)
 end
 
 function _reserved_custom_provider_name(ptr: *const u8, len: usize): bool
-	return buf.bytes_ieq(ptr, len, "acp", 3) or buf.bytes_ieq(ptr, len, "github-copilot", 14)
+	return buf.bytes_ieq(ptr, len, "acp", 3) or buf.bytes_ieq(ptr, len, "acp-gemini", 10) or buf.bytes_ieq(ptr, len, "github-copilot", 14)
 end
 
 function _valid_custom_provider_name(ptr: *const u8, len: usize): bool
@@ -6410,6 +6440,23 @@ function run_remove_provider_wizard(a: *AgentState)
 	if pstore.provider_store_remove(&a.prov_store, nm.ptr as *const u8, nm.len) then
 		local _sv = save_provider_store(a)
 		local _pe = pstore.provider_store_populate_env(&a.prov_store, a.envp)
+		if a.remote_mode == 0 and a.p_cfg.provider_name.len > 0 and buf.bytes_ieq(a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len, nm.ptr, nm.len) then
+			if a.prov_store.count > 0 then
+				local next_idx: i32 = 0
+				if a.prov_store.active_name.len > 0 then
+					local fi = pstore.provider_store_find(&a.prov_store, a.prov_store.active_name.ptr, a.prov_store.active_name.len)
+					if fi >= 0 then next_idx = fi end
+				end
+				if pstore.provider_store_apply(&a.prov_store, next_idx as usize, a.envp, &a.p_cfg) then
+					a.provider_configured = 1
+				else
+					_clear_active_provider(a)
+				end
+			else
+				_clear_active_provider(a)
+			end
+			sync_tui_status(a)
+		end
 		if a.shared then
 			client.prefetch_cancel(&a.prefetch_models)
 			buf.buf_clear(&a.remote_cli.models)
@@ -6600,14 +6647,13 @@ function _provider_before(pool: *const buf.Buf, a: *const _ModelOption, b: *cons
 end
 
 function _variant_insert(pool: *buf.Buf, variants: *buf.Buf, opt: *_ModelOption, spec_off: usize, spec_len: usize, route_ptr: *const u8, route_len: usize, window: u64, flags: u32, is_std: bool): bool
-	// Deduplicate by spec or route key within the same model option.
+	// Deduplicate exact specs within the same model option without dropping distinct endpoints.
 	local cur = opt.first_variant
 	local sp = ((pool.ptr as u64) + (spec_off as u64)) as *const u8
 	while cur >= 0 do
 		local cv = _variant_at_mut(variants, cur)
 		local csp = ((pool.ptr as u64) + (cv.spec_off as u64)) as *const u8
-		local crp = ((pool.ptr as u64) + (cv.route_off as u64)) as *const u8
-		if buf.bytes_eq(csp, cv.spec_len, sp, spec_len) or buf.bytes_ieq(crp, cv.route_len, route_ptr, route_len) then
+		if buf.bytes_eq(csp, cv.spec_len, sp, spec_len) then
 			if cv.window == 0 then cv.window = window end
 			cv.flags = cv.flags | flags
 			return true
@@ -6694,12 +6740,15 @@ function _model_add(
 	local is_pure_router = mr.is_auto or ((flags & prov.CAP_ROUTER) ~= 0 and not mr.from_routers)
 	local route_groupable = (not is_pure_router) and (mr.unwrapped or mr.route_len > 0)
 
-	if route_groupable then
+	if not is_pure_router then
 		local gkey: buf.Buf
-		if not buf.buf_init(&gkey, o.provider_len + mr.raw_base_len + 2) then return false end
+		if not buf.buf_init(&gkey, o.provider_len + mr.org_len + mr.raw_base_len + 4) then return false end
 		defer buf.buf_free(&gkey)
 		if o.provider_len > 0 then
 			if not buf.buf_push_bytes(&gkey, sp, o.provider_len) or not buf.buf_push_byte(&gkey, 47) then return false end
+		end
+		if mr.org_len > 0 then
+			if not buf.buf_push_bytes(&gkey, ((model_ptr as u64) + (mr.org_off as u64)) as *const u8, mr.org_len) or not buf.buf_push_byte(&gkey, 47) then return false end
 		end
 		if not buf.buf_push_bytes(&gkey, ((model_ptr as u64) + (mr.raw_base_off as u64)) as *const u8, mr.raw_base_len) then return false end
 		local rptr: *const u8 = "standard"
@@ -6710,15 +6759,26 @@ function _model_add(
 			rlen = mr.route_len
 			is_std = false
 		end
-		local spec_off = pool.len
-		if not buf.buf_push_bytes(pool, sp, o.base_len) then return false end
 		local options = recs.ptr as *_ModelOption
 		local count = recs.len / sizeof(_ModelOption)
 		local i: usize = 0
 		while i < count do
 			local ex = &options[i]
-			if ex.group_len > 0 and buf.bytes_ieq(((pool.ptr as u64) + (ex.group_off as u64)) as *const u8, ex.group_len, gkey.ptr, gkey.len) then
+			local match_grouped = ex.group_len > 0 and buf.bytes_ieq(((pool.ptr as u64) + (ex.group_off as u64)) as *const u8, ex.group_len, gkey.ptr, gkey.len)
+			local match_plain = route_groupable and not ex.is_router and ex.group_len == 0 and buf.bytes_ieq(_model_spec_ptr(pool, ex), ex.base_len, gkey.ptr, gkey.len)
+			if match_grouped or match_plain then
+				if match_plain then
+					local goff = pool.len
+					if not buf.buf_push_bytes(pool, gkey.ptr, gkey.len) then return false end
+					ex.group_off = goff
+					ex.group_len = gkey.len
+					if not _variant_insert(pool, variants, ex, ex.spec_off, ex.base_len, "standard", 8, ex.window, ex.flags, true) then return false end
+				end
+				local spec_off = pool.len
+				if not buf.buf_push_bytes(pool, sp, o.base_len) then return false end
 				if ex.window == 0 then ex.window = window end
+				ex.levels = ex.levels | o.levels
+				ex.plain = ex.plain or o.plain
 				if (flags & prov.CAP_TOOLS) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_TOOLS)) | prov.CAP_TOOLS end
 				if (flags & prov.CAP_VISION) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_VISION)) | prov.CAP_VISION end
 				if (flags & prov.CAP_PARALLEL_TOOLS) ~= 0 then ex.flags = (ex.flags & (~prov.CAP_NO_PARALLEL_TOOLS)) | prov.CAP_PARALLEL_TOOLS end
@@ -6755,31 +6815,35 @@ function _model_add(
 			end
 			i += 1
 		end
-		o.spec_off = spec_off
-		o.group_off = pool.len
-		o.group_len = gkey.len
-		if not buf.buf_push_bytes(pool, gkey.ptr, gkey.len) then return false end
-		if display_len > 0 then
-			o.display_off = pool.len; o.display_len = display_len
-			if not buf.buf_push_bytes(pool, display_ptr, display_len) then return false end
+		if route_groupable then
+			local spec_off = pool.len
+			if not buf.buf_push_bytes(pool, sp, o.base_len) then return false end
+			o.spec_off = spec_off
+			o.group_off = pool.len
+			o.group_len = gkey.len
+			if not buf.buf_push_bytes(pool, gkey.ptr, gkey.len) then return false end
+			if display_len > 0 then
+				o.display_off = pool.len; o.display_len = display_len
+				if not buf.buf_push_bytes(pool, display_ptr, display_len) then return false end
+			end
+			if pricing_len > 0 then
+				o.pricing_off = pool.len; o.pricing_len = pricing_len
+				if not buf.buf_push_bytes(pool, pricing_ptr, pricing_len) then return false end
+			end
+			o.is_router = mr.from_routers
+			o.has_base = is_std
+			if not _variant_insert(pool, variants, &o, spec_off, o.base_len, rptr, rlen, window, flags, is_std) then return false end
+			if not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
+			options = recs.ptr as *_ModelOption
+			local pos = recs.len / sizeof(_ModelOption)
+			while pos > 0 and _provider_before(pool, &o, &options[pos - 1]) do
+				options[pos] = options[pos - 1]
+				pos -= 1
+			end
+			options[pos] = o
+			recs.len += sizeof(_ModelOption)
+			return true
 		end
-		if pricing_len > 0 then
-			o.pricing_off = pool.len; o.pricing_len = pricing_len
-			if not buf.buf_push_bytes(pool, pricing_ptr, pricing_len) then return false end
-		end
-		o.is_router = mr.from_routers
-		o.has_base = is_std
-		if not _variant_insert(pool, variants, &o, spec_off, o.base_len, rptr, rlen, window, flags, is_std) then return false end
-		if not buf.buf_reserve(recs, sizeof(_ModelOption)) then return false end
-		options = recs.ptr as *_ModelOption
-		local pos = recs.len / sizeof(_ModelOption)
-		while pos > 0 and _provider_before(pool, &o, &options[pos - 1]) do
-			options[pos] = options[pos - 1]
-			pos -= 1
-		end
-		options[pos] = o
-		recs.len += sizeof(_ModelOption)
-		return true
 	end
 
 	o.is_router = is_pure_router
@@ -10760,18 +10824,13 @@ function server_hot_reload(host_ctx: u64, srv: *server.AbraServer, diag: *buf.Bu
 				not tab_buf_copy(&ctx.baseline.default_model, a.p_cfg.model.ptr, a.p_cfg.model.len) or
 				not tab_buf_copy(&ctx.baseline.name, a.p_cfg.provider_name.ptr, a.p_cfg.provider_name.len) then return false end
 		else
-			if a.p_cfg.api_key.len > 0 then host.mem_zero(a.p_cfg.api_key.ptr, a.p_cfg.api_key.len) end
+			_clear_active_provider(a)
 			if ctx.baseline.api_key.len > 0 then host.mem_zero(ctx.baseline.api_key.ptr, ctx.baseline.api_key.len) end
-			buf.buf_clear(&a.p_cfg.provider_name)
-			buf.buf_clear(&a.p_cfg.base_url)
-			buf.buf_clear(&a.p_cfg.api_key)
-			buf.buf_clear(&a.p_cfg.model)
 			buf.buf_clear(&ctx.baseline.name)
 			buf.buf_clear(&ctx.baseline.base_url)
 			buf.buf_clear(&ctx.baseline.api_key)
 			buf.buf_clear(&ctx.baseline.default_model)
 			buf.buf_clear(&srv.default_model)
-			a.provider_configured = 0
 		end
 	end
 	if a.p_cfg.kind == prov.PROV_ACP then local _ea = pstore.provider_store_ensure_acp(&a.prov_store) end
@@ -12622,7 +12681,6 @@ function on_session_update(ctx: u64): bool
 			local needs_refresh = false
 			local pairing_pending = false
 			local config_reloaded = false
-			local skip_config_data = false
 			local pos: usize = 0
 			while pos < t.link_buf.len do
 				local nl = pos
@@ -12633,21 +12691,28 @@ function on_session_update(ctx: u64): bool
 				local lp = ((t.link_buf.ptr as u64) + (pos as u64)) as *const u8
 				local llen = lend - pos
 				pos = nl + 1
-				if llen == 0 or lp[0] == 58 then continue end
+				if llen == 0 then
+					t.skip_config_data = false
+					continue
+				end
+				if lp[0] == 58 then continue end
 				if a.shared and buf.bytes_eq(lp, llen, "event: pairing", 14) then
 					pairing_pending = true
 					continue
 				end
 				if buf.bytes_eq(lp, llen, "event: config", 13) then
 					config_reloaded = true
-					skip_config_data = true
+					t.skip_config_data = true
 					continue
 				end
-				if skip_config_data and buf.bytes_starts_with(lp, llen, "data:", 5) then
-					skip_config_data = false
+				if t.skip_config_data and buf.bytes_starts_with(lp, llen, "data:", 5) then
+					t.skip_config_data = false
 					continue
 				end
-				if buf.bytes_starts_with(lp, llen, "event:", 6) then continue end
+				if buf.bytes_starts_with(lp, llen, "event:", 6) then
+					t.skip_config_data = false
+					continue
+				end
 				saw_event = true
 				if not needs_refresh then
 					if t.history_loaded and not t.refresh_needed and (t.flags & 1) == 0 then
@@ -14624,12 +14689,14 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			local _acp1 = handle_cmd_acp(a, ((line.ptr as u64) + 5) as *const u8, line.len - 5)
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/route", 6) or buf.bytes_starts_with(line.ptr, line.len, "/route ", 7) then
+			agent_sync_hot_reload(a, false)
 			local start: usize = 6
 			while start < line.len and line.ptr[start] == 32 do start += 1 end
 			while line.len > start and line.ptr[line.len - 1] == 32 do line.len -= 1 end
 			if buf.buf_ensure_nul(&line) then handle_cmd_route(a, ((line.ptr as u64) + (start as u64)) as *const u8) end
 			continue
 		elseif buf.bytes_eq(line.ptr, line.len, "/effort", 7) or buf.bytes_starts_with(line.ptr, line.len, "/effort ", 8) then
+			agent_sync_hot_reload(a, false)
 			local start: usize = 7
 			while start < line.len and line.ptr[start] == 32 do start += 1 end
 			while line.len > start and line.ptr[line.len - 1] == 32 do line.len -= 1 end
@@ -14639,6 +14706,7 @@ function interactive(a: *AgentState, prompt_arg: *buf.Buf, final: *buf.Buf): i64
 			handle_cmd_model(a, 0 as *const u8)
 			continue
 		elseif buf.bytes_starts_with(line.ptr as *const u8, line.len, "/model ", 7) then
+			agent_sync_hot_reload(a, false)
 			local ms: usize = 7
 			local me: usize = line.len
 			while ms < me and (line.ptr[ms] == 32 or line.ptr[ms] == 9) do

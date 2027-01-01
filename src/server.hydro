@@ -1088,11 +1088,9 @@ function _drop_unauthorized_peers(srv: *AbraServer)
 		local peers = srv.peers.ptr as *const u64
 		local p = peers[i] as *Peer
 		if p.lease[0] ~= 0 and not pairing.is_authorized(&srv.access, p.source, &p.lease[0]) then
+			// Defer actual _disconnect() to _service() / _maintenance() so an active
+			// request handler on the call stack never dereferences a freed Peer.
 			p.closing = true
-			if p.state ~= STORAGE_JOB then
-				_disconnect(srv, p)
-				continue
-			end
 		end
 		i += 1
 	end
@@ -2360,6 +2358,7 @@ end
 // for a minute and dropped on any configuration or model change.
 function _handle_models(srv: *AbraServer, fd: *Peer)
 	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+	if fd.closing then return end
 	local now = host.time_mono_ns()
 	if srv.models_cache.len > 0 and srv.models_cache_ns > 0 and now - srv.models_cache_ns < 60000000000 then
 		local _cached = _send_json_body(fd, 200, &srv.models_cache)
@@ -2487,6 +2486,7 @@ end
 function _handle_create_session(srv: *AbraServer, fd: *Peer, body_ptr: *const u8, body_len: usize)
 	_reap_children(srv)
 	local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+	if fd.closing then return end
 	local title_b: buf.Buf
 	local cwd_b: buf.Buf
 	local model_b: buf.Buf
@@ -3498,11 +3498,16 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 		local ok = false
 		local notify = false
 		if not handshake then
-			if srv.access.ready then local _tr = server_check_trust(srv, false) end
+			local tr_ok = true
+			if srv.access.ready then tr_ok = server_check_trust(srv, false) end
 			ok = pairing.init(&srv.access, &srv.home) and pairing.manage(&srv.access, &body, &result)
 			if ok and srv.home.len > 0 then
-				srv.trust_hash_valid = cfgmod.config_fingerprint_trust(srv.home.ptr, srv.home.len, &srv.trust_hash[0])
-				srv.failed_trust_valid = false
+				local mutates_trusted = (body.len == 71 and buf.bytes_starts_with(body.ptr, body.len, "revoke ", 7)) or
+					(body.len == 34 and body.ptr[0] == 97 and body.ptr[1] == 32)
+				if tr_ok or mutates_trusted then
+					srv.trust_hash_valid = cfgmod.config_fingerprint_trust(srv.home.ptr, srv.home.len, &srv.trust_hash[0])
+					srv.failed_trust_valid = false
+				end
 				_drop_unauthorized_peers(srv)
 			end
 		elseif get and buf.bytes_eq(path_ptr, path_len, "/road/info", 10) then
@@ -3573,14 +3578,17 @@ function _handle_client(srv: *AbraServer, fd: *Peer)
 	end
 	if get and buf.bytes_eq(path_ptr, path_len, "/v1/capabilities", 16) then
 		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+		if fd.closing then return end
 		local _cap = _send_json_body(fd, 200, &srv.capabilities)
 		return
 	elseif get and buf.bytes_eq(path_ptr, path_len, "/v1/providers", 13) then
 		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+		if fd.closing then return end
 		local _providers = _send_json_body(fd, 200, &srv.providers)
 		return
 	elseif get and buf.bytes_eq(path_ptr, path_len, "/v1/tools", 9) then
 		local _rc = server_check_config(srv, false, 0 as *buf.Buf)
+		if fd.closing then return end
 		local _tools = _send_json_body(fd, 200, &srv.tools)
 		return
 	end
@@ -5037,6 +5045,7 @@ function _service(srv: *AbraServer, p: *Peer, events: u32): bool
 			if not _drain_worker(srv, p) then return false end
 		else
 			_handle_client(srv, p)
+			if p.closing then return false end
 			if p.state ~= READING and p.state ~= CATALOG_WAIT and p.state ~= STORAGE_WAIT then buf.buf_free(&p.input) end
 		end
 	end
