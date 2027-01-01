@@ -2146,7 +2146,14 @@ function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *co
 	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
 		return
 	end
-	if buf.bytes_ieq(tool_ptr, tool_len, "fetch", 5) then
+	if buf.bytes_ieq(tool_ptr, tool_len, "wait", 4) then
+		if extract_str_arg(&doc, 0, "path", 4, out) then truncate_target_line(out); return end
+		local key: *const u8 = "pid"
+		if json.json_obj_get(&doc, 0, "job", 3) >= 0 then key = "job" end
+		local number, ok = json.json_as_i64_loose(&doc, json.json_obj_get(&doc, 0, key, 3))
+		if ok then local _label = buf.buf_push_cstr(out, key) and buf.buf_push_byte(out, 61) and buf.buf_push_i64(out, number) end
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "fetch", 5) then
 		local _url = extract_str_arg(&doc, 0, "url", 3, out)
 		truncate_target_line(out)
 		return
@@ -2792,6 +2799,20 @@ function dispatch_tool(
 			end
 		end
 		apply_edit_obj(&doc, 0, out)
+		return
+	elseif buf.bytes_ieq(name_ptr, name_len, "wait", 4) then
+		local pi = json.json_obj_get(&doc, 0, "pid", 3)
+		local path = json.json_obj_get(&doc, 0, "path", 4)
+		local pid, valid = json.json_as_i64_loose(&doc, pi)
+		local deadline = tools.wait_deadline(&doc, 0, host.time_mono_ns())
+		if (pi >= 0) == (path >= 0) or json.json_obj_get(&doc, 0, "job", 3) >= 0 or json.json_obj_get(&doc, 0, "action", 6) >= 0 or
+			(pi >= 0 and (not valid or doc.toks[pi as usize].kind ~= json.JSON_NUM or pid <= 0 or pid > 2147483647)) or
+			(path >= 0 and not extract_path_at(&doc, path, &s1)) or deadline == 0 then
+			out.is_error = 1
+			local _bad = buf.buf_push_cstr(&out.text, "Expected one positive pid or nonempty path and optional positive integer timeout in seconds")
+			return
+		end
+		tools.tool_wait(pid, s1.ptr, deadline, out)
 		return
 	elseif buf.bytes_ieq(name_ptr, name_len, "bash", 4) or buf.bytes_ieq(name_ptr, name_len, "shell", 5) then
 		if not extract_str_arg(&doc, 0, "command", 7, &s1) then

@@ -185,6 +185,7 @@ def peer():
                 recall_mcp(mcp_server, text)
             permission(sid, 'read', True)
             permission(sid, 'write', not readonly)
+            permission(sid, 'wait', not readonly)
             permission(sid, 'bash', False, server='other')
             permission(sid, 'read', False, name='run_command')
             permission(sid, 'unknown', False)
@@ -437,7 +438,7 @@ def native_tools(cmd, work, env):
             assert names == {'read', 'grep'} and 'error' in write and not (work / 'output').exists()
         else:
             optional = {'chai', 'subagent'} if flags else set()
-            assert names == {'read', 'write', 'edit', 'grep', 'bash', 'fetch', 'search'} | optional
+            assert names == {'read', 'write', 'edit', 'grep', 'bash', 'fetch', 'search', 'wait'} | optional
             assert not write['result']['isError'] and (work / 'output').read_text() == 'done'
             (work / 'output').unlink()
 

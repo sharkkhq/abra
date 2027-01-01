@@ -263,10 +263,17 @@ def delegation(cmd, work, server):
             assert 'running 0/1' in content(control(job, 'status'))
             # Cancelling a waiting collect detaches the waiter without killing the job.
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='wait-collect')))
-            send(rpc('wait-collect-2', 'subagent', job=job, action='collect'))
+            send(rpc('detached', 'wait', job=job), rpc('status', 'wait', job=job, action='status'))
+            status = reply()
+            assert status['id'] == 'status' and 'running 0/1' in content(status), status
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='detached')),
+                 rpc('wait-collect-2', 'wait', job=job))
+            assert 'running 0/1' in content(control(job, 'status'))
             server.release.set()
             collected = reply()
             assert collected['id'] == 'wait-collect-2' and 'Parser ready.' in content(collected), collected
+            send(rpc('again', 'wait', job=job))
+            assert 'error' in reply()
             assert 'error' in control(job, 'status')
             send(rpc(4, 'subagent', tasks=[task]))
             assert 'Parser ready.' in content(reply())

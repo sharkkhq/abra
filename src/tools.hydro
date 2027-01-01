@@ -7,6 +7,7 @@ import "asm/host.asm" as host
 import "buf.hydro" as buf
 import "abra/bundled.hydro" as bundled
 import "progress.hydro" as progress
+import "json.hydro" as json
 import "session.hydro" as sess
 import "std/parse/code_scan.hydro" as code_scan
 import "std/enc/codec.hydro" as codec
@@ -1628,6 +1629,66 @@ function _is_simple_probe(p: *const u8, n: usize): bool
 		end
 	end
 	return quote == 0
+end
+
+export function wait_deadline(doc: *const json.JsonDoc, args: i32, now: u64): u64
+	local limit: u64 = 18446744073709551615
+	local idx = json.json_obj_get(doc, args, "timeout", 7)
+	if idx < 0 then return limit end
+	local seconds, ok = json.json_as_i64_loose(doc, idx)
+	if not ok or doc.toks[idx as usize].kind ~= json.JSON_NUM or seconds <= 0 or (seconds as u64) > (limit - now) / 1000000000 then return 0 end
+	return now + (seconds as u64) * 1000000000
+end
+
+// A pidfd pins the process identity and becomes readable even for an unreaped
+// zombie. Path readiness is level-triggered, including newly created parents.
+export function tool_wait(pid: i64, path: *const u8, deadline: u64, out: *ToolOut)
+	local started = host.time_mono_ns()
+	defer _finish_wall(out, started)
+	_out_reset(out)
+	local fd: i64 = -1
+	if pid > 0 then fd = host.proc_pidfd_open(pid) end
+	defer do if fd >= 0 then local _close = host.fs_close(fd) end end
+	local paused = false
+	local meta: [14]u64
+	while not progress.tick(out.progress) do
+		local now = host.time_mono_ns()
+		if now >= deadline then
+			out.is_error = 1
+			out.timed_out = true
+			_p_str(&out.text, "Wait timed out; target unchanged")
+			return
+		end
+		if pid > 0 then
+			local ready: i64 = -1
+			if fd >= 0 then ready = progress.poll_fd(out.progress, fd, deadline, &paused) end
+			if ready > 0 or fd == -3 then
+				_p_str(&out.text, "Process exited: "); _p_i64(&out.text, pid)
+				return
+			end
+			if ready < 0 and host.time_mono_ns() < deadline then
+				if progress.tick(out.progress) then break end
+				out.is_error = 1
+				_p_str(&out.text, "Cannot wait for process")
+				if fd < 0 then _p_str(&out.text, "; errno="); _p_i64(&out.text, 0 - fd) end
+				return
+			end
+		else
+			local rc = host.fs_path_metadata(path, &meta[0])
+			if rc == 0 then _p_str(&out.text, "Path exists: "); _p_str(&out.text, path); return end
+			if rc ~= -2 and rc ~= -4 then
+				out.is_error = 1
+				_p_str(&out.text, "Cannot check path; errno="); _p_i64(&out.text, 0 - rc)
+				return
+			end
+			local delay: u64 = progress.WAIT_MS * 1000000
+			if deadline - now < delay then delay = deadline - now end
+			if progress.delay(out.progress, delay) then break end
+		end
+	end
+	out.is_error = 1
+	out.failure = CANCELLED
+	_p_str(&out.text, "Wait cancelled")
 end
 
 function _bash_is_negative(p: *const u8, n: usize, code: i32, expected: *const ExitCodes): bool

@@ -382,6 +382,16 @@ contract proc_wait
 	stack_net 0
 end
 
+// hydro: function proc_pidfd_open(pid: i64): i64
+// Linux pidfd_open(2). Returns a pollable fd (readable once the process exits,
+// including while it is a zombie) or -errno (-3 ESRCH when no such process).
+contract proc_pidfd_open
+	inputs    abi.arg0
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_net 0
+end
+
 // hydro: function poll_fds(fds: *const i64, count: u64, timeout_ms: i64, out_ready: *u32): i64
 // Polls up to 16 fds for POLL_READ; writes 1/0 into out_ready[i]; returns ready count or -errno
 contract poll_fds
@@ -1776,6 +1786,23 @@ proc_wait:
 		.done:
 		end
 		ret
+	end
+
+align 16
+proc_pidfd_open:
+	if_abi linux
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1
+		a1 = 0
+		sys_trap 434 // pidfd_open(pid, 0)
+		ret
+	end
+	else
+	do
+		let rv @ abi.ret0
+		rv = -38
+		ret
+	end
 	end
 
 align 16

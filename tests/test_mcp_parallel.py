@@ -62,7 +62,9 @@ def test(cmd, work):
         assert setup[0]['result']['protocolVersion'] == '2025-06-18'
         assert setup[2]['result']['isError'] is False
         bash = next(t for t in setup[1]['result']['tools'] if t['name'] == 'bash')
-        assert 'expected_exit_codes' in bash['inputSchema']['properties']
+        assert {'expected_exit_codes', 'background'} <= bash['inputSchema']['properties'].keys()
+        wait = next(t for t in setup[1]['result']['tools'] if t['name'] == 'wait')
+        assert {'job', 'action', 'pid', 'path', 'timeout'} <= wait['inputSchema']['properties'].keys()
 
         shell_ids = list(range(10, 27))
         messages = []
@@ -166,6 +168,73 @@ def test(cmd, work):
             proc.wait(timeout=2)
 
 
+def waits(cmd, root):
+    env = dict(HOME=str(root), PATH=os.environ['PATH'])
+    pending, deadline = bytearray(), time.monotonic() + LIMIT
+    os.mkfifo(root / 'gate')
+    with subprocess.Popen([*cmd, 'mcp'], cwd=root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, start_new_session=True) as proc:
+        def send(*calls):
+            proc.stdin.write(b''.join(map(line, calls)))
+            proc.stdin.flush()
+
+        def receive(key):
+            reply = next_reply(proc.stdout, pending, deadline)
+            assert reply['id'] == key, reply
+            return reply
+
+        def wait(key, **args):
+            send(rpc(key, 'wait', **args))
+            return receive(key)
+
+        def start(key, command):
+            send(rpc(key, 'bash', background=True, command=command))
+            token = content(receive(key)).split()[0]
+            assert token.startswith('job='), token
+            return int(token[4:])
+
+        try:
+            send(dict(jsonrpc='2.0', id=0, method='initialize'))
+            receive(0)
+            job = start('start', 'read x < gate; printf released')
+            assert 'running' in content(wait('status', job=job, action='status'))
+            assert 'error' in wait('mixed', job=job, path='gate')
+            assert 'error' in wait('invalid', job=job, timeout=0)
+            before = time.monotonic()
+            assert 'running' in content(wait('snapshot', job=job, timeout=1))
+            assert time.monotonic() - before >= .9
+            send(rpc('collect', 'wait', job=job), rpc('other', 'bash', command='printf independent'))
+            assert 'independent' in content(receive('other'))
+            with (root / 'gate').open('r+b', buffering=0) as gate:
+                gate.write(b'go\n')
+                result = receive('collect')
+            assert not result['result']['isError'] and 'released' in content(result)
+            assert 'error' in wait('again', job=job)
+
+            failed = wait('failure', job=start('fail', 'printf broken; exit 7'))
+            assert failed['result']['isError'] and 'broken' in content(failed)
+            job = start('block', 'read x < gate')
+            assert 'cancelled' in content(wait('cancel', job=job, action='cancel'))
+            assert 'cancelled' in content(wait('cancelled', job=job))
+
+            with subprocess.Popen(['cat'], stdin=subprocess.PIPE) as child:
+                assert 'error' in wait('both', pid=child.pid, path='gate')
+                send(rpc('exit', 'wait', pid=child.pid), rpc('exists', 'wait', path='ready'),
+                     rpc('missing', 'wait', path='absent', timeout=1))
+                missing = receive('missing')
+                assert (missing['result'].get('_meta', {}).get('abra/outcome') == 'timed_out'
+                        or 'timed_out' in content(missing)), missing
+                (root / 'ready').touch()
+                assert not receive('exists')['result']['isError']
+            assert not receive('exit')['result']['isError']
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+            assert not pending and not proc.stdout.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def pressure(cmd, root):
     # Large requests, CRLF, and a slow reader. Make real descriptor exhaustion
     # possible without imposing a concurrency policy on the implementation.
@@ -228,6 +297,7 @@ if __name__ == '__main__':
     command = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
         test(command, Path(tmp))
+        waits(command, Path(tmp))
         pressure(command, Path(tmp))
         teardown(command, Path(tmp))
     print('PASS pipelined MCP tool execution:', *command)
