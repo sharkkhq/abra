@@ -41,13 +41,14 @@ Abra is compiled into one static native binary using **Hydro** (`src/*.hydro`) f
 | **CLI & Config** | `src/cli.hydro`, `src/config.hydro`, `src/context_files.hydro` | `std/cli.asm`, `std/toml.asm`, `std/os/config_dir.asm`, `std/os/fs.asm` |
 | **Wire Transport (4 APIs + Copilot)** | `src/net.hydro`, `src/sse.hydro`, `src/provider_*.hydro`, `src/provider_copilot.hydro` | `std/net/tls13.asm`, `std/net/https.asm`, `std/net/http.asm`, `std/net/http_chunked.asm`, `std/net/dns.asm`, `std/net/url.asm`, `std/json.asm`, `std/compress/gzip.asm` |
 | **Pure Sapphire Copilot SDK** | `lib/copilot_sdk/{client,session,transport}.hydro`, `copilot_sdk/lib.asm` | `std/net/mcp.hydro` (`Content-Length` + JSON-RPC 2.0), `std/json.asm`, `std/os/proc.asm`, `std/os/net.asm`, `std/os/poll.asm`, optional `std/ffi.asm` |
-| **Agent Loop, Guards & Compaction** | `src/agent.hydro`, `src/meter.hydro`, `src/coerce.hydro`, `src/compact.hydro` | `std/json.asm`, `std/os/time.asm`, `std/crypto/blake3.asm` (loop signature hashes) |
+| **Agent Loop, Guards & Compaction** | `src/agent.hydro`, `src/turn.hydro`, `src/metrics.hydro`, `src/compact.hydro` | `std/json.asm`, `std/os/time.asm`, `std/crypto/blake3.asm` (loop signature hashes) |
 | **4 Core Tools** | `src/tool_read.hydro`, `src/tool_edit.hydro`, `src/tool_write.hydro`, `src/tool_bash.hydro` | `std/os/fs.asm`, `std/os/proc.asm`, `std/os/poll.asm`, `std/scan.asm`, `std/unicode.asm`, `std/enc/` (base64 for images) |
 | **Chai Code Mode Sandbox** | `src/codemode.hydro`, `asm/chai_bridge.asm` | `chai/lib.asm` (`VmState` 768 B, `chai_init`, `chai_eval`, `chai_register_native`, `chai_set_host_native_hook`, `chai_set_fuel`, `chai_set_max_memory`, `chai_set_output`) |
 | **Chai Extensions, Hot Reload, Skills & Prompts** | `src/ext.hydro`, `src/ext_api.hydro`, `src/skills.hydro`, `src/prompts.hydro` | Per-extension `chai/lib.asm` `VmState` + host hooks, `std/os/fs.asm` (`DirWalker`), `std/os/watch.asm`, `std/regex.asm` |
 | **Built-in Lightweight MCP Client** | `src/mcp.hydro` | `std/net/mcp.hydro` (sans-IO NDJSON/LSP + JSON-RPC 2.0), `std/os/proc.asm` (stdio), `std/net/https.asm` (streamable HTTP) |
 | **Tree Session Store (`ABRA1` + Corphish + CAS)** | `src/session.hydro`, `src/blobs.hydro`, `src/search_idx.hydro` | `std/compress/corphish.asm` (`TIER_AQUA_JET`, `TIER_VICE_GRIP`, `FLAG_SEEK_TABLE`), `std/hash/crc32c.asm`, `std/crypto/blake3.asm`, `std/os/fs.asm`, `std/json.asm` (JSONL export) |
-| **Retained Scrollback TUI & Themes** | `src/tui.hydro`, `src/editor.hydro`, `src/markdown.hydro`, `src/theme.hydro` | `std/tui/ansi.asm`, `std/tui/term_linux.asm`, `std/tui/vt.asm`, `std/unicode.asm`, `std/toml.asm`, `std/os/poll.asm` |
+| **Retained Scrollback TUI & Themes** | `src/tui.hydro`, `src/transcript.hydro`, `src/tabs.hydro`, `src/markdown.hydro`, `src/shades.hydro` | `std/tui/ansi.asm`, `std/tui/term_linux.asm`, `std/tui/vt.asm`, `std/unicode.asm`, `std/toml.asm`, `std/os/poll.asm` |
+| **HTTP/SSE Sessions** | `src/server.hydro`, `src/submissions.hydro`, `src/client.hydro`, `src/sync.hydro` | `std/os/net.asm`, `std/os/poll.asm` |
 | **JSONL RPC Server** | `src/rpc.hydro` | `std/net/mcp.hydro` (NDJSON), `std/json.asm`, `std/os/poll.asm` |
 
 ### 2.2 Resource & Binary Budgets
