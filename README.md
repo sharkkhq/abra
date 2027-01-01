@@ -34,7 +34,7 @@ Running clients and servers keep their existing code. After active turns finish,
 
 ### Publishing a release
 
-The [release workflow](.github/workflows/release.yml) runs on pushes to `main` and `v*` tags, and can be run manually without publishing. Each build downloads the latest stable [Sapphire release](https://github.com/sharkkhq/sapphire/releases/latest) and verifies the toolchain against that release's `SHA256SUMS`. No custom secrets are required. Protect `main` and `v*` tags. Only the publish job has write access to Abra.
+The [release workflow](.github/workflows/release.yml) runs on pushes to `main` and `v*` tags, and can be run manually without publishing. Each build checks out pinned revisions of Chai and [Sapphire](https://github.com/sharkkhq/sapphire/tree/v2.2.0). Sapphire's build verifies the bootstrap compiler checksum and compares two successive compiler builds byte for byte before building Hydro. No custom secrets are required. Protect `main` and `v*` tags. Only the publish job has write access to Abra.
 
 `VERSION` is the application version, independent of the journal and wire formats. Use stable `MAJOR.MINOR.PATCH` numbers: increment patch for fixes, minor for features, and major for breaking changes. Commit the bump on `main`, run `make all test-update`, then push the commit and its matching annotated tag:
 

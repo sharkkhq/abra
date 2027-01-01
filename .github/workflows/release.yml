@@ -23,27 +23,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: sharkkhq/chai
-          ref: main
+          ref: a79736a9138cf40d7078ed8afebfd81119cb31ee
           path: chai
           persist-credentials: false
       - name: Install QEMU
         run: sudo apt-get update -qq && sudo apt-get install -y qemu-user
-      - name: Fetch latest stable Sapphire toolchain
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: sharkkhq/sapphire
-        run: |
-          tag=$(gh release view --json tagName --jq .tagName)
-          archive="sapphire-${tag}-linux-x86_64.tar.gz"
-          echo "Using Sapphire $tag"
-          gh release download "$tag" -p "$archive" -p SHA256SUMS
-          sha256sum --check --ignore-missing SHA256SUMS
-          mkdir sapphire
-          tar xzf "$archive" -C sapphire --strip-components=1
+      - uses: actions/checkout@v4
+        with:
+          repository: sharkkhq/sapphire
+          ref: 5e568d0ded3696ba918ec8fb0e3770f40fd3138d # v2.2.0, provides osfs.path_metadata
+          path: sapphire
+          persist-credentials: false
+      - name: Bootstrap Sapphire and build Hydro
+        run: make -C sapphire sapphire hydro
       - name: Build and test Linux x86-64 and ARM64
         working-directory: abra
         run: |
-          export SAPPHIRE="$GITHUB_WORKSPACE/sapphire/bin/sapphire" HYDRO="$GITHUB_WORKSPACE/sapphire/bin/hydro"
+          export SAPPHIRE="$GITHUB_WORKSPACE/sapphire/sapphire" HYDRO="$GITHUB_WORKSPACE/sapphire/hydro"
           export SAPPHIRE_STD="$GITHUB_WORKSPACE/sapphire/std" CHAI_DIR="$GITHUB_WORKSPACE/chai"
           make all test-update test-road
           version="abra $(cat VERSION) "
