@@ -19,6 +19,7 @@ import "context.hydro" as context
 import "config.hydro" as cfgmod
 import "http.hydro" as http
 import "provider.hydro" as prov
+import "turn.hydro" as turn
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
 import "mcp.hydro" as mcp
@@ -640,7 +641,7 @@ function commit_staged_prompt(a: *AgentState, next_prompt: *buf.Buf, next_meta: 
 	a.prompt_hash_valid = true
 	a.prompt_meta = next_meta[0]
 	a.prompt_single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
-	a.prompt_acp = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	a.prompt_acp = prov.provider_is_peer(&a.p_cfg)
 	local tmp = a.sys_prompt
 	a.sys_prompt = next_prompt[0]
 	next_prompt[0] = tmp
@@ -3477,7 +3478,7 @@ end
 function prepare_model(a: *AgentState): bool
 	// Older journals calibrated a single transcript against an entire ACP
 	// tool loop. Discard that calibration before the first replay or preview.
-	if a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH or a.view.rate > 1024 then
+	if prov.provider_is_peer(&a.p_cfg) or a.view.rate > 1024 then
 		a.view.rate = 0; a.view.cached = 0
 	end
 	if not a.p_cfg.model_checked then
@@ -3490,7 +3491,7 @@ function prepare_model(a: *AgentState): bool
 	prov.discover_model(&a.p_cfg)
 	if (a.p_cfg.progress as u64) ~= 0 and a.p_cfg.progress.cancelled then return false end
 	if a.prompt_single ~= (a.p_cfg.calls_mode == prov.CALLS_SINGLE) or
-		a.prompt_acp ~= (a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH) then return agent_rebuild_system_prompt(a) end
+		a.prompt_acp ~= (prov.provider_is_peer(&a.p_cfg)) then return agent_rebuild_system_prompt(a) end
 	return refresh_model_identity(a)
 end
 
@@ -3902,7 +3903,7 @@ function request_metrics(a: *AgentState, r: *const prov.LlmReply, started: u64, 
 	if not buf.buf_init(&b, 0) then return end
 	defer buf.buf_free(&b)
 	local m = &r.timing
-	local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+	local peer = prov.provider_is_peer(&a.p_cfg)
 	local state: *const u8 = "completed"
 	if a.p_cfg.aborted ~= 0 then state = "cancelled"
 	elseif not ok or r.is_error ~= 0 then state = "failed" end
@@ -3991,34 +3992,210 @@ function append_usage(a: *AgentState, r: *const prov.LlmReply, elapsed_ms: u64, 
 	if valid then local _w = host.fd_write(fd as i64, b.ptr, b.len) end
 end
 
+// Only an unstarted batch can fall back to single dispatch.
+function dispatch_bash_batch(a: *AgentState, reply: *const prov.LlmReply, i: usize, run_end: usize): (bool, bool)
+	local run_len = run_end - i
+	local bb_out_buf: buf.Buf
+	local bb_task_buf: buf.Buf
+	local bb_meta_buf: buf.Buf
+	local bb_pool: buf.Buf
+	local bb_alloc_ok = buf.buf_init(&bb_out_buf, 0) and buf.buf_init(&bb_task_buf, 0) and buf.buf_init(&bb_meta_buf, 0) and buf.buf_init(&bb_pool, 0)
+	if bb_alloc_ok then
+		if run_len > (((0 as usize) - 1) / sizeof(tools.ToolOut)) or run_len > (((0 as usize) - 1) / sizeof(tools.BashTask)) or run_len > (((0 as usize) - 1) / sizeof(_BashBatchMeta)) then
+			bb_alloc_ok = false
+		end
+	end
+	if bb_alloc_ok then
+		bb_alloc_ok = buf.buf_reserve(&bb_out_buf, run_len * sizeof(tools.ToolOut)) and buf.buf_reserve(&bb_task_buf, run_len * sizeof(tools.BashTask)) and buf.buf_reserve(&bb_meta_buf, run_len * sizeof(_BashBatchMeta))
+	end
+
+	local bb_outs_inited: usize = 0
+	local bb_batch_ran = false
+	local bb_append_err = false
+	if bb_alloc_ok then
+		local bb_outs = bb_out_buf.ptr as *tools.ToolOut
+		local bb_tasks = bb_task_buf.ptr as *tools.BashTask
+		local bb_meta = bb_meta_buf.ptr as *_BashBatchMeta
+		while bb_outs_inited < run_len do
+			tools.tool_out_init(&bb_outs[bb_outs_inited])
+			bb_outs_inited = bb_outs_inited + 1
+		end
+
+		// Phase 1: parse & stage all commands/cwds into bb_pool BEFORE mutating repeat state.
+		local bb_parse_ok = true
+		local bb_k: usize = 0
+		while bb_k < run_len and bb_parse_ok do
+			local bb_tc2 = prov.llm_reply_tc_get(reply, i + bb_k)
+			local bb_ag2, bb_ag2_len = prov.llm_reply_tc_args(reply, bb_tc2)
+			local bb_doc: json.JsonDoc
+			json.json_doc_init(&bb_doc)
+			local bb_cmd: buf.Buf
+			local bb_cwd: buf.Buf
+			local bb_cmd_ok = buf.buf_init(&bb_cmd, 128)
+			local bb_cwd_ok = buf.buf_init(&bb_cwd, 128)
+			local bb_parsed = bb_cmd_ok and bb_cwd_ok and json.json_parse(&bb_doc, bb_ag2, bb_ag2_len) and bb_doc.count > 0 and json.string_field(&bb_doc, 0, "command", 7, &bb_cmd)
+			if bb_parsed then
+				local bb_m = &bb_meta[bb_k]
+				bb_m.call_idx = 0
+				bb_m.cmd_off = bb_pool.len
+				bb_m.cmd_len = bb_cmd.len
+				bb_m.cwd_off = 0
+				bb_m.timeout_s = 120
+				bb_m.has_cwd = 0
+				bb_m.blocked = 0
+				bb_m._pad = 0
+				bb_parse_ok = parse_exit_codes(&bb_doc, &bb_m.expected)
+				if not buf.buf_push_bytes(&bb_pool, bb_cmd.ptr as *const u8, bb_cmd.len) or not buf.buf_push_byte(&bb_pool, 0) then
+					bb_parse_ok = false
+				end
+				local bb_ti = json.json_obj_get(&bb_doc, 0, "timeout", 7)
+				if bb_parse_ok and bb_ti >= 0 then
+					local bb_tv, bb_tv_ok = json.json_as_i64_loose(&bb_doc, bb_ti)
+					if bb_tv_ok and bb_tv > 0 then
+						if bb_tv > 4294967295 then
+							bb_tv = 4294967295
+						end
+						bb_m.timeout_s = bb_tv as u32
+					end
+				end
+				if bb_parse_ok and json.extract_path_arg(&bb_doc, 0, "cwd", 3, &bb_cwd) and bb_cwd.len > 0 then
+					bb_m.has_cwd = 1
+					bb_m.cwd_off = bb_pool.len
+					if not buf.buf_push_bytes(&bb_pool, bb_cwd.ptr as *const u8, bb_cwd.len) or not buf.buf_push_byte(&bb_pool, 0) then
+						bb_parse_ok = false
+					end
+				end
+			else
+				bb_parse_ok = false
+			end
+			if bb_cmd_ok then
+				buf.buf_free(&bb_cmd)
+			end
+			if bb_cwd_ok then
+				buf.buf_free(&bb_cwd)
+			end
+			json.json_doc_free(&bb_doc)
+			bb_k = bb_k + 1
+		end
+
+		// Phase 2: commit repeat-loop checks & execute concurrently (no fallback possible now).
+		if bb_parse_ok then
+			local bb_blk_cnt: usize = 0
+			local bb_rk: usize = 0
+			while bb_rk < run_len do
+				local bb_tcr = prov.llm_reply_tc_get(reply, i + bb_rk)
+				local bb_nmr, bb_nmr_len = prov.llm_reply_tc_name(reply, bb_tcr)
+				local bb_agr, bb_agr_len = prov.llm_reply_tc_args(reply, bb_tcr)
+				if tool_sig_repeated(a, bb_nmr, bb_nmr_len, bb_agr, bb_agr_len) then
+					bb_meta[bb_rk].blocked = 1
+					bb_blk_cnt = bb_blk_cnt + 1
+				end
+				bb_rk = bb_rk + 1
+			end
+
+			local bb_task_cnt = run_len - bb_blk_cnt
+			local bb_next_t: usize = 0
+			local bb_next_b: usize = bb_task_cnt
+			local bb_mk: usize = 0
+			while bb_mk < run_len do
+				local bb_mm = &bb_meta[bb_mk]
+				if bb_mm.blocked ~= 0 then
+					local bb_bo = bb_next_b
+					bb_next_b = bb_next_b + 1
+					bb_mm.call_idx = bb_bo
+					bb_outs[bb_bo].is_error = 1
+					bb_outs[bb_bo].failure = tools.INVALID
+					local _bb_e = buf.buf_push_cstr(&bb_outs[bb_bo].text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
+				else
+					local bb_to = bb_next_t
+					bb_next_t = bb_next_t + 1
+					bb_mm.call_idx = bb_to
+					local bb_cp = ((bb_pool.ptr as u64) + (bb_mm.cmd_off as u64)) as *const u8
+					local bb_wp: *const u8 = a.cwd.ptr as *const u8
+					if bb_mm.has_cwd ~= 0 then
+						bb_wp = ((bb_pool.ptr as u64) + (bb_mm.cwd_off as u64)) as *const u8
+					end
+					bb_tasks[bb_to].cmd_ptr = bb_cp
+					bb_tasks[bb_to].cmd_len = bb_mm.cmd_len
+					bb_tasks[bb_to].cwd_cstr = bb_wp
+					bb_tasks[bb_to].timeout_sec = bb_mm.timeout_s
+					bb_tasks[bb_to]._pad = 0
+					bb_tasks[bb_to].expected = bb_mm.expected
+				end
+				bb_mk = bb_mk + 1
+			end
+
+			if (a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0) and bb_task_cnt > 0 then
+				tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len, false)
+			end
+			if bb_task_cnt > 0 and not admit_tools(a, run_end) then
+				bb_append_err = true
+			elseif bb_task_cnt > 0 then
+				bb_outs[0].progress = a.p_cfg.progress
+				local _bb_run = tools.tool_bash_batch(a.safe_envp.ptr as *const u64, bb_tasks, bb_task_cnt, bb_outs)
+			end
+			if a.mode == MODE_TUI then
+				tui.tui_set_progress(&a.tui_st, false)
+				tui.tui_spinner_clear(&a.tui_st)
+			end
+
+			local bb_fk: usize = 0
+			while bb_fk < bb_task_cnt do
+				local _bf1 = buf.buf_push_cstr(&bb_outs[bb_fk].text, "\n[exit ")
+				local _bf2 = buf.buf_push_i64(&bb_outs[bb_fk].text, bb_outs[bb_fk].exit_code as i64)
+				local _bf3 = buf.buf_push_cstr(&bb_outs[bb_fk].text, " | ")
+				tui.tui_push_duration_s(&bb_outs[bb_fk].text, bb_outs[bb_fk].wall_ms)
+				local _bf5 = buf.buf_push_byte(&bb_outs[bb_fk].text, 93)
+				bb_fk = bb_fk + 1
+			end
+
+			// Emit results for this contiguous run in exact tool_call_id order.
+			local bb_ek: usize = 0
+			while not bb_append_err and bb_ek < run_len do
+				local bb_tce = prov.llm_reply_tc_get(reply, i + bb_ek)
+				local bb_ide, bb_ide_len = prov.llm_reply_tc_id(reply, bb_tce)
+				local bb_nme, bb_nme_len = prov.llm_reply_tc_name(reply, bb_tce)
+				local bb_age, bb_age_len = prov.llm_reply_tc_args(reply, bb_tce)
+				local bb_outp = &bb_outs[bb_meta[bb_ek].call_idx]
+				local bb_targ: buf.Buf
+				local _bti = buf.buf_init(&bb_targ, 128)
+				if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
+					transcript.extract_tool_target(bb_nme, bb_nme_len, bb_age, bb_age_len, &bb_targ)
+				end
+				if not append_native_result(a, bb_ide, bb_ide_len, bb_nme, bb_nme_len, bb_outp) then
+					buf.buf_free(&bb_targ)
+					bb_append_err = true
+					break
+				end
+				show_tool_result(a, bb_nme, bb_nme_len, &bb_targ, bb_outp)
+				buf.buf_free(&bb_targ)
+				bb_ek = bb_ek + 1
+			end
+			bb_batch_ran = true
+		end
+	end
+
+	local bb_cf: usize = 0
+	local bb_cos = bb_out_buf.ptr as *tools.ToolOut
+	while bb_cf < bb_outs_inited do
+		tools.tool_out_free(&bb_cos[bb_cf])
+		bb_cf = bb_cf + 1
+	end
+	buf.buf_free(&bb_out_buf)
+	buf.buf_free(&bb_task_buf)
+	buf.buf_free(&bb_meta_buf)
+	buf.buf_free(&bb_pool)
+	return bb_batch_ran, not bb_append_err
+end
+
 function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_final: *buf.Buf): i32
 	defer transcript.clear_pending_calls(&a.pending_calls)
 	defer tui.tui_jobs_finish(&a.tui_st)
-	a.ui_progress.cancelled = false
-	a.ui_progress.steered = false
-	a.ui_progress.phase = progress.PHASE_IDLE
-	a.ui_progress.cancel_state = progress.CANCEL_NONE
-	local settled = false
-	local terminal_phase_emitted = false
+	local lifecycle: turn.Turn
+	turn.begin(&lifecycle, &a.p_cfg, &a.ui_progress, &a.turn_metrics, a.turn_count + 1)
+	defer do turn.settle(&lifecycle, a.uncertain, false) end
 	defer do
-		if not terminal_phase_emitted and a.ui_progress.phase ~= progress.PHASE_IDLE then
-			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
-				a.ui_progress.cancel_state = progress.CANCEL_SETTLED
-				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
-			elseif a.uncertain then
-				progress.set_phase(&a.ui_progress, progress.PHASE_UNCERTAIN)
-			else
-				progress.set_phase(&a.ui_progress, progress.PHASE_FAILED)
-			end
-		end
-	end
-	local started_ns = host.time_mono_ns()
-	metrics.turn_init(&a.turn_metrics, 0 as *const u8, 0, 0 as *const u8, 0, a.turn_count + 1, false)
-	a.turn_metrics.submit_ns = started_ns
-	a.turn_metrics.send_ns = started_ns
-	a.turn_metrics.accepted_ns = started_ns
-	defer do
-		if a.mode == MODE_TUI and not settled and tui.tui_queue_count(&a.tui_st) > 0 then
+		if a.mode == MODE_TUI and not lifecycle.settled and tui.tui_queue_count(&a.tui_st) > 0 then
 			tui.tui_queue_restore(&a.tui_st)
 		end
 	end
@@ -4055,15 +4232,9 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 	end
 	defer buf.buf_free(&msg_arr)
 
-	local first_turn = true
 	while true do
 		a.turn_count = a.turn_count + 1
-		if first_turn then
-			a.p_cfg.is_agent_turn = 0
-			first_turn = false
-		else
-			a.p_cfg.is_agent_turn = 1
-		end
+		turn.begin_step(&lifecycle)
 
 		if not sync_acp_client(a) then
 			if a.mode == MODE_TUI then
@@ -4075,7 +4246,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 			return -1
 		end
-		local peer = a.p_cfg.kind == prov.PROV_ACP or a.p_cfg.kind == prov.PROV_COPILOT_OAUTH
+		local peer = prov.provider_is_peer(&a.p_cfg)
 		// A live ACP conversation already has the prefix. A fresh one needs Abra's transcript.
 		local warm = a.acp_cli.session_active ~= 0 and previous_len > 0
 		if not warm or context.pressure(&a.view, a.messages.len, fixed_context(a), window_size(a)) then
@@ -4145,7 +4316,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		)
 		// Recover only from an explicit rejection before output. Use the same
 		// journal-backed projection as /compact; never discard a user turn.
-		if not ok and not peer and a.p_cfg.aborted == 0 and prov.can_reduce(&reply) and not progress.tick(a.p_cfg.progress) then
+		if turn.should_reduce_retry(&lifecycle, &reply, ok) then
 			local before = msg_arr.len
 			local retries = reply.timing.retries + 1
 			if render_context(a, true, &msg_arr) and msg_arr.len < before then
@@ -4173,8 +4344,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		end
 		a.p_cfg.stream_cb_fn = 0
 		a.p_cfg.stream_cb_ctx = 0
-		if not ok or reply.is_error ~= 0 then
-			if a.p_cfg.aborted == 0 and not a.ui_progress.cancelled and not a.ui_progress.steered then
+		local outcome: turn.ProviderOutcome
+		turn.classify(&lifecycle, &reply, ok, &outcome)
+		if outcome.kind == turn.OUTCOME_ERROR then
+			if outcome.log_failure then
 				log_failure(a, "provider", wall_ms, &reply)
 			end
 			local idle = peer and a.acp_cli.idle_timeout
@@ -4187,7 +4360,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				end
 			end
 			if external then
-				if reply.failure_class ~= prov.FAILURE_ATTACHMENT or not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "not sent", 8) then a.uncertain = true end
+				if outcome.external_uncertain or not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "not sent", 8) then a.uncertain = true end
 			end
 			if idle then
 				a.acp_cli.idle_timeout = false
@@ -4230,7 +4403,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		if not peer then context.observe(&a.view, fixed_context(a) + msg_arr.len, reply.prompt_tokens, reply.cached_tokens) end
 		a.total_out_tok = a.total_out_tok + reply.completion_tokens
 		a.total_cached_tok = a.total_cached_tok + reply.cached_tokens
-		local tc_cnt = prov.llm_reply_tc_count(&reply)
+		local tc_cnt = outcome.tc_count
 		if a.live_child and reply.text.len > 0 then
 			if not a.child_streamed then job_event(a as u64, host.proc_getpid(), progress.OUTPUT, reply.text.ptr, reply.text.len) end
 			if tc_cnt > 0 then job_event(a as u64, host.proc_getpid(), progress.OUTPUT, "\n", 1) end
@@ -4242,7 +4415,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if peer_tail_start > reply.text.len then peer_tail_start = reply.text.len end
 			peer_tail_len = reply.text.len - peer_tail_start
 		end
-		if a.p_cfg.aborted == 0 or reply.text.len > 0 or tc_cnt > 0 then
+		if outcome.should_append then
 			local appended_ok = true
 			if peer then
 				if peer_tail_len > 0 then appended_ok = agent_append_assistant_text(a, &reply.text.ptr[peer_tail_start], peer_tail_len) end
@@ -4282,7 +4455,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		if a.mode == MODE_TUI then sync_tui_status(a) end
 		// Only close the external interval after its result is durable.
 		if external then
-			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled or (reply.text.len == 0 and tc_cnt == 0) then a.uncertain = true
+			if outcome.external_uncertain then a.uncertain = true
 			elseif not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "acp", 3) then prov.llm_reply_free(&reply); return -1 end
 		end
 		if a.mode == MODE_JSON or a.mode == MODE_RPC then
@@ -4297,9 +4470,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			tui.tui_print_meter(reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
 		end
 
-		if tc_cnt == 0 then
-			progress.set_phase(&a.ui_progress, progress.PHASE_COMMITTING)
-			settled = a.p_cfg.aborted == 0 or a.ui_progress.steered
+		if outcome.kind == turn.OUTCOME_FINAL then
+			turn.begin_commit(&lifecycle)
 			local final_ptr = reply.text.ptr as *const u8
 			local final_len = reply.text.len
 			local meta_start = t0
@@ -4313,28 +4485,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			local has_final_msg = reply.text.len > 0
 			if peer then has_final_msg = peer_tail_len > 0 end
 			if a.p_cfg.aborted == 0 and has_final_msg and not save_response_meta(a, meta_start, 0 as *buf.Buf) then
-				progress.set_phase(&a.ui_progress, progress.PHASE_FAILED)
 				prov.llm_reply_free(&reply)
 				return -1
 			end
-			local now_durable = host.time_mono_ns()
-			a.turn_metrics.provider_req_ns = reply.timing.sent
-			a.turn_metrics.provider_first_byte_ns = reply.timing.first_byte
-			a.turn_metrics.durable_complete_ns = now_durable
-			if a.has_session ~= 0 then
-				a.turn_metrics.sync_ns = a.session.last_sync_ns
-				metrics.record_sync(&a.rt_metrics, a.session.last_sync_ns)
-			end
-			if a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled then
-				a.ui_progress.cancel_state = progress.CANCEL_SETTLED
-				progress.set_phase(&a.ui_progress, progress.PHASE_CANCELLED)
-			elseif a.uncertain then
-				progress.set_phase(&a.ui_progress, progress.PHASE_UNCERTAIN)
-			else
-				progress.set_phase(&a.ui_progress, progress.PHASE_COMPLETED)
-			end
-			terminal_phase_emitted = true
-			a.turn_metrics.done_received_ns = host.time_mono_ns()
+			turn.complete(&lifecycle, &reply, a.uncertain, a.has_session ~= 0, a.session.last_sync_ns, &a.rt_metrics)
 			buf.buf_clear(out_final)
 			if final_len > 0 then
 				local _fp = buf.buf_push_bytes(out_final, final_ptr, final_len)
@@ -4373,15 +4527,16 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		while i < tc_cnt do
 			// Finish a running batch, but don't start stale work after a correction.
 			// Every advertised tool ID still needs a result before another user turn.
-			local single = a.p_cfg.calls_mode == prov.CALLS_SINGLE
-			if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) or a.steering or tui.tui_queue_has_steer(&a.tui_st) or (single and i > 0) then
-				local skipped: *const u8 = "Skipped: user supplied new instructions."
-				if single and i > 0 then skipped = "Skipped: one tool per response. Check the first result before continuing." end
-				if not a.ui_progress.steered and (a.p_cfg.aborted ~= 0 or a.ui_progress.cancelled) then skipped = "Skipped: user interrupted." end
+			local interrupted = turn.poll_cancel(&lifecycle)
+			local steer = not interrupted and (a.steering or tui.tui_queue_has_steer(&a.tui_st))
+			local step: turn.ToolStepDecision
+			turn.decide_tool_step(&lifecycle, &reply, i, tc_cnt, a.readonly_mode ~= 0, interrupted, steer, &step)
+			if step.kind == turn.TOOL_STEP_SKIP_REST then
+				local skipped = step.skip_reason
 				while i < tc_cnt do
 					local pending = prov.llm_reply_tc_get(&reply, i)
-					local pid = ((reply.tc_pool.ptr as u64) + (pending.id_off as u64)) as *const u8
-					if not agent_append_tool_result(a, pid, pending.id_len, skipped, buf.cstr_len(skipped)) then
+					local pid, pid_len = prov.llm_reply_tc_id(&reply, pending)
+					if not agent_append_tool_result(a, pid, pid_len, skipped, buf.cstr_len(skipped)) then
 						prov.llm_reply_free(&reply)
 						return -1
 					end
@@ -4389,244 +4544,23 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				end
 				break
 			end
-			if not single and a.readonly_mode == 0 and i + 1 < tc_cnt then
-				// Count contiguous valid bash/shell calls starting at i
-				local run_end: usize = i
-				while run_end < tc_cnt do
-					local bb_stc = prov.llm_reply_tc_get(&reply, run_end)
-					local bb_snm = ((reply.tc_pool.ptr as u64) + (bb_stc.name_off as u64)) as *const u8
-					local bb_sag = ((reply.tc_pool.ptr as u64) + (bb_stc.args_off as u64)) as *const u8
-					if not (buf.bytes_ieq(bb_snm, bb_stc.name_len, "bash", 4) or buf.bytes_ieq(bb_snm, bb_stc.name_len, "shell", 5)) then
-						break
-					end
-					local bb_sdoc: json.JsonDoc
-					json.json_doc_init(&bb_sdoc)
-					local bb_stem: buf.Buf
-					local bb_sinit = buf.buf_init(&bb_stem, 64)
-					local bb_svalid = bb_sinit and json.json_parse(&bb_sdoc, bb_sag, bb_stc.args_len) and bb_sdoc.count > 0 and json.string_field(&bb_sdoc, 0, "command", 7, &bb_stem)
-					buf.buf_free(&bb_stem)
-					json.json_doc_free(&bb_sdoc)
-					if not bb_svalid then
-						break
-					end
-					run_end = run_end + 1
-				end
-
-				local run_len = run_end - i
-				if run_len >= 2 then
-					local bb_out_buf: buf.Buf
-					local bb_task_buf: buf.Buf
-					local bb_meta_buf: buf.Buf
-					local bb_pool: buf.Buf
-					local bb_alloc_ok = buf.buf_init(&bb_out_buf, 0) and buf.buf_init(&bb_task_buf, 0) and buf.buf_init(&bb_meta_buf, 0) and buf.buf_init(&bb_pool, 0)
-					if bb_alloc_ok then
-						if run_len > (((0 as usize) - 1) / sizeof(tools.ToolOut)) or run_len > (((0 as usize) - 1) / sizeof(tools.BashTask)) or run_len > (((0 as usize) - 1) / sizeof(_BashBatchMeta)) then
-							bb_alloc_ok = false
-						end
-					end
-					if bb_alloc_ok then
-						bb_alloc_ok = buf.buf_reserve(&bb_out_buf, run_len * sizeof(tools.ToolOut)) and buf.buf_reserve(&bb_task_buf, run_len * sizeof(tools.BashTask)) and buf.buf_reserve(&bb_meta_buf, run_len * sizeof(_BashBatchMeta))
-					end
-
-					local bb_outs_inited: usize = 0
-					local bb_batch_ran = false
-					local bb_append_err = false
-					if bb_alloc_ok then
-						local bb_outs = bb_out_buf.ptr as *tools.ToolOut
-						local bb_tasks = bb_task_buf.ptr as *tools.BashTask
-						local bb_meta = bb_meta_buf.ptr as *_BashBatchMeta
-						while bb_outs_inited < run_len do
-							tools.tool_out_init(&bb_outs[bb_outs_inited])
-							bb_outs_inited = bb_outs_inited + 1
-						end
-
-						// Phase 1: parse & stage all commands/cwds into bb_pool BEFORE mutating repeat state.
-						local bb_parse_ok = true
-						local bb_k: usize = 0
-						while bb_k < run_len and bb_parse_ok do
-							local bb_tc2 = prov.llm_reply_tc_get(&reply, i + bb_k)
-							local bb_ag2 = ((reply.tc_pool.ptr as u64) + (bb_tc2.args_off as u64)) as *const u8
-							local bb_doc: json.JsonDoc
-							json.json_doc_init(&bb_doc)
-							local bb_cmd: buf.Buf
-							local bb_cwd: buf.Buf
-							local bb_cmd_ok = buf.buf_init(&bb_cmd, 128)
-							local bb_cwd_ok = buf.buf_init(&bb_cwd, 128)
-							local bb_parsed = bb_cmd_ok and bb_cwd_ok and json.json_parse(&bb_doc, bb_ag2, bb_tc2.args_len) and bb_doc.count > 0 and json.string_field(&bb_doc, 0, "command", 7, &bb_cmd)
-							if bb_parsed then
-								local bb_m = &bb_meta[bb_k]
-								bb_m.call_idx = 0
-								bb_m.cmd_off = bb_pool.len
-								bb_m.cmd_len = bb_cmd.len
-								bb_m.cwd_off = 0
-								bb_m.timeout_s = 120
-								bb_m.has_cwd = 0
-								bb_m.blocked = 0
-								bb_m._pad = 0
-								bb_parse_ok = parse_exit_codes(&bb_doc, &bb_m.expected)
-								if not buf.buf_push_bytes(&bb_pool, bb_cmd.ptr as *const u8, bb_cmd.len) or not buf.buf_push_byte(&bb_pool, 0) then
-									bb_parse_ok = false
-								end
-								local bb_ti = json.json_obj_get(&bb_doc, 0, "timeout", 7)
-								if bb_parse_ok and bb_ti >= 0 then
-									local bb_tv, bb_tv_ok = json.json_as_i64_loose(&bb_doc, bb_ti)
-									if bb_tv_ok and bb_tv > 0 then
-										if bb_tv > 4294967295 then
-											bb_tv = 4294967295
-										end
-										bb_m.timeout_s = bb_tv as u32
-									end
-								end
-								if bb_parse_ok and json.extract_path_arg(&bb_doc, 0, "cwd", 3, &bb_cwd) and bb_cwd.len > 0 then
-									bb_m.has_cwd = 1
-									bb_m.cwd_off = bb_pool.len
-									if not buf.buf_push_bytes(&bb_pool, bb_cwd.ptr as *const u8, bb_cwd.len) or not buf.buf_push_byte(&bb_pool, 0) then
-										bb_parse_ok = false
-									end
-								end
-							else
-								bb_parse_ok = false
-							end
-							if bb_cmd_ok then
-								buf.buf_free(&bb_cmd)
-							end
-							if bb_cwd_ok then
-								buf.buf_free(&bb_cwd)
-							end
-							json.json_doc_free(&bb_doc)
-							bb_k = bb_k + 1
-						end
-
-						// Phase 2: commit repeat-loop checks & execute concurrently (no fallback possible now).
-						if bb_parse_ok then
-							local bb_blk_cnt: usize = 0
-							local bb_rk: usize = 0
-							while bb_rk < run_len do
-								local bb_tcr = prov.llm_reply_tc_get(&reply, i + bb_rk)
-								local bb_nmr = ((reply.tc_pool.ptr as u64) + (bb_tcr.name_off as u64)) as *const u8
-								local bb_agr = ((reply.tc_pool.ptr as u64) + (bb_tcr.args_off as u64)) as *const u8
-								if tool_sig_repeated(a, bb_nmr, bb_tcr.name_len, bb_agr, bb_tcr.args_len) then
-									bb_meta[bb_rk].blocked = 1
-									bb_blk_cnt = bb_blk_cnt + 1
-								end
-								bb_rk = bb_rk + 1
-							end
-
-							local bb_task_cnt = run_len - bb_blk_cnt
-							local bb_next_t: usize = 0
-							local bb_next_b: usize = bb_task_cnt
-							local bb_mk: usize = 0
-							while bb_mk < run_len do
-								local bb_mm = &bb_meta[bb_mk]
-								if bb_mm.blocked ~= 0 then
-									local bb_bo = bb_next_b
-									bb_next_b = bb_next_b + 1
-									bb_mm.call_idx = bb_bo
-									bb_outs[bb_bo].is_error = 1
-									bb_outs[bb_bo].failure = tools.INVALID
-									local _bb_e = buf.buf_push_cstr(&bb_outs[bb_bo].text, "Error: identical tool call repeated 4 times consecutively. Change your approach or inspect why the previous call did not achieve your goal.")
-								else
-									local bb_to = bb_next_t
-									bb_next_t = bb_next_t + 1
-									bb_mm.call_idx = bb_to
-									local bb_cp = ((bb_pool.ptr as u64) + (bb_mm.cmd_off as u64)) as *const u8
-									local bb_wp: *const u8 = a.cwd.ptr as *const u8
-									if bb_mm.has_cwd ~= 0 then
-										bb_wp = ((bb_pool.ptr as u64) + (bb_mm.cwd_off as u64)) as *const u8
-									end
-									bb_tasks[bb_to].cmd_ptr = bb_cp
-									bb_tasks[bb_to].cmd_len = bb_mm.cmd_len
-									bb_tasks[bb_to].cwd_cstr = bb_wp
-									bb_tasks[bb_to].timeout_sec = bb_mm.timeout_s
-									bb_tasks[bb_to]._pad = 0
-									bb_tasks[bb_to].expected = bb_mm.expected
-								end
-								bb_mk = bb_mk + 1
-							end
-
-							if (a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0) and bb_task_cnt > 0 then
-								tool_activity(a, "bash (parallel)", 15, bb_tasks[0].cmd_ptr, bb_tasks[0].cmd_len, false)
-							end
-							if bb_task_cnt > 0 and not admit_tools(a, run_end) then
-								bb_append_err = true
-							elseif bb_task_cnt > 0 then
-								bb_outs[0].progress = a.p_cfg.progress
-								local _bb_run = tools.tool_bash_batch(a.safe_envp.ptr as *const u64, bb_tasks, bb_task_cnt, bb_outs)
-							end
-							if a.mode == MODE_TUI then
-								tui.tui_set_progress(&a.tui_st, false)
-								tui.tui_spinner_clear(&a.tui_st)
-							end
-
-							local bb_fk: usize = 0
-							while bb_fk < bb_task_cnt do
-								local _bf1 = buf.buf_push_cstr(&bb_outs[bb_fk].text, "\n[exit ")
-								local _bf2 = buf.buf_push_i64(&bb_outs[bb_fk].text, bb_outs[bb_fk].exit_code as i64)
-								local _bf3 = buf.buf_push_cstr(&bb_outs[bb_fk].text, " | ")
-								tui.tui_push_duration_s(&bb_outs[bb_fk].text, bb_outs[bb_fk].wall_ms)
-								local _bf5 = buf.buf_push_byte(&bb_outs[bb_fk].text, 93)
-								bb_fk = bb_fk + 1
-							end
-
-							// Emit results for this contiguous run in exact tool_call_id order.
-							local bb_ek: usize = 0
-							while not bb_append_err and bb_ek < run_len do
-								local bb_tce = prov.llm_reply_tc_get(&reply, i + bb_ek)
-								local bb_ide = ((reply.tc_pool.ptr as u64) + (bb_tce.id_off as u64)) as *const u8
-								local bb_nme = ((reply.tc_pool.ptr as u64) + (bb_tce.name_off as u64)) as *const u8
-								local bb_age = ((reply.tc_pool.ptr as u64) + (bb_tce.args_off as u64)) as *const u8
-								local bb_outp = &bb_outs[bb_meta[bb_ek].call_idx]
-								local bb_targ: buf.Buf
-								local _bti = buf.buf_init(&bb_targ, 128)
-								if a.mode == MODE_TUI or a.sse_out_fd >= 0 then
-									transcript.extract_tool_target(bb_nme, bb_tce.name_len, bb_age, bb_tce.args_len, &bb_targ)
-								end
-								if not append_native_result(a, bb_ide, bb_tce.id_len, bb_nme, bb_tce.name_len, bb_outp) then
-									buf.buf_free(&bb_targ)
-									bb_append_err = true
-									break
-								end
-								show_tool_result(a, bb_nme, bb_tce.name_len, &bb_targ, bb_outp)
-								buf.buf_free(&bb_targ)
-								bb_ek = bb_ek + 1
-							end
-							bb_batch_ran = true
-						end
-					end
-
-					local bb_cf: usize = 0
-					local bb_cos = bb_out_buf.ptr as *tools.ToolOut
-					while bb_cf < bb_outs_inited do
-						tools.tool_out_free(&bb_cos[bb_cf])
-						bb_cf = bb_cf + 1
-					end
-					buf.buf_free(&bb_out_buf)
-					buf.buf_free(&bb_task_buf)
-					buf.buf_free(&bb_meta_buf)
-					buf.buf_free(&bb_pool)
-
-					if bb_append_err then
-						prov.llm_reply_free(&reply)
-						return -1
-					end
-					if bb_batch_ran then
-						i = run_end
-						continue
-					end
-				end
+			if step.kind == turn.TOOL_STEP_BASH_BATCH then
+				local ran, batch_ok = dispatch_bash_batch(a, &reply, i, step.run_end)
+				if not batch_ok then prov.llm_reply_free(&reply); return -1 end
+				if ran then i = step.run_end; continue end
 			end
 
 			local tc = prov.llm_reply_tc_get(&reply, i)
-			local id_p = ((reply.tc_pool.ptr as u64) + (tc.id_off as u64)) as *const u8
-			local nm_p = ((reply.tc_pool.ptr as u64) + (tc.name_off as u64)) as *const u8
-			local ag_p = ((reply.tc_pool.ptr as u64) + (tc.args_off as u64)) as *const u8
+			local id_p, id_p_len = prov.llm_reply_tc_id(&reply, tc)
+			local nm_p, nm_p_len = prov.llm_reply_tc_name(&reply, tc)
+			local ag_p, ag_p_len = prov.llm_reply_tc_args(&reply, tc)
 
 			local targ: buf.Buf
 			local _ti = buf.buf_init(&targ, 128)
 
 			if a.mode == MODE_TUI or a.live_child or a.sse_out_fd >= 0 then
-				transcript.extract_tool_target(nm_p, tc.name_len, ag_p, tc.args_len, &targ)
-				tool_activity(a, nm_p, tc.name_len, targ.ptr, targ.len, false)
+				transcript.extract_tool_target(nm_p, nm_p_len, ag_p, ag_p_len, &targ)
+				tool_activity(a, nm_p, nm_p_len, targ.ptr, targ.len, false)
 				if a.mode == MODE_TUI then tui.tui_set_progress(&a.tui_st, true) end
 			end
 
@@ -4635,29 +4569,26 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			tout.progress = a.p_cfg.progress
 			local admitted = admit_tools(a, i + 1)
 			if admitted then
-				dispatch_tool(a, nm_p, tc.name_len, ag_p, tc.args_len, &tout)
+				dispatch_tool(a, nm_p, nm_p_len, ag_p, ag_p_len, &tout)
 			end
-			if not admitted or not append_native_result(a, id_p, tc.id_len, nm_p, tc.name_len, &tout) then
+			if not admitted or not append_native_result(a, id_p, id_p_len, nm_p, nm_p_len, &tout) then
 				buf.buf_free(&targ)
 				tools.tool_out_free(&tout)
 				prov.llm_reply_free(&reply)
 				return -1
 			end
-			show_tool_result(a, nm_p, tc.name_len, &targ, &tout)
+			show_tool_result(a, nm_p, nm_p_len, &targ, &tout)
 			buf.buf_free(&targ)
 			tools.tool_out_free(&tout)
 			i = i + 1
 		end
 		prov.llm_reply_free(&reply)
-		if a.p_cfg.aborted ~= 0 or progress.drain(a.p_cfg.progress) then
-			settled = a.ui_progress.steered
-			if not settled and a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
+		local stopped = turn.poll_cancel(&lifecycle)
+		local steering_pending = not stopped and (a.steering or tui.tui_queue_has_steer(&a.tui_st))
+		if turn.stop_after_tools(&lifecycle, stopped, steering_pending) then
+			if not lifecycle.settled and a.mode == MODE_TUI and a.p_cfg.aborted == 0 then
 				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_WARN, "[aborted]")
 			end
-			return 0
-		end
-		if a.steering or tui.tui_queue_has_steer(&a.tui_st) then
-			settled = true
 			return 0
 		end
 	end

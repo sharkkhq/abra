@@ -1,0 +1,196 @@
+// Turn lifecycle state, cancellation, terminal settlement, and provider/tool-batch decisions.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "progress.hydro" as progress
+import "metrics.hydro" as metrics
+import "provider.hydro" as prov
+
+export const OUTCOME_ERROR: u8 = 0
+export const OUTCOME_FINAL: u8 = 1
+export const OUTCOME_TOOLS: u8 = 2
+
+export const TOOL_STEP_SKIP_REST: u8 = 0
+export const TOOL_STEP_BASH_BATCH: u8 = 1
+export const TOOL_STEP_SINGLE: u8 = 2
+
+export struct Turn
+	progress: *progress.Progress
+	metrics: *metrics.TurnMetrics
+	cfg: *prov.ProviderCfg
+	settled: bool
+	terminal: bool
+	first_turn: bool
+end
+
+export struct ProviderOutcome
+	kind: u8
+	log_failure: bool
+	external_uncertain: bool
+	should_append: bool
+	tc_count: usize
+end
+
+export struct ToolStepDecision
+	kind: u8
+	run_end: usize
+	skip_reason: *const u8
+end
+
+region text
+
+export function begin(t: *Turn, cfg: *prov.ProviderCfg, p: *progress.Progress, m: *metrics.TurnMetrics, turn_id: u64)
+	t.progress = p
+	t.metrics = m
+	t.cfg = cfg
+	t.settled = false
+	t.terminal = false
+	t.first_turn = true
+	p.cancelled = false
+	p.steered = false
+	p.phase = progress.PHASE_IDLE
+	p.cancel_state = progress.CANCEL_NONE
+	local started_ns = host.time_mono_ns()
+	metrics.turn_init(m, 0 as *const u8, 0, 0 as *const u8, 0, turn_id, false)
+	m.submit_ns = started_ns
+	m.send_ns = started_ns
+	m.accepted_ns = started_ns
+end
+
+export function begin_step(t: *Turn)
+	if t.first_turn then
+		t.cfg.is_agent_turn = 0
+		t.first_turn = false
+	else
+		t.cfg.is_agent_turn = 1
+	end
+end
+
+function cancelled(t: *const Turn): bool
+	return t.cfg.aborted ~= 0 or t.progress.cancelled
+end
+
+export function poll_cancel(t: *const Turn): bool
+	return t.cfg.aborted ~= 0 or progress.drain(t.cfg.progress)
+end
+
+export function should_reduce_retry(t: *const Turn, reply: *const prov.LlmReply, ok: bool): bool
+	return not ok and not prov.provider_is_peer(t.cfg) and t.cfg.aborted == 0 and prov.can_reduce(reply) and not progress.tick(t.cfg.progress)
+end
+
+export function classify(t: *const Turn, reply: *const prov.LlmReply, ok: bool, out: *ProviderOutcome)
+	host.mem_zero(out as *u8, sizeof(ProviderOutcome))
+	if not ok or reply.is_error ~= 0 then
+		out.kind = OUTCOME_ERROR
+		out.log_failure = not cancelled(t) and not t.progress.steered
+		out.external_uncertain = reply.failure_class ~= prov.FAILURE_ATTACHMENT
+		return
+	end
+	out.tc_count = prov.llm_reply_tc_count(reply)
+	local empty = reply.text.len == 0 and out.tc_count == 0
+	out.should_append = t.cfg.aborted == 0 or not empty
+	out.external_uncertain = cancelled(t) or empty
+	if out.tc_count == 0 then out.kind = OUTCOME_FINAL
+	else out.kind = OUTCOME_TOOLS end
+end
+
+export function begin_commit(t: *Turn)
+	progress.set_phase(t.progress, progress.PHASE_COMMITTING)
+	t.settled = t.cfg.aborted == 0 or t.progress.steered
+end
+
+// Steering can settle the queue even when the provider was cancelled.
+export function settle(t: *Turn, uncertain: bool, completed: bool)
+	if t.terminal or t.progress.phase == progress.PHASE_IDLE then return end
+	local phase = progress.PHASE_FAILED
+	if cancelled(t) then
+		t.progress.cancel_state = progress.CANCEL_SETTLED
+		phase = progress.PHASE_CANCELLED
+	elseif uncertain then phase = progress.PHASE_UNCERTAIN
+	elseif completed then phase = progress.PHASE_COMPLETED end
+	t.terminal = true
+	progress.set_phase(t.progress, phase)
+end
+
+export function complete(t: *Turn, reply: *const prov.LlmReply, uncertain: bool, has_session: bool, last_sync_ns: u64, rt: *metrics.RuntimeMetrics)
+	t.metrics.provider_req_ns = reply.timing.sent
+	t.metrics.provider_first_byte_ns = reply.timing.first_byte
+	t.metrics.durable_complete_ns = host.time_mono_ns()
+	if has_session then
+		t.metrics.sync_ns = last_sync_ns
+		metrics.record_sync(rt, last_sync_ns)
+	end
+	settle(t, uncertain, true)
+	t.metrics.done_received_ns = host.time_mono_ns()
+end
+
+function _is_valid_bash_call(reply: *const prov.LlmReply, idx: usize): bool
+	local tc = prov.llm_reply_tc_get(reply, idx)
+	if (tc as u64) == 0 then return false end
+	local nm, nm_len = prov.llm_reply_tc_name(reply, tc)
+	if not (buf.bytes_ieq(nm, nm_len, "bash", 4) or buf.bytes_ieq(nm, nm_len, "shell", 5)) then
+		return false
+	end
+	local ag, ag_len = prov.llm_reply_tc_args(reply, tc)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	local cmd: buf.Buf
+	local init_ok = buf.buf_init(&cmd, 64)
+	local valid = init_ok and json.json_parse(&doc, ag, ag_len) and doc.count > 0 and json.string_field(&doc, 0, "command", 7, &cmd)
+	buf.buf_free(&cmd)
+	json.json_doc_free(&doc)
+	return valid
+end
+
+export function decide_tool_step(
+	t: *const Turn,
+	reply: *const prov.LlmReply,
+	idx: usize,
+	tc_cnt: usize,
+	readonly: bool,
+	interrupted: bool,
+	steering_pending: bool,
+	out: *ToolStepDecision
+)
+	out.kind = TOOL_STEP_SINGLE
+	out.run_end = idx + 1
+	out.skip_reason = 0 as *const u8
+
+	local single = t.cfg.calls_mode == prov.CALLS_SINGLE
+	if interrupted or steering_pending or (single and idx > 0) then
+		local skipped: *const u8 = "Skipped: user supplied new instructions."
+		if single and idx > 0 then
+			skipped = "Skipped: one tool per response. Check the first result before continuing."
+		end
+		if not t.progress.steered and cancelled(t) then
+			skipped = "Skipped: user interrupted."
+		end
+		out.kind = TOOL_STEP_SKIP_REST
+		out.run_end = tc_cnt
+		out.skip_reason = skipped
+		return
+	end
+
+	if not single and not readonly and idx + 1 < tc_cnt then
+		local run_end = idx
+		while run_end < tc_cnt and _is_valid_bash_call(reply, run_end) do
+			run_end += 1
+		end
+		if run_end - idx >= 2 then
+			out.kind = TOOL_STEP_BASH_BATCH
+			out.run_end = run_end
+			return
+		end
+	end
+end
+
+export function stop_after_tools(t: *Turn, interrupted: bool, steering_pending: bool): bool
+	if interrupted then t.settled = t.progress.steered
+	elseif steering_pending then t.settled = true
+	else return false end
+	return true
+end
+
+end

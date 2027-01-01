@@ -35,6 +35,7 @@ import "src/tool_server.hydro" as tool_server
 import "src/copilot_sdk.hydro" as copilot_sdk
 import "src/compact.hydro" as comp
 import "src/provider.hydro" as prov
+import "src/turn.hydro" as turn
 import "src/providers_store.hydro" as pstore
 import "src/codemode.hydro" as cm
 import "src/plugins.hydro" as plugins
@@ -103,6 +104,7 @@ emit_once tool_server.text
 emit_once copilot_sdk.text
 emit_once comp.text
 emit_once prov.text
+emit_once turn.text
 emit_once pstore.text
 emit_once cm.text
 emit_once plugins.text
@@ -148,6 +150,7 @@ emit_once tool_server.rodata
 emit_once copilot_sdk.rodata
 emit_once comp.rodata
 emit_once prov.rodata
+emit_once turn.rodata
 emit_once pstore.rodata
 emit_once cm.rodata
 emit_once plugins.rodata
