@@ -1073,6 +1073,63 @@ def reconnect_remote(cmd, root, provider):
         proc.wait(timeout=5)
 
 
+def stream_identity(cmd, root):
+    lookups = []
+
+    class Peer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, body, content_type='application/json'):
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if '/requests/' in self.path:
+                rid = self.path.rsplit('/', 1)[1]
+                lookups.append(rid)
+                data = dict(requestId=rid, turnId=7, status='completed')
+            elif self.path.endswith('/sessions'):
+                data = [dict(id='alpha', title='alpha')]
+            elif '/sessions/alpha' in self.path:
+                data = dict(title='alpha', messages=[dict(role='assistant', content=f'canonical-{len(lookups)}')])
+            else:
+                data = {}
+            self.reply(json.dumps(data).encode())
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            prompt = dict(message=body['message'], requestId=body['requestId'], turnId=7)
+            done = dict(ok=True, requestId=body['requestId'], turnId=7, text='foreign-answer')
+            if body['message'] == 'wrong request':
+                done['requestId'] = 'other'
+            elif body['message'] == 'wrong turn':
+                done['turnId'] = 8
+            else:
+                done = dict(ok=True, text='legacy-answer')
+            frames = f'event: prompt\ndata: {json.dumps(prompt)}\nid: 1\n\nevent: done\ndata: {json.dumps(done)}\nid: 2\n\n'
+            self.reply(frames.encode(), 'text/event-stream')
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Peer) as peer:
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        tty = Terminal([*cmd, '--connect', f'http://127.0.0.1:{peer.server_port}', '--token', 'test-only'], root)
+        try:
+            tty.expect(b'canonical-0')
+            for i, message in enumerate((b'wrong request', b'wrong turn'), 1):
+                tty.send(message + b'\r')
+                output = tty.expect(f'canonical-{i}'.encode())
+                assert b'foreign-answer' not in output and len(lookups) == i, lookups
+            tty.send(b'legacy\r')
+            tty.expect(b'legacy-answer')
+            assert len(lookups) == 2
+        finally:
+            tty.close()
+            peer.shutdown()
+
+
 def cached_tabs(cmd, root):
     """Hold each read until the TUI proves it has drawn the cached tab."""
     release = threading.Event()
@@ -1487,9 +1544,11 @@ def exercise(cmd, root, provider):
                 assert ids == list(range(cursor + 1, ids[-1] + 1))
             assert request(live + '/events?after=' + str(cursor), stream=True) == request(live + '/events', stream=True, cursor=str(cursor))
             request(live + '/prompt', {'message': 'after-expiry'})
-            assert request(live + '/events?after=' + str(cursor), status=409) == {'error': 'event expired; refresh session'}
-            assert request(live + '/events', cursor=str(cursor), status=409) == {'error': 'event expired; refresh session'}
-            assert request(live + '/events?after=bad', status=409) == {'error': 'event expired; refresh session'}
+            expired = request(live + '/events?after=' + str(cursor), status=410)
+            assert expired['error'] == 'event_expired' and expired['resync'] is True
+            assert cursor < expired['firstEvent'] <= expired['lastEvent']
+            assert request(live + '/events', cursor=str(cursor), status=410) == expired
+            assert request(live + '/events?after=bad', status=400) == {'error': 'invalid event cursor'}
             text = 'quoted "line"\nnext \\ line'
             stream = request(b + '/prompt', {'message': text, 'includeMessages': True}, stream=True)
             assert json.loads(stream.splitlines()[1][6:])['message'] == text
@@ -1633,6 +1692,7 @@ if __name__ == '__main__':
                 with tempfile.TemporaryDirectory() as home:
                     road_pairing(cmd, Path(home))
                 sys.exit(0)
+            stream_identity(cmd, Path(tmp))
             cached_tabs(cmd, Path(tmp))
             exercise(cmd, Path(tmp), server)
             with tempfile.TemporaryDirectory() as p2tmp:

@@ -7,6 +7,7 @@ import "json.hydro" as json
 import "providers_store.hydro" as pstore
 import "tui.hydro" as tui
 import "transcript.hydro" as transcript
+import "sync.hydro" as sync
 
 export struct State
 	items: buf.Buf
@@ -39,8 +40,7 @@ export struct SessionTab
 	saw_delta: u32
 	stream_msg_text: buf.Buf
 	stream_msg_started_ns: u64
-	active_turn_id: u64
-	pending_request_id: buf.Buf
+	intent: sync.Identity
 	agent_label: buf.Buf
 	code_mode: bool
 	draft:      buf.Buf
@@ -54,9 +54,7 @@ export struct SessionTab
 	queued_next: u64
 	history_offset: u64
 	history_epoch: u64
-	applied_revision: u64
-	displayed_from: u64
-	displayed_end: u64
+	display: sync.Window
 	rebuilt: bool
 	history_loaded: bool
 	compact_tools: bool
@@ -127,7 +125,7 @@ export function free_tab(t: *SessionTab)
 	free_tab_stream(t)
 	buf.buf_free(&t.stream_msg_text)
 	t.stream_msg_started_ns = 0
-	buf.buf_free(&t.pending_request_id)
+	buf.buf_free(&t.intent.request_id)
 	buf.buf_free(&t.agent_label)
 	buf.buf_free(&t.initial_page)
 	buf.buf_free(&t.draft)
@@ -144,6 +142,7 @@ function free_tab_stream(t: *SessionTab)
 	transcript.clear_pending_calls(&t.pending_calls)
 	buf.buf_free(&t.pending_calls)
 	t.cursor = 0; t.saw_delta = 0
+	sync.clear(&t.intent)
 end
 
 export function free(a: *State)

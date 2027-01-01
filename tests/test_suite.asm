@@ -39,6 +39,7 @@ import "src/road.hydro" as aroad
 import "src/pairing.hydro" as apairing
 import "src/submissions.hydro" as submissions
 import "src/server.hydro" as aserver
+import "src/sync.hydro" as sync
 import "src/client.hydro" as aclient
 import "src/bridge.hydro" as bridge
 import "src/acp.hydro" as aacp
@@ -169,6 +170,7 @@ emit_once aroad.text
 emit_once apairing.text
 emit_once submissions.text
 emit_once aserver.text
+emit_once sync.text
 emit_once aclient.text
 emit_once bridge.text
 emit_once aacp.text
@@ -208,6 +210,7 @@ emit_once aroad.rodata
 emit_once apairing.rodata
 emit_once submissions.rodata
 emit_once aserver.rodata
+emit_once sync.rodata
 emit_once aclient.rodata
 emit_once bridge.rodata
 emit_once aacp.rodata

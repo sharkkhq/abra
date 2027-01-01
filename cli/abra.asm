@@ -49,6 +49,7 @@ import "src/road.hydro" as road
 import "src/pairing.hydro" as pairing
 import "src/submissions.hydro" as submissions
 import "src/server.hydro" as server
+import "src/sync.hydro" as sync
 import "src/client.hydro" as client
 import "src/agent.hydro" as agent
 
@@ -118,6 +119,7 @@ emit_once road.text
 emit_once pairing.text
 emit_once submissions.text
 emit_once server.text
+emit_once sync.text
 emit_once client.text
 emit_once agent.text
 emit_once mcp_std.text
@@ -164,6 +166,7 @@ emit_once road.rodata
 emit_once pairing.rodata
 emit_once submissions.rodata
 emit_once server.rodata
+emit_once sync.rodata
 emit_once client.rodata
 emit_once agent.rodata
 

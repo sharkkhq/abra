@@ -118,7 +118,7 @@ Adjacent text deltas can share a frame. Replay cursors are assigned after batchi
 | `tool_call`, `tool_call_update` | Activity, target, status and results. A probe miss is `completed` with `negative:true`. ACP may emit additional session updates. |
 | `activity` | Native process preview: `{activity, id, parent?, data}`. See below. |
 | `error` | `{error}` including `cancelled`. |
-| `done` | Final result with counters and `ok`. `text` is the final answer; avoid appending it again after deltas. |
+| `done` | Final result with counters and `ok`. `text` is the final answer; avoid appending it again after deltas. When present, `requestId` and `turnId` must match the submission and accepted turn. Abra rejects conflicting frames before rendering or advancing the cursor. |
 
 For a live process view, track `activity` events by numeric `id` within a turn. `activity` is `subagent` or `shell` at start (`data` is the task or command), `output` for preview chunks to append, and `done` or `failed` at exit. A shell launched inside a subagent carries its `parent` ID. Remove remaining children when a parent ends and clear the list at the turn's `done` event. Count process starts: one tool batch can launch many processes. Previews may omit high-volume output; use the completed tool result for the transcript.
 
