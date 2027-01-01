@@ -36,6 +36,11 @@ struct _ModelsAcc
 	wire: u32
 	copilot_levels: u32
 	window: u64
+	flags: u32
+	display_ptr: *const u8
+	display_len: usize
+	pricing_ptr: *const u8
+	pricing_len: usize
 	seen_pool: buf.Buf
 	seen_meta: buf.Buf
 	tmp_id: buf.Buf
@@ -832,8 +837,7 @@ export function acp_window(s: *const ProviderStore, model: *const buf.Buf): u64
 	return window
 end
 
-function _load_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const u8): bool
-	if dst.len > 0 then return true end
+function _reload_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const u8): bool
 	local path: buf.Buf
 	if not buf.buf_init(&path, 0) then return false end
 	defer buf.buf_free(&path)
@@ -841,7 +845,9 @@ function _load_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const u
 	local ids: buf.Buf
 	if not buf.buf_init(&ids, 0) then return false end
 	defer buf.buf_free(&ids)
-	if not buf.read_file_all(path.ptr, &ids) or ids.len == 0 or ids.ptr[ids.len - 1] ~= 10 then return false end
+	local status = buf.read_file_status(path.ptr, &ids)
+	if status == -2 then buf.buf_clear(dst) end
+	if status ~= 0 or ids.len == 0 or ids.ptr[ids.len - 1] ~= 10 then return false end
 	local i: usize = 0
 	while i < ids.len do
 		local start = i
@@ -851,15 +857,26 @@ function _load_cached_models(dst: *buf.Buf, envp: *const u64, rel_path: *const u
 		if n == 0 then return false end
 		i += 1
 	end
-	return buf.buf_push_bytes(dst, ids.ptr, ids.len)
+	buf.buf_free(dst)
+	host.mem_copy(dst as *u8, &ids as *const u8, sizeof(buf.Buf))
+	host.mem_zero(&ids as *u8, sizeof(buf.Buf))
+	return true
+end
+
+export function reload_seat_models(s: *ProviderStore, envp: *const u64): bool
+	return _reload_cached_models(&s.seat_models, envp, ".abra/copilot-models")
+end
+
+export function reload_acp_models(s: *ProviderStore, envp: *const u64): bool
+	return _reload_cached_models(&s.acp_models, envp, ".abra/agy-models")
 end
 
 export function load_seat_models(s: *ProviderStore, envp: *const u64): bool
-	return _load_cached_models(&s.seat_models, envp, ".abra/copilot-models")
+	return s.seat_models.len > 0 or reload_seat_models(s, envp)
 end
 
 export function load_acp_models(s: *ProviderStore, envp: *const u64): bool
-	return _load_cached_models(&s.acp_models, envp, ".abra/agy-models")
+	return s.acp_models.len > 0 or reload_acp_models(s, envp)
 end
 
 export function last_model_path(envp: *const u64, path: *buf.Buf): bool
@@ -1082,6 +1099,11 @@ export function provider_builtin_defaults(name_ptr: *const u8, name_len: usize, 
 		url_s = "acp://agy" as *const u8
 		model_s = "gemini-4-neon-high" as *const u8
 		env_s = "" as *const u8
+	elseif buf.bytes_ieq(name_ptr, name_len, "fireworks", 9) then
+		wire = prov.PROV_OPENAI_COMPAT
+		url_s = "https://api.fireworks.ai/inference/v1"
+		model_s = "accounts/fireworks/models/deepseek-v4p1-flash"
+		env_s = "FIREWORKS_API_KEY"
 	elseif buf.bytes_ieq(name_ptr, name_len, "openrouter" as *const u8, 10) then
 		wire = prov.PROV_OPENAI_COMPAT
 		url_s = "https://openrouter.ai/api/v1" as *const u8
@@ -1157,6 +1179,7 @@ export function provider_store_populate_env(s: *ProviderStore, envp: *const u64)
 	_add_env_provider(s, envp, "openai" as *const u8, "OPENAI_API_KEY" as *const u8)
 	_add_env_provider(s, envp, "gemini" as *const u8, "GEMINI_API_KEY" as *const u8)
 	_add_env_provider(s, envp, "openrouter" as *const u8, "OPENROUTER_API_KEY" as *const u8)
+	_add_env_provider(s, envp, "fireworks" as *const u8, "FIREWORKS_API_KEY" as *const u8)
 	_add_env_provider(s, envp, "github-copilot" as *const u8, "COPILOT_GITHUB_TOKEN" as *const u8)
 	return s.count
 end
@@ -1533,6 +1556,21 @@ function _models_acc_seen(a: *const _ModelsAcc, id_ptr: *const u8, id_len: usize
 	return false
 end
 
+function _models_acc_reset(a: *_ModelsAcc)
+	a.copilot_levels = 0
+	a.window = 0
+	a.flags = 0
+	a.display_ptr = 0 as *const u8; a.display_len = 0
+	a.pricing_ptr = 0 as *const u8; a.pricing_len = 0
+end
+
+function _emit_cap(out: *buf.Buf, key: *const u8, flags: u32, yes: u32, no: u32): bool
+	if (flags & (yes | no)) == 0 then return true end
+	if not buf.buf_push_cstr(out, key) then return false end
+	if (flags & yes) ~= 0 then return buf.buf_push_cstr(out, "true") end
+	return buf.buf_push_cstr(out, "false")
+end
+
 function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, prov_len: usize, model_ptr: *const u8, model_len: usize): bool
 	if prov_len == 0 or model_len == 0 then
 		return true
@@ -1594,6 +1632,16 @@ function _models_acc_emit(a: *_ModelsAcc, out: *buf.Buf, prov_ptr: *const u8, pr
 		if not buf.buf_push_cstr(out, ",\"wire\":") or not buf.buf_push_json_str(out, wire, buf.cstr_len(wire)) then return false end
 	end
 	if a.window > 0 and (not buf.buf_push_cstr(out, ",\"contextWindow\":") or not buf.buf_push_u64(out, a.window)) then return false end
+	if a.display_len > 0 and (not buf.buf_push_cstr(out, ",\"displayName\":") or not buf.buf_push_json_str(out, a.display_ptr, a.display_len)) then return false end
+	local _pos, router = buf.bytes_find(model_ptr, model_len, "/routers/", 9, 0)
+	if router or (a.flags & prov.CAP_ROUTER) ~= 0 or prov.auto_model(model_ptr, model_len) then
+		if not buf.buf_push_cstr(out, ",\"kind\":\"router\"") then return false end
+	end
+	if not _emit_cap(out, ",\"vision\":", a.flags, prov.CAP_VISION, prov.CAP_NO_VISION) or
+		not _emit_cap(out, ",\"tools\":", a.flags, prov.CAP_TOOLS, prov.CAP_NO_TOOLS) or
+		not _emit_cap(out, ",\"parallelTools\":", a.flags, prov.CAP_PARALLEL_TOOLS, prov.CAP_NO_PARALLEL_TOOLS) or
+		not _emit_cap(out, ",\"reasoning\":", a.flags, prov.CAP_REASONING, 0) then return false end
+	if a.pricing_len > 0 and (not buf.buf_push_cstr(out, ",\"pricing\":") or not buf.buf_push_json_str(out, a.pricing_ptr, a.pricing_len)) then return false end
 	if levels ~= 0 then
 		if not buf.buf_push_cstr(out, ",\"efforts\":[") then return false end
 		local rank: u32 = 0
@@ -1657,15 +1705,18 @@ function _emit_provider_roles(acc: *_ModelsAcc, out: *buf.Buf, p: *const SavedPr
 	if not saved_provider_apply(p, envp, &cfg) then return false end
 	if cfg.base_url.len == 0 or (p.api_key_env.len > 0 and cfg.api_key.len == 0) then return true end
 	if cfg.kind == prov.PROV_GITHUB_COPILOT and not prov.copilot_exchange_token(&cfg) then return true end
-	local ids: buf.Buf
-	if not buf.buf_init(&ids, 0) then return false end
-	defer buf.buf_free(&ids)
-	if prov.fetch_catalog(&cfg, &ids) ~= 200 then return true end
-	local start: usize = 0
-	while start < ids.len do
-		local stop, found = buf.bytes_find(ids.ptr, ids.len, "\n", 1, start)
-		if not found or not _models_acc_emit(acc, out, p.name.ptr, p.name.len, &ids.ptr[start], stop - start) then return false end
-		start = stop + 1
+	local cat: prov.ModelCatalog
+	prov.model_catalog_init(&cat)
+	defer prov.model_catalog_free(&cat)
+	defer _models_acc_reset(acc)
+	if prov.fetch_catalog_meta(&cfg, &cat) ~= 200 then return true end
+	for i in 0 ..< cat.count do
+		local m = prov.model_catalog_at(&cat, i)
+		acc.window = m.window
+		acc.flags = m.flags
+		acc.display_ptr = &cat.pool.ptr[m.name_off]; acc.display_len = m.name_len
+		acc.pricing_ptr = &cat.pool.ptr[m.pricing_off]; acc.pricing_len = m.pricing_len
+		if not _models_acc_emit(acc, out, p.name.ptr, p.name.len, &cat.pool.ptr[m.id_off], m.id_len) then return false end
 	end
 	return true
 end
@@ -1695,7 +1746,8 @@ export function role_models_json(s: *ProviderStore, envp: *const u64, seen: *buf
 		if seen.ptr[i - 1] ~= 0 or (slash > 0 and not buf.bytes_eq(p.name.ptr, p.name.len, spec.ptr, slash)) then continue end
 		seen.ptr[i - 1] = 1
 		if out.len == 0 and not buf.buf_push_byte(out, 91) then return false end
-		acc.wire = p.wire; acc.copilot_levels = 0; acc.window = 0
+		acc.wire = p.wire
+		_models_acc_reset(&acc)
 		if p.wire == prov.PROV_COPILOT_OAUTH then
 			if host.proc_find_on_path("copilot", envp as **const u8, &exe[0], 4096) > 0 and load_seat_models(s, envp) and
 				not _emit_cached_models(&acc, out, &s.seat_models, p.name.ptr, p.name.len) then return false end
@@ -1732,12 +1784,17 @@ export function picker_models_json(s: *const ProviderStore, envp: *const u64, ou
 		local nptr = p.name.ptr as *const u8
 		local nlen = p.name.len
 		acc.wire = p.wire
-		acc.copilot_levels = 0
-		acc.window = 0
+		_models_acc_reset(&acc)
 		if p.wire == prov.PROV_COPILOT_OAUTH then
 			if not _emit_cached_models(&acc, out, &s.seat_models, nptr, nlen) then return false end
 		elseif p.wire == prov.PROV_ACP and s.acp_models.len > 0 then
 			if not _emit_cached_models(&acc, out, &s.acp_models, nptr, nlen) then return false end
+		elseif nlen > 0 and (envp as u64) ~= 0 and not buf.bytes_ieq(nptr, nlen, "deepseek", 8) and
+			(p.wire == prov.PROV_LEGACY or p.wire == prov.PROV_OLLAMA or
+			((p.wire == prov.PROV_OPENAI_COMPAT or p.wire == prov.PROV_OPENAI_RESPONSES) and not buf.bytes_eq(p.base_url.ptr, p.base_url.len, "https://api.openai.com/v1", 25))) then
+			// First entry wins deduplication; the saved default is only a fallback.
+			if not _emit_provider_roles(&acc, out, p, envp) then return false end
+			if not _models_acc_emit(&acc, out, nptr, nlen, p.default_model.ptr, p.default_model.len) then return false end
 		elseif nlen > 0 then
 			if p.default_model.len > 0 then
 				if not _models_acc_emit(&acc, out, nptr, nlen, p.default_model.ptr as *const u8, p.default_model.len) then
@@ -1746,9 +1803,6 @@ export function picker_models_json(s: *const ProviderStore, envp: *const u64, ou
 			end
 			if buf.bytes_ieq(nptr, nlen, "deepseek" as *const u8, 8) then
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "deepseek-flash") or not _models_acc_emit_cstr(&acc, out, nptr, nlen, "deepseek-v4-pro") then return false end
-			elseif (envp as u64) ~= 0 and (p.wire == prov.PROV_LEGACY or p.wire == prov.PROV_OLLAMA or
-				((p.wire == prov.PROV_OPENAI_COMPAT or p.wire == prov.PROV_OPENAI_RESPONSES) and not buf.bytes_eq(p.base_url.ptr, p.base_url.len, "https://api.openai.com/v1", 25))) then
-				if not _emit_provider_roles(&acc, out, p, envp) then return false end
 			elseif buf.bytes_ieq(nptr, nlen, "anthropic" as *const u8, 9) or p.wire == prov.PROV_ANTHROPIC then
 				if not _models_acc_emit_cstr(&acc, out, nptr, nlen, "claude-sonnet-4-5" as *const u8) then
 					return false
