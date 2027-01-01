@@ -234,6 +234,34 @@ def peer():
                 assert mcp_replies(proc.stdout, requests)[1]['result']['isError']
                 done = dict(sessionUpdate='tool_call_update', toolCallId='probe', status='failed', rawOutput='duplicate')
                 send(method='session/update', params=dict(sessionId=sid, update=done))
+            if text.endswith(('idle provider', 'foreground wait')):
+                background = text.endswith('idle provider')
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', toolCallId='job', name='bash' if background else 'wait',
+                    status='in_progress', rawInput=dict(background=background))))
+                if background:
+                    with open('stalled', 'a') as f:
+                        print(sid, file=f)
+                    # The coordinator disappears with an outstanding direct call.
+                    args = mcp_server['args']
+                    with open(args[args.index('--activity-pipe') + 1], 'w') as pipe:
+                        print(json.dumps(dict(bridge='started', generation=int(generation['value']), pid=os.getpid())), file=pipe)
+                        print(json.dumps(dict(sessionUpdate='tool_call', source='mcp', toolCallId='lost',
+                                              name='wait', status='in_progress')), file=pipe)
+                    # Neither transport noise nor unchanged usage is inference progress.
+                    for _ in range(40):
+                        time.sleep(.05)
+                        print('still alive', file=sys.stderr, flush=True)
+                        send(id=902, method='ping', params={})
+                        assert json.loads(sys.stdin.readline())['id'] == 902
+                        send(method='session/update', params=dict(sessionId=sid, update=dict(
+                            sessionUpdate='usage_update', used=42)))
+                        send(method='session/update', params=dict(sessionId='stale', update=dict(
+                            sessionUpdate='agent_message_chunk', content=dict(type='text', text='ignored'))))
+                else:
+                    time.sleep(1.1)
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call_update', toolCallId='job', status='completed')))
             if text.endswith('quiet-turn'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(
                     sessionUpdate='tool_call', name='waiting-for-cancel', status='in_progress')))
@@ -497,6 +525,7 @@ end
 
 
 def history(cmd, work, env):
+    env = dict(env, ABRA_ACP_IDLE_WARN_MS='320', ABRA_ACP_IDLE_STOP_MS='800')
     proc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test',
                              '--provider', 'acp', '--no-plugins'], cwd=work, env=env,
                             stderr=subprocess.PIPE, text=True)
@@ -560,6 +589,17 @@ def history(cmd, work, env):
             else:
                 assert post(f'/{a}/prompt', message=message)['text'] == answer
             assert json.loads((work / 'requests').read_text().splitlines()[-1]) == [fresh[0], message]
+
+        events = post(f'/{a}/prompt', message='foreground wait', stream=True)
+        assert 'acpIdle' not in events and 'ack' in events, events
+        events = post(f'/{a}/prompt', message='idle provider', stream=True)
+        assert '"toolCallId":"lost"' in events.replace(' ', ''), events
+        assert events.count('"acpIdle":true') == 1 and 'reconnect with history' in events, events
+        assert post(f'/{a}/prompt', message='continue safely')['text'] == 'ack'
+        peer_id, request = json.loads((work / 'requests').read_text().splitlines()[-1])
+        assert (work / 'stalled').read_text().splitlines() == [fresh[0]] and peer_id != fresh[0]
+        history, current = request.split('\nCurrent request:\n')
+        assert 'foreground wait' in history and 'idle provider' in history and current == 'continue safely'
     finally:
         proc.terminate()
         proc.wait(timeout=5)

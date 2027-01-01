@@ -70,9 +70,11 @@ export struct AcpClient
 	trust_project:   u32
 	reverse_tools:   u32
 	on_update:       function(u64, *const json.JsonDoc, i32)
-	on_bridge_warning: function(u64, *const u8)
+	on_warning:      function(u64, *const u8, bool)
+	foreground_busy: function(u64): bool
 	tool_target:     function(*const u8, usize, *const u8, usize, *buf.Buf)
 	update_ctx:      u64
+	idle_timeout:    bool
 	timing:          *progress.RequestTiming // borrowed only during session/prompt
 	progress:        *progress.Progress
 	next_terminal:   u64
@@ -2474,6 +2476,7 @@ function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStre
 					progress.activity(c.progress, 0, progress.RELAY, c.activity_rx.ptr, c.activity_rx.len)
 				elseif c.on_update ~= nil and _get(&doc, 0, "sessionUpdate") >= 0 then
 					if _str_eq_tok(&doc, _get(&doc, 0, "sessionUpdate"), "tool_call", 9) then
+						if (stream as u64) ~= 0 and not background_update(&doc, 0) then stream.activity_seen = true end
 						progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
 						_tool_boundary(c, req, stream)
 						local _seen = _mirror(c, &doc, 0, true, req, stream)
@@ -2578,6 +2581,31 @@ struct MessageStream
 	explicit_compaction: bool
 	between: bool
 	has_text: bool
+	activity_seen: bool
+end
+
+function _idle_ms(envp: *const u64, key: *const u8, fallback: u64): (u64, bool)
+	local p, n = buf.env_get(envp, key, buf.cstr_len(key))
+	if n == 0 then return fallback, true end
+	local ms, ok = buf.parse_u64(p, n)
+	return ms, ok
+end
+
+export function background_update(doc: *const json.JsonDoc, idx: i32): bool
+	local bg, known = json.json_as_bool_loose(doc, _get(doc, idx, "background"))
+	if known and bg then return true end
+	local input = _get(doc, idx, "rawInput")
+	if input >= 0 then
+		if _str_eq_tok(doc, _get(doc, input, "mode"), "background", 10) then return true end
+		local ibg, iknown = json.json_as_bool_loose(doc, _get(doc, input, "background"))
+		if iknown and ibg then return true end
+		local args = _get(doc, input, "Arguments")
+		if args >= 0 then
+			local abg, aknown = json.json_as_bool_loose(doc, _get(doc, args, "background"))
+			if aknown and abg then return true end
+		end
+	end
+	return false
 end
 
 // Copilot multiplexes native task replies onto the parent's ACP stream. A
@@ -2586,9 +2614,8 @@ function _track_sync_task(tasks: *buf.Buf, doc: *const json.JsonDoc, update: i32
 	local id, n = json.json_raw_slice(doc, _get(doc, update, "toolCallId"))
 	if n == 0 then return true end
 	local input = _get(doc, update, "rawInput")
-	local background, _known = json.json_as_bool_loose(doc, _get(doc, update, "background"))
 	local done = _str_eq_tok(doc, status, "completed", 9) or _str_eq_tok(doc, status, "failed", 6) or
-		_str_eq_tok(doc, status, "cancelled", 9) or background or _str_eq_tok(doc, _get(doc, input, "mode"), "background", 10)
+		_str_eq_tok(doc, status, "cancelled", 9) or background_update(doc, update)
 	if not done and _get(doc, input, "agent_type") < 0 then return true end
 	local ids = tasks.ptr as *buf.Buf
 	local count = tasks.len / sizeof(buf.Buf)
@@ -2660,6 +2687,12 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		if not _acp_handle_reverse(c, &doc, false) then
 			return -1
 		end
+		// Transport keepalives and error replies are not inference progress.
+		local params = _get(&doc, 0, "params")
+		if _str_eq_tok(&doc, _get(&doc, params, "sessionId"), c.session_id.ptr, c.session_id.len) and
+			(_str_eq_tok(&doc, method, "session/request_permission", 26) or (c.reverse_tools ~= 0 and
+			(_str_eq_tok(&doc, method, "fs/read_text_file", 17) or _str_eq_tok(&doc, method, "fs/write_text_file", 18) or
+			_str_eq_tok(&doc, method, "terminal/create", 15)))) then stream.activity_seen = true end
 		return 0
 	end
 	if iid >= 0 then
@@ -2723,6 +2756,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		// For peers without message IDs, use new reasoning or tool requests,
 		// never asynchronous completions, to separate successive replies.
 		if _str_eq_tok(&doc, kind, "agent_thought_chunk", 19) then
+			stream.activity_seen = true
 			progress.set_phase(c.progress, progress.PHASE_STREAMING)
 			// Copilot can interleave reasoning and usage snapshots with text deltas.
 			if not c.copilot then
@@ -2732,6 +2766,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 		elseif _str_eq_tok(&doc, kind, "compaction", 10) or _str_eq_tok(&doc, kind, "context_compacted", 17) or
 			_str_eq_tok(&doc, kind, "session_compaction", 18) then
 			if stream.sync_tasks.len > 0 then return 0 end
+			stream.activity_seen = true
 			local after = _get_num(&doc, update, "afterTokens")
 			if after > 0 then
 				c.context_used = after
@@ -2746,13 +2781,16 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			local size = _get_num(&doc, update, "size")
 			if size > 0 then c.model_window = size end
 			if used > 0 and stream.sync_tasks.len == 0 then
+				if used ~= stream.turn_last_used then stream.activity_seen = true end
 				c.context_used = used
 				stream.turn_last_used = used
 				if used > stream.turn_peak_used then stream.turn_peak_used = used end
 			end
 			local meta = _get(&doc, _get(&doc, update, "_meta"), "antigravity")
 			local turn_usage = _get(&doc, meta, "turnUsage")
+			local previous = req.completion_tokens
 			_read_usage(c, req, &doc, turn_usage)
+			if req.completion_tokens ~= previous and stream.sync_tasks.len == 0 then stream.activity_seen = true end
 			if stream.has_text and (turn_usage >= 0 or (not c.copilot and stream.id.len == 0)) then
 				stream.between = true
 				_emit_message_end(c, req, stream)
@@ -2783,6 +2821,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 			end
 			// A delayed ACP echo of a direct tool must not split the current reply.
 			_activity_drain(c, req, stream)
+			if is_call and not background_update(&doc, update) then stream.activity_seen = true end
 			if _mirror(c, &doc, update, false, req, stream) then return 0 end
 			if is_call and not _str_eq_tok(&doc, status, "cancelled", 9) then _tool_boundary(c, req, stream) end
 			if is_call then _observe_tool(c, false) end
@@ -2839,6 +2878,7 @@ function _process_prompt_line(c: *AcpClient, req: *AcpPromptReq, line: *buf.Buf,
 	end
 	stream.between = false
 	stream.has_text = true
+	stream.activity_seen = true
 	return _emit_text(c, req, tmp.ptr, tmp.len)
 end
 
@@ -2871,7 +2911,7 @@ function _copilot_delegation(c: *const AcpClient): (*const u8, *const u8)
 		native = " Prefer native task for Copilot delegation. Use Abra subagent for other providers, Abra agents or read-only tasks. Never delegate recursively."
 	end
 	if c.subagents ~= 0 and c.readonly_mode == 0 then
-		jobs = " Pass parallel Abra subagent tasks in one call. Only set background=true if you have independent work first, then call action=collect (which waits for completion). Do not poll or emit progress-only updates."
+		jobs = " Pass parallel Abra subagent tasks in one call. Only set background=true for independent work, then use wait(job) to collect. Do not poll or emit progress-only updates."
 	end
 	return native, jobs
 end
@@ -2882,6 +2922,13 @@ end
 
 export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	defer _clear_mirrors(c)
+	c.idle_timeout = false
+	local warn_ms, warn_ok = _idle_ms(c.envp, "ABRA_ACP_IDLE_WARN_MS", 60000)
+	local stop_ms, stop_ok = _idle_ms(c.envp, "ABRA_ACP_IDLE_STOP_MS", 300000)
+	if not warn_ok or not stop_ok then
+		_set_error_cstr(c, "ABRA_ACP_IDLE_WARN_MS and ABRA_ACP_IDLE_STOP_MS must be nonnegative integers")
+		return false
+	end
 	buf.buf_clear(&c.last_stop_reason)
 	c.context_used = 0
 	if c.connected == 0 or c.session_active == 0 then
@@ -2958,18 +3005,22 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	stream.between = false
 	stream.has_text = false
 	c.msg_start = 0
+	local last_activity = sent
+	local idle_warned = false
+	local was_busy = false
 	local cancel_until: u64 = 0
 	while true do
 		_drain_stderr(c)
+		stream.activity_seen = false
 		_activity_drain(c, req, &stream)
 		local state = &c.bridge_state
-		if not warned and state.generation ~= 0 and not bridge.ready(state) and c.on_bridge_warning ~= nil then
+		if not warned and state.generation ~= 0 and not bridge.ready(state) and c.on_warning ~= nil then
 			if not state.denied and c.stderr_changed then
 				state.denied = bridge.policy(&c.stderr_tail)
 				c.stderr_changed = false
 			end
 			if state.closed or state.denied then
-				c.on_bridge_warning(c.update_ctx, bridge.warning(state))
+				c.on_warning(c.update_ctx, bridge.warning(state), false)
 				warned = true
 			end
 		end
@@ -3000,7 +3051,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			if ps > 0 then
 				if cancel_until == 0 then
 					_bridge_finish(c, req, &stream, sent + 300000000)
-					if c.bridge_missing and not warned and c.on_bridge_warning ~= nil then c.on_bridge_warning(c.update_ctx, bridge.warning(state)) end
+					if c.bridge_missing and not warned and c.on_warning ~= nil then c.on_warning(c.update_ctx, bridge.warning(state), false) end
 				end
 				return true
 			elseif ps < 0 then
@@ -3015,6 +3066,28 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_set_error_cstr(c, "out of memory reading ACP response" as *const u8)
 			_terminate_child(c)
 			return false
+		end
+		// Only foreground work suspends the inference clock. Give the peer
+		// a full idle interval after the last foreground result arrives.
+		if cancel_until == 0 then
+			local now = host.time_mono_ns()
+			local busy = stream.sync_tasks.len > 0 or terminal_running(c) or (c.foreground_busy ~= nil and c.foreground_busy(c.update_ctx))
+			if stream.activity_seen or busy or was_busy then
+				last_activity = now
+				idle_warned = false
+			end
+			was_busy = busy
+			local quiet_ms = (now - last_activity) / 1000000
+			if stop_ms > 0 and quiet_ms >= stop_ms then
+				c.idle_timeout = true
+				_set_error_cstr(c, "ACP provider stopped responding. Send a new message to reconnect with history; check prior actions before retrying.")
+				_terminate_child(c)
+				return false
+			end
+			if not idle_warned and warn_ms > 0 and quiet_ms >= warn_ms and c.on_warning ~= nil then
+				c.on_warning(c.update_ctx, "Waiting for the ACP provider; no foreground tools are running. Press Esc to cancel.", true)
+				idle_warned = true
+			end
 		end
 		local pr = poll.wait(&c.poller, &event, 1, progress.WAIT_MS)
 		if pr == -4 then

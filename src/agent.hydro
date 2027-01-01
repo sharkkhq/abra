@@ -649,7 +649,8 @@ function sync_acp_client(a: *AgentState): bool
 		a.acp_cli.reverse_tools = a.acp_reverse
 		if copilot then a.acp_cli.reverse_tools = 0 end
 		a.acp_cli.on_update = acp_update
-		a.acp_cli.on_bridge_warning = acp_bridge_warning
+		a.acp_cli.on_warning = acp_warning
+		a.acp_cli.foreground_busy = acp_foreground_busy
 		a.acp_cli.tool_target = extract_tool_target
 		a.acp_cli.update_ctx = a as u64
 		a.p_cfg.acp_cli = (&a.acp_cli as *acp.AcpClient) as *u8
@@ -3139,16 +3140,20 @@ function run_tool_server(a: *AgentState): i64
 	return 0
 end
 
+function acp_foreground_busy(ctx: u64): bool
+	local a = ctx as *AgentState
+	local calls = a.pending_calls.ptr as *PendingCall
+	for i in 0 ..< a.pending_calls.len / sizeof(PendingCall) do
+		// A dead coordinator cannot deliver a missing completion frame.
+		if not calls[i].background and not (calls[i].direct and a.acp_cli.bridge_state.closed) then return true end
+	end
+	return false
+end
+
 function yield_for_queue(a: *AgentState): bool
 	if not a.yield_on_steer or (not a.steering and not tui.tui_queue_has_steer(&a.tui_st)) then return false end
 	// ACP cancellation covers the whole prompt, including its foreground tools.
-	if a.prompt_acp then
-		local calls = a.pending_calls.ptr as *PendingCall
-		for i in 0 ..< a.pending_calls.len / sizeof(PendingCall) do
-			if not calls[i].background then return false end
-		end
-		if acp.terminal_running(&a.acp_cli) then return false end
-	end
+	if a.prompt_acp and (acp_foreground_busy(a as u64) or acp.terminal_running(&a.acp_cli)) then return false end
 	a.ui_progress.steered = true
 	return true
 end
@@ -3415,6 +3420,7 @@ end
 // from the matching start, including when parallel tools finish out of order.
 struct PendingCall
 	background: bool
+	direct: bool
 	id: buf.Buf
 	name: buf.Buf
 	target: buf.Buf
@@ -3435,7 +3441,7 @@ function clear_pending_calls(a: *AgentState)
 	end
 end
 
-function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool, background: bool): u64
+function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool, background: bool, direct: bool): u64
 	local count = a.pending_calls.len / sizeof(PendingCall)
 	local calls = a.pending_calls.ptr as *PendingCall
 	local i: usize = 0
@@ -3444,6 +3450,7 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 		if buf.bytes_eq(c.id.ptr, c.id.len, id.ptr, id.len) then
 			if name.len == 0 then local _n = buf.buf_push_bytes(name, c.name.ptr, c.name.len) end
 			if target.len == 0 then local _t = buf.buf_push_bytes(target, c.target.ptr, c.target.len) end
+			if background then c.background = true end
 			local started = c.started
 			if not done then return started end
 			free_pending(c)
@@ -3458,6 +3465,7 @@ function track_call(a: *AgentState, id: *const buf.Buf, name: *buf.Buf, target: 
 		host.mem_zero(&c as *u8, sizeof(PendingCall))
 		c.started = host.time_mono_ns()
 		c.background = background
+		c.direct = direct
 		if not buf.buf_push_bytes(&c.id, id.ptr, id.len) or not buf.buf_push_bytes(&c.name, name.ptr, name.len) or
 			not buf.buf_push_bytes(&c.target, target.ptr, target.len) or not buf.buf_push_bytes(&a.pending_calls, &c as *const u8, sizeof(PendingCall)) then free_pending(&c); return 0 end
 		return c.started
@@ -3524,11 +3532,13 @@ function append_card_outcome(a: *AgentState, card: *buf.Buf, out: *const tools.T
 end
 
 // ACP tool updates describe work already in progress. Never dispatch them a second time.
-function acp_bridge_warning(ctx: u64, warning: *const u8)
+function acp_warning(ctx: u64, warning: *const u8, idle: bool)
 	local a = ctx as *AgentState
 	if a.sse_out_fd >= 0 then
+		local prefix: *const u8 = "{\"copilotBridgeMissing\":true,\"bridgeWarning\":"
+		if idle then prefix = "{\"acpIdle\":true,\"warning\":" end
 		local event: buf.Buf
-		local _warn = buf.buf_init(&event, 128) and buf.buf_push_cstr(&event, "{\"copilotBridgeMissing\":true,\"bridgeWarning\":") and
+		local _warn = buf.buf_init(&event, 128) and buf.buf_push_cstr(&event, prefix) and
 			buf.buf_push_json_str(&event, warning, buf.cstr_len(warning)) and buf.buf_push_byte(&event, 125) and
 			server.server_sse_send(a.sse_out_fd, "warning", event.ptr, event.len)
 		buf.buf_free(&event)
@@ -3699,17 +3709,17 @@ function acp_update(ctx: u64, doc: *const json.JsonDoc, idx: i32)
 	local done = failed or buf.bytes_eq(kind.ptr, kind.len, "completed", 9)
 	local ms: u64 = 0
 	local job: u64 = 0
+	local source, sl = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "source", 6))
+	local direct = buf.bytes_eq(source, sl, "mcp", 3)
 	if extract_str_arg(doc, idx, "toolCallId", 10, &kind) and kind.len > 0 then
-		local background, known = json.json_as_bool_loose(doc, json.json_obj_get(doc, idx, "background", 10))
-		job = track_call(a, &kind, &name, &target, done, known and background)
+		job = track_call(a, &kind, &name, &target, done, acp.background_update(doc, idx), direct)
 		if job > 0 then ms = (host.time_mono_ns() - job) / 1000000 end
 	end
 	// Native tool notifications lack toolCallId; their per-process events
 	// already supply accurate counts. For ACP use the call's stable start ID.
 	local activity: u32 = 0
-	local source, sl = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "source", 6))
 	// Direct MCP activity has separate, PID-based process events.
-	if buf.bytes_eq(source, sl, "mcp", 3) then job = 0 end
+	if direct then job = 0 end
 	if job > 0 and a.mode == MODE_TUI then
 		local op, size = json.json_raw_slice(doc, json.json_obj_get(doc, idx, "kind", 4))
 		if buf.bytes_ieq(name.ptr, name.len, "subagent", 8) or buf.bytes_ieq(name.ptr, name.len, "task", 4) then activity = progress.SUBAGENT
@@ -5009,7 +5019,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			if a.p_cfg.aborted == 0 and not a.ui_progress.cancelled and not a.ui_progress.steered then
 				log_failure(a, "provider", wall_ms, &reply)
 			end
-			if a.sse_out_fd >= 0 and reply.failure_class == prov.FAILURE_ATTACHMENT then
+			local idle = peer and a.acp_cli.idle_timeout
+			if a.sse_out_fd >= 0 and (idle or reply.failure_class == prov.FAILURE_ATTACHMENT) then
 				local err: buf.Buf
 				if buf.buf_init(&err, 0) then
 					local _sent = buf.buf_push_cstr(&err, "{\"error\":") and buf.buf_push_json_str(&err, reply.error_msg.ptr, reply.error_msg.len) and
@@ -5019,6 +5030,10 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 			if external then
 				if reply.failure_class ~= prov.FAILURE_ATTACHMENT or not save_record(a, sess.REC_CUSTOM, journal.DIRECT_END, "not sent", 8) then a.uncertain = true end
+			end
+			if idle then
+				a.acp_cli.idle_timeout = false
+				buf.buf_clear(&a.saved_acp_session)
 			end
 			agent_reset_acp_session(a)
 			if a.mode == MODE_JSON or a.mode == MODE_RPC then
@@ -11416,6 +11431,17 @@ function _remote_sse_cb(ctx_u: u64, data_ptr: *const u8, data_len: usize): i32
 			ctx.started_ns = host.time_mono_ns()
 			tui.tui_stream_begin(&ctx.a.tui_st)
 			if not ctx.a.tui_st.replaying then tui.redraw_tab(&ctx.a.tui_st) end
+		end
+		return 0
+	end
+	if json.json_obj_get(doc, 0, "acpIdle", 7) >= 0 then
+		if extract_str_arg(doc, 0, "warning", 7, tmp) and tmp.len > 0 then
+			if ctx.to_tui ~= 0 then
+				tui.tui_append_notice(&ctx.a.tui_st, tui.TUI_NOTIFY_WARN, tmp.ptr, tmp.len)
+			else
+				local _warn = host.fd_write_all(2, tmp.ptr, tmp.len)
+				print_stderr("\n")
+			end
 		end
 		return 0
 	end
