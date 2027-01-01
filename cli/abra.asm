@@ -39,6 +39,7 @@ import "src/providers_store.hydro" as pstore
 import "src/codemode.hydro" as cm
 import "src/plugins.hydro" as plugins
 import "src/tui.hydro" as tui
+import "src/transcript.hydro" as transcript
 import "src/markdown.hydro" as md
 import "src/shades.hydro" as shades
 import "src/rpc.hydro" as rpc
@@ -105,6 +106,7 @@ emit_once pstore.text
 emit_once cm.text
 emit_once plugins.text
 emit_once tui.text
+emit_once transcript.text
 emit_once md.text
 emit_once shades.text
 emit_once rpc.text
@@ -148,6 +150,7 @@ emit_once pstore.rodata
 emit_once cm.rodata
 emit_once plugins.rodata
 emit_once tui.rodata
+emit_once transcript.rodata
 emit_once md.rodata
 emit_once shades.rodata
 emit_once rpc.rodata

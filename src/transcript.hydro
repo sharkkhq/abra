@@ -1,0 +1,523 @@
+// Live and replayed messages share display projection, never tool execution.
+module_version 1, 0, 0
+
+import "asm/host.asm" as host
+import "buf.hydro" as buf
+import "json.hydro" as json
+import "tools.hydro" as tools
+import "tui.hydro" as tui
+import "journal.hydro" as journal
+
+region text
+
+// A completion can contain only the ID and status. Retain the display fields
+// from the matching start, including when parallel tools finish out of order.
+struct PendingCall
+	background: bool
+	direct: bool
+	id: buf.Buf
+	name: buf.Buf
+	target: buf.Buf
+	started: u64
+end
+
+function free_pending(call: *PendingCall)
+	buf.buf_free(&call.id)
+	buf.buf_free(&call.name)
+	buf.buf_free(&call.target)
+end
+
+export function clear_pending_calls(pending: *buf.Buf)
+	local calls = pending.ptr as *PendingCall
+	while pending.len >= sizeof(PendingCall) do
+		pending.len -= sizeof(PendingCall)
+		free_pending(&calls[pending.len / sizeof(PendingCall)])
+	end
+end
+
+export function track_call(pending: *buf.Buf, id: *const buf.Buf, name: *buf.Buf, target: *buf.Buf, done: bool, background: bool, direct: bool): u64
+	local count = pending.len / sizeof(PendingCall)
+	local calls = pending.ptr as *PendingCall
+	local i: usize = 0
+	while i < count do
+		local c = &calls[i]
+		if buf.bytes_eq(c.id.ptr, c.id.len, id.ptr, id.len) then
+			if name.len == 0 then local _n = buf.buf_push_bytes(name, c.name.ptr, c.name.len) end
+			if target.len == 0 then local _t = buf.buf_push_bytes(target, c.target.ptr, c.target.len) end
+			if background then c.background = true end
+			local started = c.started
+			if not done then return started end
+			free_pending(c)
+			if i + 1 < count then calls[i] = calls[count - 1] end
+			pending.len -= sizeof(PendingCall)
+			return started
+		end
+		i += 1
+	end
+	if not done then
+		local c: PendingCall
+		host.mem_zero(&c as *u8, sizeof(PendingCall))
+		c.started = host.time_mono_ns()
+		c.background = background
+		c.direct = direct
+		if not buf.buf_push_bytes(&c.id, id.ptr, id.len) or not buf.buf_push_bytes(&c.name, name.ptr, name.len) or
+			not buf.buf_push_bytes(&c.target, target.ptr, target.len) or not buf.buf_push_bytes(pending, &c as *const u8, sizeof(PendingCall)) then free_pending(&c); return 0 end
+		return c.started
+	end
+	return 0
+end
+
+export function foreground_busy(pending: *const buf.Buf, closed: bool): bool
+	local calls = pending.ptr as *PendingCall
+	for i in 0 ..< pending.len / sizeof(PendingCall) do
+		// A dead coordinator cannot deliver a missing completion frame.
+		if not calls[i].background and not (calls[i].direct and closed) then return true end
+	end
+	return false
+end
+
+function truncate_target_line(out: *buf.Buf)
+	local i: usize = 0
+	while i < out.len do
+		if out.ptr[i] == 10 or out.ptr[i] == 13 then
+			out.len = i
+			break
+		end
+		i = i + 1
+	end
+	local _tn = buf.buf_ensure_nul(out)
+end
+
+// Extract a concise display target (path/command/query/first code line) from tool args.
+export function extract_tool_target(tool_ptr: *const u8, tool_len: usize, args_ptr: *const u8, args_len: usize, out: *buf.Buf)
+	buf.buf_clear(out)
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if not json.json_parse(&doc, args_ptr, args_len) or doc.count == 0 then
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "wait", 4) then
+		if json.string_field(&doc, 0, "path", 4, out) then truncate_target_line(out); return end
+		local key: *const u8 = "pid"
+		if json.json_obj_get(&doc, 0, "job", 3) >= 0 then key = "job" end
+		local number, ok = json.json_as_i64_loose(&doc, json.json_obj_get(&doc, 0, key, 3))
+		if ok then local _label = buf.buf_push_cstr(out, key) and buf.buf_push_byte(out, 61) and buf.buf_push_i64(out, number) end
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "fetch", 5) then
+		local _url = json.string_field(&doc, 0, "url", 3, out)
+		truncate_target_line(out)
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "search", 6) then
+		local _query = json.string_field(&doc, 0, "query", 5, out)
+		truncate_target_line(out)
+		return
+	elseif buf.bytes_ieq(tool_ptr, tool_len, "mcp", 3) then
+		if json.string_field(&doc, 0, "server", 6, out) and json.json_obj_get(&doc, 0, "tool", 4) >= 0 then
+			local _name = buf.buf_push_byte(out, 46) and json.json_unescape(&doc, json.json_obj_get(&doc, 0, "tool", 4), out)
+		end
+		truncate_target_line(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "read", 4) then
+		local paths_idx = tools.read_batch(&doc)
+		if paths_idx >= 0 then
+			local ptok = json.json_tok_get(&doc, paths_idx)
+			if (ptok as u64) ~= 0 and ptok.kind == json.JSON_ARR then
+				if ptok.size > 0 then
+					local cur: i32 = paths_idx + 1
+					if cur >= 0 and (cur as u32) < doc.count then
+						if tools.read_path(&doc, cur, out) then
+							truncate_target_line(out)
+							if ptok.size > 1 then
+								local _a = buf.buf_push_cstr(out, " (+")
+								local _b = buf.buf_push_u64(out, (ptok.size - 1) as u64)
+								local _c = buf.buf_push_byte(out, 41)
+								local _d = buf.buf_ensure_nul(out)
+							end
+						end
+					end
+				end
+				return
+			end
+		end
+		local _p = json.string_field(&doc, 0, "path", 4, out)
+		truncate_target_line(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "edit", 4) then
+		local files_idx = json.json_obj_get(&doc, 0, "files", 5)
+		if files_idx >= 0 then
+			local ftok = json.json_tok_get(&doc, files_idx)
+			if (ftok as u64) ~= 0 and ftok.kind == json.JSON_ARR then
+				if ftok.size > 0 then
+					local fcur: i32 = files_idx + 1
+					if fcur >= 0 and (fcur as u32) < doc.count then
+						local fcur_tok = json.json_tok_get(&doc, fcur)
+						if (fcur_tok as u64) ~= 0 and fcur_tok.kind == json.JSON_OBJ then
+							if json.extract_path_arg(&doc, fcur, "path", 4, out) then
+								truncate_target_line(out)
+								if out.len > 0 and ftok.size > 1 then
+									local _fa = buf.buf_push_cstr(out, " (+")
+									local _fb = buf.buf_push_u64(out, (ftok.size - 1) as u64)
+									local _fc = buf.buf_push_byte(out, 41)
+									local _fd = buf.buf_ensure_nul(out)
+								end
+							end
+						end
+					end
+				end
+				return
+			end
+		end
+		local _p = json.string_field(&doc, 0, "path", 4, out)
+		truncate_target_line(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "write", 5) then
+		local _wp = json.string_field(&doc, 0, "path", 4, out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "bash", 4) or buf.bytes_ieq(tool_ptr, tool_len, "shell", 5) then
+		if json.string_field(&doc, 0, "command", 7, out) then
+			truncate_target_line(out)
+		end
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "grep", 4) then
+		if json.string_field(&doc, 0, "pattern", 7, out) then
+			local gp: buf.Buf
+			if buf.buf_init(&gp, 128) then
+				defer buf.buf_free(&gp)
+				if json.string_field(&doc, 0, "path", 4, &gp) and gp.len > 0 then
+					local _ga1 = buf.buf_push_cstr(out, " in ")
+					local _ga2 = buf.buf_push_bytes(out, gp.ptr as *const u8, gp.len)
+					local _ga3 = buf.buf_ensure_nul(out)
+				end
+			end
+		end
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "chai", 4) or buf.bytes_ieq(tool_ptr, tool_len, "python", 6) or buf.bytes_ieq(tool_ptr, tool_len, "code", 4) then
+		if not json.string_field(&doc, 0, "code", 4, out) or out.len == 0 then
+			buf.buf_clear(out)
+			local _pf = buf.buf_push_cstr(out, "python")
+			return
+		end
+		local i: usize = 0
+		local ls: usize = 0
+		local le: usize = 0
+		local found = false
+		while i <= out.len do
+			if i == out.len or out.ptr[i] == 10 then
+				local s = ls
+				while s < i and (out.ptr[s] == 32 or out.ptr[s] == 9 or out.ptr[s] == 13) do
+					s = s + 1
+				end
+				local e = i
+				if e > s and out.ptr[e - 1] == 13 then
+					e = e - 1
+				end
+				if e > s then
+					ls = s
+					le = e
+					found = true
+					break
+				end
+				ls = i + 1
+			end
+			i = i + 1
+		end
+		if not found then
+			buf.buf_clear(out)
+			local _pr = buf.buf_push_cstr(out, "python")
+			return
+		end
+		local n = le - ls
+		local j: usize = 0
+		while j < n do
+			out.ptr[j] = out.ptr[ls + j]
+			j = j + 1
+		end
+		out.len = n
+		local _fn = buf.buf_ensure_nul(out)
+		return
+	end
+	if buf.bytes_ieq(tool_ptr, tool_len, "subagent", 8) then
+		local tasks_idx = json.json_obj_get(&doc, 0, "tasks", 5)
+		if tasks_idx >= 0 then
+			local ttok = json.json_tok_get(&doc, tasks_idx)
+			if (ttok as u64) ~= 0 and ttok.kind == json.JSON_ARR then
+				if ttok.size > 0 then
+					local tcur: i32 = tasks_idx + 1
+					if tcur >= 0 and (tcur as u32) < doc.count then
+						local tcur_tok = json.json_tok_get(&doc, tcur)
+						if (tcur_tok as u64) ~= 0 and tcur_tok.kind == json.JSON_OBJ then
+							if not json.string_field(&doc, tcur, "description", 11, out) or out.len == 0 then
+								local _stp1 = json.string_field(&doc, tcur, "prompt", 6, out)
+							end
+							truncate_target_line(out)
+							if out.len > 0 and ttok.size > 1 then
+								local _sa = buf.buf_push_cstr(out, " (+")
+								local _sb = buf.buf_push_u64(out, (ttok.size - 1) as u64)
+								local _sc = buf.buf_push_byte(out, 41)
+								local _sd = buf.buf_ensure_nul(out)
+							end
+						end
+					end
+				end
+				return
+			end
+		end
+		if not json.string_field(&doc, 0, "description", 11, out) or out.len == 0 then
+			local _stp2 = json.string_field(&doc, 0, "prompt", 6, out)
+		end
+		truncate_target_line(out)
+		return
+	end
+	if json.string_field(&doc, 0, "path", 4, out) then
+		return
+	end
+	if json.string_field(&doc, 0, "command", 7, out) then
+		truncate_target_line(out)
+		return
+	end
+	local _q = json.string_field(&doc, 0, "query", 5, out)
+end
+
+export function detail_only(out: *const tools.ToolOut): bool
+	if out.is_error == 0 or out.timed_out or out.failure == tools.INTERNAL then return false end
+	return out.detail_only or out.failure == tools.INVALID or out.failure == tools.CANCELLED or
+		(out.failure == tools.COMMAND_FAILED and out.exit_code > 0 and out.exit_code < 124)
+end
+
+function append_tool_card(t: *tui.TuiState, name: *const u8, n: usize, arg: *const u8, arg_len: usize, output: *const buf.Buf, failed: bool, negative: bool, detail: bool, ms: u64, deferred: u64, bytes: u64)
+	local card: tui.TuiToolCard
+	host.mem_zero(&card as *u8, sizeof(tui.TuiToolCard))
+	card.tool_ptr = name; card.tool_len = n
+	card.arg_ptr = arg; card.arg_len = arg_len
+	card.output = output.ptr; card.output_len = output.len
+	card.wall_ms = ms
+	card.deferred = deferred; card.output_bytes = bytes
+	if failed then card.is_error = 1 end
+	card.negative = negative
+	card.detail_only = detail
+	tui.tui_append_tool_call(t, &card)
+end
+
+function replay_tool_card(t: *tui.TuiState, doc: *const json.JsonDoc, record: i32, source: i32, name: *const buf.Buf, target: *const buf.Buf, output: *const buf.Buf)
+	local failed, _valid = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "failed", 6))
+	local negative, _known = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "negative", 8))
+	local detail, _marked = json.json_as_bool_loose(doc, json.json_obj_get(doc, record, "detailOnly", 10))
+	append_tool_card(t, name.ptr, name.len, target.ptr, target.len, output, failed, negative, detail, json.positive_field(doc, record, "wall_ms", 0),
+		json.positive_field(doc, source, "deferred", 0), json.positive_field(doc, source, "outputBytes", 0))
+end
+
+export function tool_result(t: *tui.TuiState, name: *const u8, n: usize, arg: *const u8, arg_len: usize, out: *const tools.ToolOut)
+	append_tool_card(t, name, n, arg, arg_len, &out.text, out.is_error ~= 0, out.negative, detail_only(out), out.wall_ms, 0, 0)
+end
+
+function saved_card(t: *tui.TuiState, doc: *const json.JsonDoc, saved: i32, name: *buf.Buf, target: *buf.Buf, args: *buf.Buf)
+	local _name_ok = json.string_field(doc, saved, "name", 4, name)
+	local _target_ok = json.string_field(doc, saved, "target", 6, target)
+	local _output = json.string_field(doc, saved, "output", 6, args)
+	replay_tool_card(t, doc, saved, saved, name, target, args)
+end
+
+export function response_fields(doc: *const json.JsonDoc, response: i32, model: *buf.Buf, agent: *buf.Buf, ms: *u64): bool
+	local known = json.string_field(doc, response, "responseModel", 13, model)
+	local _agent = json.string_field(doc, response, "agent", 5, agent)
+	ms[0] = json.positive_field(doc, response, "wall_ms", 0)
+	return known
+end
+
+export function mirror_cards(out: *buf.Buf, doc: *const json.JsonDoc): bool
+	local cards = json.json_obj_get(doc, 0, "toolCards", 9)
+	local responses = json.json_obj_get(doc, 0, "responses", 9)
+	if cards >= 0 and doc.toks[cards as usize].kind ~= json.JSON_ARR then return false end
+	if responses >= 0 and doc.toks[responses as usize].kind ~= json.JSON_ARR then return false end
+	local tools = json.json_arr_get(doc, cards, 0)
+	local replies = json.json_arr_get(doc, responses, 0)
+	while tools >= 0 or replies >= 0 do
+		local i = tools
+		if tools < 0 or (replies >= 0 and json.positive_field(doc, replies, "message", 0) < json.positive_field(doc, tools, "message", 0)) then
+			i = replies
+			replies = doc.toks[i as usize].next_sib
+		else tools = doc.toks[i as usize].next_sib end
+		local raw, n = json.json_raw_slice(doc, i)
+		if not journal.append(out, raw, n) then return false end
+	end
+	return true
+end
+
+export function replay_from(t: *tui.TuiState, messages: *const buf.Buf, cards: *const buf.Buf, pos: u64)
+	if t.raw_active == 0 then return end
+	local data: buf.Buf
+	if not buf.buf_init(&data, messages.len + cards.len + 32) then return end
+	defer buf.buf_free(&data)
+	if not buf.buf_push_cstr(&data, "{\"messages\":[") or not buf.buf_push_bytes(&data, messages.ptr, messages.len) or
+		not buf.buf_push_cstr(&data, "],\"toolCards\":[") or not buf.buf_push_bytes(&data, cards.ptr, cards.len) or not buf.buf_push_cstr(&data, "]}") then return end
+	local doc: json.JsonDoc
+	json.json_doc_init(&doc)
+	defer json.json_doc_free(&doc)
+	if json.json_parse(&doc, data.ptr, data.len) then replay_page(t, pos, &doc, true) end
+end
+
+export function format_compaction_notice(out: *buf.Buf, folds: u64, saved: u64, boundary: u64, mode_ptr: *const u8, mode_len: usize): bool
+	local ok = buf.buf_push_cstr(out, "Compacted context: ")
+	if folds > 0 then
+		ok = ok and buf.buf_push_cstr(out, "folded ") and buf.buf_push_u64(out, folds) and buf.buf_push_cstr(out, " spans")
+		if saved > 0 then
+			ok = ok and buf.buf_push_cstr(out, " (~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " tokens saved)")
+		end
+		ok = ok and buf.buf_push_cstr(out, ", ")
+	end
+	ok = ok and buf.buf_push_cstr(out, "boundary #") and buf.buf_push_u64(out, boundary)
+	if (mode_ptr as u64) ~= 0 and mode_len > 0 then
+		ok = ok and buf.buf_push_cstr(out, " (") and buf.buf_push_bytes(out, mode_ptr, mode_len) and buf.buf_push_byte(out, 41)
+	end
+	return ok and buf.buf_push_cstr(out, ". Use /context folds to inspect.")
+end
+
+export function format_peer_compaction_notice(out: *buf.Buf, before: u64, after: u64, saved: u64): bool
+	local ok = buf.buf_push_cstr(out, "Compacted context")
+	if before > 0 and after > 0 then
+		ok = ok and buf.buf_push_cstr(out, ": ") and buf.buf_push_u64(out, before) and
+			buf.buf_push_cstr(out, " -> ") and buf.buf_push_u64(out, after) and buf.buf_push_cstr(out, " tokens")
+		if saved > 0 then
+			ok = ok and buf.buf_push_cstr(out, " (~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " saved)")
+		end
+		return ok and buf.buf_push_byte(out, 46)
+	end
+	if saved > 0 then
+		return ok and buf.buf_push_cstr(out, ": ~") and buf.buf_push_u64(out, saved) and buf.buf_push_cstr(out, " tokens saved.")
+	end
+	return ok and buf.buf_push_cstr(out, " (peer session).")
+end
+
+export function replay_compaction_notice(t: *tui.TuiState, doc: *const json.JsonDoc, obj: i32)
+	local notice: buf.Buf
+	local mode: buf.Buf
+	if not buf.buf_init(&notice, 128) or not buf.buf_init(&mode, 16) then
+		buf.buf_free(&notice); buf.buf_free(&mode); return
+	end
+	defer buf.buf_free(&notice)
+	defer buf.buf_free(&mode)
+	if json.json_obj_get(doc, obj, "peer", 4) >= 0 then
+		local before = json.positive_field(doc, obj, "beforeTokens", 0)
+		local after = json.positive_field(doc, obj, "afterTokens", 0)
+		local saved = json.positive_field(doc, obj, "savedTokens", 0)
+		if format_peer_compaction_notice(&notice, before, after, saved) then
+			tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+		end
+		return
+	end
+	local _m = json.string_field(doc, obj, "mode", 4, &mode)
+	local folds = json.positive_field(doc, obj, "folds", 0)
+	local saved = json.positive_field(doc, obj, "savedTokens", 0)
+	local boundary = json.positive_field(doc, obj, "boundary", 0)
+	if format_compaction_notice(&notice, folds, saved, boundary, mode.ptr, mode.len) then
+		tui.tui_append_notice(t, tui.TUI_NOTIFY_INFO, notice.ptr, notice.len)
+	end
+end
+
+export function replay_page(t: *tui.TuiState, pos: u64, doc: *const json.JsonDoc, replace: bool)
+	if t.raw_active == 0 then return end
+	t.replaying = true
+	defer do t.replaying = false end
+	if replace then tui.tui_clear_transcript(t) end
+	local text: buf.Buf
+	local name: buf.Buf
+	local args: buf.Buf
+	local target: buf.Buf
+	local deferred: buf.Buf
+	local _text = buf.buf_init(&text, 0)
+	local _name = buf.buf_init(&name, 0)
+	local _args = buf.buf_init(&args, 0)
+	local _target = buf.buf_init(&target, 0)
+	local _def = buf.buf_init(&deferred, 0)
+	defer buf.buf_free(&text)
+	defer buf.buf_free(&name)
+	defer buf.buf_free(&args)
+	defer buf.buf_free(&target)
+	defer buf.buf_free(&deferred)
+	local call: i32 = -1
+	if replace and pos > 0 then tui.tui_append_notice_cstr(t, tui.TUI_NOTIFY_INFO, "Scroll up for earlier messages.") end
+	local reply = json.json_arr_get(doc, json.json_obj_get(doc, 0, "responses", 9), 0)
+	local saved = json.json_arr_get(doc, json.json_obj_get(doc, 0, "toolCards", 9), 0)
+	local i = json.json_arr_get(doc, json.json_obj_get(doc, 0, "messages", 8), 0)
+	while i >= 0 or saved >= 0 do
+		local role, n = json.json_raw_slice(doc, json.json_obj_get(doc, i, "role", 4))
+		local _body = json.string_field(doc, i, "content", 7, &text)
+		local assistant = buf.bytes_eq(role, n, "assistant", 9)
+		if assistant then tui.tui_stream_begin(t) end
+		local native: i32 = -1
+		local response: i32 = -1
+		buf.buf_clear(&deferred)
+		while reply >= 0 and json.positive_field(doc, reply, "message", 0) <= pos do
+			if json.positive_field(doc, reply, "message", 0) == pos then response = reply end
+			reply = doc.toks[reply as usize].next_sib
+		end
+		while saved >= 0 and (i < 0 or json.positive_field(doc, saved, "message", 0) <= pos) do
+			if json.json_obj_get(doc, saved, "responseModel", 13) >= 0 then
+				if json.positive_field(doc, saved, "message", 0) == pos then response = saved end
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			if json.json_obj_get(doc, saved, "handoff", 7) >= 0 then
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			if json.json_obj_get(doc, saved, "compaction", 10) >= 0 then
+				replay_compaction_notice(t, doc, saved)
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			if json.json_obj_get(doc, saved, "native", 6) >= 0 then
+				native = saved
+				saved = doc.toks[saved as usize].next_sib
+				continue
+			end
+			local offset = json.positive_field(doc, saved, "offset", 0) as usize
+			if assistant and offset > 0 then
+				local _push = buf.buf_push_bytes(&deferred, &saved as *const u8, 4)
+			else
+				saved_card(t, doc, saved, &name, &target, &args)
+			end
+			saved = doc.toks[saved as usize].next_sib
+		end
+		if i < 0 then break end
+		pos += 1
+		if buf.bytes_eq(role, n, "user", 4) then
+			tui.commit_prompt_to_transcript(t, &text)
+		elseif assistant then
+			if text.len > 0 then tui.tui_stream_delta(t, text.ptr, text.len) end
+			tui.tui_stream_end(t)
+			call = json.json_arr_get(doc, json.json_obj_get(doc, i, "tool_calls", 10), 0)
+			if text.len > 0 then
+				local ms: u64 = 0
+				local _meta = response_fields(doc, response, &name, &args, &ms)
+				tui.tui_response_meta(t, &text, &args, &name, ms)
+			end
+			tui.tui_flush_pending_tools(t)
+			local di: usize = 0
+			local dcnt = deferred.len / 4
+			local dptr = deferred.ptr as *const i32
+			while di < dcnt do
+				local card = dptr[di]
+				saved_card(t, doc, card, &name, &target, &args)
+				di += 1
+			end
+		elseif call >= 0 and buf.bytes_eq(role, n, "tool", 4) then
+			local fn = json.json_obj_get(doc, call, "function", 8)
+			local _nm = json.string_field(doc, fn, "name", 4, &name)
+			local _ag = json.string_field(doc, fn, "arguments", 9, &args)
+			extract_tool_target(name.ptr, name.len, args.ptr, args.len, &target)
+			replay_tool_card(t, doc, native, i, &name, &target, &text)
+			call = doc.toks[call as usize].next_sib
+		end
+		i = doc.toks[i as usize].next_sib
+	end
+end
+
+end

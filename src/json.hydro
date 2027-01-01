@@ -770,6 +770,72 @@ export function json_arr_get(doc: *const JsonDoc, arr_idx: i32, n: u32): i32
 	return cur
 end
 
+// Helper: extract unescaped string arg from JSON object into `out` (NUL-terminated)
+export function string_field(doc: *const JsonDoc, root: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	local idx = json_obj_get(doc, root, key, key_len)
+	if idx < 0 then
+		return false
+	end
+	if not json_unescape(doc, idx, out) then
+		return false
+	end
+	return buf.buf_ensure_nul(out)
+end
+
+// Extract path/cwd string rejecting embedded NUL bytes (prevents C-string path smuggling).
+export function extract_path_arg(doc: *const JsonDoc, root: i32, key: *const u8, key_len: usize, out: *buf.Buf): bool
+	if not string_field(doc, root, key, key_len, out) or out.len == 0 then
+		return false
+	end
+	local i: usize = 0
+	while i < out.len do
+		if out.ptr[i] == 0 then
+			return false
+		end
+		i = i + 1
+	end
+	return true
+end
+
+// Extract a JSON string token at idx as a validated non-empty path (no embedded NUL).
+export function extract_path_at(doc: *const JsonDoc, idx: i32, out: *buf.Buf): bool
+	buf.buf_clear(out)
+	if idx < 0 then
+		return false
+	end
+	local tok = json_tok_get(doc, idx)
+	if (tok as u64) == 0 or tok.kind ~= JSON_STR then
+		return false
+	end
+	if not json_unescape(doc, idx, out) or out.len == 0 then
+		buf.buf_clear(out)
+		return false
+	end
+	local i: usize = 0
+	while i < out.len do
+		if out.ptr[i] == 0 then
+			buf.buf_clear(out)
+			return false
+		end
+		i = i + 1
+	end
+	if not buf.buf_ensure_nul(out) then
+		buf.buf_clear(out)
+		return false
+	end
+	return true
+end
+
+export function positive_field(doc: *const JsonDoc, item: i32, key: *const u8, fallback: u64): u64
+	local idx = json_obj_get(doc, item, key, buf.cstr_len(key))
+	if idx >= 0 then
+		local value, ok = json_as_i64_loose(doc, idx)
+		if ok and value > 0 then return value as u64 end
+	end
+	return fallback
+end
+
 function trim_ws(ptr: *const u8, len: usize): (*const u8, usize)
 	local s: usize = 0
 	local e = len
