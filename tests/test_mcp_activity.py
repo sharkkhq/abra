@@ -433,6 +433,131 @@ def tool_cards(cmd, work):
         replayed.close()
 
 
+def wait_cap_delegation(cmd, work, server):
+    setup(work, server)
+    (work / '.abra/settings.toml').write_text('[subagents]\nmax_parallel = 2\n')
+    rd, wr = os.pipe()
+    env = {'HOME': str(work), 'PATH': os.environ['PATH'], 'ABRA_BRIDGE_GENERATION': '77777'}
+    proc = subprocess.Popen([*cmd, 'mcp', '--subagents', '--wait-cap-ms', '300',
+                             '--activity-pipe', f'/proc/{os.getpid()}/fd/{wr}'],
+                            cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    pending, events = bytearray(), bytearray()
+    deadline = time.monotonic() + 25
+    job_frames = []
+
+    def send(*calls):
+        proc.stdin.write(b''.join(map(line, calls)))
+        proc.stdin.flush()
+
+    def reply():
+        return next_reply(proc.stdout, pending, deadline)
+
+    def drain_jobs(predicate):
+        while time.monotonic() < deadline:
+            if predicate(job_frames):
+                return job_frames[-1]
+            event = next_reply(activity_file, events, deadline)
+            if event.get('bridge') == 'jobs':
+                job_frames.append(event)
+        raise AssertionError(f'bridge jobs predicate timed out: {job_frames}')
+
+    try:
+        with os.fdopen(rd, 'rb') as activity_file:
+            task = dict(prompt='Check parser', model='fixture/example', readonly=True)
+            send(dict(jsonrpc='2.0', id=0, method='initialize'))
+            assert reply()['id'] == 0
+
+            # 1. Capped collect on an explicit background job returns a renewable
+            # running snapshot well before a large caller timeout, keeping the job alive.
+            server.release.clear()
+            send(rpc('bg-start', 'subagent', tasks=[task], background=True))
+            started = content(reply())
+            assert 'running 0/1' in started, started
+            job = int(started.split()[0].split('=')[1])
+            drain_jobs(lambda fs: any(f['running'] == 1 and f['uncollected'] == 0 for f in fs))
+
+            before = time.monotonic()
+            send(rpc('bg-collect-cap', 'subagent', job=job, action='collect', timeout=60))
+            snap = reply()
+            elapsed = time.monotonic() - before
+            assert snap['id'] == 'bg-collect-cap' and not snap['result']['isError'], snap
+            assert elapsed < 5.0 and 'running 0/1' in content(snap), (elapsed, snap)
+            assert f'wait(job={job})' in content(snap), snap
+
+            # Job finishes while detached -> bridge reports uncollected=1 and readyJobs=[job].
+            server.release.set()
+            drain_jobs(lambda fs: any(f['running'] == 0 and f['uncollected'] == 1 and f['readyJobs'] == [job] for f in fs))
+            send(rpc('bg-collect-done', 'wait', job=job))
+            collected = reply()
+            assert collected['id'] == 'bg-collect-done' and not collected['result']['isError']
+            assert 'Parser ready.' in content(collected), collected
+            drain_jobs(lambda fs: fs and fs[-1]['running'] == 0 and fs[-1]['uncollected'] == 0 and fs[-1]['readyJobs'] == [])
+
+            # 2. Synchronous subagent cancelled BEFORE cap -> kills worker (preserves cancellation).
+            server.release.clear()
+            send(rpc('sync-cancel', 'subagent', tasks=[task]))
+            child_pid = None
+            while child_pid is None:
+                ev = next_reply(activity_file, events, deadline)
+                if ev.get('bridge') == 'jobs':
+                    job_frames.append(ev)
+                elif ev.get('activity') == 'subagent':
+                    child_pid = ev['id']
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='sync-cancel')))
+            while Path(f'/proc/{child_pid}').exists():
+                assert time.monotonic() < deadline, f'cancelled auto_bg subagent leaked {child_pid}'
+                time.sleep(.01)
+            drain_jobs(lambda fs: fs and fs[-1]['running'] == 0 and fs[-1]['uncollected'] == 0 and fs[-1]['waiters'] == 0)
+
+            # 3. Synchronous subagent exceeding cap -> promotes to background with running snapshot.
+            server.release.clear()
+            send(rpc('sync-promote', 'subagent', tasks=[task]))
+            promoted = reply()
+            assert promoted['id'] == 'sync-promote' and not promoted['result']['isError'], promoted
+            ptxt = content(promoted)
+            assert 'running 0/1' in ptxt and 'Still running; call wait(job=' in ptxt, ptxt
+            pjob = int(ptxt.split()[0].split('=')[1])
+            # Once promoted, cancelling a waiter only detaches without killing the job.
+            send(rpc('wait-detach', 'wait', job=pjob))
+            drain_jobs(lambda fs: fs and fs[-1]['waiters'] == 1)
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId='wait-detach')))
+            drain_jobs(lambda fs: fs and fs[-1]['waiters'] == 0 and fs[-1]['running'] == 1)
+            server.release.set()
+            drain_jobs(lambda fs: fs and fs[-1]['running'] == 0 and fs[-1]['uncollected'] == 1 and pjob in fs[-1]['readyJobs'])
+            send(rpc('collect-promoted', 'wait', job=pjob))
+            done = reply()
+            assert done['id'] == 'collect-promoted' and not done['result']['isError'] and 'Parser ready.' in content(done), done
+            assert done['result'].get('_meta', {}).get('abra/outcome') == 'completed', done
+            drain_jobs(lambda fs: fs and fs[-1]['running'] == 0 and fs[-1]['uncollected'] == 0)
+
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+
+            # 4. Synchronous subagent completing before a generous cap preserves outcome metadata.
+            fast_calls = [dict(jsonrpc='2.0', id=0, method='initialize'), rpc('fast', 'subagent', tasks=[task])]
+            fast_run = subprocess.run([*cmd, 'mcp', '--subagents', '--wait-cap-ms', '5000'], cwd=work,
+                                      env={'HOME': str(work), 'PATH': os.environ['PATH']},
+                                      input=b''.join(map(line, fast_calls)), capture_output=True, check=True, timeout=15)
+            fast_replies = {r['id']: r for r in map(json.loads, fast_run.stdout.splitlines())}
+            fast = fast_replies['fast']
+            assert not fast['result']['isError'] and 'Parser ready.' in content(fast), fast
+            assert fast['result'].get('_meta', {}).get('abra/outcome') == 'completed', fast
+
+            # 5. Invalid --wait-cap-ms CLI values are rejected with exit code 2.
+            for bad in (['--wait-cap-ms'], ['--wait-cap-ms', 'abc'], ['--wait-cap-ms', '-5']):
+                bad_run = subprocess.run([*cmd, 'mcp', *bad], cwd=work,
+                                         env={'HOME': str(work), 'PATH': os.environ['PATH']},
+                                         input=b'', capture_output=True, timeout=5)
+                assert bad_run.returncode == 2, (bad, bad_run.returncode, bad_run.stderr)
+    finally:
+        server.release.set()
+        os.close(wr)
+        if proc.poll() is None:
+            proc.stdout.close()
+            proc.wait(timeout=5)
+        server.shutdown()
+
+
 if __name__ == '__main__':
     if sys.argv[1] == '--peer':
         sys.exit(copilot())
@@ -445,4 +570,6 @@ if __name__ == '__main__':
         tool_cards(command, Path(tmp))
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as server:
         delegation(command, Path(tmp), server)
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as server:
+        wait_cap_delegation(command, Path(tmp), server)
     print('PASS MCP activity framing:', *command)

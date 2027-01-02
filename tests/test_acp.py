@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real CLI protocol against a local stdio peer, without credentials."""
+import http.server
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import urllib.request
 
@@ -162,6 +164,11 @@ def peer():
             assert 'abra MCP' in params['_meta']['antigravity']['systemPrompt']['append']
             readonly = '--readonly' in server['args']
             guidance = params['_meta']['antigravity']['systemPrompt']['append']
+            assert 'background=true' in guidance and 'action="collect"' in guidance and 'synchronously' not in guidance, guidance
+            if os.environ.get('ABRA_ACP_MCP_WAIT_CAP_MS') != '0':
+                assert '--wait-cap-ms' in server['args'], server['args']
+                cap_arg = server['args'][server['args'].index('--wait-cap-ms') + 1]
+                assert int(cap_arg) > 0, cap_arg
             if '--recall' in server['args']:
                 assert "read(path='session:N')" in guidance and "grep(path='session:'" in guidance
             native_guidance = 'invoke_subagent' in guidance
@@ -179,6 +186,93 @@ def peer():
             result = {'sessionId': sid}
         elif method == 'session/prompt':
             text = ''.join(block['text'] for block in params['prompt'] if block['type'] == 'text')
+            if text.endswith('native-pending-delegation'):
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='tool_call', toolCallId='native-sub-1', name='invoke_subagent',
+                    status='in_progress', rawInput=dict(TypeName='self', Role='Worker', Prompt='Work'))))
+                send(method='session/update', params=dict(sessionId=sid, update=dict(
+                    sessionUpdate='agent_message_chunk', content=dict(type='text', text='Waiting for native worker.'))))
+                send(id=req['id'], result=dict(stopReason='end_turn'))
+                continue
+            if os.environ.get('ABRA_TEST_DETACHED_MODE') and mcp_server is not None:
+                mode = os.environ['ABRA_TEST_DETACHED_MODE']
+                if 'mcp_proc' not in locals():
+                    mcp_env = dict(os.environ)
+                    for item in mcp_server['env']:
+                        mcp_env[item['name']] = item['value']
+                    runner = json.loads(os.environ['ABRA_TEST_MCP_RUNNER'])
+                    mcp_proc = subprocess.Popen([*runner, *mcp_server['args']], cwd=os.getcwd(), env=mcp_env,
+                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    mcp_pending = bytearray()
+                    mcp_id = 0
+                    detached_job = None
+                    wake_prompts = []
+
+                def mcp_call(method_name, params_obj=None):
+                    nonlocal mcp_id
+                    mcp_id += 1
+                    rid = mcp_id
+                    msg = dict(jsonrpc='2.0', id=rid, method=method_name)
+                    if params_obj is not None:
+                        msg['params'] = params_obj
+                    mcp_proc.stdin.write((json.dumps(msg) + '\n').encode())
+                    mcp_proc.stdin.flush()
+                    deadline = time.monotonic() + 15
+                    while b'\n' not in mcp_pending:
+                        ready, _, _ = select.select([mcp_proc.stdout], [], [], max(0, deadline - time.monotonic()))
+                        assert ready, 'mcp reply timeout'
+                        chunk = os.read(mcp_proc.stdout.fileno(), 65536)
+                        assert chunk, 'mcp stdout closed'
+                        mcp_pending.extend(chunk)
+                    raw, _, rest = mcp_pending.partition(b'\n')
+                    mcp_pending[:] = rest
+                    rep = json.loads(raw)
+                    assert rep['id'] == rid, rep
+                    return rep
+
+                if detached_job is None:
+                    mcp_call('initialize', {})
+                    mcp_call('tools/list', {})
+                    task = dict(prompt='Check parser', model='fixture/example', readonly=True)
+                    rep = mcp_call('tools/call', dict(name='subagent', arguments=dict(tasks=[task], background=True)))
+                    body = rep['result']['content'][0]['text']
+                    detached_job = int(body.split()[0].split('=')[1])
+                    if mode in ('cancel-wait', 'collect'):
+                        Path('detached-started').write_text(str(detached_job))
+                    send(method='session/update', params=dict(sessionId=sid, update=dict(
+                        sessionUpdate='agent_message_chunk', content=dict(type='text', text='Waiting for detached job.'))))
+                    if mode == 'collect':
+                        # Emit end_turn + a buffered reverse ping in one flush so we also
+                        # verify buffered reverse requests are serviced during detached wait.
+                        out_lines = (
+                            json.dumps(dict(jsonrpc='2.0', id=req['id'], result=dict(
+                                stopReason='end_turn', usage=dict(inputTokens=100, outputTokens=20)))) + '\n' +
+                            json.dumps(dict(jsonrpc='2.0', id=909, method='ping', params={})) + '\n'
+                        )
+                        sys.stdout.write(out_lines)
+                        sys.stdout.flush()
+                        pong = json.loads(sys.stdin.readline())
+                        assert pong['id'] == 909, pong
+                        continue
+                    send(id=req['id'], result=dict(stopReason='end_turn'))
+                    continue
+                else:
+                    wake_prompts.append(text)
+                    Path('wake-prompts.json').write_text(json.dumps(wake_prompts))
+                    if mode == 'collect':
+                        assert f'job={detached_job}' in text and 'Do not repeat already completed work' in text, text
+                        rep = mcp_call('tools/call', dict(name='wait', arguments=dict(job=detached_job)))
+                        out = rep['result']['content'][0]['text']
+                        assert 'Parser ready.' in out, out
+                        send(method='session/update', params=dict(sessionId=sid, update=dict(
+                            sessionUpdate='agent_message_chunk', content=dict(type='text', text='COLLECTED_OK'))))
+                        send(id=req['id'], result=dict(stopReason='end_turn', usage=dict(inputTokens=50, outputTokens=10)))
+                        continue
+                    elif mode == 'ignore':
+                        send(method='session/update', params=dict(sessionId=sid, update=dict(
+                            sessionUpdate='agent_message_chunk', content=dict(type='text', text='Ignoring wakeup.'))))
+                        send(id=req['id'], result=dict(stopReason='end_turn'))
+                        continue
             if text.endswith('first A'):
                 send(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate='usage_update', used=100, size=333333)))
             if os.environ.get('ABRA_TEST_RECALL') and mcp_server is not None:
@@ -996,6 +1090,140 @@ def token_accounting(cmd, env):
             assert metrics['output_tokens'] == out_tok, metrics
 
 
+def delegation_wakeup_and_incomplete(cmd, env):
+    from test_mcp_activity import DelegationProvider
+    from test_activity import setup as setup_fixture
+
+    # 1. Native pending invoke_subagent at end_turn must fail closed (never silent completion).
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        local_env = dict(env, HOME=tmp)
+        proc = subprocess.run([*cmd, '--subagents', '--mode', 'json', '--provider', 'acp', '-p', 'native-pending-delegation'],
+                              cwd=work, env=local_env, timeout=15, capture_output=True, text=True)
+        assert proc.returncode != 0, (proc.returncode, proc.stdout, proc.stderr)
+        events = [json.loads(row) for row in proc.stdout.splitlines() if row.strip()]
+        assert any(e.get('type') == 'error' and 'outstanding delegated work' in e.get('text', '') for e in events), events
+        assert not any(e.get('type') == 'agent_settled' for e in events), events
+
+    # 2. Detached MCP background subagent triggers automatic wait + wakeup + collection,
+    #    services buffered reverse requests while waiting, and preserves token accounting.
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as srv:
+        work = Path(tmp)
+        setup_fixture(work, srv)
+        srv.release.clear()
+        stop_watch = threading.Event()
+        def release_after_detached():
+            while not stop_watch.is_set() and not (work / 'detached-started').exists():
+                time.sleep(0.01)
+            if not stop_watch.is_set():
+                time.sleep(0.15)
+                srv.release.set()
+        watcher = threading.Thread(target=release_after_detached, daemon=True)
+        watcher.start()
+        try:
+            local_env = dict(env, HOME=tmp, ABRA_TEST_DETACHED_MODE='collect',
+                             ABRA_TEST_MCP_RUNNER=json.dumps(cmd), ABRA_ACP_MCP_WAIT_CAP_MS='400')
+            proc = subprocess.run([*cmd, '--subagents', '--mode', 'json', '--provider', 'acp', '-p', 'run detached'],
+                                  cwd=work, env=local_env, timeout=20, capture_output=True, text=True)
+        finally:
+            stop_watch.set()
+            srv.release.set()
+            watcher.join(timeout=2)
+            srv.shutdown()
+        assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+        events = [json.loads(row) for row in proc.stdout.splitlines() if row.strip()]
+        assert any(e.get('type') == 'assistant_message' and 'COLLECTED_OK' in e.get('text', '') for e in events), events
+        metrics, = [e for e in events if e.get('type') == 'request_metrics']
+        assert metrics['input_tokens'] == 150 and metrics['output_tokens'] == 30, metrics
+        wakes = json.loads((work / 'wake-prompts.json').read_text())
+        assert len(wakes) == 1 and 'Do not repeat already completed work' in wakes[0], wakes
+
+    # 3. Peer ignoring wakeup leaves MCP job uncollected -> stops after 1 stalled wakeup and fails closed (uncertain).
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as srv:
+        work = Path(tmp)
+        setup_fixture(work, srv)
+        srv.release.set()
+        try:
+            local_env = dict(env, HOME=tmp, ABRA_TEST_DETACHED_MODE='ignore',
+                             ABRA_TEST_MCP_RUNNER=json.dumps(cmd), ABRA_ACP_MCP_WAIT_CAP_MS='400')
+            # Verify both CLI json mode and serve mode mark uncertain / non-ok.
+            proc = subprocess.run([*cmd, '--subagents', '--mode', 'json', '--provider', 'acp', '-p', 'ignore detached'],
+                                  cwd=work, env=local_env, timeout=20, capture_output=True, text=True)
+            assert proc.returncode != 0, (proc.returncode, proc.stdout, proc.stderr)
+            events = [json.loads(row) for row in proc.stdout.splitlines() if row.strip()]
+            assert any(e.get('type') == 'error' and 'outstanding delegated work' in e.get('text', '') for e in events), events
+            assert not any(e.get('type') == 'agent_settled' for e in events), events
+            wakes = json.loads((work / 'wake-prompts.json').read_text())
+            assert len(wakes) == 1, wakes
+
+            # Also verify serve mode marks session uncertain and done ok=false.
+            (work / 'wake-prompts.json').unlink()
+            sproc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test',
+                                      '--provider', 'acp', '--no-plugins'],
+                                     cwd=work, env=local_env, stderr=subprocess.PIPE, text=True)
+            try:
+                line = sproc.stderr.readline()
+                url = re.search(r'http://127\.0\.0\.1:\d+', line).group(0)
+                def post(path, **body):
+                    req = urllib.request.Request(url + '/v1/sessions' + path, json.dumps(body).encode(),
+                                                 {'Authorization': 'Bearer local-test', 'Content-Type': 'application/json'})
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        return r.read().decode()
+                sid = json.loads(post('', cwd=str(work)))['id']
+                sse = post(f'/{sid}/prompt', message='ignore detached', stream=True)
+                assert 'outstanding delegated work' in sse, sse
+                assert '"ok":false' in sse, sse
+                req = urllib.request.Request(url + f'/v1/sessions/{sid}', headers={'Authorization': 'Bearer local-test'})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    meta = json.loads(r.read().decode())
+                assert meta['uncertain'] is True, meta
+            finally:
+                sproc.terminate()
+                sproc.wait(timeout=5)
+        finally:
+            srv.shutdown()
+
+    # 4. Cancellation while waiting for a detached MCP background subagent cancels cleanly without wakeup.
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelegationProvider) as srv:
+        work = Path(tmp)
+        setup_fixture(work, srv)
+        srv.release.clear()
+        local_env = dict(env, HOME=tmp, ABRA_TEST_DETACHED_MODE='cancel-wait',
+                         ABRA_TEST_MCP_RUNNER=json.dumps(cmd), ABRA_ACP_MCP_WAIT_CAP_MS='400')
+        sproc = subprocess.Popen([*cmd, 'serve', '--port', '0', '--token', 'local-test',
+                                  '--provider', 'acp', '--no-plugins'],
+                                 cwd=work, env=local_env, stderr=subprocess.PIPE, text=True)
+        try:
+            line = sproc.stderr.readline()
+            url = re.search(r'http://127\.0\.0\.1:\d+', line).group(0)
+            def post(path, **body):
+                req = urllib.request.Request(url + '/v1/sessions' + path, json.dumps(body).encode(),
+                                             {'Authorization': 'Bearer local-test', 'Content-Type': 'application/json'})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return r.read().decode()
+            sid = json.loads(post('', cwd=str(work)))['id']
+            result_box = {}
+            def run_prompt():
+                result_box['sse'] = post(f'/{sid}/prompt', message='cancel detached', stream=True)
+            t = threading.Thread(target=run_prompt)
+            t.start()
+            deadline = time.monotonic() + 10
+            while not (work / 'detached-started').exists():
+                assert time.monotonic() < deadline, 'detached job never started'
+                time.sleep(0.02)
+            time.sleep(0.15)
+            post(f'/{sid}/abort')
+            t.join(timeout=10)
+            assert not t.is_alive(), 'cancelled detached wait hung'
+            assert not (work / 'wake-prompts.json').exists(), 'wakeup sent after cancel'
+            assert '"ok":false' in result_box.get('sse', ''), result_box
+        finally:
+            srv.release.set()
+            sproc.terminate()
+            sproc.wait(timeout=5)
+            srv.shutdown()
+
+
 def main():
     cmd = [*sys.argv[1:-1], str(Path(sys.argv[-1]).resolve())]
     with tempfile.TemporaryDirectory() as tmp:
@@ -1003,6 +1231,7 @@ def main():
         env = dict(PATH=os.environ['PATH'], HOME=tmp, ABRA_ACP_CMD=str(Path(__file__).resolve()))
         token_accounting(cmd, env)
         bridge_lifecycle(cmd, work, env)
+        delegation_wakeup_and_incomplete(cmd, env)
         native_tools(cmd, work, env)
         with tempfile.TemporaryDirectory() as driver_dir:
             resume_acp(cmd, Path(driver_dir), env)
