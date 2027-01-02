@@ -42,7 +42,11 @@ export function track_call(pending: *buf.Buf, id: *const buf.Buf, name: *buf.Buf
 	while i < count do
 		local c = &calls[i]
 		if buf.bytes_eq(c.id.ptr, c.id.len, id.ptr, id.len) then
-			if name.len == 0 then local _n = buf.buf_push_bytes(name, c.name.ptr, c.name.len) end
+			if name.len == 0 then local _n = buf.buf_push_bytes(name, c.name.ptr, c.name.len)
+			elseif c.name.len == 0 or buf.bytes_eq(c.name.ptr, c.name.len, "tool", 4) then
+				buf.buf_clear(&c.name)
+				local _cn = buf.buf_push_bytes(&c.name, name.ptr, name.len)
+			end
 			if target.len == 0 then local _t = buf.buf_push_bytes(target, c.target.ptr, c.target.len) end
 			if background then c.background = true end
 			local started = c.started
@@ -72,6 +76,18 @@ export function foreground_busy(pending: *const buf.Buf, closed: bool): bool
 	for i in 0 ..< pending.len / sizeof(PendingCall) do
 		// A dead coordinator cannot deliver a missing completion frame.
 		if not calls[i].background and not (calls[i].direct and closed) then return true end
+	end
+	return false
+end
+
+export function has_outstanding_delegation(pending: *const buf.Buf): bool
+	local calls = pending.ptr as *PendingCall
+	for i in 0 ..< pending.len / sizeof(PendingCall) do
+		if not (calls[i].direct and calls[i].background) and
+			(buf.bytes_ieq(calls[i].name.ptr, calls[i].name.len, "subagent", 8) or
+			 buf.bytes_ieq(calls[i].name.ptr, calls[i].name.len, "task", 4)) then
+			return true
+		end
 	end
 	return false
 end

@@ -1905,6 +1905,15 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 		ok = ok and buf.buf_push_cstr(&params, ",\"--activity-pipe\",\"/proc/") and buf.buf_push_i64(&params, host.proc_getpid()) and
 			buf.buf_push_cstr(&params, "/fd/") and buf.buf_push_i64(&params, c.activity_rd) and buf.buf_push_byte(&params, 34)
 	end
+	// Antigravity caps MCP tool calls at 180s; background jobs and collectors
+	// need a renewable deadline instead of a silent session drop.
+	if not c.copilot then
+		local wait_cap_ms, cap_ok = _idle_ms(c.envp, "ABRA_ACP_MCP_WAIT_CAP_MS", 120000)
+		if cap_ok and wait_cap_ms > 0 then
+			ok = ok and buf.buf_push_cstr(&params, ",\"--wait-cap-ms\",\"") and buf.buf_push_u64(&params, wait_cap_ms) and
+				buf.buf_push_byte(&params, 34)
+		end
+	end
 	if c.recall_path.len > 0 then
 		ok = ok and buf.buf_push_cstr(&params, ",\"--recall\",")
 		ok = ok and buf.buf_push_json_str(&params, c.recall_path.ptr as *const u8, c.recall_path.len)
@@ -1959,9 +1968,9 @@ function _start_session(c: *AcpClient, readonly_mode: u32, envp: *const u64): bo
 		ok = ok and built and buf.buf_push_bytes(&instructions, c.sys_prompt.ptr, c.sys_prompt.len)
 		if c.recall_boundary > 0 then ok = ok and buf.buf_push_cstr(&instructions, _recall_guidance()) end
 		if _native_delegation_allowed(c) then
-			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks; call it synchronously (pass parallel tasks in one call) or use action=collect, which waits until completion. Do not use schedule to poll subagents or emit progress-only updates while waiting. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse the abra MCP server for workspace tools. Call its tools with call_mcp_tool (ServerName: abra). For Gemini delegation prefer invoke_subagent (TypeName: self, Workspace: inherit). Wait for results before ending the turn. Use abra MCP subagent for other providers, Abra agents or read-only tasks: pass parallel tasks in one call with background=true, then collect with wait(job=...) or subagent(job=..., action=\"collect\"), calling again if it returns a running snapshot before completion. Do not use schedule to poll subagents or emit progress-only updates while waiting. Never delegate recursively. Subagents must also use Abra MCP for workspace tools. Do not use other built-in workspace tools.")
 		else
-			ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). Call abra MCP subagent synchronously (pass parallel tasks in one call) or use action=collect, which waits until completion. Do not use schedule to poll subagents or emit progress-only updates while waiting. Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
+			ok = ok and buf.buf_push_cstr(&instructions, "\nUse only the abra MCP server for workspace tools and delegation. Call its tools with call_mcp_tool (ServerName: abra). For abra MCP subagent, pass parallel tasks in one call with background=true, then collect with wait(job=...) or subagent(job=..., action=\"collect\"), calling again if it returns a running snapshot before completion. Wait for all delegated results before ending the turn. Do not use schedule to poll subagents or emit progress-only updates while waiting. Use the tools it offers; do not fall back to built-in tools. If a needed tool is unavailable, report that.")
 		end
 		ok = ok and buf.buf_push_json_str(&params, instructions.ptr, instructions.len) and buf.buf_push_cstr(&params, "}}}")
 	end
@@ -2464,6 +2473,23 @@ function _activity_drain(c: *AcpClient, req: *AcpPromptReq, stream: *MessageStre
 					local gen = _get_num(&doc, 0, "generation")
 					local pid = _get_num(&doc, 0, "pid")
 					bridge.observe(&c.bridge_state, gen, pid, p, size, _get_num(&doc, 0, "count"))
+					if buf.bytes_eq(p, size, "jobs", 4) then
+						local ready: [8]u64
+						local rc: u64 = 0
+						local arr = _get(&doc, 0, "readyJobs")
+						if arr >= 0 then
+							while rc < 8 do
+								local jidx = json.json_arr_get(&doc, arr, rc as u32)
+								if jidx < 0 then break end
+								local jv, jok = json.json_as_i64_loose(&doc, jidx)
+								if not jok or jv < 0 then break end
+								ready[rc as usize] = jv as u64
+								rc += 1
+							end
+						end
+						bridge.observe_jobs(&c.bridge_state, gen, pid, _get_num(&doc, 0, "running"),
+							_get_num(&doc, 0, "uncollected"), _get_num(&doc, 0, "waiters"), &ready[0], rc)
+					end
 					if c.control_id ~= 0 and buf.bytes_eq(p, size, "reply", 5) and not c.bridge_state.closed and
 						gen == c.bridge_state.generation and pid == c.bridge_state.pid and _get_num(&doc, 0, "request") == c.control_id then
 						c.control_ok = json.json_unescape(&doc, _get(&doc, 0, "text"), c.control_out) and _get_num(&doc, 0, "ok") == 1
@@ -3014,6 +3040,21 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 	local idle_warned = false
 	local was_busy = false
 	local cancel_until: u64 = 0
+	// Token totals of superseded wakeup rounds; the caller sees one turn.
+	local wakeups: u32 = 0
+	local prior_in: u64 = 0
+	local prior_out: u64 = 0
+	local prior_cached: u64 = 0
+	defer do
+		req.prompt_tokens += prior_in
+		req.completion_tokens += prior_out
+		req.cached_tokens += prior_cached
+	end
+	// A repeated uncollected snapshot must not loop; fall through instead.
+	local prev_wakeup_valid = false
+	local prev_uncollected: u64 = 0
+	local prev_ready_count: u64 = 0
+	local prev_ready: [8]u64
 	while true do
 		_drain_stderr(c)
 		stream.activity_seen = false
@@ -3051,6 +3092,7 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			end
 		end
 		local ls = _next_line(c, &line)
+		local woke = false
 		while ls > 0 do
 			local ps = _process_prompt_line(c, req, &line, pid_req, &stream)
 			if ps > 0 then
@@ -3058,6 +3100,179 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 					_bridge_finish(c, req, &stream, sent + 300000000)
 					if c.bridge_missing and not warned and c.on_warning ~= nil then c.on_warning(c.update_ctx, bridge.warning(state), false) end
 				end
+				// The peer ended its turn while detached Abra MCP background jobs
+				// still run or hold uncollected results. Waiting for them here keeps
+				// the session alive instead of dropping it with work outstanding.
+				if cancel_until == 0 and buf.bytes_eq(c.last_stop_reason.ptr, c.last_stop_reason.len, "end_turn", 8) and
+					not state.closed and bridge.outstanding_jobs(state) and wakeups < 4 then
+					_activity_drain(c, req, &stream)
+					if state.bg_running > 0 and not state.closed then
+						while state.bg_running > 0 and not state.closed do
+							progress.set_phase(c.progress, progress.PHASE_WAITING_TOOL)
+							_drain_stderr(c)
+							_activity_drain(c, req, &stream)
+							if state.bg_running == 0 or state.closed then break end
+							local aborted = (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0
+							if not aborted and progress.tick(c.progress) then
+								aborted = true
+								if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
+							end
+							if aborted then
+								if (c.progress as u64) ~= 0 and c.progress.steered then
+									// Steering keeps the warm peer and the running jobs.
+									return true
+								end
+								progress.ack_cancel(c.progress)
+								_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							// Drain any buffered peer reverse requests/updates before polling.
+							local wl = _next_line(c, &line)
+							while wl > 0 do
+								local wp = _process_prompt_line(c, req, &line, 0, &stream)
+								if wp < 0 then
+									_terminate_child(c)
+									return false
+								end
+								wl = _next_line(c, &line)
+							end
+							if wl < 0 then
+								_set_error_cstr(c, "out of memory reading ACP response" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							if not _terminals_pump(c) then
+								_terminate_child(c)
+								return false
+							end
+							local wpr = poll.wait(&c.poller, &event, 1, progress.WAIT_MS)
+							if wpr == -4 or wpr == 0 then continue end
+							if wpr < 0 then
+								_set_error_cstr(c, "ACP prompt poll failed" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							if event.user_data ~= 0 then continue end
+							local nr = host.fd_read(c.rd_fd, &chunk[0], 8192)
+							if nr <= 0 and nr ~= -4 and nr ~= -11 and nr ~= -35 then
+								c.transport_dead = 1
+								_set_error_cstr(c, "ACP process closed stdout" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							if nr > 0 and not buf.buf_push_bytes(&c.rx, &chunk[0] as *const u8, nr as usize) then
+								_set_error_cstr(c, "out of memory" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+						end
+					end
+					local pre_aborted = (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0
+					if not pre_aborted and progress.tick(c.progress) then
+						pre_aborted = true
+						if (req.aborted_ptr as u64) ~= 0 then req.aborted_ptr[0] = 1 end
+					end
+					if pre_aborted then
+						if (c.progress as u64) ~= 0 and c.progress.steered then return true end
+						progress.ack_cancel(c.progress)
+						_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+						_terminate_child(c)
+						return false
+					end
+					if not state.closed and state.bg_uncollected > 0 then
+						local stalled = prev_wakeup_valid and prev_uncollected == state.bg_uncollected and
+							prev_ready_count == state.ready_count
+						if stalled then
+							for i in 0 ..< state.ready_count as usize do
+								if prev_ready[i] ~= state.ready_jobs[i] then stalled = false end
+							end
+						end
+						if not stalled then
+							prev_wakeup_valid = true
+							prev_uncollected = state.bg_uncollected
+							prev_ready_count = state.ready_count
+							for i in 0 ..< state.ready_count as usize do prev_ready[i] = state.ready_jobs[i] end
+							wakeups += 1
+							prior_in += req.prompt_tokens
+							prior_out += req.completion_tokens
+							prior_cached += req.cached_tokens
+							req.prompt_tokens = 0
+							req.completion_tokens = 0
+							req.cached_tokens = 0
+							_emit_message_end(c, req, &stream)
+							if (req.aborted_ptr as u64) ~= 0 and req.aborted_ptr[0] ~= 0 then
+								if (c.progress as u64) ~= 0 and c.progress.steered then return true end
+								progress.ack_cancel(c.progress)
+								_set_error_cstr(c, "ACP prompt cancelled" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							if req.out_text.len > 0 then stream.between = true end
+							local text: buf.Buf
+							if not buf.buf_init(&text, 256) then
+								_set_error_cstr(c, "out of memory" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							local tok = buf.buf_push_cstr(&text, "Delegated Abra MCP subagent job(s) completed with uncollected results (")
+							for i in 0 ..< state.ready_count as usize do
+								if i > 0 then tok = tok and buf.buf_push_cstr(&text, ", ") end
+								tok = tok and buf.buf_push_cstr(&text, "job=") and buf.buf_push_u64(&text, state.ready_jobs[i])
+							end
+							tok = tok and buf.buf_push_cstr(&text, "). Call wait(job=...) or subagent(job=..., action=\"collect\") to collect their results and complete the turn. Do not repeat already completed work.")
+							if not tok then
+								buf.buf_free(&text)
+								_set_error_cstr(c, "out of memory" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							local wreq: buf.Buf
+							if not buf.buf_init(&wreq, text.len + c.session_id.len + 256) then
+								buf.buf_free(&text)
+								_set_error_cstr(c, "out of memory" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							local pid_wake = c.next_id
+							c.next_id += 1
+							local wok = buf.buf_push_cstr(&wreq, "{\"jsonrpc\":\"2.0\",\"id\":") and buf.buf_push_u64(&wreq, pid_wake)
+							wok = wok and buf.buf_push_cstr(&wreq, ",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+							wok = wok and buf.buf_push_json_str(&wreq, c.session_id.ptr as *const u8, c.session_id.len)
+							wok = wok and buf.buf_push_cstr(&wreq, ",\"prompt\":[{\"type\":\"text\",\"text\":")
+							wok = wok and buf.buf_push_json_str(&wreq, text.ptr, text.len)
+							wok = wok and buf.buf_push_cstr(&wreq, "}]}}")
+							buf.buf_free(&text)
+							if not wok then
+								buf.buf_free(&wreq)
+								_set_error_cstr(c, "out of memory" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							buf.buf_clear(&c.last_stop_reason)
+							stream.turn_reasoning = 0
+							stream.turn_last_used = 0
+							stream.turn_peak_used = c.last_context_used
+							stream.explicit_compaction = false
+							idle_warned = false
+							was_busy = false
+							progress.set_phase(c.progress, progress.PHASE_WAITING_PROVIDER)
+							if not _send_deadline(c, wreq.ptr as *const u8, wreq.len, host.time_mono_ns() + 300000000000) then
+								buf.buf_free(&wreq)
+								_set_error_cstr(c, "ACP wakeup write failed" as *const u8)
+								_terminate_child(c)
+								return false
+							end
+							buf.buf_free(&wreq)
+							pid_req = pid_wake
+							sent = host.time_mono_ns()
+							last_activity = sent
+							woke = true
+							break
+						end
+					end
+				end
+				if woke then break end
 				return true
 			elseif ps < 0 then
 				if cancel_until == 0 then local _pc = _send_cancel(c) end
@@ -3072,11 +3287,14 @@ export function acp_client_prompt(c: *AcpClient, req: *AcpPromptReq): bool
 			_terminate_child(c)
 			return false
 		end
+		if woke then continue end
 		// Only foreground work suspends the inference clock. Give the peer
 		// a full idle interval after the last foreground result arrives.
 		if cancel_until == 0 then
 			local now = host.time_mono_ns()
-			local busy = stream.sync_tasks.len > 0 or terminal_running(c) or (c.foreground_busy ~= nil and c.foreground_busy(c.update_ctx))
+			local busy = stream.sync_tasks.len > 0 or terminal_running(c) or
+				(not c.bridge_state.closed and c.bridge_state.waiters > 0) or
+				(c.foreground_busy ~= nil and c.foreground_busy(c.update_ctx))
 			// Progress renews the timeout, not the once-per-prompt notice.
 			if stream.activity_seen or busy or was_busy then last_activity = now end
 			was_busy = busy

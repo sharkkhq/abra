@@ -22,6 +22,7 @@ import "provider.hydro" as prov
 import "turn.hydro" as turn
 import "providers_store.hydro" as pstore
 import "acp.hydro" as acp
+import "bridge.hydro" as bridge
 import "mcp.hydro" as mcp
 import "fetch.hydro" as fetch
 import "search.hydro" as search
@@ -217,6 +218,7 @@ export struct AgentState
 	saved_acp_session:  buf.Buf
 	acp_prefix_count:   u64
 	mcp_servers:           mcp.Registry
+	mcp_wait_cap_ms:       u64
 	no_mcp:                bool
 	mcp_invalid:           bool
 	prompt_meta:           cfgmod.PromptMeta
@@ -2352,7 +2354,7 @@ function run_tool_server(a: *AgentState): i64
 	end
 	defer buf.buf_free(&schema)
 	if not prov.provider_build_tools_mcp(&schema, a.p_cfg.enable_chai ~= 0, a.p_cfg.tool_flags) or
-		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, &a.activity, a.settings.subagents_max_parallel, mcp_dispatch, &a.mcp_servers) then
+		not tool_server.tool_server_run(a as u64, schema.ptr, schema.len, &a.activity, a.settings.subagents_max_parallel, a.mcp_wait_cap_ms, mcp_dispatch, &a.mcp_servers) then
 		return 1
 	end
 	return 0
@@ -2360,7 +2362,8 @@ end
 
 function acp_foreground_busy(ctx: u64): bool
 	local a = ctx as *AgentState
-	return transcript.foreground_busy(&a.pending_calls, a.acp_cli.bridge_state.closed)
+	return transcript.foreground_busy(&a.pending_calls, a.acp_cli.bridge_state.closed) or
+		(not a.acp_cli.bridge_state.closed and a.acp_cli.bridge_state.waiters > 0)
 end
 
 function yield_for_queue(a: *AgentState): bool
@@ -4347,7 +4350,8 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 		a.p_cfg.stream_cb_fn = 0
 		a.p_cfg.stream_cb_ctx = 0
 		local outcome: turn.ProviderOutcome
-		turn.classify(&lifecycle, &reply, ok, &outcome)
+		local outstanding_delegated = peer and (bridge.outstanding_jobs(&a.acp_cli.bridge_state) or transcript.has_outstanding_delegation(&a.pending_calls))
+		turn.classify(&lifecycle, &reply, ok, outstanding_delegated, &outcome)
 		if outcome.kind == turn.OUTCOME_ERROR then
 			if outcome.log_failure then
 				log_failure(a, "provider", wall_ms, &reply)
@@ -4430,7 +4434,7 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 				return -1
 			end
 		end
-		if peer and not a.acp_cli.bridge_missing and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
+		if peer and outcome.kind ~= turn.OUTCOME_INCOMPLETE and not a.acp_cli.bridge_missing and a.has_session ~= 0 and a.readonly_mode == 0 and a.acp_cli.session_id.len > 0 then
 			local rec: buf.Buf
 			if buf.buf_init(&rec, a.acp_cli.session_id.len + 32) then
 				local pfx: *const u8 = "agy\t"
@@ -4470,6 +4474,35 @@ function run_turn(a: *AgentState, prompt_ptr: *const u8, prompt_len: usize, out_
 			end
 		elseif a.verbose ~= 0 and a.mode == MODE_PRINT then
 			tui.tui_print_meter(reply.prompt_tokens, reply.completion_tokens, reply.cached_tokens, wall_ms)
+		end
+
+		if outcome.kind == turn.OUTCOME_INCOMPLETE then
+			if peer and peer_tail_len > 0 and a.p_cfg.aborted == 0 then
+				local _rm = save_response_meta(a, a.peer_msg_started_ns, 0 as *buf.Buf)
+			end
+			a.uncertain = true
+			buf.buf_clear(&a.saved_acp_session)
+			agent_reset_acp_session(a)
+			local imsg: *const u8 = "Turn ended with outstanding delegated work; verify subagent results before continuing."
+			if a.sse_out_fd >= 0 then
+				local err: buf.Buf
+				if buf.buf_init(&err, 0) then
+					local _sent = buf.buf_push_cstr(&err, "{\"error\":") and buf.buf_push_json_str(&err, imsg, buf.cstr_len(imsg)) and
+						buf.buf_push_byte(&err, 125) and server.server_sse_send(a.sse_out_fd, "error", err.ptr, err.len)
+					buf.buf_free(&err)
+				end
+			end
+			if a.mode == MODE_JSON or a.mode == MODE_RPC then
+				local _re = rpc.rpc_emit_event_text("error", imsg, buf.cstr_len(imsg))
+			elseif a.mode == MODE_TUI then
+				tui.tui_append_notice_cstr(&a.tui_st, tui.TUI_NOTIFY_ERR, imsg)
+			else
+				print_stderr("abra error: ")
+				print_stderr(imsg)
+				print_stderr("\n")
+			end
+			prov.llm_reply_free(&reply)
+			return -1
 		end
 
 		if outcome.kind == turn.OUTCOME_FINAL then
@@ -12879,6 +12912,19 @@ export function abra_main(argc: i64, argv: *const u64, envp: *const u64): i64
 		elseif mcp_mode and buf.bytes_eq(arg, alen, "--activity-pipe", 15) and i + 1 < argc then
 			i += 1
 			open_activity_pipe(&a, argv[i as usize] as *const u8)
+		elseif mcp_mode and buf.bytes_eq(arg, alen, "--wait-cap-ms", 13) then
+			if i + 1 >= argc then
+				print_stderr("abra: invalid --wait-cap-ms value\n")
+				return 2
+			end
+			i += 1
+			local wptr = argv[i as usize] as *const u8
+			local wval, wok = buf.parse_u64(wptr, buf.cstr_len(wptr))
+			if not wok or wval > 18446744073709 then
+				print_stderr("abra: invalid --wait-cap-ms value\n")
+				return 2
+			end
+			a.mcp_wait_cap_ms = wval
 		elseif mcp_mode and buf.bytes_eq(arg, alen, "--recall", 8) and i + 1 < argc then
 			i = i + 1
 			buf.buf_clear(&a.messages)

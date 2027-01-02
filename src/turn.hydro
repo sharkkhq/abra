@@ -11,6 +11,7 @@ import "provider.hydro" as prov
 export const OUTCOME_ERROR: u8 = 0
 export const OUTCOME_FINAL: u8 = 1
 export const OUTCOME_TOOLS: u8 = 2
+export const OUTCOME_INCOMPLETE: u8 = 3
 
 export const TOOL_STEP_SKIP_REST: u8 = 0
 export const TOOL_STEP_BASH_BATCH: u8 = 1
@@ -80,7 +81,7 @@ export function should_reduce_retry(t: *const Turn, reply: *const prov.LlmReply,
 	return not ok and not prov.provider_is_peer(t.cfg) and t.cfg.aborted == 0 and prov.can_reduce(reply) and not progress.tick(t.cfg.progress)
 end
 
-export function classify(t: *const Turn, reply: *const prov.LlmReply, ok: bool, out: *ProviderOutcome)
+export function classify(t: *const Turn, reply: *const prov.LlmReply, ok: bool, outstanding_delegated: bool, out: *ProviderOutcome)
 	host.mem_zero(out as *u8, sizeof(ProviderOutcome))
 	if not ok or reply.is_error ~= 0 then
 		out.kind = OUTCOME_ERROR
@@ -91,8 +92,10 @@ export function classify(t: *const Turn, reply: *const prov.LlmReply, ok: bool, 
 	out.tc_count = prov.llm_reply_tc_count(reply)
 	local empty = reply.text.len == 0 and out.tc_count == 0
 	out.should_append = t.cfg.aborted == 0 or not empty
-	out.external_uncertain = cancelled(t) or empty
-	if out.tc_count == 0 then out.kind = OUTCOME_FINAL
+	local unfinished = outstanding_delegated and out.tc_count == 0 and not cancelled(t) and not t.progress.steered
+	out.external_uncertain = cancelled(t) or empty or unfinished
+	if unfinished then out.kind = OUTCOME_INCOMPLETE
+	elseif out.tc_count == 0 then out.kind = OUTCOME_FINAL
 	else out.kind = OUTCOME_TOOLS end
 end
 

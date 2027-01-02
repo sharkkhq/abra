@@ -30,6 +30,13 @@ export struct State
 	closed: bool
 	denied: bool
 	expired: bool
+	// Detached MCP background job state. Kept as POD so the ACP client can
+	// zero it with host.mem_zero and read it without allocation.
+	bg_running: u64
+	bg_uncollected: u64
+	waiters: u64
+	ready_jobs: [8]u64
+	ready_count: u64
 end
 
 region text
@@ -74,6 +81,24 @@ end
 
 export function ready(s: *const State): bool
 	return not s.closed and (s.catalog ~= 0 or s.tools > 0)
+end
+
+// Background job counters arrive on the same generation-bound pipe. A closed
+// coordinator keeps its last counters so lost results stay visible.
+export function observe_jobs(s: *State, gen: u64, pid: u64, running: u64, uncollected: u64, waiters: u64, ready: *const u64, ready_count: u64)
+	if gen == 0 or gen ~= s.generation or pid == 0 or s.pid ~= pid or s.closed then return end
+	s.bg_running = running
+	s.bg_uncollected = uncollected
+	s.waiters = waiters
+	if ready_count > 8 then ready_count = 8 end
+	s.ready_count = ready_count
+	for i in 0 ..< ready_count do
+		s.ready_jobs[i] = ready[i]
+	end
+end
+
+export function outstanding_jobs(s: *const State): bool
+	return s.bg_running > 0 or s.bg_uncollected > 0
 end
 
 function contains(p: *const u8, n: usize, word: *const u8): bool

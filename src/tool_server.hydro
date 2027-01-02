@@ -41,6 +41,8 @@ struct Job
 	outcome: buf.Buf
 	failed: bool
 	cancelled: bool
+	sync_promote: bool
+	wait_card: bool
 	waiter_id: buf.Buf
 	waiter_key: buf.Buf
 	waiter_token: buf.Buf
@@ -79,6 +81,7 @@ struct Server
 	jobs: *Job
 	background: *Job
 	waiters: usize
+	wait_cap_ns: u64
 	sequence: u64
 	max_parallel: u32
 	reserved: u32
@@ -389,6 +392,41 @@ function lifecycle(s: *Server, event: *const u8)
 		buf.buf_push_cstr(&frame, "}\n") and send(s.activity, frame.ptr, frame.len)
 end
 
+function emit_jobs(s: *Server)
+	if s.generation == 0 or s.worker or s.activity.fd < 0 then return end
+	local running: u64 = 0
+	local uncollected: u64 = 0
+	local ready: [8]u64
+	local count: usize = 0
+	local j = s.background
+	while (j as u64) ~= 0 do
+		if not j.shell and not j.cancelled then
+			if j.fd >= 0 then running += 1
+			else
+				uncollected += 1
+				if count < 8 then
+					ready[count] = j.batch
+					count += 1
+				end
+			end
+		end
+		j = j.next
+	end
+	local frame: buf.Buf
+	if not buf.buf_init(&frame, 384) then return end
+	defer buf.buf_free(&frame)
+	local ok = buf.buf_push_cstr(&frame, "{\"bridge\":\"jobs\",\"generation\":") and buf.buf_push_u64(&frame, s.generation) and
+		buf.buf_push_cstr(&frame, ",\"pid\":") and buf.buf_push_i64(&frame, s.owner as i64) and
+		buf.buf_push_cstr(&frame, ",\"running\":") and buf.buf_push_u64(&frame, running) and
+		buf.buf_push_cstr(&frame, ",\"uncollected\":") and buf.buf_push_u64(&frame, uncollected) and
+		buf.buf_push_cstr(&frame, ",\"waiters\":") and buf.buf_push_u64(&frame, s.waiters as u64) and
+		buf.buf_push_cstr(&frame, ",\"readyJobs\":[")
+	for i in 0 ..< count do
+		ok = ok and (i == 0 or buf.buf_push_byte(&frame, 44)) and buf.buf_push_u64(&frame, ready[i])
+	end
+	local _sent = ok and buf.buf_push_cstr(&frame, "]}\n") and send(s.activity, frame.ptr, frame.len)
+end
+
 function write_resp(s: *Server): bool
 	// On a private worker stream, '!' distinguishes a reply from live JSON.
 	if s.worker then return host.fd_write_all(1, "!", 1) == 1 and host.fd_write_all(1, s.resp.ptr, s.resp.len) == s.resp.len as i64 end
@@ -468,12 +506,14 @@ end
 
 function reap(s: *Server, j: *Job)
 	if j.fd < 0 then return end
+	local notify = j.batch > 0 and not j.shell and j.waiter_id.len == 0
 	local _remove = poll.remove(&s.loop, j.fd)
 	local _close = host.fs_close(j.fd)
 	local _wait = host.proc_wait(j.pid, 0)
 	lifecycle(s, "completed")
 	s.reserved -= j.reserved
 	j.fd = -1
+	if notify then emit_jobs(s) end
 	j.updated = host.time_mono_ns()
 	buf.buf_free(&j.frame)
 	buf.buf_free(&j.id)
@@ -482,11 +522,16 @@ function reap(s: *Server, j: *Job)
 	buf.buf_free(&j.token)
 end
 
-function release(s: *Server, j: *Job)
+function unlink_job(s: *Server, j: *Job)
 	if (j.prev as u64) ~= 0 then j.prev.next = j.next
 	elseif j.batch > 0 then s.background = j.next
 	else s.jobs = j.next end
 	if (j.next as u64) ~= 0 then j.next.prev = j.prev end
+	j.prev = 0 as *Job
+	j.next = 0 as *Job
+end
+
+function free_job(s: *Server, j: *Job)
 	reap(s, j)
 	buf.buf_free(&j.results)
 	buf.buf_free(&j.outcome)
@@ -494,6 +539,13 @@ function release(s: *Server, j: *Job)
 	buf.buf_free(&j.waiter_key)
 	buf.buf_free(&j.waiter_token)
 	local _free = host.vm_free(j as *u8, sizeof(Job))
+end
+
+function release(s: *Server, j: *Job)
+	local notify = j.batch > 0 and not j.shell
+	unlink_job(s, j)
+	free_job(s, j)
+	if notify then emit_jobs(s) end
 end
 
 function consume(s: *Server)
@@ -662,13 +714,16 @@ function wait_activity(s: *Server, j: *Job, status: *const u8)
 		buf.buf_push_cstr(&b, "\",\"status\":\"") and buf.buf_push_cstr(&b, status) and buf.buf_push_cstr(&b, "\"}\n") and send(s.activity, b.ptr, b.len)
 end
 
-function detach_waiter(s: *Server, j: *Job, status: *const u8)
-	wait_activity(s, j, status)
+function detach_waiter(s: *Server, j: *Job, status: *const u8, notify: bool)
+	if j.wait_card then wait_activity(s, j, status) end
+	j.wait_card = false
 	s.waiters -= 1
 	buf.buf_clear(&j.waiter_id)
 	buf.buf_clear(&j.waiter_key)
 	buf.buf_clear(&j.waiter_token)
+	j.waiter_started = 0
 	j.waiter_deadline = 0
+	if notify then emit_jobs(s) end
 end
 
 function cancel(s: *Server, doc: *const json.JsonDoc, params: i32)
@@ -688,7 +743,13 @@ function cancel(s: *Server, doc: *const json.JsonDoc, params: i32)
 	j = s.background
 	while (j as u64) ~= 0 do
 		if j.waiter_key.len > 0 and buf.bytes_eq(key.ptr, key.len, j.waiter_key.ptr, j.waiter_key.len) then
-			detach_waiter(s, j, "cancelled")
+			if j.sync_promote then
+				interrupt(s, j, "Cancelled", "cancelled")
+				detach_waiter(s, j, "cancelled", false)
+				release(s, j)
+				return
+			end
+			detach_waiter(s, j, "cancelled", true)
 			return
 		end
 		j = j.next
@@ -731,6 +792,9 @@ function batch_receive(j: *Job): bool
 	defer buf.buf_free(&text)
 	if not json.json_unescape(&doc, 0, &text) then return false end
 	if tag == 43 then j.completed += 1
+	elseif tag == 64 then
+		buf.buf_clear(&j.outcome)
+		return buf.buf_push_bytes(&j.outcome, text.ptr, text.len)
 	else
 		j.replied = true
 		j.failed = tag == 45 or j.completed ~= j.total
@@ -769,7 +833,7 @@ function receive(s: *Server, j: *Job): bool
 		if chunk[i] ~= 10 then continue end
 		if not buf.buf_push_bytes(&j.frame, &chunk[start], i + 1 - start) then return false end
 		if j.batch > 0 then j.updated = host.time_mono_ns() end
-		if j.batch > 0 and (j.frame.ptr[0] == 43 or j.frame.ptr[0] == 45 or j.frame.ptr[0] == 61) then
+		if j.batch > 0 and (j.frame.ptr[0] == 43 or j.frame.ptr[0] == 45 or j.frame.ptr[0] == 61 or j.frame.ptr[0] == 64) then
 			if not batch_receive(j) then return false end
 		elseif j.frame.ptr[0] == 33 then
 			if j.replied or not send(&s.output, &j.frame.ptr[1], j.frame.len - 1) then return false end
@@ -798,12 +862,24 @@ function notify_progress(s: *Server, token: *const buf.Buf): bool
 		buf.buf_push_u64(b, s.progress_count) and buf.buf_push_cstr(b, "}}\n") and write_resp(s)
 end
 
-function finish_wait(s: *Server, j: *Job): bool
-	if not batch_reply_raw(s, j.waiter_id.ptr, j.waiter_id.len, j) then return false end
+// Publish the updated bridge job snapshot BEFORE writing the MCP reply so the
+// ACP bridge never observes stale uncollected counts when the peer finishes.
+function finish_wait(s: *Server, j: *Job, consuming: bool): bool
+	local still_running = j.fd >= 0
+	if still_running then j.sync_promote = false end
 	local status: *const u8 = "completed"
 	if j.cancelled then status = "cancelled" elseif j.failed then status = "failed" end
-	detach_waiter(s, j, status)
-	return true
+	local wid: buf.Buf
+	if not buf.buf_init(&wid, j.waiter_id.len) or not buf.buf_push_bytes(&wid, j.waiter_id.ptr, j.waiter_id.len) then
+		buf.buf_free(&wid)
+		return false
+	end
+	defer buf.buf_free(&wid)
+	if consuming then unlink_job(s, j) end
+	detach_waiter(s, j, status, true)
+	local ok = batch_reply_raw(s, wid.ptr, wid.len, j, still_running)
+	if consuming then free_job(s, j) end
+	return ok
 end
 
 // A wait timeout returns a snapshot, not a cancellation of the worker.
@@ -812,12 +888,13 @@ function service_waiters(s: *Server, now: u64): (u64, bool)
 	local next: u64 = 0
 	local j = s.background
 	while (j as u64) ~= 0 do
+		local next_j = j.next
 		if j.waiter_id.len > 0 then
 			if j.waiter_deadline <= now then
-				if not finish_wait(s, j) then return 0, false end
+				if not finish_wait(s, j, false) then return 0, false end
 			elseif next == 0 or j.waiter_deadline < next then next = j.waiter_deadline end
 		end
-		j = j.next
+		j = next_j
 	end
 	return next, true
 end
@@ -864,8 +941,7 @@ function pump(s: *Server, timeout: i32): i32
 		// receive releases foreground jobs. Only the coordinator releases
 		// background jobs, after all attached requests have been answered.
 		if background and j.fd < 0 and j.waiter_id.len > 0 then
-			if not finish_wait(s, j) then return -1 end
-			release(s, j)
+			if not finish_wait(s, j, true) then return -1 end
 		end
 	end
 	return 0
@@ -893,7 +969,7 @@ function mcp_discovery(doc: *const json.JsonDoc, args: i32): bool
 		json.json_obj_get(doc, args, "arguments", 9) < 0
 end
 
-function batch_reply_raw(s: *Server, id_ptr: *const u8, id_len: usize, j: *Job): bool
+function batch_reply_raw(s: *Server, id_ptr: *const u8, id_len: usize, j: *Job, renew_hint: bool): bool
 	local b = &s.resp
 	local state: *const u8 = "running"
 	if j.cancelled then state = "cancelled"
@@ -911,6 +987,12 @@ function batch_reply_raw(s: *Server, id_ptr: *const u8, id_len: usize, j: *Job):
 		not buf.buf_push_u64(&text, (now - j.started) / 1000000) or not buf.buf_push_cstr(&text, " quiet_ms=") or
 		not buf.buf_push_u64(&text, (now - j.updated) / 1000000) or not buf.buf_push_byte(&text, 10) or
 		not buf.buf_push_bytes(&text, j.results.ptr, j.results.len) then return false end
+	if renew_hint and j.fd >= 0 then
+		if j.results.len > 0 and j.results.ptr[j.results.len - 1] ~= 10 and not buf.buf_push_byte(&text, 10) then return false end
+		if not buf.buf_push_cstr(&text, "Still running; call wait(job=") or not buf.buf_push_u64(&text, j.batch) or
+			not buf.buf_push_cstr(&text, ") or subagent(job=") or not buf.buf_push_u64(&text, j.batch) or
+			not buf.buf_push_cstr(&text, ", action=\"collect\") to continue waiting.\n") then return false end
+	end
 	buf.buf_clear(b)
 	if not buf.buf_push_cstr(b, "{\"jsonrpc\":\"2.0\",\"id\":") or not buf.buf_push_bytes(b, id_ptr, id_len) or
 		not buf.buf_push_cstr(b, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":") or
@@ -928,7 +1010,13 @@ function batch_reply(s: *Server, doc: *const json.JsonDoc, id: i32, j: *Job): bo
 	if not buf.buf_init(&rid, 0) then return false end
 	defer buf.buf_free(&rid)
 	if not push_id(&rid, doc, id) then return false end
-	return batch_reply_raw(s, rid.ptr, rid.len, j)
+	return batch_reply_raw(s, rid.ptr, rid.len, j, false)
+end
+
+function wait_cap(s: *Server, started: u64): u64
+	local cap = started + s.wait_cap_ns
+	if cap < started then cap = 18446744073709551615 end
+	return cap
 end
 
 function batch_control(s: *Server, doc: *const json.JsonDoc, id: i32, args: i32, key: i32, token: i32, waiting: bool): bool
@@ -945,6 +1033,10 @@ function batch_control(s: *Server, doc: *const json.JsonDoc, id: i32, args: i32,
 	if deadline == 0 or (not collect and json.json_obj_get(doc, args, "timeout", 7) >= 0) then
 		return send_error(s, doc, id, -32602, "Expected positive integer timeout in seconds for collection")
 	end
+	if collect and s.wait_cap_ns > 0 then
+		local cap = wait_cap(s, started)
+		if deadline > cap then deadline = cap end
+	end
 	local j = s.background
 	while (j as u64) ~= 0 do
 		if j.batch == number as u64 and (waiting or not j.shell) then
@@ -959,22 +1051,58 @@ function batch_control(s: *Server, doc: *const json.JsonDoc, id: i32, args: i32,
 				s.waiters += 1
 				j.waiter_started = started
 				j.waiter_deadline = deadline
+				j.wait_card = true
 				wait_activity(s, j, 0 as *const u8)
+				emit_jobs(s)
 				return true
 			end
 			if abort and j.fd >= 0 and not j.replied then
 				interrupt(s, j, "Cancelled", "cancelled")
 				j.cancelled = true
-				// Keep whole child frames already queued on the private socket.
+				// Keep whole child frames already queued on the private socket without
+				// blocking indefinitely if an escaped descendant still holds the peer end.
+				local _nb = host.net_set_nonblock(j.fd, 1)
+				local drain_until = host.time_mono_ns() + 200000000
 				while j.fd >= 0 do
-					if not receive(s, j) then return false end
+					local mask: u32 = 0
+					local ready = host.poll_fds(&j.fd, 1, 20, &mask)
+					if ready > 0 then
+						if not receive(s, j) then return false end
+					elseif ready == 0 and host.time_mono_ns() >= drain_until then
+						reap(s, j)
+						break
+					elseif ready < 0 and ready ~= -4 then
+						reap(s, j)
+						break
+					end
 				end
 				if j.replied then j.cancelled = false end
 			end
 			local had_waiter = j.waiter_id.len > 0 and j.fd < 0
-			if had_waiter and not finish_wait(s, j) then return false end
-			local ok = batch_reply(s, doc, id, j)
-			if ok and (collect or had_waiter) and j.fd < 0 then release(s, j) end
+			local consuming = (collect or had_waiter) and j.fd < 0
+			local notify_jobs = not j.shell and (consuming or abort)
+			local wid: buf.Buf
+			local wid_ok = true
+			if had_waiter then
+				wid_ok = buf.buf_init(&wid, j.waiter_id.len) and buf.buf_push_bytes(&wid, j.waiter_id.ptr, j.waiter_id.len)
+				if not wid_ok then
+					buf.buf_free(&wid)
+					return false
+				end
+			end
+			defer buf.buf_free(&wid)
+			if consuming then unlink_job(s, j) end
+			if had_waiter then
+				local status: *const u8 = "completed"
+				if j.cancelled then status = "cancelled" elseif j.failed then status = "failed" end
+				detach_waiter(s, j, status, false)
+				notify_jobs = true
+			end
+			if notify_jobs then emit_jobs(s) end
+			local ok = true
+			if had_waiter then ok = batch_reply_raw(s, wid.ptr, wid.len, j, false) end
+			if ok then ok = batch_reply(s, doc, id, j) end
+			if consuming then free_job(s, j) end
 			return ok
 		end
 		j = j.next
@@ -1202,6 +1330,8 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			if (tasks as u64) ~= 0 and tasks.kind == json.JSON_ARR then count = tasks.size end
 			if background and count == 0 then return send_error(s, &doc, id_i, -32602, "Expected nonempty tasks") end
 		end
+		local auto_bg = delegation and not background and count > 0 and s.wait_cap_ns > 0
+		local bg_job = background or auto_bg
 		if not resuming and s.pending.len > 0 then return enqueue(s, &doc, id_i, token) end
 		// Reserve a wave before forking so overlapping batches respect the user's budget.
 		local slots: u32 = 0
@@ -1222,8 +1352,7 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 				lifecycle(s, "tool")
 				s.jobs.reserved = slots
 				s.reserved += slots
-				if not background then return true end
-				// Detached work is not a barrier and no longer owns the request ID.
+				if not bg_job then return true end
 				local j = s.jobs
 				s.jobs = j.next
 				if (s.jobs as u64) ~= 0 then s.jobs.prev = 0 as *Job end
@@ -1236,6 +1365,23 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 				j.total = count
 				j.started = host.time_mono_ns()
 				j.updated = j.started
+				if auto_bg then
+					// Until the first snapshot hands out the job ID, cancellation owns the worker.
+					j.sync_promote = true
+					j.wait_card = false
+					if not push_id(&j.waiter_id, &doc, id_i) or not request_key(&j.waiter_key, &doc, id_i) or
+						(token >= 0 and not push_id(&j.waiter_token, &doc, token)) then
+						interrupt(s, j, "Cancelled", "cancelled")
+						release(s, j)
+						return false
+					end
+					s.waiters += 1
+					j.waiter_started = j.started
+					j.waiter_deadline = wait_cap(s, j.started)
+					emit_jobs(s)
+					return true
+				end
+				if not shell then emit_jobs(s) end
 				return batch_reply(s, &doc, id_i, j)
 			end
 		elseif delegation or background or waiting then
@@ -1255,13 +1401,13 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			tout.progress = &ui
 			tout.worker_owner = s.owner
 		end
-		if background then tout.on_child = child_result end
+		if bg_job then tout.on_child = child_result end
 		lifecycle(s, "tool")
 		local ok = s.cb(s.ctx, name_buf.ptr as *const u8, name_buf.len, args_ptr, args_len, &tout)
 		lifecycle(s, "completed")
 		s.timed_out = tout.timed_out
 		if not ok then
-			if background then return false end
+			if bg_job then return false end
 			return send_error(s, &doc, id_i, -32603, "Tool execution failed" as *const u8)
 		end
 		if tout.text.len > 0 and not codec.utf8_validate(tout.text.ptr, tout.text.len) then
@@ -1271,13 +1417,14 @@ function handle_line(s: *Server, line_ptr: *const u8, line_len: usize, resuming:
 			if not buf.buf_push_cstr(&tout.text, "Tool output is not valid UTF-8") then return false end
 		end
 
-		if background then
+		if bg_job then
+			local outcome = tools.outcome(&tout)
 			if shell then
-				local outcome = tools.outcome(&tout)
 				local tag: u8 = 61
 				if tout.is_error ~= 0 then tag = 45 end
 				return child_result(tout.text.ptr, tout.text.len) and batch_frame(tag, outcome, buf.cstr_len(outcome))
 			end
+			if not batch_frame(64, outcome, buf.cstr_len(outcome)) then return false end
 			if tout.is_error ~= 0 then return batch_frame(45, tout.text.ptr, tout.text.len) end
 			return batch_frame(61, "", 0)
 		end
@@ -1321,6 +1468,7 @@ export function tool_server_run(
 	schema_len: usize,
 	activity: *Output,
 	max_parallel: u32,
+	wait_cap_ms: u64,
 	cb: function(u64, *const u8, usize, *const u8, usize, *tools.ToolOut): bool,
 	registry: *mcp.Registry
 ): bool
@@ -1337,6 +1485,10 @@ export function tool_server_run(
 	s.owner = host.proc_getpid() as i32
 	s.sequence = host.time_mono_ns() / 1000
 	s.max_parallel = max_parallel
+	if wait_cap_ms > 0 then
+		if wait_cap_ms > 18446744073709 then s.wait_cap_ns = 18446744073709551615
+		else s.wait_cap_ns = wait_cap_ms * 1000000 end
+	end
 	s.cb = cb
 	json.json_doc_init(&s.schema)
 	defer json.json_doc_free(&s.schema)
